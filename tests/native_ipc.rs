@@ -11,6 +11,7 @@ use std::{
 #[test]
 #[ignore = "requires a runner allowing AF_UNIX or Windows named pipes; CI runs this explicitly"]
 fn authenticated_hook_is_delivered_once() {
+    #[cfg(not(target_os = "macos"))]
     let temp = env::temp_dir().join(format!("ah-{}-ipc", std::process::id()));
     #[cfg(target_os = "macos")]
     let temp = std::path::PathBuf::from("/tmp").join(format!("ah-{}-ipc", std::process::id()));

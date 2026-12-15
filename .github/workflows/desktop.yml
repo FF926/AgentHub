@@ -84,8 +84,8 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           bash scripts/build-macos.sh
           app=dist/AgentHub.app
-          xcrun lipo -verify_arch "$ARCH" "$app/Contents/MacOS/AgentHub"
-          xcrun lipo -verify_arch "$ARCH" "$app/Contents/MacOS/agenthub-cli"
+          xcrun lipo "$app/Contents/MacOS/AgentHub" -verify_arch "$ARCH"
+          xcrun lipo "$app/Contents/MacOS/agenthub-cli" -verify_arch "$ARCH"
           codesign --verify --deep --strict "$app"
           python3 - <<'PY'
           import subprocess
