@@ -1,7 +1,9 @@
 //! Managed Codex threads. A private stdio process is the only authority for a
-//! connection. We deliberately do not attach to, or write into, desktop sessions.
+//! connection. Completed external threads can be resumed via the same CLI.
 mod prompt;
-mod transport;
+mod resume;
+pub(crate) use resume::is_thread_id;
+pub(crate) mod transport;
 use self::{
     prompt::{Prompt, UNSUPPORTED},
     transport::{Event, Transport},
@@ -22,11 +24,32 @@ const HANDSHAKE: Duration = Duration::from_secs(60);
 const INACTIVE: Duration = Duration::from_secs(30 * 60);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
+pub(crate) fn available() -> bool {
+    transport::executable().is_some()
+}
+
 pub fn start(cwd: String, text: String) -> Result<(), String> {
+    launch(cwd, None, text)
+}
+
+pub fn resume(cwd: String, thread_id: String, text: String) -> Result<(), String> {
+    if !is_thread_id(&thread_id) {
+        return Err(BAD_REPLY.into());
+    }
+    launch(cwd, Some(thread_id), text)
+}
+
+fn launch(cwd: String, target: Option<String>, text: String) -> Result<(), String> {
     let dir = Path::new(&cwd);
-    if !dir.is_absolute() || !dir.is_dir() || text.trim().is_empty() {
+    if !dir.is_absolute()
+        || !dir.is_dir()
+        || text.trim().is_empty()
+        || text.len() > 32768
+        || text.contains('\0')
+    {
         return Err("请选择有效的项目目录并填写消息。".into());
     }
+    let lease = target.as_deref().map(resume::Lease::claim).transpose()?;
     let project = dir.file_name().and_then(|n| n.to_str()).unwrap_or(&cwd);
     let Connection { id, rx } = bridge::connect("Codex", &cwd, project);
     if id.is_empty()
@@ -37,12 +60,18 @@ pub fn start(cwd: String, text: String) -> Result<(), String> {
     {
         return Err("无法建立新的 Codex 会话。".into());
     }
+    if let Some(ref target) = target {
+        bridge::update(
+            &id,
+            json!({"sourceId":format!("codex:{target}"),"summary":"正在核对原会话…"}),
+        );
+    }
     let key = id.clone();
     thread::Builder::new()
         .name("codex-session".into())
         .spawn(move || {
             let result = Transport::open(Path::new(&cwd), rx)
-                .and_then(|io| Driver::new(&key, &cwd, text, io).run());
+                .and_then(|io| Driver::new(&key, &cwd, io).run(target, lease, text));
             match result {
                 Err(e) => bridge::report(&key, e),
                 Ok(()) => bridge::closed(&key),
@@ -60,24 +89,6 @@ fn identifier(v: &Value) -> Result<String, Failure> {
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .map(str::to_owned)
         .ok_or(BAD_REPLY)
-}
-
-fn quota(limit: &Value) -> Option<i64> {
-    if limit["limitId"]
-        .as_str()
-        .is_some_and(|s| !s.eq_ignore_ascii_case("codex"))
-    {
-        return None;
-    }
-    let bucket = &limit["primary"];
-    if bucket["windowDurationMins"] != 300 {
-        return None;
-    }
-    let used = bucket["usedPercent"].as_f64()?;
-    if !(0.0..=100.0).contains(&used) {
-        return None;
-    }
-    Some((100.0 - used).floor() as i64)
 }
 
 fn plan(value: &Value) -> Option<Value> {
@@ -111,15 +122,62 @@ fn plan(value: &Value) -> Option<Value> {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Rpc {
+    Init,
+    Start,
+    Read,
+    Latest,
+    Resume,
+    Verify,
+    Turn,
+    Steer,
+}
+
+impl Rpc {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Init => "initialize",
+            Self::Start => "thread/start",
+            Self::Read => "thread/read",
+            Self::Latest | Self::Verify => "thread/turns/list",
+            Self::Resume => "thread/resume",
+            Self::Turn => "turn/start",
+            Self::Steer => "turn/steer",
+        }
+    }
+}
+
+fn sandbox(r: &Value) -> Result<(), Failure> {
+    if r["sandbox"]["type"] != "readOnly"
+        || r["sandbox"]["networkAccess"] != false
+        || !matches!(
+            r["approvalPolicy"].as_str(),
+            Some("on-request" | "untrusted")
+        )
+        || r["approvalsReviewer"] != "user"
+    {
+        return Err("Codex 没有确认安全的只读沙箱和人工审批策略，已停止。");
+    }
+    Ok(())
+}
+
 struct Driver<'a> {
     id: &'a str,
     cwd: &'a str,
     io: Transport,
-    first: String,
     thread_id: String,
+    lease: Option<resume::Lease>,
+    target: Option<String>,
+    previous: Option<String>,
+    writer_waits: usize,
+    provider: String,
+    first: String,
     turn_id: Option<String>,
     serial: u64,
-    waiting: bool,
+    waiting: Option<Rpc>,
+    steer: Option<String>,
+    completed: Option<Value>,
     deadline: Instant,
     reply: Option<String>,
     prompts: VecDeque<Prompt>,
@@ -128,16 +186,23 @@ struct Driver<'a> {
 }
 
 impl<'a> Driver<'a> {
-    fn new(id: &'a str, cwd: &'a str, first: String, io: Transport) -> Self {
+    fn new(id: &'a str, cwd: &'a str, io: Transport) -> Self {
         Self {
             id,
             cwd,
             io,
-            first,
             thread_id: String::new(),
+            lease: None,
+            target: None,
+            previous: None,
+            writer_waits: 0,
+            provider: String::new(),
+            first: String::new(),
             turn_id: None,
             serial: 0,
-            waiting: false,
+            waiting: None,
+            steer: None,
+            completed: None,
             deadline: Instant::now(),
             reply: None,
             prompts: VecDeque::new(),
@@ -145,16 +210,27 @@ impl<'a> Driver<'a> {
             output: String::new(),
         }
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<(), Failure> {
+    fn call(&mut self, rpc: Rpc, params: Value) -> Result<(), Failure> {
         self.serial += 1;
-        self.waiting = true;
+        if self.waiting.is_some() {
+            return Err(BAD_REPLY);
+        }
+        self.waiting = Some(rpc);
         self.deadline = Instant::now() + HANDSHAKE;
         self.io
-            .send(json!({"id":self.serial,"method":method,"params":params}))
+            .send(json!({"id":self.serial,"method":rpc.method(),"params":params}))
     }
-    fn run(mut self) -> Result<(), Failure> {
+    fn run(
+        mut self,
+        target: Option<String>,
+        lease: Option<resume::Lease>,
+        text: String,
+    ) -> Result<(), Failure> {
+        self.target = target;
+        self.lease = lease;
+        self.first = text;
         bridge::update(self.id, json!({"summary":"正在连接 Codex CLI…"}));
-        self.call("initialize",json!({
+        self.call(Rpc::Init,json!({
             "clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,
                 "optOutNotificationMethods":["item/agentMessage/delta","item/commandExecution/outputDelta",
@@ -163,10 +239,14 @@ impl<'a> Driver<'a> {
         loop {
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                if self.writer_waits != 0 && self.target.is_some() && self.waiting.is_none() {
+                    self.latest(Rpc::Latest)?;
+                    continue;
+                }
                 return self.timeout();
             }
             let event = match self.io.recv(remaining) {
-                Err(_) if Instant::now() >= self.deadline => return self.timeout(),
+                Err(_) if Instant::now() >= self.deadline => continue,
                 other => other?,
             };
             match event {
@@ -192,54 +272,131 @@ impl<'a> Driver<'a> {
     }
     fn turn(&mut self, text: String) -> Result<(), Failure> {
         self.reply = None;
+        self.steer = None;
         self.output.clear();
         self.changes.clear();
         bridge::update(
             self.id,
             json!({"summary":"等待 Codex 接收新一轮…","detail":"","step":0,"total":0}),
         );
-        self.call("turn/start",json!({"threadId":self.thread_id,"input":[{"type":"text","text":text,"text_elements":[]}]}))
+        self.call(Rpc::Turn,json!({"threadId":self.thread_id,"input":[{"type":"text","text":text,"text_elements":[]}]}))
     }
     fn response(&mut self, msg: &Value) -> Result<(), Failure> {
-        if !self.waiting || msg["id"] != self.serial {
+        if msg["id"] != self.serial {
             return Err(BAD_REPLY);
         }
-        self.waiting = false;
+        let rpc = self.waiting.take().ok_or(BAD_REPLY)?;
+        if matches!(rpc, Rpc::Steer) {
+            let accepted = msg.get("error").is_none()
+                && self
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|id| msg["result"]["turnId"] == *id);
+            if let Some(done) = self.completed.take() {
+                return self.complete(&done, !accepted);
+            }
+            if self.prompts.is_empty() {
+                self.ready(if accepted {
+                    "Codex 已接收本轮补充消息"
+                } else {
+                    "未确认补充消息，请核对当前回合后重试"
+                })?;
+            }
+            return Ok(());
+        }
         if msg.get("error").is_some() {
+            // A different app-server may retain write ownership briefly after
+            // turn/completed. Only retry an explicit refusal, never turn/start.
+            if matches!(rpc, Rpc::Resume)
+                && msg["error"]["code"] == -32600
+                && self.target.as_ref().is_some_and(|id| {
+                    msg["error"]["message"] == format!("thread {id} already has an active writer")
+                })
+            {
+                let Some(delay) = [1, 2, 4, 8, 15].get(self.writer_waits) else {
+                    return Err("原客户端仍占用会话，消息未发送。请先关闭原会话后重试。");
+                };
+                if self.writer_waits == 0 {
+                    bridge::update(
+                        self.id,
+                        json!({"summary":"原客户端占用会话，请关闭原会话。待释放后发送，最多等待 30 秒。"}),
+                    );
+                }
+                self.writer_waits += 1;
+                self.deadline = Instant::now() + Duration::from_secs(*delay);
+                return Ok(());
+            }
             // A provider error can contain submitted data or account details.
-            return Err(match self.serial {
-                1 => "Codex CLI 初始化失败，请检查版本与登录状态。",
-                2 => "创建 Codex 线程失败，请检查项目目录、沙箱及权限配置。",
-                _ => "Codex 拒绝了启动回合的请求，请检查登录、模型和额度。",
+            return Err(match rpc {
+                Rpc::Init => "Codex CLI 初始化失败，请检查版本与登录状态。",
+                Rpc::Start => "创建 Codex 线程失败，请检查项目目录、沙箱及权限配置。",
+                Rpc::Turn => "Codex 拒绝了启动回合的请求，请检查登录、模型和额度。",
+                Rpc::Latest | Rpc::Verify => "无法核对原会话的最新回合，请更新 Codex CLI 后重试。",
+                _ => "Codex 无法恢复原会话，请检查本机账号、工作目录和 CLI 版本。未发送消息。",
             });
         }
         let r = &msg["result"];
         if !r.is_object() {
             return Err(BAD_REPLY);
         }
-        match self.serial {
-            1 => {
+        match rpc {
+            Rpc::Init => {
                 self.io.send(json!({"method":"initialized"}))?;
-                let mut params = json!({"cwd":self.cwd,"approvalPolicy":"on-request","approvalsReviewer":"user",
-                    "sandbox":"read-only","ephemeral":false,"config":{"features.default_mode_request_user_input":true}});
-                if cfg!(target_os = "linux") {
-                    // Isolated protocol tests on Linux do not need a tool environment.
-                    params["environments"] = json!([]);
+                if let Some(id) = &self.target {
+                    self.call(Rpc::Read, json!({"threadId":id,"includeTurns":false}))
+                } else {
+                    let mut params = Self::settings();
+                    params["cwd"] = json!(self.cwd);
+                    params["ephemeral"] = json!(false);
+                    if cfg!(target_os = "linux") {
+                        // Isolated protocol tests on Linux do not need a tool environment.
+                        params["environments"] = json!([]);
+                    }
+                    self.call(Rpc::Start, params)
                 }
-                self.call("thread/start", params)
             }
-            2 => {
-                if r["sandbox"]["type"] != "readOnly"
-                    || r["sandbox"]["networkAccess"] == true
-                    || !matches!(
-                        r["approvalPolicy"].as_str(),
-                        Some("on-request" | "untrusted")
-                    )
-                    || r.get("approvalsReviewer").is_some_and(|v| v != "user")
-                {
-                    return Err("Codex 没有确认安全的只读沙箱和人工审批策略，已停止。");
+            Rpc::Read => {
+                let id = self.target.as_deref().ok_or(BAD_REPLY)?;
+                resume::check_thread(&r["thread"], id, self.cwd, false)?;
+                self.provider = identifier(&r["thread"]["modelProvider"])?;
+                self.latest(Rpc::Latest)
+            }
+            Rpc::Latest => {
+                let latest = resume::latest_completed(r)?;
+                if self.previous.as_ref().is_some_and(|prior| prior != &latest) {
+                    return Err("原会话刚刚新增了回合，本次回复未发送，请刷新后重试。");
                 }
+                self.previous = Some(latest);
+                // Do not supply path, history or a cwd override: those can
+                // conceal a different thread or a changed working directory.
+                let mut params = Self::settings();
+                params["threadId"] = json!(self.target);
+                params["excludeTurns"] = json!(true);
+                self.call(Rpc::Resume, params)
+            }
+            Rpc::Resume => {
+                sandbox(r)?;
+                resume::check_resume(
+                    r,
+                    self.target.as_deref().ok_or(BAD_REPLY)?,
+                    self.cwd,
+                    &self.provider,
+                )?;
+                self.latest(Rpc::Verify)
+            }
+            Rpc::Verify => {
+                let last = resume::latest_completed(r)?;
+                if self.previous.as_ref() != Some(&last) {
+                    return Err("原会话刚刚新增了回合，本次回复未发送，请刷新后重试。");
+                }
+                self.thread_id = self.target.take().ok_or(BAD_REPLY)?;
+                let text = std::mem::take(&mut self.first);
+                self.turn(text)
+            }
+            Rpc::Start => {
+                sandbox(r)?;
                 self.thread_id = identifier(&r["thread"]["id"])?;
+                self.lease = Some(resume::Lease::claim(&self.thread_id)?);
                 bridge::update(
                     self.id,
                     json!({"sourceId":format!("codex:{}",self.thread_id)}),
@@ -247,13 +404,38 @@ impl<'a> Driver<'a> {
                 let text = std::mem::take(&mut self.first);
                 self.turn(text)
             }
-            _ => {
-                self.turn_id = Some(identifier(&r["turn"]["id"])?);
-                self.deadline = Instant::now() + INACTIVE;
-                bridge::update(self.id, json!({"summary":"Codex 已开始处理…"}));
-                Ok(())
+            Rpc::Turn => {
+                let id = identifier(&r["turn"]["id"])?;
+                if r["turn"]["status"] != "inProgress" || self.previous.as_ref() == Some(&id) {
+                    return Err(BAD_REPLY);
+                }
+                self.turn_id = Some(id);
+                self.ready("Codex 已开始处理…")
             }
+            Rpc::Steer => unreachable!(),
         }
+    }
+    fn settings() -> Value {
+        json!({"approvalPolicy":"on-request","approvalsReviewer":"user",
+            "sandbox":"read-only","config":{"features.default_mode_request_user_input":true}})
+    }
+    fn latest(&mut self, rpc: Rpc) -> Result<(), Failure> {
+        self.call(rpc,json!({"threadId":self.target,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"}))
+    }
+    fn ready(&mut self, label: &str) -> Result<(), Failure> {
+        if self.waiting.is_some() {
+            return Ok(());
+        }
+        self.deadline = Instant::now() + INACTIVE;
+        let token = bridge::update(
+            self.id,
+            json!({"status":"running","canReply":true,"summary":label}),
+        );
+        if token.is_empty() {
+            return Err(BAD_REPLY);
+        }
+        self.steer = Some(token);
+        Ok(())
     }
     fn action(&mut self, action: Action) -> Result<(), Failure> {
         if let Some(p) = self.prompts.front() {
@@ -268,12 +450,27 @@ impl<'a> Driver<'a> {
                 && !text.trim().is_empty()
             {
                 self.turn(text)?
+            } else if self.steer.as_ref() == Some(&request)
+                && !request.is_empty()
+                && self.turn_id.is_some()
+                && self.waiting.is_none()
+                && !text.trim().is_empty()
+            {
+                self.steer = None;
+                self.call(
+                    Rpc::Steer,
+                    json!({"threadId":self.thread_id,"expectedTurnId":self.turn_id,
+                    "input":[{"type":"text","text":text,"text_elements":[]}]}),
+                )?;
             }
         }
         Ok(())
     }
     fn show_next(&mut self, label: &str) -> Result<(), Failure> {
-        self.deadline = Instant::now() + INACTIVE;
+        if self.waiting.is_none() {
+            self.deadline = Instant::now() + INACTIVE;
+        }
+        self.steer = None;
         if let Some(p) = self.prompts.front_mut() {
             p.token = bridge::update(self.id, p.card.take());
             if p.token.is_empty() {
@@ -282,9 +479,9 @@ impl<'a> Driver<'a> {
         } else {
             bridge::update(
                 self.id,
-                json!({"status":"running","summary":label,"detail":"",
-                "canText":false,"options":[],"canReply":false}),
+                json!({"status":"running","summary":label,"detail":""}),
             );
+            self.ready(label)?;
         }
         Ok(())
     }
@@ -293,8 +490,10 @@ impl<'a> Driver<'a> {
         let p = &msg["params"];
         let request = msg.get("id").is_some();
         if m == "account/rateLimits/updated" && !request {
-            if let Some(value) = quota(&p["rateLimits"]) {
-                bridge::update(self.id, json!({"quota":value}));
+            let patch = crate::usage::codex_limits(&p["rateLimits"], bridge::now());
+            if patch.as_object().is_some_and(|o| !o.is_empty()) {
+                bridge::account("Codex", patch.clone());
+                bridge::update(self.id, patch);
             }
             return Ok(());
         }
@@ -333,14 +532,18 @@ impl<'a> Driver<'a> {
         }
         if m == "turn/completed" {
             if p["turn"]["id"] == *self.turn_id.as_ref().unwrap() {
-                self.complete(&p["turn"])?
+                if matches!(self.waiting, Some(Rpc::Steer)) {
+                    self.completed = Some(json!({"status":p["turn"]["status"]}));
+                } else {
+                    self.complete(&p["turn"], false)?;
+                }
             }
             return Ok(());
         }
         if !matches {
             return Ok(());
         }
-        if self.prompts.is_empty() {
+        if self.prompts.is_empty() && self.waiting.is_none() {
             self.deadline = Instant::now() + INACTIVE
         }
         match m {
@@ -399,14 +602,19 @@ impl<'a> Driver<'a> {
         }
         Ok(())
     }
-    fn complete(&mut self, turn: &Value) -> Result<(), Failure> {
-        self.turn_id = None;
+    fn complete(&mut self, turn: &Value, unconfirmed: bool) -> Result<(), Failure> {
+        self.previous = self.turn_id.take();
+        self.steer = None;
         self.prompts.clear();
         self.changes.clear();
         match turn["status"].as_str() {
             Some("completed") => {}
             Some("interrupted") => return Err("Codex 本轮已中断。"),
             _ => return Err("Codex 本轮未完成，请检查原客户端的模型、登录状态与错误提示。"),
+        }
+        if unconfirmed {
+            self.output
+                .insert_str(0, "本轮已结束，补充消息未确认，请检查后继续。\n");
         }
         let summary = self
             .output
@@ -431,21 +639,14 @@ impl<'a> Driver<'a> {
 mod tests {
     use super::*;
     #[test]
-    fn quota_is_only_real_five_hour_window() {
-        assert_eq!(
-            quota(&json!({"primary":{"usedPercent":23.5,"windowDurationMins":300}})),
-            Some(76)
-        );
-        assert_eq!(
-            quota(&json!({"primary":{"usedPercent":1,"windowDurationMins":10080}})),
-            None
-        );
-        assert_eq!(
-            quota(
-                &json!({"limitId":"other","primary":{"usedPercent":11,"windowDurationMins":300}})
-            ),
-            None
-        );
+    fn require_explicit_readonly_and_human_review() {
+        let ok = json!({"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request","approvalsReviewer":"user"});
+        assert!(sandbox(&ok).is_ok());
+        for k in ["approvalsReviewer", "approvalPolicy", "sandbox"] {
+            let mut bad = ok.clone();
+            bad.as_object_mut().unwrap().remove(k);
+            assert!(sandbox(&bad).is_err());
+        }
     }
     #[test]
     fn only_explicit_plan_steps_count() {

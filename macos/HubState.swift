@@ -13,7 +13,7 @@ enum Page: Equatable {
         case .list: return "会话"
         case .settings: return "悬浮窗设置"
         case .usage: return "用量概览"
-        case .start: return "启动 Codex"
+        case .start: return "新建会话"
         case .detail: return "会话详情"
         }
     }
@@ -34,7 +34,15 @@ enum Page: Equatable {
         didSet { UserDefaults.standard.set(muted, forKey: "muted") }
     }
     @Published var folder = ""
-    @Published var prompt = ""
+    @Published var prompts: [String: String] = [:]
+    @Published var selectedAgent = "Codex"
+    @Published var usageAnchor: String?
+    var prompt: String { prompts[selectedAgent] ?? "" }
+    var selectedProvider: AgentInfo? { snapshot.agents.first { $0.agent == selectedAgent } }
+    var canLaunch: Bool {
+        !snapshot.demo && selectedProvider?.canStart == true &&
+        !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @Published var cameraGap: CGFloat = 0
     @Published var cardHeight: CGFloat = 480
     @Published var panelWidth: CGFloat = 564
@@ -56,6 +64,7 @@ enum Page: Equatable {
             let next = try HubClient.snapshot()
             if loaded && next.revision == snapshot.revision &&
                 next.demo == snapshot.demo && next.watching == snapshot.watching &&
+                next.refreshing == snapshot.refreshing &&
                 next.notice == snapshot.notice { return }
             let prior = snapshot
             let newAlert = alert && loaded && !muted && next.sessions.contains { item in
@@ -95,6 +104,7 @@ enum Page: Equatable {
     func open(_ target: Page) {
         hoverWork?.cancel()
         dismissWork?.cancel()
+        if target != .usage { usageAnchor = nil }
         page = target
         pinned = true
         expanded = true
@@ -169,7 +179,7 @@ enum Page: Equatable {
     func selectFolder() {
         NSApp.activate(ignoringOtherApps: true)
         let picker = NSOpenPanel()
-        picker.title = "选择 Codex 工作目录"
+        picker.title = "选择 \(selectedAgent) 工作目录"
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
         picker.allowsMultipleSelection = false
@@ -178,9 +188,10 @@ enum Page: Equatable {
     }
 
     func launch() {
-        guard !snapshot.demo && !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if perform("start", ["cwd": folder, "text": prompt]) {
-            prompt = ""
+        guard canLaunch else { return }
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+        if perform("start", ["agent": selectedAgent, "cwd": folder, "text": prompt]) {
+            prompts.removeValue(forKey: selectedAgent)
             filter = 0
             open(.list)
         }
@@ -192,6 +203,8 @@ enum Page: Equatable {
             choices.removeAll()
             filter = 0
             open(.list)
+            // An app launched with --demo has not run initial discovery yet.
+            if !enable { _ = perform("init") }
         }
     }
 
@@ -205,9 +218,9 @@ enum Page: Equatable {
         return text
     }
 
-    func submit(_ key: RequestKey, allow: Bool? = nil) {
+    func submit(_ key: RequestKey, allow: Bool? = nil, confirmedText: String? = nil) {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-        guard let item = snapshot.find(key), !item.readonly else {
+        guard let item = snapshot.find(key), !item.readonly, !key.request.isEmpty, item.relay != "queued" else {
             message = "请求已失效，请返回会话列表重新核对。"
             return
         }
@@ -219,6 +232,10 @@ enum Page: Equatable {
             fields["allow"] = allow
         } else {
             guard let answer = answer(for: item) else { return }
+            if item.needsConfirmation && confirmedText != answer {
+                message = "请核对本机会话和待发送内容后确认。"
+                return
+            }
             op = "send"
             fields["text"] = answer
         }
@@ -226,6 +243,16 @@ enum Page: Equatable {
             drafts.removeValue(forKey: key)
             choices.removeValue(forKey: key)
             filter = 0
+            open(.list)
+        }
+    }
+
+    func cancelQueue(_ key: RequestKey) {
+        guard let row = snapshot.find(key), row.relay == "queued", !key.request.isEmpty else {
+            message = "排队状态已更新，请返回列表核对。"
+            return
+        }
+        if perform("cancelQueue", ["id": key.id, "request": key.request]) {
             open(.list)
         }
     }

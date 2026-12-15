@@ -1,0 +1,428 @@
+//! Explicitly launched ACP 1 clients. The only writable session is created by
+//! this child. We neither join an IDE process nor emulate its keyboard.
+use crate::bridge::{self, Action, Connection};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+const FAIL: &str = "ACP 客户端通信失败，请检查登录和版本。没有自动重试。";
+const MAX: u64 = 2_097_152;
+type ResultA<T> = Result<T, &'static str>;
+fn dirs() -> Vec<PathBuf> {
+    let mut d: Vec<_> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).filter(|v| v.is_absolute()).collect())
+        .unwrap_or_default();
+    if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .filter(|x| x.is_absolute())
+    {
+        d.push(home.join(".local/bin"));
+        d.push(home.join(".gemini/antigravity-cli/bin"));
+    }
+    #[cfg(windows)]
+    if let Some(app) = env::var_os("APPDATA") {
+        d.push(PathBuf::from(app).join("npm"));
+    }
+    #[cfg(unix)]
+    d.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    d
+}
+fn valid(p: &Path) -> bool {
+    if !p.is_absolute() || !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    }
+}
+fn find(name: &str) -> Option<PathBuf> {
+    dirs()
+        .into_iter()
+        .map(|d| d.join(format!("{}{}", name, env::consts::EXE_SUFFIX)))
+        .find(|p| valid(p))
+}
+fn js(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("js") || s.eq_ignore_ascii_case("mjs"))
+}
+pub fn executable(agent: &str) -> Option<PathBuf> {
+    let path = match agent {
+        "Antigravity" => env::var_os("AGENTHUB_AGY")
+            .map(PathBuf::from)
+            .or_else(|| find("agy"))?,
+        "ZCode" => env::var_os("AGENTHUB_ZCODE_ACP")
+            .map(PathBuf::from)
+            .or_else(|| find("zcode-acp"))
+            .or_else(|| {
+                dirs()
+                    .into_iter()
+                    .map(|dir| dir.join("node_modules/zcode-acp-server/dist/cli.js"))
+                    .find(|p| p.is_file())
+            })?,
+        _ => return None,
+    };
+    if agent == "Antigravity" {
+        // IDE launch shims cannot service ACP or a /usage request.
+        let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if real.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "antigravity.app" | "antigravity ide.app" | "resources" | "antigravity ide"
+                )
+            })
+        }) {
+            return None;
+        }
+    }
+    if agent == "ZCode" && js(&path) {
+        return (path.is_absolute() && path.is_file() && find("node").is_some()).then_some(path);
+    }
+    valid(&path).then_some(path)
+}
+struct Wire {
+    child: Child,
+    rx: Receiver<Value>,
+    tx: SyncSender<Value>,
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Wire {
+    fn spawn(agent: &str, path: &Path, cwd: &Path) -> ResultA<Self> {
+        let mut cmd = if js(path) {
+            let mut cmd = Command::new(find("node").ok_or(FAIL)?);
+            cmd.arg(path);
+            cmd
+        } else {
+            Command::new(path)
+        };
+        if agent == "Antigravity" {
+            cmd.arg("acp").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        } else {
+            cmd.arg("server");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let (tx, output) = mpsc::sync_channel::<Value>(8);
+        let (input, rx) = mpsc::sync_channel(64);
+        let mut w = Wire {
+            child: cmd
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| FAIL)?,
+            rx,
+            tx,
+        };
+        let mut sink = w.child.stdin.take().ok_or(FAIL)?;
+        let mut src = BufReader::new(w.child.stdout.take().ok_or(FAIL)?);
+        thread::Builder::new()
+            .name("acp-out".into())
+            .spawn(move || {
+                while let Ok(msg) = output.recv() {
+                    if writeln!(sink, "{msg}").and_then(|_| sink.flush()).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|_| FAIL)?;
+        thread::Builder::new()
+            .name("acp-in".into())
+            .spawn(move || {
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match src.by_ref().take(MAX + 1).read_until(b'\n', &mut line) {
+                        Ok(n) if n > 0 && (n as u64) <= MAX && line.last() == Some(&b'\n') => {}
+                        _ => return,
+                    }
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+                        return;
+                    };
+                    if msg["jsonrpc"] != "2.0" || input.send(msg).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|_| FAIL)?;
+        Ok(w)
+    }
+    fn send(&self, mut v: Value) -> ResultA<()> {
+        v["jsonrpc"] = json!("2.0");
+        self.tx.try_send(v).map_err(|_| FAIL)
+    }
+}
+fn text(v: &Value, n: usize) -> Option<&str> {
+    v.as_str().filter(|s| {
+        !s.trim().is_empty()
+            && s.len() <= n
+            && !s.chars().any(|c| {
+                c.is_control() && !matches!(c, '\n' | '\r' | '\t')
+                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+    })
+}
+fn permit(c: &Connection, p: &Value) -> Value {
+    let cancel = json!({"outcome":{"outcome":"cancelled"}});
+    let Some(options) = p["options"].as_array() else {
+        return cancel;
+    };
+    let opt = |kind: &str| {
+        options
+            .iter()
+            .find(|o| o["kind"] == kind)
+            .and_then(|o| text(&o["optionId"], 192))
+    };
+    let (Some(yes), Some(no)) = (opt("allow_once"), opt("reject_once")) else {
+        return cancel;
+    };
+    if yes == no
+        || [yes, no]
+            .iter()
+            .any(|id| options.iter().filter(|o| o["optionId"] == **id).count() != 1)
+    {
+        return cancel;
+    }
+    let tool = &p["toolCall"];
+    let detail = serde_json::to_string_pretty(tool).unwrap_or_default();
+    if detail.len() > 3800
+        || text(&tool["title"], 240).is_none()
+        || tool["rawInput"].is_null()
+        || detail
+            .chars()
+            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return cancel;
+    }
+    let request = bridge::update(
+        &c.id,
+        json!({"status":"approval","summary":tool["title"],"detail":detail}),
+    );
+    match c.rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(Action::Approve { allow, request: id }) if id == request => {
+            json!({"outcome":{"outcome":"selected","optionId":if allow{yes}else{no}}})
+        }
+        _ => cancel,
+    }
+}
+fn question(c: &Connection, p: &Value) -> Value {
+    let decline = json!({"action":"decline"});
+    if p["mode"].as_str().is_some_and(|s| s != "form") {
+        return decline;
+    }
+    let Some(fields) = p["requestedSchema"]["properties"]
+        .as_object()
+        .filter(|m| m.len() == 1)
+    else {
+        return decline;
+    };
+    let (field, schema) = fields.iter().next().unwrap();
+    let Some(message) = text(&p["message"], 340) else {
+        return decline;
+    };
+    if schema["type"] != "string" || field.len() > 128 || !schema["format"].is_null() {
+        return decline;
+    }
+    let mut choices = Vec::new();
+    if let Some(values) = schema["enum"].as_array() {
+        if values.is_empty() || values.len() > 12 {
+            return decline;
+        }
+        for v in values {
+            let Some(s) = text(v, 240) else {
+                return decline;
+            };
+            choices.push(s);
+        }
+    }
+    let label = schema["description"]
+        .as_str()
+        .or_else(|| schema["title"].as_str())
+        .unwrap_or(field);
+    let req = bridge::update(
+        &c.id,
+        json!({"status":"question","summary":message,"detail":label,"canText":choices.is_empty(),"options":choices}),
+    );
+    match c.rx.recv_timeout(Duration::from_secs(180)) {
+        Ok(Action::Send { request, text })
+            if request == req && (choices.is_empty() || choices.contains(&text.as_str())) =>
+        {
+            json!({"action":"accept","content":{(field):text}})
+        }
+        _ => decline,
+    }
+}
+fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> {
+    let mut buffer = String::new();
+    let mut deadline =
+        Instant::now() + Duration::from_secs(if session.is_empty() { 45 } else { 1200 });
+    let mut draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    loop {
+        let msg =
+            w.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| FAIL)?;
+        let p = &msg["params"];
+        let Some(method) = msg["method"].as_str() else {
+            if msg["id"] != id {
+                continue;
+            }
+            if let Some(error) = msg.get("error") {
+                return Err(if error["code"] == -32000 {
+                    "请先在对应的 CLI 登录，再新建会话。"
+                } else {
+                    "客户端拒绝了本次 ACP 请求，请检查版本、权限或登录状态。"
+                });
+            }
+            if !buffer.is_empty() {
+                bridge::update(&c.id, json!({"detail":buffer}));
+            }
+            return Ok(msg["result"].clone());
+        };
+        if msg.get("id").is_some() {
+            if !msg["id"].is_string() && !msg["id"].is_number() {
+                return Err(FAIL);
+            }
+            if session.is_empty() || p["sessionId"] != session {
+                w.send(
+                    json!({"id":msg["id"],"error":{"code":-32602,"message":"unbound session"}}),
+                )?;
+                continue;
+            }
+            let result = match method {
+                "session/request_permission" => permit(c, p),
+                "elicitation/create" => question(c, p),
+                _ => {
+                    w.send(json!({"id":msg["id"],"error":{"code":-32601,"message":"unsupported capability"}}))?;
+                    continue;
+                }
+            };
+            bridge::update(
+                &c.id,
+                json!({"status":"running","summary":"已返回处理结果，等待客户端…","detail":buffer}),
+            );
+            w.send(json!({"id":msg["id"],"result":result}))?;
+            continue;
+        }
+        if method != "session/update" || session.is_empty() || p["sessionId"] != session {
+            continue;
+        }
+        deadline = Instant::now() + Duration::from_secs(1200);
+        let u = &p["update"];
+        match u["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") if u["content"]["type"] == "text" => {
+                if let Some(t) = u["content"]["text"].as_str() {
+                    if buffer.len() < 15000 {
+                        buffer.extend(
+                            t.chars()
+                                .take(4096usize.saturating_sub(buffer.chars().count())),
+                        );
+                    }
+                    if draw.elapsed() >= Duration::from_millis(140) {
+                        bridge::update(&c.id, json!({"summary":"正在回复…","detail":buffer}));
+                        draw = Instant::now();
+                    }
+                }
+            }
+            Some("tool_call") => {
+                bridge::update(
+                    &c.id,
+                    json!({"summary":text(&u["title"],240).unwrap_or("正在调用工具")}),
+                );
+            }
+            Some("usage_update") if u["cost"]["currency"] == "USD" => {
+                if let Some(amount) = u["cost"]["amount"]
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                {
+                    bridge::update(&c.id, json!({"costUsd":amount}));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn run(agent: &str, path: &Path, cwd: &str, c: &Connection, mut message: String) -> ResultA<()> {
+    let w = Wire::spawn(agent, path, Path::new(cwd))?;
+    w.send(json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"elicitation":{"form":{}}}}}))?;
+    if received(&w, c, "", 1)?["protocolVersion"] != 1 {
+        return Err("当前客户端未确认 ACP 1 协议。");
+    }
+    w.send(json!({"id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}))?;
+    let created = received(&w, c, "", 2)?;
+    let sid = text(&created["sessionId"], 180).ok_or(FAIL)?;
+    let mut id = 2u64;
+    loop {
+        id += 1;
+        bridge::update(
+            &c.id,
+            json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()),"status":"running","summary":"已连接，正在等待回复…","detail":""}),
+        );
+        w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
+        let end = received(&w, c, sid, id)?;
+        if end["stopReason"] != "end_turn" {
+            return Err("本轮未正常完成，请在对应客户端核对。");
+        }
+        let req = bridge::update(
+            &c.id,
+            json!({"status":"done","summary":"本轮已完成，可继续回复","canReply":true}),
+        );
+        match c.rx.recv_timeout(Duration::from_secs(900)) {
+            Ok(Action::Send { request, text }) if request == req => message = text,
+            _ => return Ok(()),
+        }
+    }
+}
+pub fn start(agent: &str, cwd: String, message: String) -> Result<(), String> {
+    let path = executable(agent).ok_or("找不到对应的本机 ACP 客户端，请检查接入说明")?;
+    let c = bridge::connect(
+        agent,
+        &cwd,
+        Path::new(&cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&cwd),
+    );
+    let id = c.id.clone();
+    let agent = agent.to_owned();
+    thread::Builder::new()
+        .name("agenthub-acp".into())
+        .spawn(move || match run(&agent, &path, &cwd, &c, message) {
+            Ok(()) => bridge::closed(&c.id),
+            Err(e) => bridge::report(&c.id, e),
+        })
+        .map_err(|_| {
+            bridge::closed(&id);
+            "无法启动 ACP 工作线程".to_owned()
+        })?;
+    Ok(())
+}

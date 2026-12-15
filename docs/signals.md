@@ -1,12 +1,38 @@
-# 接收 ZCode 和 Antigravity 的停止通知
+# ZCode、Antigravity 与 OpenCode 接入
+
+**0.2.0 Alpha** 支持三种接入方式。想看已有任务，打开本机观察即可。想在悬浮窗直接追问，从 AgentHub 新建托管会话。只想收到停止通知，可单独配置 Stop 钩子。
+
+## 发现已有会话与用量
+
+退出演示模式，点「开启本机观察」，展开悬浮条并切到「全部」。开关会保留到下次启动。应用按以下位置查找近 7 天的部分记录。`~` 表示当前用户主目录。
+
+| 来源 | 默认位置 | 读数与限制 |
+| --- | --- | --- |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | 从兼容的数据库只读提取会话和用量。费用仅取 `model_usage.cost_usd`，缺失时不按 Token 估价 |
+| Antigravity | `~/.gemini/<客户端>/brain/<会话>/.system_generated/logs/transcript.jsonl` | 查找 `antigravity`、`antigravity-cli`、`antigravity-ide` 的兼容日志。支持设置 `GEMINI_CLI_HOME` 指向替代 `~/.gemini` 的目录 |
+| OpenCode | `~/.local/share/opencode/opencode.db` | 会话列表可显示活动及已记录的用量。支持 `XDG_DATA_HOME`。暂不提供新建、回复或独立套餐卡片 |
+
+每次扫描从上表各来源最多选取 12 条近期记录。未生成上述文件、文件格式不兼容或超出采样范围时，列表可能为空。先在原客户端运行一轮后再检查。观察只提取状态、项目、标识和计数，不会把对话正文复制到会话列表。已有窗口和 Stop 通知没有回复通道。
+
+## 在悬浮窗发起对话与追问
+
+ZCode 和 Antigravity 使用 ACP 1 协议，属于**实验功能**。协议验证使用模拟客户端，未完成真实账号端到端验证。只需按使用的客户端完成以下设置。仅查看历史记录时可跳过本节。
+
+1. **ZCode** 需要额外安装可信的第三方 `zcode-acp-server`。确认它支持 `zcode-acp server`，并按该工具要求完成账号配置。若自动检测失败，让 `AGENTHUB_ZCODE_ACP` 指向 `zcode-acp` 可执行文件，或 npm 包中 `node_modules/zcode-acp-server/dist/cli.js` 的绝对路径。使用 JS 入口时还需确保应用能找到 `node`。Windows 请用原生 `.exe` 或 JS 入口，`.cmd` 启动脚本不可用。
+2. **Antigravity** 需要完成登录且支持 `agy acp` 的原生 `agy` 命令行程序。若存在同名 IDE 启动器，将 `AGENTHUB_AGY` 指向实际 CLI 的绝对路径，Windows 选择 `agy.exe`。在用量页手动点「刷新用量」时，AgentHub 还会调用 `agy -p /usage --output-format json`，仅显示 Gemini 的有效短周期和周额度。
+3. 设置对应的环境变量时只填文件路径，应用自行添加 `server` 或 `acp` 参数。请确保启动 AgentHub 的进程能继承这些变量。重启后点「刷新用量」检查接入状态，点「新建」，选择智能体、可信项目目录，发送一条简短任务。第一轮正常结束后，在同一张卡片中发送下一条消息。空闲 15 分钟后连接会关闭。
+
+AgentHub 仅将回复交给自己创建的 ACP 会话。兼容客户端发出单字段文本或单选题时可直接回答，部分权限请求可选择单次允许或拒绝。请先核对工具和参数。客户端和第三方适配器能接触你提供的任务与项目内容，可能按其配置联网、操作文件或产生费用。AgentHub 不要求粘贴凭据，也不会代为登录。
+
+## 可选的 Stop 通知
 
 **Antigravity 接入前请先检查现有扩展。** 仅在允许用户配置 Stop 且没有其他处理器要求继续执行的环境中启用。收到 Stop 时，命令行会输出 `{"decision":"stop"}`，保持默认停止语义。这可能与其他扩展的 `continue` 意图冲突。受管工作区未明确支持用户钩子时，保持关闭。此功能不会代替或修改组织管理的规则。
 
-支持在悬浮窗中收到一张只读通知，显示来源、项目、会话短号与停止原因。处理权限、选择答案、查看执行结果和继续对话仍须回到对应客户端。此入口不读取历史记录、账号凭据、Token 或额度。
+Stop 钩子在悬浮窗中生成一张只读通知，显示来源、项目、会话短号与停止原因。此入口不读取历史记录、账号凭据、Token 或额度。
 
 启动 AgentHub 并退出演示模式。只给希望接入的客户端配置 **Stop**。它们会为每次回调启动一次 AgentHub 命令行入口，无需打开“本机观察”。如果应用尚未运行，通知不会排队补发。每张卡对应一次停止事件，同一会话在多个回合、多个停止检查点或重复注册时可能有多张卡。
 
-## ZCode CLI
+### ZCode CLI
 
 在 [配置示例](../examples/zcode-stop.json) 中修改可执行文件的位置。Windows 默认示例为 `C:/Tools/AgentHub/AgentHub.exe`，macOS 可填写 `/Applications/AgentHub.app/Contents/MacOS/agenthub-cli`。这里使用直接进程参数，保留 `args` 数组即可。
 
@@ -14,7 +40,7 @@
 
 ZCode 会在尝试结束时发出 Stop，后续钩子仍可能要求继续运行。通知所标记的是这次停止检查，不能据此判断构建、测试或提交成功。
 
-## Antigravity CLI
+### Antigravity CLI
 
 将 [配置示例](../examples/antigravity-stop.json) 中的 `agenthub-stop` 对象合并到可信项目的 `.agents/hooks.json`，或个人级 `~/.gemini/config/hooks.json`。建议先按项目试用，全局路径也可能被 App 和 IDE 加载。独立 IDE、App 和 CLI 的通知均标为 Antigravity，仅凭 Stop 无法可靠区分窗口来源。
 
@@ -28,7 +54,7 @@ ZCode 会在尝试结束时发出 Stop，后续钩子仍可能要求继续运行
 | 用户取消、其他钩子请求停止 | 标记为待确认，不假定完成 |
 | 缺少必要字段、未知停止原因或其他事件 | 不生成通知 |
 
-## 验证与撤销
+### 验证与撤销 Stop 钩子
 
 先保持 AgentHub 运行，通过下列测试输入检查命令行到桌面之间的本机通信。只会创建一张模拟通知，不调用模型。请按实际安装位置调整命令。随后在对应客户端正常结束一轮任务，核对是否收到相应通知。
 
@@ -46,8 +72,8 @@ printf '%s\n' '{"hookEventName":"Stop","conversationId":"ec33ebf9-0cba-4100-8142
 
 撤销时只删除新增的 ZCode 处理器或 Antigravity 的 `agenthub-stop` 对象，恢复之前的开关。避免把两份配置同时装到同一个客户端的项目级和全局文件中。
 
-## 数据边界
+### Stop 钩子的数据边界
 
-AgentHub 只解析官方的 Stop 事件，拒绝权限请求、工具调用、问答和未知来源。ZCode 取 `session_id`、工作目录和事件名。Antigravity 取 `conversationId`、工作目录、事件名、停止原因和空闲标记。消息、工具参数、异常正文和日志路径不会出现在卡片中。适配器不会请求继续执行、注入内容、批准工具或更改策略。客户端可能向进程输入较大的完整事件，超出 256 KiB 的输入被忽略。
+该命令行入口只解析 Stop 事件，拒绝权限请求、工具调用、问答和未知来源。ZCode 取 `session_id`、工作目录和事件名。Antigravity 取 `conversationId`、工作目录、事件名、停止原因和空闲标记。消息、工具参数、异常正文和日志路径不会出现在卡片中。适配器不会请求继续执行、注入内容、批准工具或更改策略。客户端可能向进程输入较大的完整事件，超出 256 KiB 的输入被忽略。
 
 字段依据为 [ZCode Hooks](https://zcode.z.ai/en/docs/hooks) 和 [Google Antigravity Hooks](https://antigravity.google/docs/hooks/#stop)。这些示例按公开协议提供，实际回调仍需在目标版本中检查。

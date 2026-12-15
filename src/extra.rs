@@ -1,0 +1,674 @@
+//! Local, read-only session discovery. Project paths and counters only. No API keys,
+//! transcripts in snapshots, account probes, process inspection or shell commands.
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    env,
+    ffi::{c_char, c_int, c_void, CStr, CString},
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    ptr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const WEEK: u64 = 7 * 86400;
+const TRANSCRIPT_BYTES: u64 = 192 * 1024;
+const CLIENTS: [&str; 3] = ["antigravity", "antigravity-cli", "antigravity-ide"];
+
+fn valid_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn plain(path: &Path) -> Option<fs::Metadata> {
+    let md = path.symlink_metadata().ok()?;
+    if md.is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    Some(md)
+}
+
+fn directory(p: &Path) -> bool {
+    p.is_absolute()
+        && !p.components().any(|s| s == Component::ParentDir)
+        && plain(p).is_some_and(|m| m.is_dir())
+}
+fn child(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let mut path = root.to_path_buf();
+    if !directory(&path) {
+        return None;
+    }
+    for name in parts {
+        path.push(name);
+        if !directory(&path) {
+            return None;
+        }
+    }
+    Some(path)
+}
+fn env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+fn locations() -> Vec<(&'static str, PathBuf)> {
+    let Some(home) = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+        return vec![];
+    };
+    let mut roots = vec![];
+    if let Some(dir) = child(&home, &[".zcode", "cli", "db"]) {
+        let p = dir.join("db.sqlite");
+        if plain(&p).is_some_and(|m| m.is_file()) {
+            roots.push(("ZCode", p))
+        }
+    }
+    if let Some(data) = env_path("XDG_DATA_HOME").or_else(|| child(&home, &[".local", "share"])) {
+        if let Some(dir) = child(&data, &["opencode"]) {
+            let p = dir.join("opencode.db");
+            if plain(&p).is_some_and(|m| m.is_file()) {
+                roots.push(("OpenCode", p))
+            }
+        }
+    }
+    if let Some(g) = env_path("GEMINI_CLI_HOME").or_else(|| child(&home, &[".gemini"])) {
+        for name in CLIENTS {
+            if let Some(brain) = child(&g, &[name, "brain"]) {
+                roots.push(("Antigravity", brain));
+            }
+        }
+    }
+    roots
+}
+pub fn detected() -> Vec<String> {
+    let mut list = Vec::new();
+    for (name, _) in locations() {
+        if !list.iter().any(|s| s == name) {
+            list.push(name.to_string());
+        }
+    }
+    list
+}
+
+// Use the OS SQLite library for all three targets. The Windows SDK ships winsqlite3.
+// raw-dylib keeps cross-compilation independent of a MinGW import library.
+#[cfg_attr(windows, link(name = "winsqlite3", kind = "raw-dylib"))]
+#[cfg_attr(target_os = "macos", link(name = "sqlite3"))]
+#[cfg_attr(
+    target_os = "linux",
+    link(name = "libsqlite3.so.0", kind = "dylib", modifiers = "+verbatim")
+)]
+unsafe extern "C" {
+    fn sqlite3_open_v2(
+        path: *const c_char,
+        db: *mut *mut c_void,
+        flags: c_int,
+        vfs: *const c_char,
+    ) -> c_int;
+    fn sqlite3_close(db: *mut c_void) -> c_int;
+    fn sqlite3_prepare_v2(
+        db: *mut c_void,
+        sql: *const c_char,
+        n: c_int,
+        stmt: *mut *mut c_void,
+        tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_step(s: *mut c_void) -> c_int;
+    fn sqlite3_column_text(s: *mut c_void, i: c_int) -> *const c_char;
+    fn sqlite3_finalize(s: *mut c_void) -> c_int;
+    fn sqlite3_limit(db: *mut c_void, category: c_int, limit: c_int) -> c_int;
+}
+struct Db(*mut c_void);
+struct Statement(*mut c_void);
+impl Drop for Db {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_close(self.0);
+        }
+    }
+}
+impl Drop for Statement {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_finalize(self.0);
+        }
+    }
+}
+
+impl Db {
+    fn open(p: &Path) -> Option<Self> {
+        if !plain(p)?.is_file() {
+            return None;
+        }
+        for suffix in ["-shm", "-wal", "-journal"] {
+            let mut name = p.as_os_str().to_os_string();
+            name.push(suffix);
+            let path = Path::new(&name);
+            if path.symlink_metadata().is_ok() && !plain(path)?.is_file() {
+                return None;
+            }
+        }
+        Self::connect(p.to_str()?, 1 | 0x01000000) // READONLY | NOFOLLOW
+    }
+    fn connect(path: &str, flags: c_int) -> Option<Self> {
+        let p = CString::new(path).ok()?;
+        let mut handle = ptr::null_mut();
+        // SAFETY: sqlite3_open_v2 borrows the terminated path for this call and writes one handle.
+        let rc = unsafe { sqlite3_open_v2(p.as_ptr(), &mut handle, flags, ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let db = Self(handle);
+        if rc != 0 {
+            return None;
+        }
+        unsafe {
+            sqlite3_limit(db.0, 0, 2 * 1024 * 1024);
+        }
+        db.query("PRAGMA trusted_schema=OFF", |_| {})?;
+        db.query("PRAGMA temp_store=MEMORY", |_| {})?;
+        Some(db)
+    }
+    fn query(&self, sql: &str, mut visit: impl FnMut(&Statement)) -> Option<()> {
+        let c = CString::new(sql).ok()?;
+        let mut s = ptr::null_mut();
+        // SAFETY: statement lifetime is bounded by this call and our DB borrow.
+        if unsafe { sqlite3_prepare_v2(self.0, c.as_ptr(), -1, &mut s, ptr::null_mut()) } != 0
+            || s.is_null()
+        {
+            return None;
+        }
+        let s = Statement(s);
+        loop {
+            match unsafe { sqlite3_step(s.0) } {
+                100 => visit(&s),
+                101 => return Some(()),
+                _ => return None,
+            }
+        }
+    }
+    fn columns(&self, table: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        // Table identifiers come from the fixed adapters below, never from a database.
+        self.query(&format!("PRAGMA table_info({table})"), |s| {
+            out.insert(s.text(1).to_string());
+        });
+        out
+    }
+}
+impl Statement {
+    fn text(&self, col: i32) -> &str {
+        // SAFETY: all column numbers are constant positions of a known SELECT. SQLite
+        // keeps this NUL-terminated UTF-8 view valid until the next step or finalize.
+        unsafe {
+            let c = sqlite3_column_text(self.0, col);
+            if c.is_null() {
+                return "";
+            }
+            CStr::from_ptr(c).to_str().unwrap_or("")
+        }
+    }
+    fn n(&self, col: i32) -> u64 {
+        self.text(col).parse::<u64>().unwrap_or(0)
+    }
+}
+fn sec(n: u64) -> u64 {
+    if n > 10_000_000_000 {
+        n / 1000
+    } else {
+        n
+    }
+}
+fn timestamp(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+#[derive(Clone, Default)]
+struct Session {
+    cwd: String,
+    time: u64,
+    tokens: u64,
+    cost: Option<f64>,
+    status: &'static str,
+}
+impl Session {
+    fn add(&mut self, n: u64, cost: &str) {
+        self.tokens = self.tokens.saturating_add(n);
+        if let Ok(x) = cost.parse::<f64>() {
+            if x.is_finite() && (0.0..=1_000_000.0).contains(&x) {
+                self.cost = Some(self.cost.unwrap_or(0.) + x);
+            }
+        }
+    }
+    fn row(&self, agent: &str, id: &str, now: u64) -> Option<(String, Value)> {
+        if !valid_id(id)
+            || self.time == 0
+            || self.time > now + 60
+            || now.saturating_sub(self.time) > WEEK
+        {
+            return None;
+        }
+        let cwd = self.cwd.as_str();
+        let cwd = if cwd.len() < 2048
+            && !cwd.chars().any(char::is_control)
+            && Path::new(cwd).is_absolute()
+        {
+            cwd
+        } else {
+            ""
+        };
+        let project = Path::new(cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(agent);
+        let status = match self.status {
+            "running" if now.saturating_sub(self.time) < 300 => "running",
+            "done" => "done",
+            "error" => "error",
+            _ => "stale",
+        };
+        let summary = match status {
+            "running" => "最近有任务活动",
+            "done" => "本轮已结束",
+            "error" => "本轮出现错误",
+            _ => "近期会话 · 状态待确认",
+        };
+        let key = format!("{}:{id}", agent.to_ascii_lowercase());
+        let mut v = json!({"agent":agent,"sourceId":key,"project":project,"cwd":cwd,"status":status,"summary":summary,
+            "tokens":self.tokens,"updated":self.time,"readonly":true,
+            "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
+        if let Some(cost) = self.cost {
+            v["costUsd"] = json!(cost);
+        }
+        Some((key, v))
+    }
+}
+type Sessions = HashMap<String, Session>;
+
+// Fixed projection, never copy prompts, titles, assistant text or tool arguments.
+// Rowid windows avoid scanning the whole database even on long-lived accounts.
+fn database(db: &Db, zcode: bool) -> Sessions {
+    let mut sessions = Sessions::new();
+    let mut selected = HashSet::new();
+    for (st, mt) in [("session_v2", "session_message"), ("session", "message")] {
+        let cols = db.columns(st);
+        if !cols.contains("id") {
+            continue;
+        }
+        let updated = if cols.contains("time_updated") {
+            "time_updated"
+        } else if cols.contains("time_created") {
+            "time_created"
+        } else {
+            "NULL"
+        };
+        let dir = if cols.contains("directory") {
+            "directory"
+        } else if cols.contains("path") {
+            "path"
+        } else {
+            "NULL"
+        };
+        let mut cond = String::new();
+        for name in ["time_archived", "time_deleted", "parent_id"] {
+            if cols.contains(name) {
+                cond.push_str(&format!(" AND {name} IS NULL"))
+            }
+        }
+        let sql = format!(
+            "SELECT id,{dir},{updated} FROM {st}
+                           WHERE 1{cond} ORDER BY rowid DESC LIMIT 256"
+        );
+        db.query(&sql, |s| {
+            if valid_id(s.text(0)) {
+                let cwd = s.text(1);
+                sessions
+                    .entry(s.text(0).to_owned())
+                    .or_insert_with(|| Session {
+                        cwd: if cwd.len() <= 2048 {
+                            cwd.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        time: sec(s.n(2)),
+                        ..Session::default()
+                    });
+            }
+        });
+        let messages = db.columns(mt);
+        if !messages.contains("data") || !messages.contains("session_id") {
+            continue;
+        }
+        let role = if mt == "session_message" {
+            "type"
+        } else {
+            "json_extract(data,'$.role')"
+        };
+        let clock = if messages.contains("time_created") {
+            "time_created"
+        } else {
+            "json_extract(data,'$.time.created')"
+        };
+        let current = if mt == "session_message" { ",type" } else { "" };
+        let created = if messages.contains("time_created") {
+            ",time_created"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT session_id,{role},{clock},json_extract(data,'$.finish'),
+            json_extract(data,'$.time.completed'),json_extract(data,'$.error.type'),
+            json_extract(data,'$.tokens'),json_extract(data,'$.cost')
+            FROM (SELECT session_id,data{current}{created} FROM {mt} ORDER BY rowid DESC LIMIT 512)
+            WHERE json_valid(data)"
+        );
+        let mut found = HashSet::new();
+        db.query(&sql, |s| {
+            let id = s.text(0);
+            if selected.contains(id) {
+                return;
+            }
+            let Some(row) = sessions.get_mut(id) else {
+                return;
+            };
+            let role = s.text(1);
+            if !matches!(role, "assistant" | "user") {
+                return;
+            }
+            if found.insert(id.to_owned()) {
+                row.time = row.time.max(sec(s.n(2))).max(sec(s.n(4)));
+                row.status = if !s.text(5).is_empty() {
+                    "error"
+                } else if role == "user" || s.text(3) == "tool-calls" || s.n(4) == 0 {
+                    "running"
+                } else if s.text(3) == "error" {
+                    "error"
+                } else {
+                    "done"
+                };
+            }
+            if zcode || role != "assistant" {
+                return;
+            }
+            if let Ok(t) = serde_json::from_str::<Value>(s.text(6)) {
+                let tokens = t["total"].as_u64().unwrap_or_else(|| {
+                    [
+                        &t["input"],
+                        &t["output"],
+                        &t["reasoning"],
+                        &t["cache"]["read"],
+                        &t["cache"]["write"],
+                    ]
+                    .iter()
+                    .fold(0u64, |a, b| a.saturating_add(b.as_u64().unwrap_or(0)))
+                });
+                row.add(tokens, s.text(7));
+            }
+        });
+        selected.extend(found);
+    }
+    if zcode {
+        let cols = db.columns("model_usage");
+        let opt = |name: &'static str| if cols.contains(name) { name } else { "NULL" };
+        let total = opt("computed_total_tokens");
+        let cost = opt("cost_usd");
+        let end = opt("completed_at");
+        let sql = format!(
+            "SELECT session_id,started_at,{end},input_tokens,output_tokens,{total},{cost}
+                         FROM model_usage ORDER BY rowid DESC LIMIT 1024"
+        );
+        db.query(&sql, |s| {
+            if let Some(row) = sessions.get_mut(s.text(0)) {
+                let t = sec(s.n(1).max(s.n(2)));
+                if t >= row.time && s.n(2) == 0 && cols.contains("completed_at") {
+                    row.status = "running";
+                }
+                row.time = row.time.max(t);
+                row.add(s.n(5).max(s.n(3).saturating_add(s.n(4))), s.text(6));
+            }
+        });
+    }
+    sessions
+}
+
+fn transcript(path: &Path, time: u64) -> Option<Session> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(TRANSCRIPT_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(TRANSCRIPT_BYTES).read_to_end(&mut buf).ok()?;
+    let mut row = Session {
+        time,
+        ..Session::default()
+    };
+    let mut counters = HashMap::new();
+    for (i, line) in buf.split(|b| *b == b'\n').enumerate() {
+        if i == 0 && offset != 0 {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("USER_INPUT") if v["source"] != "SYSTEM" => row.status = "running",
+            Some("TOOL_RESPONSE" | "GENERIC") => row.status = "running",
+            Some("PLANNER_RESPONSE") => {
+                let tools = v["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+                row.status = match v["status"].as_str() {
+                    Some("DONE") if !tools => "done",
+                    Some("ERROR") => "error",
+                    Some("CANCELED") => "stale",
+                    _ => "running",
+                };
+                let count = [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                ]
+                .into_iter()
+                .filter_map(|k| v[k].as_u64())
+                .fold(0u64, u64::saturating_add);
+                if let Some(step) = v["step_index"].as_u64() {
+                    let existing = counters.entry(step).or_insert(0u64);
+                    *existing = (*existing).max(count);
+                } else {
+                    row.add(count, "");
+                }
+            }
+            _ => continue,
+        }
+        if let Some(cwd) = v["cwd"]
+            .as_str()
+            .filter(|s| s.len() <= 2048 && Path::new(s).is_absolute())
+        {
+            row.cwd = cwd.to_owned();
+        }
+    }
+    row.add(
+        counters.values().copied().fold(0u64, u64::saturating_add),
+        "",
+    );
+    (!row.status.is_empty()).then_some(row)
+}
+
+type Stamp = (u64, SystemTime);
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = plain(path)?;
+    meta.is_file()
+        .then_some((meta.len(), meta.modified().ok()?))
+}
+struct Cached {
+    stamp: Stamp,
+    wal: Option<Stamp>,
+    data: Sessions,
+}
+thread_local! {
+    // Each opt-in observation thread owns its cache. Quitting observation drops all entries.
+    static CACHE: RefCell<HashMap<PathBuf,Cached>>=RefCell::default();
+}
+
+pub fn scan() -> Vec<(String, Value)> {
+    let now = timestamp(SystemTime::now());
+    let mut targets = Vec::new();
+    let mut logs = Vec::new();
+    for (agent, root) in locations() {
+        if agent != "Antigravity" {
+            if let Some(st) = stamp(&root) {
+                let mut name = root.as_os_str().to_os_string();
+                name.push("-wal");
+                targets.push((agent, root, st, stamp(Path::new(&name)), None));
+            }
+            continue;
+        }
+        let Ok(dirs) = fs::read_dir(&root) else {
+            continue;
+        };
+        for item in dirs.take(512).flatten() {
+            let Some(id) = item
+                .file_name()
+                .to_str()
+                .filter(|s| valid_id(s))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if let Some(dir) = child(&item.path(), &[".system_generated", "logs"]) {
+                let file = dir.join("transcript.jsonl");
+                if let Some(st) =
+                    stamp(&file).filter(|s| now.saturating_sub(timestamp(s.1)) <= WEEK)
+                {
+                    logs.push((agent, file, st, None, Some(id)));
+                }
+            }
+        }
+    }
+    logs.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 .1));
+    targets.extend(logs.into_iter().take(12));
+    CACHE.with_borrow_mut(|c| {
+        c.retain(|path, _| targets.iter().any(|r| &r.1 == path));
+        let mut rows = Vec::new();
+        for (agent, path, stamp, wal, id) in targets {
+            if !c
+                .get(&path)
+                .is_some_and(|v| v.stamp == stamp && v.wal == wal)
+            {
+                let data = if let Some(id) = id {
+                    let Some(session) = transcript(&path, timestamp(stamp.1)) else {
+                        continue;
+                    };
+                    HashMap::from([(id, session)])
+                } else {
+                    let Some(db) = Db::open(&path) else {
+                        continue;
+                    };
+                    let mut data = database(&db, agent == "ZCode");
+                    if data.is_empty() {
+                        continue;
+                    }
+                    data.retain(|_, v| now.saturating_sub(v.time) <= WEEK);
+                    data
+                };
+                c.insert(path.clone(), Cached { stamp, wal, data });
+            }
+            if let Some(db) = c.get(&path) {
+                let mut entries: Vec<_> = db.data.iter().collect();
+                entries.sort_unstable_by_key(|(id, s)| (std::cmp::Reverse(s.time), *id));
+                rows.extend(
+                    entries
+                        .into_iter()
+                        .filter_map(|(id, s)| s.row(agent, id, now))
+                        .take(12),
+                );
+            }
+        }
+        let mut seen = HashSet::new();
+        rows.retain(|(id, _)| seen.insert(id.clone()));
+        rows
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn memory(sql: &[&str]) -> Db {
+        let db = Db::connect(":memory:", 6).unwrap();
+        for statement in sql {
+            db.query(statement, |_| {}).unwrap();
+        }
+        db
+    }
+    #[test]
+    fn zcode_session_filter_totals_and_cost() {
+        let db=memory(&[
+          "CREATE TABLE session (id TEXT, directory TEXT, time_updated INT, time_archived INT, parent_id TEXT)",
+          "INSERT INTO session VALUES ('task','/project',1750000000000,NULL,NULL),('old','/private',1750000000000,75,NULL),('child','/private',1750000000000,NULL,'task')",
+          "CREATE TABLE model_usage(session_id TEXT,started_at INT, input_tokens INT,output_tokens INT,computed_total_tokens INT,cost_usd REAL)",
+          "INSERT INTO model_usage VALUES('task',1750000000000,10,5,25,0.125), ('task',1750000000000,3,7,0,0.125)",
+        ]);
+        let rows = database(&db, true);
+        assert_eq!(rows.len(), 1);
+        let (key, v) = rows["task"].row("ZCode", "task", 1750000001).unwrap();
+        assert_eq!(key, "zcode:task");
+        assert_eq!(v["tokens"], 35);
+        assert_eq!(v["costUsd"], 0.25);
+        assert_eq!(v["readonly"], true);
+        assert!(rows["task"]
+            .row("ZCode", "task", 1750000001 + WEEK)
+            .is_none());
+    }
+    #[test]
+    fn opencode_activity_and_privacy() {
+        let db = memory(&[
+            "CREATE TABLE session(id TEXT,time_updated INT,title TEXT)",
+            "INSERT INTO session VALUES('ses_test',1750000000000,'secret')",
+            "CREATE TABLE message(session_id TEXT,data TEXT)",
+            r#"INSERT INTO message VALUES('ses_test','{"role":"assistant","text":"secret","time":{"completed":1750000001000},"tokens":{"input":44,"output":5,"cache":{"read":9}},"cost":0.25,"finish":"stop"}')"#,
+        ]);
+        let rows = database(&db, false);
+        let (_, v) = rows["ses_test"]
+            .row("OpenCode", "ses_test", 1750000003)
+            .unwrap();
+        assert_eq!(v["tokens"], 58);
+        assert_eq!(v["costUsd"], 0.25);
+        assert_eq!(v["status"], "done");
+        assert!(!v.to_string().contains("secret"));
+    }
+    #[test]
+    fn opencode_v2_wins_over_migrated_records() {
+        let db = memory(&[
+            "CREATE TABLE session_v2(id TEXT, time_updated INT)",
+            "INSERT INTO session_v2 VALUES('ses_same',1750000000000)",
+            "CREATE TABLE session_message(session_id TEXT, type TEXT, data TEXT)",
+            r#"INSERT INTO session_message VALUES('ses_same','assistant','{"time":{"completed":1750000001000},"tokens":{"total":35},"finish":"stop"}')"#,
+            "CREATE TABLE session(id TEXT)",
+            "INSERT INTO session VALUES('ses_same')",
+            "CREATE TABLE message(session_id TEXT,data TEXT)",
+            r#"INSERT INTO message VALUES('ses_same','{"role":"assistant","tokens":{"input":9},"cost":1.25}')"#,
+        ]);
+        let rows = database(&db, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["ses_same"].tokens, 35);
+        assert_eq!(rows["ses_same"].cost, None);
+    }
+    #[test]
+    fn antigravity_filters_prompt_and_duplicate_step() {
+        let p = env::temp_dir().join(format!("agenthub-transcript-{}.jsonl", std::process::id()));
+        let line = json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":9,"thinking_tokens":1,"input_tokens":12,"cache_read_tokens":8,"output_tokens":5,"content":"secret"});
+        fs::write(&p, format!("{line}\n{line}\n")).unwrap();
+        let s = transcript(&p, 100).unwrap();
+        fs::remove_file(&p).unwrap();
+        let v = s.row("Antigravity", "session-id", 100).unwrap().1;
+        assert_eq!(v["tokens"], 25);
+        assert_eq!(v["status"], "done");
+        assert!(!v.to_string().contains("secret"));
+    }
+}

@@ -57,6 +57,12 @@ jobs:
           cargo -V
       - name: Run tests
         run: cargo test --locked
+      - name: Test quota windows and concurrent ACP sessions with local fixtures
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --bin agenthub
+          python3 scripts/verify-usage.py --hub target/debug/agenthub
+          python3 scripts/verify-acp.py --hub target/debug/agenthub
       - name: Check the native IPC bridge
         run: cargo test --locked --test native_ipc -- --ignored
 

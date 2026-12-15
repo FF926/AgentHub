@@ -279,6 +279,48 @@ struct Reader {
     sent: HashMap<String, (u64, bool)>,
 }
 
+// A text field from the transcript alone cannot grant a continuation. Require
+// independent evidence of the exact id from the canonical client filename.
+fn session_id<'a>(key: &'a str, source: Source, path: &Path, cwd: &str) -> Option<&'a str> {
+    let (prefix, id) = key.split_once(':')?;
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    match source {
+        Source::Codex
+            if prefix == "codex"
+                && stem.starts_with("rollout-")
+                && stem.strip_suffix(id).is_some_and(|v| v.ends_with('-')) => {}
+        Source::Claude if prefix == "claude" && stem == id => {}
+        _ => return None,
+    }
+    let p = Path::new(cwd);
+    if !p.is_absolute()
+        || p.components().any(|c| matches!(c, Component::ParentDir))
+        || cwd
+            .chars()
+            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    // Never touch a network share because a log names it as the working folder.
+    #[cfg(windows)]
+    if !matches!(p.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    p.is_dir().then_some(id)
+}
+
 impl Reader {
     fn apply(&mut self, recent: Candidates, full: bool, now: u64, stop: &Receiver<()>) -> bool {
         let changed: HashSet<_> = recent.iter().map(|(_, _, p)| p.clone()).collect();
@@ -296,12 +338,25 @@ impl Reader {
                 candidates.insert(c);
             }
         }
-        let active: HashMap<_, _> = candidates
-            .into_iter()
-            .rev()
-            .take(MAX_FILES)
-            .map(|(_, src, p)| (p, src))
-            .collect();
+        // Keep a few slots for each active client even when another has dozens
+        // of more recent rollouts. Unused slots remain available to either.
+        let mut active = HashMap::new();
+        for agent in [Source::Codex, Source::Claude] {
+            for (_, src, path) in candidates
+                .iter()
+                .rev()
+                .filter(|(_, s, _)| *s == agent)
+                .take(6)
+            {
+                active.insert(path.clone(), *src);
+            }
+        }
+        for (_, src, path) in candidates.into_iter().rev() {
+            if active.len() == MAX_FILES {
+                break;
+            }
+            active.insert(path, src);
+        }
         self.files
             .retain(|path, (src, _)| active.get(path) == Some(src));
         for (path, src) in active {
@@ -328,7 +383,11 @@ impl Reader {
         type RankedRow<'a> = ((u64, Option<SystemTime>, &'a Path), Value);
         let mut rows: HashMap<String, RankedRow> = HashMap::new();
         for (path, (src, c)) in &self.files {
-            if let Some((id, v)) = c.record.snapshot(*src, now) {
+            if let Some((id, mut v)) = c.record.snapshot(*src, now) {
+                v["sessionId"] = Value::from(
+                    session_id(&id, *src, path, v["cwd"].as_str().unwrap_or_default())
+                        .unwrap_or(""),
+                );
                 let rank = (
                     v["updated"].as_u64().unwrap_or_default(),
                     c.modified,
@@ -343,13 +402,13 @@ impl Reader {
             if *running && !rows.contains_key(key) {
                 send(
                     key,
-                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1}),
+                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1,"sessionId":""}),
                 );
             }
         }
         self.sent.retain(|id, _| rows.contains_key(id));
         for (id, (_, v)) in rows {
-            let state = (hash(&v), v["status"] == "running");
+            let state = (hash(&v), v["status"] == "running" || v["sessionId"] != "");
             if self.sent.insert(id.clone(), state) != Some(state) {
                 send(&id, v);
             }
@@ -421,6 +480,8 @@ pub fn run(stop: Receiver<()>) {
     let mut state = Reader::default();
     let mut reconcile = Instant::now();
     let mut last_check = Instant::now();
+    let mut extras_at = Instant::now();
+    let mut extras_live = HashSet::<String>::new();
     while !stopped(&stop) {
         let now = Instant::now();
         let tick = now >= reconcile;
@@ -457,7 +518,9 @@ pub fn run(stop: Receiver<()>) {
                 }
                 if full {
                     let mut budget = 8192;
-                    discover(*source, root, root, 0, &mut budget, &mut candidates);
+                    let mut per_client = Candidates::new();
+                    discover(*source, root, root, 0, &mut budget, &mut per_client);
+                    candidates.extend(per_client);
                 } else {
                     candidates.extend(paths.iter().filter_map(|p| valid_file(*source, root, p)));
                 }
@@ -492,8 +555,32 @@ pub fn run(stop: Receiver<()>) {
             state.emit(seconds(SystemTime::now()), bridge::observed);
             last_check = now;
         }
+        if now >= extras_at {
+            let rows = crate::extra::scan();
+            if stopped(&stop) {
+                return;
+            }
+            let mut live = HashSet::new();
+            for (id, v) in rows {
+                extras_live.remove(&id);
+                if v["status"] == "running" {
+                    live.insert(id.clone());
+                }
+                bridge::observed(&id, v);
+            }
+            for id in &extras_live {
+                bridge::observed(
+                    id,
+                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true}),
+                );
+            }
+            extras_live = live;
+            extras_at =
+                Instant::now() + Duration::from_secs(if extras_live.is_empty() { 15 } else { 5 });
+        }
         let burst = queue.lock().unwrap_or_else(|p| p.into_inner()).due;
         let wake = reconcile
+            .min(extras_at)
             .min(burst.unwrap_or(reconcile))
             .min(last_check + Duration::from_secs(30));
         thread::park_timeout(wake.saturating_duration_since(Instant::now()));
@@ -503,3 +590,25 @@ pub fn run(stop: Receiver<()>) {
 #[cfg(test)]
 #[path = "observe/tests.rs"]
 mod tests;
+
+#[test]
+fn continuations_require_matching_source_file_id_and_project() {
+    let id = "12345678-1234-4321-b321-123456789abc";
+    let file = PathBuf::from(format!("rollout-2026-12-15T10-00-00-{id}.jsonl"));
+    let key = format!("codex:{id}");
+    let root = std::env::temp_dir();
+    let dir = root.to_str().unwrap();
+    assert_eq!(session_id(&key, Source::Codex, &file, dir), Some(id));
+    assert!(session_id(&key, Source::Codex, &file, "relative").is_none());
+    assert!(session_id(&key, Source::Claude, &file, dir).is_none());
+    assert!(session_id(&key, Source::Codex, Path::new("rollout-fake.jsonl"), dir).is_none());
+    assert_eq!(
+        session_id(
+            &format!("claude:{id}"),
+            Source::Claude,
+            Path::new(&format!("{id}.jsonl")),
+            dir
+        ),
+        Some(id)
+    );
+}

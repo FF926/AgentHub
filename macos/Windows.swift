@@ -139,9 +139,19 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
                 - (screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX - 88)
             gap = max(156, camera + 12)
         }
-        let width = min(available, max(564, gap + 422))
-        let height = min(hub.snapshot.sessions.isEmpty && hub.page == .list ? 307 : 510,
-                         max(200, visible.height - 90))
+        let width = min(available, max(564, gap + 504))
+        var desired: CGFloat = 510
+        if hub.page == .list {
+            let count = hub.filter == 1 ? hub.snapshot.pending :
+                hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count
+            if count == 0 { desired = 342 }
+            if count == 1 { desired = 243 }
+            if count == 2 { desired = 370 }
+            if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
+                desired = min(510, desired + 52)
+            }
+        }
+        let height = min(max(200, visible.height - 90), desired)
         if hub.cameraGap != gap { hub.cameraGap = gap }
         if hub.panelWidth != width { hub.panelWidth = width }
         if hub.cardHeight != height { hub.cardHeight = height }
@@ -153,11 +163,11 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
             target = NSRect(x: screen.frame.midX - width / 2, y: screen.frame.maxY - h, width: width, height: h)
         case .left, .right:
             let w = hub.expanded ? 111 + width : 51
-            let h = hub.expanded ? height : 244
+            let h = hub.expanded ? max(296, height) : 368
             let x = hub.placement == .left ? visible.minX + margin : visible.maxX - w - margin
             target = NSRect(x: x, y: visible.midY - h / 2, width: w, height: h)
         case .floating:
-            let w = hub.expanded ? width : min(width, 428)
+            let w = hub.expanded ? width : min(width, 490)
             let h: CGFloat = hub.expanded ? 58 + height : 49
             let anchor = freeTopCenter ?? NSPoint(x: visible.midX, y: visible.maxY - 40)
             let rect = NSRect(x: anchor.x - w / 2, y: anchor.y - h, width: w, height: h)

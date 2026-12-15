@@ -45,7 +45,7 @@ pub fn can_edit(t: &Value) -> bool {
     can_write(t)
         && match s(t, "status") {
             "question" => t["canText"] == true,
-            "done" => t["canReply"] == true,
+            "done" | "running" => t["canReply"] == true && s(t, "relay") != "queued",
             _ => false,
         }
 }
@@ -84,6 +84,12 @@ pub fn disclosure(t: &Value) -> String {
         s(t, "cwd"),
         s(t, "summary")
     );
+    if !s(t, "replyHint").is_empty()
+        && t["readonly"] == true
+        && !s(t, "detail").contains(s(t, "replyHint"))
+    {
+        out.push_str(&format!("\n\n{}", s(t, "replyHint")));
+    }
     let detail = s(t, "detail");
     if !detail.is_empty() && detail != s(t, "summary") {
         out.push_str("\n\n");
@@ -97,4 +103,96 @@ pub fn disclosure(t: &Value) -> String {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', "\r\n")
+}
+
+pub const AGENTS: [&str; 4] = ["Codex", "Claude Code", "ZCode", "Antigravity"];
+
+/// Fixed positions are deliberate. A slow or unavailable adapter must not move the
+/// other buttons underneath a pointer, or make the entire usage strip disappear.
+pub fn provider<'a>(snapshot: &'a Value, agent: &str) -> &'a Value {
+    snapshot["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| s(v, "agent") == agent)
+        .unwrap_or(&Value::Null)
+}
+
+pub fn default_agent(snapshot: &Value) -> &'static str {
+    AGENTS
+        .into_iter()
+        .find(|agent| provider(snapshot, agent)["canStart"] == true)
+        .unwrap_or(AGENTS[0])
+}
+
+pub fn start_command(snapshot: &Value, agent: &str, dir: &str, text: &str) -> Option<Value> {
+    if snapshot["demo"] == true
+        || !AGENTS.contains(&agent)
+        || provider(snapshot, agent)["canStart"] != true
+        || dir.trim().is_empty()
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(json!({"op":"start", "agent":agent, "cwd":dir, "text":text}))
+}
+
+pub fn remaining(v: &Value, weekly: bool, now: u64) -> Option<i32> {
+    let (key, deadline) = if weekly {
+        ("weekly", "weeklyResetAt")
+    } else {
+        ("quota", "resetAt")
+    };
+    let until = n(v, deadline);
+    if until != 0 && until <= now {
+        return None;
+    }
+    v[key]
+        .as_f64()
+        .filter(|q| (0.0..=100.0).contains(q))
+        .map(|v| v.floor() as i32)
+}
+
+pub fn cost(v: &Value) -> Option<String> {
+    let value = v["costUsd"]
+        .as_f64()
+        .filter(|c| c.is_finite() && *c >= 0.0)?;
+    Some(if value > 0. && value < 0.01 {
+        "<$0.01".to_owned()
+    } else {
+        format!("${value:.2}")
+    })
+}
+
+pub fn card_action(v: &Value) -> &'static str {
+    if s(v, "relay") == "queued" {
+        return "已排队";
+    }
+    if v["readonly"] == true {
+        return "查看详情";
+    }
+    match s(v, "status") {
+        "approval" => "查看请求",
+        "question" => "回答问题",
+        "running" if can_edit(v) && v["relay"] == "queue" => "排队回复",
+        "running" if can_edit(v) => "追加指令",
+        "done" if can_edit(v) => "继续对话",
+        _ => "查看详情",
+    }
+}
+
+pub fn cancel_queue(v: &Value) -> Option<Value> {
+    if s(v, "relay") == "queued" && !s(v, "request").is_empty() && !s(v, "id").is_empty() {
+        Some(json!({"op":"cancelQueue","id":v["id"],"request":v["request"]}))
+    } else {
+        None
+    }
+}
+
+/// The final page is allowed to collapse too, but empty states have room for onboarding.
+pub fn panel_height(count: usize, offset: usize) -> i32 {
+    match count.saturating_sub(offset) {
+        0 => 338,
+        rows => 95 + rows.min(4) as i32 * 103,
+    }
 }

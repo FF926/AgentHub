@@ -22,9 +22,16 @@ struct Entry {
     sender: Option<mpsc::Sender<Action>>,
     key: Option<String>,
 }
+struct PendingReply {
+    key: String,
+    cwd: String,
+    text: String,
+    deadline: std::time::Instant,
+}
 struct Watch {
     stop: mpsc::Sender<()>,
     join: thread::JoinHandle<()>,
+    _timer: mpsc::Sender<()>,
 }
 #[derive(Default)]
 struct Hub {
@@ -32,6 +39,12 @@ struct Hub {
     demo: HashMap<String, Entry>,
     testing: bool,
     watch: Option<Watch>,
+    inventory: crate::providers::Inventory,
+    queued: HashMap<String, PendingReply>,
+    refreshing: bool,
+    initialized: bool,
+
+    refresh_id: u64,
     epoch: u64,
     seq: u64,
     revision: u64,
@@ -40,7 +53,10 @@ struct Hub {
 }
 static STATE: LazyLock<Mutex<Hub>> = LazyLock::new(|| Mutex::new(Hub::default()));
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-thread_local! {static WATCH_EPOCH:Cell<u64>=const {Cell::new(0)};}
+thread_local! {
+    static WATCH_EPOCH:Cell<u64>=const {Cell::new(0)};
+    static QUERY:Cell<u64>=const {Cell::new(0)};
+}
 pub fn set_waker<F: Fn() + Send + Sync + 'static>(f: F) {
     let _ = WAKER.set(Box::new(f));
 }
@@ -86,7 +102,7 @@ fn empty(id: &str) -> Value {
     json!({
      "id":id,"agent":"","project":"","cwd":"","summary":"正在连接…","detail":"","status":"running",
      "options":[],"canText":false,"canReply":false,"request":"","step":0,"total":0,"tokens":0,
-     "liveHook":false,"quota":-1,"updated":now(),"readonly":false,"sourceId":""
+     "relay":"","replyHint":"","sessionId":"","liveHook":false,"quota":-1,"weekly":-1,"costUsd":-1.0,"updated":now(),"readonly":false,"sourceId":""
     })
 }
 fn status(r: &Value) -> &str {
@@ -102,6 +118,7 @@ fn invalidate(row: &mut Value) {
     row["options"] = json!([]);
     row["canReply"] = json!(false);
     row["canText"] = json!(false);
+    row["relay"] = json!("");
     row["request"] = json!("")
 }
 fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
@@ -117,6 +134,8 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("detail", 4096),
         ("status", 16),
         ("sourceId", 256),
+        ("sessionId", 128),
+        ("replyHint", 420),
     ] {
         if let Some(v) = delta[k].as_str() {
             row[k] = json!(short(v, n))
@@ -128,9 +147,26 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     ) {
         row["status"] = json!("error")
     }
-    for k in ["step", "total", "tokens", "quota", "updated"] {
+    if let Some(cost) = delta["costUsd"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.)
+    {
+        row["costUsd"] = json!(cost);
+    }
+    for k in [
+        "step",
+        "total",
+        "tokens",
+        "quota",
+        "weekly",
+        "updated",
+        "quotaAt",
+        "weeklyAt",
+        "resetAt",
+        "weeklyResetAt",
+    ] {
         if let Some(v) = delta[k].as_i64() {
-            row[k] = json!(if k == "quota" {
+            row[k] = json!(if matches!(k, "quota" | "weekly") {
                 if (0..=100).contains(&v) {
                     v
                 } else {
@@ -160,8 +196,15 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     if readonly || row["readonly"] == true {
         row["readonly"] = json!(true);
         invalidate(row);
-    } else if change && (waiting(row) || (status(row) == "done" && row["canReply"] == true)) {
-        row["request"] = json!(token)
+    } else if change
+        && (waiting(row) || (matches!(status(row), "done" | "running") && row["canReply"] == true))
+    {
+        row["request"] = json!(token);
+        row["relay"] = json!(if status(row) == "running" {
+            "steer"
+        } else {
+            ""
+        })
     }
 }
 impl Hub {
@@ -190,7 +233,9 @@ impl Hub {
         let mut keys: Vec<_> = self
             .items
             .iter()
-            .filter(|(_, e)| e.key.is_some() == observer && e.sender.is_none())
+            .filter(|(id, e)| {
+                e.key.is_some() == observer && e.sender.is_none() && !self.queued.contains_key(*id)
+            })
             .map(|(k, e)| (e.row["updated"].as_u64().unwrap_or(0), k.clone()))
             .collect();
         keys.sort_unstable();
@@ -223,11 +268,17 @@ impl Hub {
                 r["id"].to_string(),
             )
         });
-        json!({"ok":true,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()})
+        let providers = self
+            .inventory
+            .render(&visible, self.testing, self.watch.is_some(), now());
+        json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()})
     }
     fn select_demo(&mut self, on: bool) -> Result<(), String> {
         if on == self.testing {
             return Ok(());
+        }
+        if on && !self.queued.is_empty() {
+            return Err("请先取消排队中的消息".into());
         }
         if on
             && self
@@ -261,6 +312,10 @@ impl Hub {
             w.join.thread().unpark();
         }
         self.items.retain(|_, v| v.key.is_none());
+        self.queued.clear();
+        self.refresh_id += 1;
+        self.refreshing = false;
+        self.inventory.accounts.clear();
     }
     fn monitor(&mut self, on: bool) -> Result<(), String> {
         if on == self.watch.is_some() {
@@ -280,7 +335,26 @@ impl Hub {
                     crate::observe::run(rx);
                 })
                 .map_err(|e| e.to_string())?;
-            self.watch = Some(Watch { stop: tx, join });
+            let (timer, stop) = mpsc::channel();
+            self.watch = Some(Watch {
+                stop: tx,
+                join,
+                _timer: timer,
+            });
+            if self.initialized {
+                let _ = thread::Builder::new()
+                    .name("agenthub-refresh".into())
+                    .spawn(move || {
+                        while let Err(mpsc::RecvTimeoutError::Timeout) =
+                            stop.recv_timeout(std::time::Duration::from_secs(300))
+                        {
+                            if guard().epoch != epoch {
+                                break;
+                            }
+                            let _ = refresh(false);
+                        }
+                    });
+            }
         }
         self.changed();
         Ok(())
@@ -309,12 +383,12 @@ impl Hub {
                 allow: j["allow"].as_bool().ok_or("必须明确选择允许或拒绝")?,
                 request,
             },
-            ("question", "send") | ("done", "send") => {
+            ("question" | "done" | "running", "send") => {
                 let text = j["text"].as_str().ok_or("请输入回复")?;
                 if text.trim().is_empty() || text.len() > 32 * 1024 || text.contains('\0') {
                     return Err("回复为空或过长".into());
                 }
-                if (status(r) == "done" && r["canReply"] != true)
+                if (matches!(status(r), "done" | "running") && r["canReply"] != true)
                     || (status(r) == "question"
                         && r["canText"] != true
                         && !r["options"]
@@ -400,10 +474,178 @@ pub fn update(id: &str, delta: Value) -> String {
         req
     })
 }
+// Each external write is bound to the validated local transcript identity. A
+// passive row can never grant permission or answer an unrelated live question.
+struct Continuation {
+    id: String,
+    agent: String,
+    cwd: String,
+    session: String,
+    text: String,
+}
+fn route(row: &Value) -> &'static str {
+    if !matches!(row["agent"].as_str(), Some("Codex" | "Claude Code")) {
+        return "";
+    }
+    let sid = row["sessionId"].as_str().unwrap_or_default();
+    let expected = if row["agent"] == "Codex" {
+        "codex"
+    } else {
+        "claude"
+    };
+    if sid.len() != 36
+        || !sid.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || row["sourceId"] != format!("{expected}:{sid}")
+        || !std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute()
+    {
+        return "";
+    }
+    match status(row) {
+        "done" => "resume",
+        "running" => "queue",
+        _ => "",
+    }
+}
+fn set_route(row: &mut Value, relay: &str, request: String) {
+    let editable = matches!(relay, "queue" | "resume");
+    row["readonly"] = json!(!editable);
+    row["canReply"] = json!(editable);
+    row["canText"] = json!(editable);
+    row["relay"] = json!(relay);
+    row["request"] = if relay.is_empty() {
+        json!("")
+    } else {
+        json!(request)
+    };
+    let hint = match relay {
+        "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
+        "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
+        "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
+        _ if row["agent"] == "ZCode" || row["agent"] == "Antigravity" => {
+            "外部窗口没有回复通道，可从 AgentHub 新建托管会话。"
+        }
+        _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
+        _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
+        _ => "无法核对本机会话标识或工作目录，请回原客户端。",
+    };
+    row["replyHint"] = json!(hint);
+    if !relay.is_empty() {
+        let sid = row["sessionId"].as_str().unwrap_or("");
+        let end = sid.get(sid.len().saturating_sub(8)..).unwrap_or("");
+        row["detail"] = json!(format!("会话 #{end} · {hint}"));
+    }
+}
+fn launch(c: Continuation) -> Result<(), String> {
+    let res = match c.agent.as_str() {
+        "Codex" => crate::codex::resume(c.cwd, c.session, c.text),
+        "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
+        _ => Err("客户端不支持续聊".into()),
+    };
+    if let Err(ref msg) = res {
+        mutate(|h| {
+            let request = h.token();
+            if let Some(e) = h.items.get_mut(&c.id) {
+                let mode = route(&e.row);
+                set_route(&mut e.row, mode, request);
+                e.row["summary"] = json!(short(msg, 220));
+                h.changed();
+            }
+        });
+    }
+    res
+}
+fn claim(r: &mut Value, id: &str, text: String) -> Continuation {
+    invalidate(r);
+    r["readonly"] = json!(true);
+    r["summary"] = json!("正在核对原始会话…");
+    Continuation {
+        id: id.into(),
+        agent: r["agent"].as_str().unwrap_or("").into(),
+        cwd: r["cwd"].as_str().unwrap_or("").into(),
+        session: r["sessionId"].as_str().unwrap_or("").into(),
+        text,
+    }
+}
+impl Hub {
+    fn submit(&mut self, j: &Value) -> Result<Option<Continuation>, String> {
+        let id = j["id"].as_str().ok_or("缺少会话")?;
+        if self.testing || self.items.get(id).is_none_or(|e| e.key.is_none()) {
+            self.apply(j)?;
+            return Ok(None);
+        }
+        let token = self.token();
+        let e = self.items.get(id).ok_or("此会话已经结束")?;
+        let key = e.key.clone().ok_or("会话不可用")?;
+        if self
+            .items
+            .values()
+            .any(|other| other.sender.is_some() && other.row["sourceId"] == key)
+        {
+            return Err("已有连接，请从最新卡片回复".into());
+        }
+        let r = &mut self.items.get_mut(id).unwrap().row;
+        if j["request"].as_str().is_none_or(str::is_empty) || r["request"] != j["request"] {
+            return Err("会话状态已变化，请重新确认".into());
+        }
+        let mut continuation = None;
+        if j["op"] == "cancelQueue" && r["relay"] == "queued" {
+            self.queued.remove(id).ok_or("排队已结束")?;
+            let mode = route(r);
+            set_route(r, mode, token);
+            r["summary"] = json!("已取消排队，未发送");
+        } else {
+            if r["canReply"] != true || r["readonly"] == true || j["op"] != "send" {
+                return Err("当前会话无法发送".into());
+            }
+            let text = j["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 32768 && !s.contains('\0'))
+                .ok_or("请输入有效回复")?;
+            if r["relay"] != route(r) || r["sourceId"] != key {
+                return Err("会话目标不一致".into());
+            }
+            let agent = r["agent"].as_str().unwrap_or_default();
+            if self.inventory.scanned && !self.inventory.ready.contains(agent) {
+                return Err(format!(
+                    "未找到 {agent} CLI。请安装并登录后刷新用量，再重试。消息未发送。"
+                ));
+            }
+            match r["relay"].as_str() {
+                Some("queue") => {
+                    if self.queued.len() >= 12 {
+                        return Err("排队已满，请先处理已有消息".into());
+                    }
+                    self.queued.insert(
+                        id.into(),
+                        PendingReply {
+                            key,
+                            cwd: r["cwd"].as_str().unwrap_or("").to_owned(),
+                            text: text.to_owned(),
+                            deadline: std::time::Instant::now()
+                                + std::time::Duration::from_secs(1800),
+                        },
+                    );
+                    set_route(r, "queued", token);
+                    r["summary"] = json!("已排队 · 本轮结束后发送");
+                }
+                Some("resume") => continuation = Some(claim(r, id, text.to_owned())),
+                _ => return Err("请回到原会话处理".into()),
+            }
+        }
+        self.changed();
+        Ok(continuation)
+    }
+}
 pub fn observed(key: &str, delta: Value) {
-    mutate(|h| {
+    let continuation = mutate(|h| {
         if h.watch.is_none() || h.epoch != WATCH_EPOCH.get() || key.is_empty() {
-            return;
+            return None;
         }
         let id = h
             .items
@@ -411,18 +653,68 @@ pub fn observed(key: &str, delta: Value) {
             .find(|(_, e)| e.key.as_deref() == Some(key))
             .map(|(id, _)| id.clone())
             .unwrap_or_else(|| h.token());
+        let in_use = h
+            .items
+            .values()
+            .any(|e| e.sender.is_some() && e.row["sourceId"] == key);
+        let token = h.token();
         let e = h.items.entry(id.clone()).or_insert_with(|| Entry {
             row: empty(&id),
             key: Some(key.to_owned()),
             sender: None,
         });
         let before = e.row.clone();
-        merge(&mut e.row, &delta, String::new(), true);
-        if e.row != before {
-            h.prune(true, 48);
+        let row = &mut e.row;
+        merge(row, &delta, String::new(), true);
+        if delta.get("sessionId").is_none() {
+            row["sessionId"] = json!("");
+        }
+        let mut next = None;
+        let mut relay = route(row);
+        let same = before["cwd"] == row["cwd"]
+            && before["sessionId"] == row["sessionId"]
+            && before["sourceId"] == row["sourceId"];
+        if let Some(reply) = h.queued.remove(&id) {
+            if same
+                && !in_use
+                && !h.testing
+                && !h.stopping
+                && reply.key == key
+                && row["cwd"] == reply.cwd
+                && std::time::Instant::now() < reply.deadline
+                && matches!(relay, "resume" | "queue")
+            {
+                if relay == "resume" {
+                    next = Some(claim(row, &id, reply.text));
+                } else {
+                    h.queued.insert(id.clone(), reply);
+                    relay = "queued";
+                    row["summary"] = json!("已排队 · 本轮结束后发送");
+                }
+            } else {
+                row["summary"] = json!("状态已变化，排队消息已取消");
+                h.notice = "会话中断、过期或目标变化，排队消息未发送".into();
+            }
+        }
+        if next.is_none() {
+            let preserve = matches!(relay, "queue" | "queued")
+                || (relay == "resume" && before["updated"] == row["updated"]);
+            let request = if same && preserve && before["relay"] == relay {
+                before["request"].as_str().unwrap_or("").to_owned()
+            } else {
+                token
+            };
+            set_route(row, relay, request);
+        }
+        if *row != before {
+            h.prune(true, 84);
             h.changed()
         }
-    })
+        next
+    });
+    if let Some(c) = continuation {
+        let _ = launch(c);
+    }
 }
 pub fn report(id: &str, error: &str) {
     update(
@@ -432,29 +724,152 @@ pub fn report(id: &str, error: &str) {
     closed(id)
 }
 pub fn closed(id: &str) {
-    mutate(|h| {
-        if let Some(e) = h.items.get_mut(id) {
-            e.sender = None;
+    mutate(|h| h.close_connection(id))
+}
+impl Hub {
+    fn close_connection(&mut self, id: &str) {
+        if let Some(e) = self.items.get_mut(id) {
+            let source = e
+                .sender
+                .take()
+                .and_then(|_| e.row["sourceId"].as_str().map(String::from));
             if updatable(&e.row) {
                 e.row["status"] = json!("stale");
                 e.row["summary"] = json!("连接已结束，请回原客户端确认。")
             }
             e.row["readonly"] = json!(true);
             invalidate(&mut e.row);
-            h.changed();
+            if let Some(key) = source.filter(|k| !k.is_empty()) {
+                let token = self.token();
+                if let Some(original) = self
+                    .items
+                    .values_mut()
+                    .find(|o| o.key.as_ref() == Some(&key))
+                {
+                    let row = &mut original.row;
+                    if row["relay"] == ""
+                        && row["summary"] == "正在核对原始会话…"
+                        && route(row) == "resume"
+                    {
+                        set_route(row, "resume", token);
+                        row["summary"] = json!("连接已结束，请确认原客户端的会话状态后再继续。");
+                    }
+                }
+            }
+            self.changed();
         }
-    })
+    }
 }
 pub fn can_receive() -> bool {
     let h = guard();
-    !h.testing && !h.stopping
+    !h.testing && !h.stopping && (QUERY.get() == 0 || QUERY.get() == h.refresh_id)
 }
+pub fn account(agent: &str, data: Value) {
+    mutate(|h| {
+        let q = QUERY.get();
+        if h.stopping || h.testing || (q != 0 && q != h.refresh_id) {
+            return;
+        }
+        h.inventory.account(agent, data);
+        h.changed();
+    });
+}
+
+fn inspect() {
+    let mut next = crate::providers::detect();
+    mutate(|h| {
+        next.accounts = std::mem::take(&mut h.inventory.accounts);
+        h.inventory = next;
+        h.changed();
+    });
+}
+fn refresh(manual: bool) -> Result<(), String> {
+    let which = mutate(|h| {
+        if h.refreshing || h.testing || h.stopping || (!manual && h.watch.is_none()) {
+            return None;
+        }
+        h.refresh_id += 1;
+        h.refreshing = true;
+        h.changed();
+        Some(h.refresh_id)
+    });
+    let Some(id) = which else { return Ok(()) };
+    let end = move || {
+        mutate(|h| {
+            if h.refresh_id == id {
+                h.refreshing = false;
+                h.changed()
+            }
+        })
+    };
+    if thread::Builder::new()
+        .name("agenthub-usage".into())
+        .spawn(move || {
+            QUERY.set(id);
+            let _ = std::panic::catch_unwind(|| {
+                inspect();
+                if guard().refresh_id != id {
+                    return;
+                }
+                crate::usage::refresh();
+                if manual && guard().refresh_id == id {
+                    if let Some(path) = crate::acp::executable("Antigravity") {
+                        crate::usage::refresh_agy(&path);
+                    }
+                }
+            });
+            end();
+        })
+        .is_err()
+    {
+        end();
+        return Err("用量查询无法启动".into());
+    }
+    Ok(())
+}
+
 pub fn execute(j: Value) -> Result<Value, String> {
     let op = j["op"].as_str().ok_or("缺少操作")?;
     if op == "snapshot" {
         return Ok(guard().snapshot());
     }
-    if op == "start" {
+    if op == "init" {
+        if !guard().initialized {
+            let on = crate::providers::saved();
+            mutate(|h| {
+                h.initialized = true;
+                h.monitor(on)
+            })?;
+            if on {
+                refresh(false)?;
+            } else {
+                let _ = thread::Builder::new()
+                    .name("agenthub-detect".into())
+                    .spawn(inspect);
+            }
+        }
+    } else if op == "watch" {
+        let on = j["enabled"].as_bool().ok_or("请指定开关")?;
+        let desktop = mutate(|h| {
+            h.monitor(on)?;
+            Ok::<_, String>(h.initialized)
+        })?;
+        if desktop {
+            if on {
+                refresh(false)?;
+            }
+            crate::providers::remember(on)?;
+        }
+    } else if op == "refresh" {
+        if !can_receive() {
+            return Err("请先退出演示".into());
+        }
+        refresh(true)?;
+    } else if op == "send" || op == "cancelQueue" {
+        if let Some(next) = mutate(|h| h.submit(&j))? {
+            launch(next)?;
+        }
+    } else if op == "start" {
         if !can_receive() {
             return Err("请先退出演示".into());
         }
@@ -466,12 +881,18 @@ pub fn execute(j: Value) -> Result<Value, String> {
         if txt.trim().is_empty() || txt.len() > 32768 || txt.contains('\0') {
             return Err("任务为空或过长".into());
         }
-        crate::codex::start(cwd.to_owned(), txt.to_owned())?;
+        match j.get("agent").map_or(Some("Codex"), Value::as_str) {
+            Some("Codex") => crate::codex::start(cwd.to_owned(), txt.to_owned())?,
+            Some("Claude Code") => crate::claude_cli::start(cwd.to_owned(), None, txt.to_owned())?,
+            Some(agent @ ("Antigravity" | "ZCode")) => {
+                crate::acp::start(agent, cwd.to_owned(), txt.to_owned())?
+            }
+            _ => return Err("不支持的客户端".into()),
+        }
     } else {
         mutate(|h| match op {
             "demo" => h.select_demo(j["enabled"].as_bool().ok_or("请指定开关")?),
-            "watch" => h.monitor(j["enabled"].as_bool().ok_or("请指定开关")?),
-            "dismiss" | "send" | "approve" => h.apply(&j),
+            "dismiss" | "approve" => h.apply(&j),
             "shutdown" => {
                 h.stopping = true;
                 h.stop_watch();
@@ -484,4 +905,77 @@ pub fn execute(j: Value) -> Result<Value, String> {
         })?;
     }
     Ok(json!({"ok":true}))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn observed_hub(state: &str) -> Hub {
+        let mut h = Hub::default();
+        let sid = "33333333-0000-4444-8000-000000000012";
+        let key = format!("codex:{sid}");
+        let mut row = json!({"agent":"Codex","id":"external","sessionId":sid, "sourceId":key, "cwd":std::env::current_dir().unwrap(), "status":state});
+        let mode = route(&row);
+        set_route(&mut row, mode, "first".into());
+        h.items.insert(
+            "external".into(),
+            Entry {
+                row,
+                key: Some(key),
+                sender: None,
+            },
+        );
+        h
+    }
+    fn send() -> Value {
+        json!({"op":"send","id":"external","request":"first","text":"下一步"})
+    }
+    #[test]
+    fn only_verified_turns_allow_a_continuation() {
+        for s in ["question", "approval", "error", "stale"] {
+            assert!(observed_hub(s).submit(&send()).is_err());
+        }
+        let mut h = observed_hub("done");
+        h.items.get_mut("external").unwrap().row["sourceId"] = json!("codex:other");
+        assert!(h.submit(&send()).is_err());
+        let mut h = observed_hub("running");
+        h.inventory.scanned = true;
+        assert!(h.submit(&send()).is_err());
+        assert!(h.queued.is_empty());
+    }
+    #[test]
+    fn cancel_requires_fresh_request_and_disposes_of_message() {
+        let mut h = observed_hub("running");
+        assert!(h.submit(&send()).unwrap().is_none());
+        assert!(h.submit(&send()).is_err());
+        assert_eq!(h.queued.len(), 1);
+        let mut cancel = json!({"id":"external","op":"cancelQueue","request":"first"});
+        assert!(h.submit(&cancel).is_err());
+        cancel["request"] = h.items["external"].row["request"].clone();
+        assert!(h.submit(&cancel).unwrap().is_none());
+        assert!(h.queued.is_empty());
+        assert_eq!(h.items["external"].row["relay"], "queue");
+    }
+    #[test]
+    fn failed_connection_releases_only_the_claimed_row_with_a_new_request() {
+        let mut h = observed_hub("done");
+        assert!(h.submit(&send()).unwrap().is_some());
+        let key = h.items["external"].key.clone().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        h.items.insert(
+            "client".into(),
+            Entry {
+                row: json!({"status":"error","sourceId":key}),
+                key: None,
+                sender: Some(tx),
+            },
+        );
+        h.close_connection("client");
+        assert_eq!(h.items["external"].row["relay"], "resume");
+        assert!(h.submit(&send()).is_err());
+        let mut retry = send();
+        retry["request"] = h.items["external"].row["request"].clone();
+        assert!(h.submit(&retry).unwrap().is_some());
+    }
 }

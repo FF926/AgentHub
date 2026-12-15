@@ -1,10 +1,10 @@
-# AgentHub 构建、下载与校验
+# AgentHub 0.2.0 Alpha 构建、下载与校验
 
 仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
 
 ## 从 GitHub 下载
 
-在仓库选择 **Actions → AgentHub desktop**，打开对应提交的运行记录。四个系统任务各自运行 `cargo test --locked`。确认 **Verify distribution** 通过后，在 **Artifacts** 下载目标 ZIP 和 `SHA256SUMS`。日常构建的包与校验清单保留 14 天，仓库上限更短时以仓库设置为准。
+在仓库选择 **Actions → AgentHub desktop**，打开目标提交的运行记录。不同版本的 ZIP 文件名相同，请核对分支与提交号，避免误用 0.1.0 的产物。四个系统任务各自运行 `cargo test --locked` 和本机通信测试。确认 **Verify distribution** 通过后，在 **Artifacts** 下载目标 ZIP 和 `SHA256SUMS`。日常构建的包与校验清单保留 14 天，仓库上限更短时以仓库设置为准。
 
 | 运行环境 | 可下载文件 | 自动检查 |
 |---|---|---|
@@ -43,6 +43,7 @@ grep -F "  $name" SHA256SUMS | shasum -a 256 -c -
 
 ```powershell
 cargo test --locked
+cargo test --locked --test native_ipc -- --ignored
 pwsh -NoProfile -File scripts/build-windows.ps1
 ```
 
@@ -52,15 +53,34 @@ Mac 需要 Xcode 命令行工具、Swift 和原生架构 Rust。
 
 ```bash
 cargo test --locked
+cargo test --locked --test native_ipc -- --ignored
 bash scripts/build-macos.sh
 dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
+```
+
+## 0.2.0 Alpha 手工验收
+
+打包自检无法证明真实账号接入成功。请用可信测试目录在目标设备上逐项核对。以下为验收步骤，实际执行结果以对应提交的记录为准。
+
+| 项目 | 操作和预期 |
+| --- | --- |
+| 发现已有会话 | 退出演示并开启本机观察，选择「全部」。核对不同来源的近期会话。重启确认开关保留，关闭后确认停止观察 |
+| 外部会话回复 | 选有明确会话编号和项目路径的 Codex 或 Claude Code 记录，完成后发一条追问，核实仍为同一会话。运行中先排队再取消，确认没有发送。另测正常结束后发送、中断和超时取消 |
+| 托管会话 | 新建 Codex，运行中追加指令。新建 Claude Code 检查受限对话。ZCode 与 Antigravity 需按[接入指南](signals.md)另装对应 ACP 客户端，分别验证新建、首轮回复和追问 |
+| 套餐与费用 | 点「刷新用量」，对照客户端的剩余比例、周期及重置时间。Antigravity 仅核对 Gemini。缺少有效读数应显示未知，不能用 Token 推算比例或费用 |
+
+在 Unix 环境可用以下命令运行离线用量协议测试。模拟客户端不连接真实账号，不能验证实际登录情况或服务端兼容性。
+
+```bash
+cargo build --locked
+python3 scripts/verify-usage.py --hub target/debug/agenthub
 ```
 
 ## 版本发布与权限
 
 普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
 
-示例标签 `v0.1.0` 生成正式发布，`v0.1.0-beta.1` 生成预发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+示例标签 `v0.2.0-alpha.1` 生成预发布，`v0.2.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
 
 若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
 

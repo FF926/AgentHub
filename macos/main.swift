@@ -14,9 +14,10 @@ func extendSearchPath() {
     if let names = try? FileManager.default.contentsOfDirectory(atPath: nvm) {
         for name in names.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
             let directory = nvm + "/" + name + "/bin"
-            if FileManager.default.isExecutableFile(atPath: directory + "/codex") {
+            if ["codex", "claude", "zcode", "zcode-acp", "agy"].contains(where: {
+                FileManager.default.isExecutableFile(atPath: directory + "/" + $0)
+            }) {
                 bins.append(directory)
-                break
             }
         }
     }
@@ -66,6 +67,7 @@ private func signalChange() { changes.add(data: 1) }
         }
         changes.resume()
         hub_wake(signalChange)
+        if !hub.snapshot.demo { _ = hub.perform("init") }
         hub.refresh(alert: false)
         windows?.place()
         if hub.snapshot.demo || !hub.message.isEmpty { hub.open(.list) }
@@ -76,7 +78,7 @@ private func signalChange() { changes.add(data: 1) }
         statusItem = item
         let menu = NSMenu()
         let entries: [(String, Selector)] = [
-            ("显示会话", #selector(showList)), ("新建 Codex 任务…", #selector(start)),
+            ("显示会话", #selector(showList)), ("新建智能体会话…", #selector(start)),
             ("查看用量", #selector(usage)), ("显示或隐藏桌宠", #selector(togglePet)),
             ("悬浮窗设置", #selector(settings))
         ]
@@ -135,11 +137,18 @@ private func signalChange() { changes.add(data: 1) }
         guard hub.snapshot.demo, hub.snapshot.pending >= 2,
               let question = hub.snapshot.sessions.first(where: { $0.status == "question" && $0.canText }),
               let approval = hub.snapshot.sessions.first(where: { $0.status == "approval" }),
-              !approval.detail.isEmpty, !hub.snapshot.latestQuota.isEmpty,
+              !approval.detail.isEmpty, hub.snapshot.providers?.map(\.agent) == AgentInfo.names,
+              hub.snapshot.agents.contains(where: { $0.primary != nil }),
               hub.icon.isValid, !hub.icon.representations.isEmpty else { throw fail }
+        hub.prompts["Codex"] = "留给 Codex 的草稿"
+        hub.selectedAgent = "Claude Code"
+        guard hub.prompt.isEmpty, !hub.canLaunch else { throw fail }
+        hub.selectedAgent = "Codex"
+        guard hub.prompt == "留给 Codex 的草稿" else { throw fail }
+        hub.prompts.removeAll()
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
-        for page in [Page.list, .detail(question.key), .detail(approval.key), .usage, .settings] {
+        for page in [Page.list, .detail(question.key), .detail(approval.key), .usage, .settings, .start] {
             hub.open(page)
             let host = NSHostingView(rootView: HUD(hub: hub))
             host.sizingOptions = []

@@ -56,7 +56,7 @@ enum Page {
     Tasks,
     Settings,
     Usage,
-    Start,
+    Start(&'static str),
     Detail(Target),
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -64,6 +64,9 @@ enum Cmd {
     Toggle,
     Fold,
     New,
+    StartWith(&'static str),
+    Refresh,
+    CancelQueue(Target),
     Browse,
     Back,
     Usage,
@@ -247,6 +250,11 @@ impl App {
     fn watching(&self) -> bool {
         self.snapshot["watching"] == true
     }
+    fn queued(&self) -> bool {
+        sessions(&self.snapshot)
+            .iter()
+            .any(|v| v["relay"] == "queued")
+    }
     unsafe fn tray(&mut self, op: u32, info: Option<&str>) {
         let mut n = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -274,11 +282,7 @@ impl App {
     }
     fn snapshot(&mut self) {
         self.snapshot = agenthub::request(json!({"op":"snapshot"}));
-        let count = if self.page == Page::Usage {
-            sessions(&self.snapshot).len()
-        } else {
-            filtered(&self.snapshot, self.tab).len()
-        };
+        let count = filtered(&self.snapshot, self.tab).len();
         self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4)
     }
     unsafe fn update(&mut self) {
@@ -393,6 +397,7 @@ impl App {
                 || last.width != f.width
                 || last.height != f.height
                 || last.strip.0 != f.strip.0
+                || last.panel.map(|v| v.3) != f.panel.map(|v| v.3)
         });
         if reflow {
             f.region(self.hwnd);
@@ -489,18 +494,28 @@ impl App {
             String::new()
         };
         let cmd = match &p {
-            Page::Start => {
-                if self.cwd.is_empty() || typed.trim().is_empty() {
-                    self.error = "请先选择项目目录并输入任务。".into();
+            Page::Start(agent) => {
+                if !self.cwd.is_empty() && read_text(self.detail) != self.cwd {
+                    self.error = "请重新选择并核对项目目录。".into();
                     return;
                 }
-                json!({"op":"start","cwd":self.cwd,"text":typed})
+                let Some(req) = start_command(&self.snapshot, agent, &self.cwd, &typed) else {
+                    self.error = if provider(&self.snapshot, agent)["canStart"] != true {
+                        format!("{agent} 暂不可用，请查看接入说明。")
+                    } else {
+                        "请先选择项目目录并输入任务。".into()
+                    };
+                    return;
+                };
+                req
             }
             Page::Detail(key) => {
                 let Some(t) = resolve(&self.snapshot, key) else {
                     return;
                 };
-                if self.rendered.as_ref() != Some(&(key.clone(), disclosure(t))) {
+                if self.rendered.as_ref() != Some(&(key.clone(), disclosure(t)))
+                    || read_text(self.detail) != disclosure(t)
+                {
                     self.error = "请重新核对完整请求。".into();
                     return;
                 }
@@ -514,6 +529,21 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
+                if matches!(s(t, "relay"), "resume" | "queue") {
+                    let timing = if t["relay"] == "queue" {
+                        "本轮正常结束后自动续聊。排队 30 分钟后过期，关闭观察或退出将取消。"
+                    } else {
+                        "将恢复这条历史会话，请确认原窗口已停止操作。"
+                    };
+                    let session = s(t, "sessionId");
+                    let prompt=format!(
+                        "{} · {}\r\n{}\r\n\r\n{timing}\r\n\r\n本机 CLI 发送消息可能消耗账户额度。请确认项目和会话无误。继续吗？",
+                        s(t,"agent"), if session.is_empty(){s(t,"id")}else{session}, s(t,"cwd")
+                    );
+                    if !confirm(self.hwnd, &prompt) {
+                        return;
+                    }
+                }
                 req
             }
             _ => return,
@@ -528,6 +558,7 @@ impl App {
         }
     }
     unsafe fn act(&mut self, c: Cmd) {
+        let focus_editor = matches!(c, Cmd::Open(_) | Cmd::StartWith(_) | Cmd::New);
         self.error.clear();
         self.focused = None;
         match c {
@@ -553,7 +584,29 @@ impl App {
                 self.page(Page::Usage)
             }
             Cmd::Settings => self.page(Page::Settings),
-            Cmd::New => self.page(Page::Start),
+            Cmd::New => {
+                if !matches!(self.page, Page::Start(_)) {
+                    self.page(Page::Start(default_agent(&self.snapshot)));
+                }
+            }
+            Cmd::StartWith(agent) => self.page(Page::Start(agent)),
+            Cmd::Refresh => {
+                if !self.demo() && self.snapshot["refreshing"] != true {
+                    self.operation(json!({"op":"refresh"}));
+                }
+            }
+            Cmd::CancelQueue(key) => {
+                let task = resolve(&self.snapshot, &key);
+                if self.page == Page::Detail(key) {
+                    if let Some(req) = task.and_then(cancel_queue) {
+                        if self.operation(req) {
+                            self.page(Page::Tasks);
+                        }
+                    } else {
+                        self.error = "这条排队消息已失效。".into();
+                    }
+                }
+            }
             Cmd::Browse => {
                 if let Some(path) = folder(self.hwnd) {
                     self.cwd = path;
@@ -626,9 +679,23 @@ impl App {
             Cmd::Quiet => self.quiet = !self.quiet,
             Cmd::Watch => {
                 let on = !self.watching();
-                if !on||confirm(self.hwnd,"将只读监控本机受支持的智能体日志，解析项目路径、活动摘要和用量。不会向会话发送内容。继续启用？"){
-     self.operation(json!({"op":"watch","enabled":on}));
-    }
+                let proceed = if on {
+                    confirm(self.hwnd, concat!(
+                    "启用后会读取本机受支持的会话记录、项目路径和用量，并通过本机 CLI 查询可用额度。",
+                    "下次启动时自动恢复。只有你主动发送或排队的消息才会提交。是否启用？"
+                ))
+                } else {
+                    !self.queued()
+                        || confirm(
+                            self.hwnd,
+                            "关闭本机观察会取消尚未发送的排队回复。继续关闭吗？",
+                        )
+                };
+                if proceed && self.operation(json!({"op":"watch","enabled":on})) && on {
+                    self.tab = 0;
+                    self.offset = 0;
+                    self.page(Page::Tasks);
+                }
             }
             Cmd::Demo => {
                 if self.operation(json!({"op":"demo","enabled":!self.demo()})) {
@@ -637,6 +704,7 @@ impl App {
                     self.page(Page::Tasks);
                     if self.demo_launch && self.snapshot["demo"] == true {
                         self.demo_launch = false;
+                        self.operation(json!({"op":"init"}));
                         if let Err(e) = agenthub::listen() {
                             self.error = e.to_string();
                         }
@@ -661,10 +729,13 @@ impl App {
                 );
             }
             Cmd::Quit => {
-                let busy = sessions(&self.snapshot)
-                    .iter()
-                    .any(|t| t["readonly"] == false && (pending(t) || t["status"] == "running"));
-                if !busy || self.demo() || confirm(self.hwnd, "退出会断开受管会话。仍要退出吗？")
+                let busy = self.queued()
+                    || sessions(&self.snapshot).iter().any(|t| {
+                        t["readonly"] == false && (pending(t) || t["status"] == "running")
+                    });
+                if !busy
+                    || self.demo()
+                    || confirm(self.hwnd, "退出会断开托管会话并取消排队回复。仍要退出吗？")
                 {
                     DestroyWindow(self.hwnd);
                     return;
@@ -673,6 +744,9 @@ impl App {
         }
         self.snapshot();
         self.refresh();
+        if focus_editor && self.bound.as_ref() == Some(&self.page) {
+            SetFocus(self.input);
+        }
     }
 
     // CI exercises the actual native controls against isolated data, including
@@ -697,6 +771,16 @@ impl App {
         let draft = "测试草稿";
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.act(Cmd::Usage);
+        let usage = self.layout(96);
+        if usage
+            .hits
+            .iter()
+            .filter(|(_, c)| matches!(c, Cmd::Usage))
+            .count()
+            < AGENTS.len()
+        {
+            return false;
+        }
         self.act(Cmd::Open(q.clone()));
         if read_text(self.input) != draft {
             return false;
@@ -769,7 +853,7 @@ impl App {
     }
     unsafe fn alert_open(&mut self, notify: bool) {
         // Never switch the target underneath a draft or an approval.
-        if matches!(self.page, Page::Detail(_) | Page::Start)
+        if matches!(self.page, Page::Detail(_) | Page::Start(_))
             && (self.expanded || self.drafts.contains_key(&self.page))
         {
             self.hidden = false;
@@ -912,7 +996,7 @@ impl App {
                     SetTimer(self.hwnd, AUTO_CLOSE, 380, None);
                 }
             }
-            WM_MOUSEWHEEL if !pet && matches!(self.page, Page::Tasks | Page::Usage) => {
+            WM_MOUSEWHEEL if !pet && self.page == Page::Tasks => {
                 self.act(Cmd::Scroll(((m.wParam >> 16) as i16) < 0));
             }
             _ => return false,
@@ -1061,7 +1145,7 @@ unsafe fn place_child(h: HWND, a: Area, d: i32) {
 }
 unsafe fn folder(hwnd: HWND) -> Option<String> {
     let mut name = [0u16; 260];
-    let title = wide("选择受管 Codex 会话的项目目录");
+    let title = wide("选择会话的项目目录");
     let bi = BROWSEINFOW {
         hwndOwner: hwnd,
         pszDisplayName: name.as_mut_ptr(),
@@ -1215,6 +1299,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
     TASKBAR.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
     if !smoke {
         if !demo_launch {
+            app.operation(json!({"op":"init"}));
             if let Err(error) = agenthub::listen() {
                 app.error = format!("未开启钩子服务 · {error}");
             }

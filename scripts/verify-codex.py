@@ -21,6 +21,12 @@ import uuid
 
 TRIALS = {"probe-M-821": "replyB", "probe-N-394": "replyA"}
 FOLLOW = "follow-up-749"
+RESUME = "resume-184"
+STEER = "steer-287"
+NEXT = "next-450"
+EXTERNAL = "external-627"
+QUEUED = "queued-702"
+CANCELLED = "cancelled-331"
 
 
 def check(ok, msg):
@@ -38,13 +44,24 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             check(0 < size <= 8 * 1024 * 1024, "Invalid local request length")
             items = json.loads(self.rfile.read(size))["input"]
             body = json.dumps(items)
-            hits = [marker for marker in TRIALS if marker in body]
+            hits = [marker for marker in (*TRIALS, EXTERNAL) if marker in body]
             check(len(hits) == 1, "Model saw mixed or missing conversation markers")
             marker = hits[0]
             follow = FOLLOW in body
             check(not follow or marker == "probe-M-821", "New turn targeted the wrong thread")
             answers = [i["output"] for i in items if i.get("type") == "function_call_output"]
-            if not answers:
+            check(CANCELLED not in body, "A cancelled message was submitted")
+            if marker == EXTERNAL:
+                if QUEUED not in body:
+                    self.server.external_started.set()
+                    check(self.server.external_release.wait(35), "External task was not released")
+                    stage = "external"
+                else:
+                    check(self.server.external_release.is_set(), "Message sent into an active external turn")
+                    stage = "queued"
+                item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
+                            status="completed", content=[dict(type="output_text", text=stage + " " + marker)])
+            elif not answers:
                 check(not follow, "Lost tool output on continuation")
                 question = dict(header="选项", id=marker, question="choose " + marker,
                                 options=[dict(label="replyA", description="first"),
@@ -56,6 +73,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 expected = {"answers": {marker: {"answers": [TRIALS[marker]]}}}
                 check(len(answers) == 1 and json.loads(answers[0]) == expected, "Answer mismatch")
                 stage = "follow" if follow else "answered"
+                if RESUME in body:
+                    check(marker == "probe-N-394", "Resumed the wrong thread")
+                    if NEXT in body:
+                        check(STEER in body, "Steering message missing on the next turn")
+                        stage = "next"
+                    elif STEER in body:
+                        stage = "steered"
+                    else:
+                        stage = "resume"
+                        self.server.started.set()
+                        check(self.server.release.wait(20), "No steering acknowledgement")
                 item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
                             status="completed", content=[dict(type="output_text", text=stage + " " + marker)])
             self.server.observed.put((marker, stage))
@@ -144,10 +172,12 @@ def run(hub_path, codex, root, fixture):
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
                                        "SystemDrive", "PROGRAMFILES") if k in os.environ}
     env.update(HOME=str(root), USERPROFILE=str(root), CODEX_HOME=str(cfg),
-               AGENTHUB_CODEX=codex, LANG="C.UTF-8", TEMP=str(root), TMP=str(root),
+               AGENTHUB_CODEX=codex, AGENTHUB_CLAUDE=str(root / "missing.exe"), LANG="C.UTF-8", TEMP=str(root), TMP=str(root),
                APPDATA=str(root), LOCALAPPDATA=str(root))
     (cfg / "config.toml").write_text(f'''model = "sample"
 model_provider = "localtest"
+# The fixture is an empty temporary project with no project instructions.
+project_doc_max_bytes = 0
 [model_providers.localtest]
 name = "Synthetic model"
 base_url = "http://127.0.0.1:{fixture.server_port}/v1"
@@ -219,6 +249,99 @@ enabled = false
     print("PASS: real Codex CLI, local synthetic provider, 2 concurrent threads, 2 questions, "
           "cross-thread and duplicate replies rejected, token counts, 2/1 turns read back.")
 
+    # Start with no managed sessions. Select a completed rollout by the thread UUID,
+    # resume via the card, steer its new turn, then start a second turn on that card.
+    with Peer([hub_path, "--stdio"], env, workspace) as hub:
+        hub.hub("watch", enabled=True)
+        origin = second["sourceId"]
+
+        def find(predicate):
+            until = time.monotonic() + 30
+            rows = []
+            while time.monotonic() < until:
+                if not fixture.failures.empty():
+                    raise RuntimeError(fixture.failures.get())
+                rows = hub.hub("snapshot")["sessions"]
+                for row in rows:
+                    if row.get("sourceId") != origin:
+                        continue
+                    check(row["status"] != "error", "Resume error: " + row["summary"])
+                    if predicate(row):
+                        return row
+                time.sleep(0.05)
+            raise TimeoutError("Resume state missing: " + str([(r["status"],r["summary"]) for r in rows]))
+
+        row = find(lambda r: r["status"] == "done" and r["request"])
+        request = dict(id=row["id"], request=row["request"], text=RESUME)
+        hub.hub("send", **request)
+        hub.hub("send", ok=False, **request)
+        check(fixture.started.wait(15), "Resumed turn did not reach model")
+        active = find(lambda r: r["status"] == "running" and r["canReply"] and r["request"])
+        action = dict(id=active["id"], request=active["request"], text=STEER)
+        hub.hub("send", **action)
+        hub.hub("send", ok=False, **action)
+        try:
+            find(lambda r: r["id"] == active["id"] and "已接收本轮补充" in r["summary"])
+        finally:
+            fixture.release.set()
+        done = find(lambda r: r["id"] == active["id"] and r["status"] == "done" and r["canReply"])
+        check(done["summary"] == "steered probe-N-394", "Steering did not reach the provider")
+        hub.hub("send", id=done["id"], request=done["request"], text=NEXT)
+        find(lambda r: r["id"] == active["id"] and r["summary"] == "next probe-N-394" and r["status"] == "done")
+        with Peer([codex, "app-server"], env, workspace) as reader:
+            reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_check", version="0.1.0")))
+            reader.write({"method": "initialized"})
+            for i, source in enumerate((origin, first["sourceId"]), 2):
+                thread_id = source.split(":", 1)[1]
+                history = reader.rpc(i, "thread/read", dict(threadId=thread_id, includeTurns=True))["thread"]
+                check(history["id"] == thread_id, "Unexpected thread")
+                turns = history["turns"]
+                check(len(turns) == (3 if source == origin else 2), "Wrong number of turns after resume")
+                for marker in [RESUME, STEER, NEXT]:
+                    check(json.dumps(turns).count(marker) == int(source == origin), "Lost or duplicated text " + marker)
+                check(all(t["status"] == "completed" for t in turns), "Incomplete turn after resume")
+
+        # Keep a separate client active. Exercise both cancellation and a
+        # successful, exactly-once dispatch after an observed completion.
+        with Peer([codex, "app-server"], env, workspace) as original:
+            original.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_probe", version="0.2.0"),
+                                                capabilities=dict(experimentalApi=True)))
+            original.write({"method": "initialized"})
+            thread = original.rpc(2, "thread/start", dict(cwd=str(workspace), sandbox="read-only",
+                                  environments=[], ephemeral=False, approvalPolicy="on-request"))["thread"]
+            tid = thread["id"]
+            origin = "codex:" + tid
+            original.rpc(3, "turn/start", dict(threadId=tid,
+                         input=[dict(type="text", text=EXTERNAL, text_elements=[])]))
+            check(fixture.external_started.wait(15), "External thread was not started")
+            try:
+                active = find(lambda r: r.get("relay") == "queue")
+                hub.hub("send", id=active["id"], request=active["request"], text=CANCELLED)
+                staged = find(lambda r: r.get("relay") == "queued")
+                hub.hub("cancelQueue", id=staged["id"], request=staged["request"])
+                active = find(lambda r: r.get("relay") == "queue")
+                action = dict(id=active["id"], request=active["request"], text=QUEUED)
+                hub.hub("send", **action)
+                hub.hub("send", ok=False, **action)
+                find(lambda r: r.get("relay") == "queued")
+            finally:
+                fixture.external_release.set()
+            # Recent Codex versions hold the writer lease until the original
+            # client closes. No writer may be displaced, even on a finished turn.
+            find(lambda r: "原客户端占用会话" in r["summary"] or r["summary"] == "queued " + EXTERNAL)
+        find(lambda r: r["summary"] == "queued " + EXTERNAL and r["status"] == "done")
+        with Peer([codex, "app-server"], env, workspace) as reader:
+            reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_check", version="0.2.0")))
+            reader.write({"method": "initialized"})
+            turns = reader.rpc(2, "thread/read", dict(threadId=tid, includeTurns=True))["thread"]["turns"]
+            check(len(turns) == 2 and json.dumps(turns[1]).count(QUEUED) == 1 and
+                  CANCELLED not in json.dumps(turns), "Queued turn missing, duplicated or misrouted")
+        hub.hub("shutdown")
+    print("PASS: external running CLI, queue, cancel and exact-once continuation after completion.")
+    print("PASS: restarted AgentHub, resumed observed thread, steered exact active turn, "
+          "rejected duplicate actions, sent next turn and verified 3/2 persisted turns via Codex.")
+
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -233,6 +356,10 @@ def main():
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.observed = queue.Queue()
         server.failures = queue.Queue()
+        server.external_started = threading.Event()
+        server.external_release = threading.Event()
+        server.started = threading.Event()
+        server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory(prefix="agenthub-test-") as tmp:

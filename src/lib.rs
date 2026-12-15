@@ -1,10 +1,15 @@
 //! AgentHub shared core. Native surfaces and the scripted test console call the same state machine.
+mod acp;
 mod bridge;
 mod claude;
+mod claude_cli;
 mod codex;
+mod extra;
 mod ipc;
 mod observe;
+mod providers;
 mod signals;
+mod usage;
 pub use bridge::set_waker;
 pub use ipc::listen;
 use serde_json::{json, Value};

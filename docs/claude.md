@@ -1,5 +1,17 @@
 # 在 AgentHub 里处理 Claude Code 请求
 
+## 从悬浮窗新建或续聊
+
+安装并登录 Claude Code CLI。在悬浮窗点击「新建」，选择「Claude Code」，选择可信项目目录并发送消息。收到结果后可在同一卡片继续输入。开启本机观察后，如果现有记录已结束、对应目录仍在且能识别会话编号，也可从记录中发起续聊。不要同时在两个窗口往同一会话发消息。
+
+应用会查找 PATH 和用户目录下的 `.local/bin`。Windows 需要原生 `claude.exe`，也会查找 npm 安装目录中配套的原生程序。可在启动前设置 `AGENTHUB_CLAUDE` 为受信任可执行文件的绝对路径。若客户端版本不支持当前参数，请升级。已测试 CLI 2.1.347。
+
+这条通道使用 Claude Code 的结构化输入输出。每次只启动一个回合，结束后释放客户端进程。续聊使用明确的会话 UUID 和原目录，不按项目名选择最近一次记录。CLI 会按自己的规则保存对话。新建或回复都可能产生实际费用。应用只展示客户端上报的用量，美元费用可能是标价估算，实际账单以服务商为准。
+
+悬浮窗发起的是**安全对话模式**。只提供单题、单选或自填的 `AskUserQuestion`。非受支持的提问与其他工具请求默认拒绝，答题限时 90 秒。仅向本轮 CLI 传入 `--settings`，不会改写个人设置。启动时使用 `--safe-mode`、`--strict-mcp-config` 和用户级设置，不加载项目中自定义的工具、技能和钩子。组织托管策略仍生效。若项目依靠专用设置切换模型服务，请先确认用户级账户与模型配置。命令行里已有的正在执行的任务，需要下文的钩子才能转发请求。
+
+## 外部 Claude Code 的实时提问与一次性审批
+
 该功能需要正在运行的 AgentHub 和支持命令钩子 `args` 参数的 Claude Code。每次调用通过独立的本机连接返回相应结果。客户端从未发送过来的请求无法补发，已有聊天记录也无法提供审批或答题权限。
 
 ## 先在单个会话试用
@@ -52,6 +64,9 @@ AgentHub 等待明确操作最多 75 秒，样例为有交互的命令预留 95 
 ```sh
 cargo build --locked --bin agenthub
 python3 scripts/verify-claude.py --hub target/debug/agenthub --claude /absolute/path/to/claude
+python3 scripts/verify-claude-cli.py --hub target/debug/agenthub --claude /absolute/path/to/claude
 ```
 
 普通的 `claude -p` 无人值守运行不一定提供 AskUserQuestion。测试在问答两轮显式设置 `--permission-prompt-tool stdio`，工具由 PreToolUse 钩子答复。
+
+第二个脚本测试从 AgentHub 启动的对话。它使用真实 CLI 和本地模拟模型，检查中文自填答案、重复提交拦截、按原会话续聊、上下文保留和用量累计。

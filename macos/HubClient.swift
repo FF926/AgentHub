@@ -11,6 +11,7 @@ struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
     let sourceId: String?
     let liveHook: Bool?
+    let relay, replyHint: String?
     let options: [String]
     let canText, canReply, readonly: Bool
     let step, total: Int
@@ -20,10 +21,37 @@ struct Session: Decodable, Identifiable {
     var key: RequestKey { RequestKey(id: id, request: request) }
     var pending: Bool { status == "question" || status == "approval" }
     var editable: Bool {
-        !readonly && ((status == "question" && canText) || (status == "done" && canReply))
+        guard !readonly, !request.isEmpty, relay != "queued" else { return false }
+        return (status == "question" && canText) ||
+            ((status == "done" || status == "running") && canReply)
     }
-    var removable: Bool { ["done", "stale", "error"].contains(status) }
+    var needsConfirmation: Bool { relay == "resume" || relay == "queue" }
+    var removable: Bool { relay != "queued" && ["done", "stale", "error"].contains(status) }
+    var replyTitle: String {
+        if relay == "queued" { return "查看排队" }
+        if readonly { return "查看详情" }
+        if status == "approval" { return "查看请求" }
+        if status == "question" { return "回答问题" }
+        if editable {
+            switch relay {
+            case "queue": return "完成后发送"
+            case "resume": return "继续会话"
+            case "steer": return "补充指令"
+            default: return "继续对话"
+            }
+        }
+        return status == "done" ? "查看结果" : "查看详情"
+    }
+    var guidance: String {
+        if let hint = replyHint, !hint.isEmpty { return hint }
+        if relay == "queued" { return "已排队，当前任务结束后将通过本机命令行继续会话。" }
+        if relay == "queue" { return "等原任务结束后，再通过本机命令行继续会话，可能消耗额度。" }
+        if relay == "resume" { return "使用本机命令行继续此会话，可能消耗额度。" }
+        if relay == "steer" { return "发送给正在运行的任务。" }
+        return readonly ? "此来源仅提供状态通知，请在原客户端处理。" : ""
+    }
     var title: String {
+        if relay == "queued" { return "已排队" }
         switch status {
         case "question": return "待回复"
         case "approval": return "待审批"
@@ -50,11 +78,58 @@ struct Session: Decodable, Identifiable {
     }
 }
 
+/// Values in the account strip are independent of the open task list. Missing
+/// readings are distinct from a measured 0% or $0.00.
+struct AgentInfo: Decodable, Identifiable {
+    static let names = ["Codex", "Claude Code", "ZCode", "Antigravity"]
+    let agent: String
+    var available: Bool?
+    var canStart: Bool?
+    var detected: Bool?
+    var quota, weekly, costUsd: Double?
+    var quotaAt, weeklyAt, resetAt, weeklyResetAt: Double?
+    var tokens: UInt64?
+    var usageError, hint, source: String?
+
+    var id: String { agent }
+    var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
+    var primary: Int? { Self.percent(quota) }
+    var secondary: Int? { Self.percent(weekly) }
+    var price: String? {
+        guard let usd = costUsd, usd.isFinite, usd >= 0 else { return nil }
+        return usd > 0 && usd < 0.01 ? "<$0.01" : String(format: "$%.2f", usd)
+    }
+    var subtitle: String {
+        if available == true { return canStart == true ? "可新建" : "已检测到 CLI" }
+        return detected == true ? "已发现记录" : "未检测到"
+    }
+    var summary: String {
+        var labels = [agent]
+        if let primary { labels.append("5 小时剩余 \(primary)%") }
+        if let secondary { labels.append("周额度剩余 \(secondary)%") }
+        if let price { labels.append("费用 \(price)") }
+        if labels.count == 1 { labels.append("暂无额度或费用") }
+        return labels.joined(separator: " · ")
+    }
+    private static func percent(_ number: Double?) -> Int? {
+        guard let number, (0...100).contains(number) else { return nil }
+        return Int(number.rounded(.down))
+    }
+    static func time(_ epoch: Double?) -> String? {
+        guard let epoch, epoch > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: epoch)
+        return DateFormatter.localizedString(from: date,
+            dateStyle: Calendar.current.isDateInToday(date) ? .none : .short, timeStyle: .short)
+    }
+}
+
 struct Snapshot: Decodable {
     let sessions: [Session]
     let notice: String
     let revision: UInt64
     let demo, watching: Bool
+    var providers: [AgentInfo]?
+    var refreshing: Bool?
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
     var pending: Int { sessions.filter(\.pending).count }
@@ -67,10 +142,16 @@ struct Snapshot: Decodable {
             return a.id < b.id
         }
     }
-    var latestQuota: [Session] {
-        var seen = Set<String>()
-        return sessions.sorted { $0.updated > $1.updated }
-            .filter { (0...100).contains($0.quota) && seen.insert($0.agent).inserted }
+    var agents: [AgentInfo] {
+        AgentInfo.names.map { name in
+            if let item = providers?.first(where: { $0.agent == name }) { return item }
+            // Older demo snapshots only carried per-session readings.
+            var item = AgentInfo(agent: name)
+            if demo {
+                item.quota = sessions.first { $0.agent == name && (0...100).contains($0.quota) }?.quota
+            }
+            return item
+        }
     }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }

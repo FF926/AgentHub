@@ -72,7 +72,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -O \
   -import-objc-header macos/Hub.h macos/*.swift "$built/libagenthub.a" \
   -framework AppKit -framework SwiftUI -framework CoreFoundation \
   -framework CoreServices -framework Security -framework SystemConfiguration \
-  -lresolv -liconv -lc++ -o "$mac/AgentHub"
+  -lresolv -lsqlite3 -liconv -lc++ -o "$mac/AgentHub"
 chmod 755 "$mac/AgentHub"
 codesign --force --sign - --timestamp=none "$mac/agenthub-cli"
 codesign --force --sign - --timestamp=none "$app"

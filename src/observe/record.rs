@@ -1,6 +1,7 @@
 //! The snapshot deliberately contains no prompts, answers, tool arguments, command lines,
 //! internal reasoning or exception strings. Only the identity and counters survive parsing.
 use super::{hash, Source};
+use crate::usage::{self, event_time, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
@@ -16,7 +17,8 @@ pub(super) struct Record {
     plan: (usize, usize),
     updated: u64,
     tokens: u64,
-    quota: Option<(i64, u64)>,
+    limits: Value,
+    cost: Option<f64>,
     messages: HashMap<u64, [u64; 4]>,
     order: VecDeque<u64>,
     pub partial: bool,
@@ -27,48 +29,6 @@ fn identifier(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-// The standard rollout / transcript formats use UTC. Unknown or local formats fall back
-// to the file modification time instead of being interpreted as the local clock.
-fn event_time(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() < 20
-        || !s.is_ascii()
-        || !(s.ends_with('Z') || s.ends_with("+00:00"))
-        || (b[4], b[7], b[10], b[13], b[16]) != (b'-', b'-', b'T', b':', b':')
-    {
-        return None;
-    }
-    let number = |i: usize, j: usize| s[i..j].parse::<u64>().ok();
-    let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    let (hr, min, sec) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || hr > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
-    let months = [
-        31,
-        28 + leaps(y) - leaps(y - 1),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if d == 0 || d > months[(m - 1) as usize] {
-        return None;
-    }
-    let days = (y - 1970) * 365 + leaps(y - 1) - leaps(1969)
-        + months[..(m - 1) as usize].iter().sum::<u64>()
-        + d
-        - 1;
-    Some(days * 86400 + hr * 3600 + min * 60 + sec)
 }
 
 impl Record {
@@ -114,12 +74,36 @@ impl Record {
             .min(mtime);
         let activity = match source {
             Source::Codex => self.codex(ty, &v["payload"], at),
-            Source::Claude => self.claude(ty, &v),
+            Source::Claude => {
+                if ty == "cost-state" && v["hasUnknownModelCost"] != true {
+                    if let Some(total) = v["totalCostUSD"]
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                    {
+                        self.cost = Some(total);
+                    }
+                }
+                if ty == "rate_limit_event" || v.get("rate_limits").is_some() {
+                    self.remember(usage::claude_limits(&v, at));
+                }
+                self.claude(ty, &v)
+            }
         };
         if let Some((status, summary)) = activity {
             self.status = status;
             self.summary = summary;
             self.updated = at;
+        }
+    }
+
+    fn remember(&mut self, delta: Value) {
+        // Tokens and plan windows are independent. Ignore absent, null or older data.
+        for (key, stamp, reset) in WINDOWS {
+            if delta[key].is_number() && delta[stamp].as_u64() >= self.limits[stamp].as_u64() {
+                for field in [key, stamp, reset] {
+                    self.limits[field] = delta[field].clone();
+                }
+            }
         }
     }
 
@@ -167,24 +151,8 @@ impl Record {
                 }) {
                     self.tokens = n;
                 }
-                let limits = &p["rate_limits"];
-                if limits.is_object() && limits["limit_id"].as_str().is_none_or(|id| id == "codex")
-                {
-                    self.quota = (|| {
-                        let q = [&limits["primary"], &limits["secondary"]]
-                            .into_iter()
-                            .find(|q| q["window_minutes"].as_u64() == Some(300))?;
-                        let used = q["used_percent"].as_f64()?;
-                        if !(0.0..=100.0).contains(&used) {
-                            return None;
-                        }
-                        let expiry = at
-                            .saturating_add(300)
-                            .min(q["resets_at"].as_u64().unwrap_or(u64::MAX));
-                        Some(((100.0 - used).floor() as i64, expiry))
-                    })();
-                }
-                if self.status.is_empty() && (self.tokens > 0 || self.quota.is_some()) {
+                self.remember(usage::codex_limits(&p["rate_limits"], at));
+                if self.status.is_empty() && (self.tokens > 0 || self.limits.is_object()) {
                     return Some(("stale", "仅有用量记录，活动状态待确认"));
                 }
                 None
@@ -348,24 +316,96 @@ impl Record {
             status = "stale";
             summary = "超过 5 分钟无新活动，状态待确认";
         }
-        let quota = self
-            .quota
-            .filter(|(_, expiry)| *expiry > now)
-            .map(|(q, _)| q)
-            .unwrap_or(-1);
         let coverage = if self.partial {
             " · 近期日志节选"
         } else {
             ""
         };
         let detail = format!(
-            "日志只读 · #{}{} · 请回到原窗口操作",
+            "本机日志 · #{}{}",
             &self.id[self.id.len().saturating_sub(8)..],
             coverage
         );
-        Some((
-            key.clone(),
-            json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"quota":quota,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]}),
-        ))
+        let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
+        if let Some(total) = self.cost {
+            row["costUsd"] = json!(total);
+        }
+        for (field, stamp, reset) in WINDOWS {
+            let end = self.limits[reset].as_u64().unwrap_or(0);
+            let at = self.limits[stamp].as_u64().unwrap_or(0);
+            let valid = if end != 0 {
+                now < end
+            } else {
+                now.saturating_sub(at) < if field == "quota" { 18000 } else { 604800 }
+            };
+            row[field] = if valid && self.limits[field].is_number() {
+                self.limits[field].clone()
+            } else {
+                json!(-1)
+            };
+            row[stamp] = json!(at);
+            row[reset] = json!(end);
+        }
+        Some((key, row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_session_cost_is_never_added_twice() {
+        let mut record = Record::default();
+        for v in [
+            json!({"type":"assistant","sessionId":"cc","message":{"stop_reason":"end_turn"}}),
+            json!({"type":"cost-state","sessionId":"cc","totalCostUSD":0.003,"hasUnknownModelCost":false}),
+            json!({"type":"cost-state","sessionId":"cc","totalCostUSD":0.003}),
+            json!({"type":"cost-state","sessionId":"cc","totalCostUSD":20.0,"hasUnknownModelCost":true}),
+        ] {
+            record.line(Source::Claude, v.to_string().as_bytes(), 1500, false);
+        }
+        let row = record.snapshot(Source::Claude, 1510).unwrap().1;
+        assert_eq!(row["costUsd"], 0.003);
+        assert_eq!(row["status"], "done");
+    }
+
+    #[test]
+    fn sparse_counter_updates_do_not_erase_or_renew_an_older_quota() {
+        let mut record = Record::default();
+        record.line(
+            Source::Codex,
+            br#"{"type":"session_meta","payload":{"id":"session-A","cwd":"/example"}}"#,
+            1000,
+            false,
+        );
+        for (at, limits) in [
+            (
+                1000,
+                json!({"primary":{"window_minutes":300,"used_percent":11,"resets_at":2300}}),
+            ),
+            (
+                1200,
+                json!({"secondary":{"window_minutes":10080,"used_percent":48,"resets_at":9000}}),
+            ),
+            (
+                1010,
+                json!({"secondary":{"window_minutes":10080,"used_percent":50,"resets_at":9000}}),
+            ),
+            (1400, json!({"primary":null})),
+            (1410, json!(null)),
+        ] {
+            let body = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":3392570000_u64}},"rate_limits":limits}});
+            record.line(Source::Codex, body.to_string().as_bytes(), at, false);
+        }
+        let (_, row) = record.snapshot(Source::Codex, 1500).unwrap();
+        assert_eq!(row["quota"], 89);
+        assert_eq!(row["quotaAt"], 1000);
+        assert_eq!(row["weekly"], 52);
+        assert_eq!(row["weeklyAt"], 1200);
+        assert_eq!(row["tokens"], 3392570000_u64);
+        let (_, row) = record.snapshot(Source::Codex, 2300).unwrap();
+        assert_eq!(row["quota"], -1);
+        assert_eq!(row["weekly"], 52);
     }
 }
