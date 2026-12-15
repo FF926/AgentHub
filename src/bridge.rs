@@ -1,4 +1,6 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
+mod original;
+use crate::codex::is_thread_id as is_uuid;
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
@@ -27,6 +29,7 @@ struct PendingReply {
     cwd: String,
     text: String,
     deadline: std::time::Instant,
+    turn: Option<String>,
 }
 struct Watch {
     stop: mpsc::Sender<()>,
@@ -135,6 +138,10 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("status", 16),
         ("sourceId", 256),
         ("sessionId", 128),
+        ("identityHint", 240),
+        ("lastUser", 250),
+        ("lastAssistant", 510),
+        ("turnId", 128),
         ("replyHint", 420),
     ] {
         if let Some(v) = delta[k].as_str() {
@@ -180,7 +187,13 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     if !readonly && delta.get("updated").is_none() {
         row["updated"] = json!(now())
     }
-    for k in ["canText", "canReply", "readonly", "liveHook"] {
+    for k in [
+        "canText",
+        "canReply",
+        "readonly",
+        "liveHook",
+        "identityProbe",
+    ] {
         if delta[k].is_boolean() {
             row[k] = delta[k].clone()
         }
@@ -234,7 +247,10 @@ impl Hub {
             .items
             .iter()
             .filter(|(id, e)| {
-                e.key.is_some() == observer && e.sender.is_none() && !self.queued.contains_key(*id)
+                e.key.is_some() == observer
+                    && e.sender.is_none()
+                    && !self.queued.contains_key(*id)
+                    && !original::busy(&e.row)
             })
             .map(|(k, e)| (e.row["updated"].as_u64().unwrap_or(0), k.clone()))
             .collect();
@@ -284,7 +300,7 @@ impl Hub {
             && self
                 .items
                 .values()
-                .any(|e| e.sender.is_some() && updatable(&e.row))
+                .any(|e| (e.sender.is_some() && updatable(&e.row)) || original::busy(&e.row))
         {
             return Err("请先处理正在运行的真实请求，再进入演示。".into());
         }
@@ -294,10 +310,10 @@ impl Hub {
         if on {
             self.notice = "演示数据 · 不会修改文件或联系模型".into();
             for (i,patch) in [
-     json!({"agent":"Codex","project":"MindGIS","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"quota":72}),
-     json!({"agent":"Claude Code","project":"MindGIS","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":34}),
-     json!({"agent":"ZCode","project":"标准地图","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"readonly":true}),
-     json!({"agent":"Antigravity","project":"海洋预警","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"只读示例，请回原客户端继续。","readonly":true})
+     json!({"agent":"Codex","project":"MindGIS","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
+     json!({"agent":"Claude Code","project":"MindGIS","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
+     json!({"agent":"ZCode","project":"标准地图","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"readonly":true}),
+     json!({"agent":"Antigravity","project":"海洋预警","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"只读示例，请回原客户端继续。","tokens":9500,"readonly":true})
     ].into_iter().enumerate(){
       let id=format!("demo-{}",i+1);let mut row=empty(&id);merge(&mut row,&patch,self.token(),false);row["updated"]=json!(now().saturating_sub([120,300,720,1560][i]));self.demo.insert(id,Entry{row,sender:None,key:None});
     }
@@ -366,7 +382,7 @@ impl Hub {
         let demo = self.testing;
         let e = self.visible_mut().get_mut(id).ok_or("会话已结束")?;
         if op == "dismiss" {
-            if updatable(&e.row) {
+            if updatable(&e.row) || original::busy(&e.row) {
                 return Err("请先完成或拒绝当前请求".into());
             }
             self.visible_mut().remove(id);
@@ -481,30 +497,25 @@ struct Continuation {
     agent: String,
     cwd: String,
     session: String,
+    turn: Option<String>,
     text: String,
 }
 fn route(row: &Value) -> &'static str {
-    if !matches!(row["agent"].as_str(), Some("Codex" | "Claude Code")) {
-        return "";
-    }
     let sid = row["sessionId"].as_str().unwrap_or_default();
-    let expected = if row["agent"] == "Codex" {
-        "codex"
-    } else {
-        "claude"
-    };
-    if sid.len() != 36
-        || !sid.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
+    match row["agent"].as_str() {
+        Some("Codex") if original::target(row).is_some() => {
+            if !is_uuid(sid) || status(row) == "stale" {
+                return "verify";
             }
-        })
-        || row["sourceId"] != format!("{expected}:{sid}")
-        || !std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute()
-    {
-        return "";
+            if row["sourceId"] != format!("codex:{sid}") {
+                return "";
+            }
+        }
+        Some("Claude Code")
+            if is_uuid(sid)
+                && row["sourceId"] == format!("claude:{sid}")
+                && std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute() => {}
+        _ => return "",
     }
     match status(row) {
         "done" => "resume",
@@ -512,8 +523,13 @@ fn route(row: &Value) -> &'static str {
         _ => "",
     }
 }
+fn active_turn(r: &Value) -> Option<String> {
+    ["verifiedTurn", "turnId"]
+        .into_iter()
+        .find_map(|k| r[k].as_str().filter(|s| !s.is_empty()).map(String::from))
+}
 fn set_route(row: &mut Value, relay: &str, request: String) {
-    let editable = matches!(relay, "queue" | "resume");
+    let editable = matches!(relay, "queue" | "resume" | "enqueue");
     row["readonly"] = json!(!editable);
     row["canReply"] = json!(editable);
     row["canText"] = json!(editable);
@@ -524,6 +540,14 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         json!(request)
     };
     let hint = match relay {
+        "verify" => "先连接原会话，核对后再发送。",
+        "verifying" => "正在核对 Codex 会话和工作目录…",
+        "enqueue" => "交给原 Codex，在当前任务后执行，沿用原会话权限。",
+        "sending" => "正在提交给原 Codex，请勿重复发送。",
+        "delivered" => "已加入原 Codex 队列，退出 AgentHub 不会撤回。",
+        "" if row["identityHint"].as_str().is_some_and(|v| !v.is_empty()) => {
+            row["identityHint"].as_str().unwrap()
+        }
         "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
         "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
@@ -535,14 +559,12 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
     };
     row["replyHint"] = json!(hint);
-    if !relay.is_empty() {
-        let sid = row["sessionId"].as_str().unwrap_or("");
-        let end = sid.get(sid.len().saturating_sub(8)..).unwrap_or("");
-        row["detail"] = json!(format!("会话 #{end} · {hint}"));
-    }
 }
 fn launch(c: Continuation) -> Result<(), String> {
     let res = match c.agent.as_str() {
+        "Codex" if c.turn.is_some() => {
+            crate::codex::resume_checked(c.cwd, c.session, c.text, c.turn)
+        }
         "Codex" => crate::codex::resume(c.cwd, c.session, c.text),
         "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
         _ => Err("客户端不支持续聊".into()),
@@ -568,6 +590,7 @@ fn claim(r: &mut Value, id: &str, text: String) -> Continuation {
         id: id.into(),
         agent: r["agent"].as_str().unwrap_or("").into(),
         cwd: r["cwd"].as_str().unwrap_or("").into(),
+        turn: active_turn(r),
         session: r["sessionId"].as_str().unwrap_or("").into(),
         text,
     }
@@ -627,6 +650,7 @@ impl Hub {
                             key,
                             cwd: r["cwd"].as_str().unwrap_or("").to_owned(),
                             text: text.to_owned(),
+                            turn: active_turn(r),
                             deadline: std::time::Instant::now()
                                 + std::time::Duration::from_secs(1800),
                         },
@@ -665,27 +689,57 @@ pub fn observed(key: &str, delta: Value) {
         });
         let before = e.row.clone();
         let row = &mut e.row;
+        for k in [
+            "sessionId",
+            "identityHint",
+            "lastUser",
+            "lastAssistant",
+            "turnId",
+            "identityProbe",
+        ] {
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove(k);
+            }
+        }
         merge(row, &delta, String::new(), true);
         if delta.get("sessionId").is_none() {
             row["sessionId"] = json!("");
+        }
+        if original::reconcile(row, &before) {
+            if *row != before {
+                h.changed();
+            }
+            return None;
         }
         let mut next = None;
         let mut relay = route(row);
         let same = before["cwd"] == row["cwd"]
             && before["sessionId"] == row["sessionId"]
-            && before["sourceId"] == row["sourceId"];
+            && before["sourceId"] == row["sourceId"]
+            && active_turn(&before)
+                .zip(active_turn(row))
+                .is_none_or(|(a, b)| a == b);
         if let Some(reply) = h.queued.remove(&id) {
             if same
                 && !in_use
                 && !h.testing
                 && !h.stopping
+                && reply
+                    .turn
+                    .as_deref()
+                    .zip(row["turnId"].as_str().filter(|s| !s.is_empty()))
+                    .is_none_or(|(a, b)| a == b)
                 && reply.key == key
                 && row["cwd"] == reply.cwd
                 && std::time::Instant::now() < reply.deadline
                 && matches!(relay, "resume" | "queue")
             {
                 if relay == "resume" {
-                    next = Some(claim(row, &id, reply.text));
+                    let mut c = claim(row, &id, reply.text);
+                    if reply.turn.is_some() {
+                        c.turn = reply.turn;
+                    }
+                    next = Some(c);
                 } else {
                     h.queued.insert(id.clone(), reply);
                     relay = "queued";
@@ -865,6 +919,10 @@ pub fn execute(j: Value) -> Result<Value, String> {
             return Err("请先退出演示".into());
         }
         refresh(true)?;
+    } else if op == "verifyThread" {
+        original::begin(&j, false)?;
+    } else if op == "send" && original::is_enqueue(&j) {
+        original::begin(&j, true)?;
     } else if op == "send" || op == "cancelQueue" {
         if let Some(next) = mutate(|h| h.submit(&j))? {
             launch(next)?;

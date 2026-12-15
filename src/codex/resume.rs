@@ -4,7 +4,7 @@ use super::{identifier, Failure, BAD_REPLY};
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    path::Path,
+    path::{Component, Path},
     sync::{LazyLock, Mutex},
 };
 
@@ -53,13 +53,50 @@ impl Drop for Lease {
     }
 }
 
+/// Observed workspaces must not cause a remote path lookup on Windows.
+pub(super) fn local_dir(s: &str) -> Option<&Path> {
+    let path = Path::new(s);
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        || !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    if !matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(
+            p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+    ) {
+        return None;
+    }
+    Some(path)
+}
+
 fn same_dir(actual: &Value, expected: &str) -> bool {
-    let Some(actual) = actual.as_str().map(Path::new).filter(|p| p.is_absolute()) else {
+    let (Some(actual), Some(expected)) = (actual.as_str().and_then(local_dir), local_dir(expected))
+    else {
         return false;
     };
-    let expected = Path::new(expected);
     actual == expected
         || matches!((actual.canonicalize(),expected.canonicalize()), (Ok(a), Ok(b)) if a==b)
+}
+
+pub(super) fn check_identity(thread: &Value, id: &str, cwd: &str) -> Result<(), Failure> {
+    if thread["id"] != id
+        || !same_dir(&thread["cwd"], cwd)
+        || thread["ephemeral"] == true
+        || !thread["parentThreadId"].is_null()
+        || !thread["attachedToThreadId"].is_null()
+        || thread["source"].get("subAgent").is_some()
+        || thread["source"].get("subagent").is_some()
+        || thread["canAcceptDirectInput"] == false
+    {
+        return Err(TARGET_CHANGED);
+    }
+    Ok(())
 }
 
 pub(super) fn check_thread(
@@ -68,15 +105,7 @@ pub(super) fn check_thread(
     cwd: &str,
     resumed: bool,
 ) -> Result<(), Failure> {
-    if thread["id"] != id
-        || !same_dir(&thread["cwd"], cwd)
-        || thread["ephemeral"] == true
-        || !thread["parentThreadId"].is_null()
-        || !thread["attachedToThreadId"].is_null()
-        || thread["canAcceptDirectInput"] == false
-    {
-        return Err(TARGET_CHANGED);
-    }
+    check_identity(thread, id, cwd)?;
     match thread["status"]["type"].as_str() {
         Some("idle") => Ok(()),
         Some("notLoaded") if !resumed => Ok(()),

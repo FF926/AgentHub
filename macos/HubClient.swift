@@ -10,8 +10,10 @@ struct RequestKey: Hashable {
 struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
     let sourceId: String?
+    let turnId, verifiedTurn: String?
     let liveHook: Bool?
-    let relay, replyHint: String?
+    let relay, replyHint, verifyError, lastUser, lastAssistant: String?
+    let verified: Bool?
     let options: [String]
     let canText, canReply, readonly: Bool
     let step, total: Int
@@ -25,9 +27,36 @@ struct Session: Decodable, Identifiable {
         return (status == "question" && canText) ||
             ((status == "done" || status == "running") && canReply)
     }
-    var needsConfirmation: Bool { relay == "resume" || relay == "queue" }
-    var removable: Bool { relay != "queued" && ["done", "stale", "error"].contains(status) }
+    var verifying: Bool { relay == "verifying" }
+    var canVerify: Bool {
+        agent == "Codex" && verified != true && !request.isEmpty &&
+        (relay == "verify" || relay == "queue" || relay == "resume")
+    }
+    var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" }
+    var needsConfirmation: Bool { relay == "resume" || relay == "queue" || relay == "enqueue" }
+    var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
+    var threadTag: String {
+        String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
+    }
+    var knownTurn: String? {
+        [verifiedTurn, turnId].compactMap { $0 }.first { !$0.isEmpty }
+    }
+    // Only the observer's own verified channel transitions may rotate a draft's
+    // request key. A question, approval or new client request is never eligible.
+    func follows(_ old: Session) -> Bool {
+        if let turn = knownTurn, let prior = old.knownTurn, turn != prior { return false }
+        let channels = ["queue", "resume", "verify", "verifying", "enqueue", "sending", "delivered"]
+        return id == old.id && agent == "Codex" && old.agent == agent &&
+            sourceId?.isEmpty == false && sourceId == old.sourceId && !cwd.isEmpty && cwd == old.cwd &&
+            channels.contains(relay ?? "") && channels.contains(old.relay ?? "") &&
+            !pending && !old.pending
+    }
     var replyTitle: String {
+        if relay == "verify" { return "连接原会话" }
+        if verifying { return "连接中…" }
+        if relay == "sending" { return "发送中…" }
+        if relay == "delivered" { return "已交给 Codex" }
+        if relay == "enqueue" { return "发到原会话" }
         if relay == "queued" { return "查看排队" }
         if readonly { return "查看详情" }
         if status == "approval" { return "查看请求" }
@@ -43,6 +72,7 @@ struct Session: Decodable, Identifiable {
         return status == "done" ? "查看结果" : "查看详情"
     }
     var guidance: String {
+        if let error = verifyError, !error.isEmpty { return error }
         if let hint = replyHint, !hint.isEmpty { return hint }
         if relay == "queued" { return "已排队，当前任务结束后将通过本机命令行继续会话。" }
         if relay == "queue" { return "等原任务结束后，再通过本机命令行继续会话，可能消耗额度。" }
@@ -51,6 +81,8 @@ struct Session: Decodable, Identifiable {
         return readonly ? "此来源仅提供状态通知，请在原客户端处理。" : ""
     }
     var title: String {
+        if relay == "sending" { return "发送中" }
+        if relay == "delivered" { return "已交给 Codex" }
         if relay == "queued" { return "已排队" }
         switch status {
         case "question": return "待回复"
@@ -95,6 +127,16 @@ struct AgentInfo: Decodable, Identifiable {
     var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
     var primary: Int? { Self.percent(quota) }
     var secondary: Int? { Self.percent(weekly) }
+    var leadingPercent: Int? { primary ?? secondary }
+    var stripValue: String? {
+        if let primary { return "\(primary)%" }
+        if let secondary { return "周 \(secondary)%" }
+        return price
+    }
+    var stripWidth: CGFloat {
+        guard let text = stripValue else { return 30 }
+        return text.count > 4 ? 88 : 73
+    }
     var price: String? {
         guard let usd = costUsd, usd.isFinite, usd >= 0 else { return nil }
         return usd > 0 && usd < 0.01 ? "<$0.01" : String(format: "$%.2f", usd)
@@ -152,6 +194,13 @@ struct Snapshot: Decodable {
             }
             return item
         }
+    }
+    var stripAgents: [AgentInfo] {
+        let active = agents.filter { agent in
+            agent.stripValue != nil || agent.detected == true || agent.canStart == true ||
+            sessions.contains { $0.agent == agent.agent }
+        }
+        return active.isEmpty ? agents : active
     }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }

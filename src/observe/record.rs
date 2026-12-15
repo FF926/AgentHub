@@ -1,6 +1,11 @@
-//! The snapshot deliberately contains no prompts, answers, tool arguments, command lines,
-//! internal reasoning or exception strings. Only the identity and counters survive parsing.
-use super::{hash, Source};
+//! Retain local thread state, counters and bounded display previews. Raw records,
+//! tool arguments, commands, internal reasoning and exception strings are discarded.
+use super::{
+    hash,
+    identity::uuid,
+    preview::{Preview, Role},
+    Source,
+};
 use crate::usage::{self, event_time, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -11,6 +16,10 @@ const MAX_MESSAGES: usize = 256;
 #[derive(Default)]
 pub(super) struct Record {
     id: String,
+    turn_id: String,
+    preview: Preview,
+    identity_hint: &'static str,
+    pub(super) account: Option<u64>,
     cwd: String,
     status: &'static str,
     summary: &'static str,
@@ -33,14 +42,33 @@ fn identifier(id: &str) -> bool {
 
 impl Record {
     pub fn line(&mut self, source: Source, line: &[u8], mtime: u64, header_only: bool) {
+        let line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             self.partial = true;
             return;
         };
         let ty = v["type"].as_str().unwrap_or("");
+        let payload = &v["payload"];
         let meta = match source {
             Source::Codex if ty == "session_meta" => {
-                Some((&v["payload"]["id"], &v["payload"]["cwd"]))
+                let id = ["id", "thread_id", "session_id"]
+                    .iter()
+                    .map(|key| &payload[*key])
+                    .find(|id| id.as_str().is_some_and(identifier))
+                    .unwrap_or(&Value::Null);
+                // A fork can include its parent's header later in the transcript.
+                if self.id.is_empty() {
+                    self.account = payload["creator_account_id"].as_str().map(|s| hash(&s));
+                    if payload["parent_thread_id"].is_string()
+                        || payload["source"]["subagent"].is_object()
+                    {
+                        self.identity_hint = "这是子智能体会话，请从主会话发送消息。";
+                    }
+                }
+                Some((id, &payload["cwd"]))
+            }
+            Source::Codex if ty == "turn_context" && self.cwd.is_empty() => {
+                Some((&Value::Null, &payload["cwd"]))
             }
             Source::Claude if v["isSidechain"] == true || ty.starts_with("api-request") => return,
             Source::Claude => Some((&v["sessionId"], &v["cwd"])),
@@ -48,17 +76,23 @@ impl Record {
         };
         if let Some((id, cwd)) = meta {
             if let Some(id) = id.as_str().filter(|id| identifier(id)) {
-                if !self.id.is_empty() && self.id != id {
+                if !self.id.is_empty()
+                    && self.id != id
+                    && !(uuid(id) && self.id.eq_ignore_ascii_case(id))
+                {
                     return;
                 }
                 if self.id.is_empty() {
-                    self.id = id.to_owned();
+                    self.id = if uuid(id) {
+                        id.to_ascii_lowercase()
+                    } else {
+                        id.to_owned()
+                    };
                 }
             }
-            if let Some(cwd) = cwd
-                .as_str()
-                .filter(|cwd| cwd.len() <= 2048 && !cwd.chars().any(char::is_control))
-            {
+            if let Some(cwd) = cwd.as_str().filter(|cwd| {
+                !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
+            }) {
                 if self.cwd != cwd {
                     self.cwd = cwd.to_owned();
                 }
@@ -72,8 +106,31 @@ impl Record {
             .and_then(event_time)
             .unwrap_or(mtime)
             .min(mtime);
+        if source == Source::Codex {
+            if ty == "event_msg" && payload["type"] == "item_completed" {
+                if let Some(thread) = payload["thread_id"].as_str().filter(|id| uuid(id)) {
+                    if self.id.is_empty() {
+                        // An oversized first record can leave only the typed thread
+                        // event. The filename and CLI must confirm it independently.
+                        self.id = thread.to_ascii_lowercase();
+                    } else if !self.id.eq_ignore_ascii_case(thread) {
+                        return;
+                    }
+                }
+            }
+            if !self.track_turn(ty, payload) {
+                return;
+            }
+        }
+        let said = self.preview.update(source, &v);
         let activity = match source {
-            Source::Codex => self.codex(ty, &v["payload"], at),
+            Source::Codex => self.codex(ty, payload, at).or(match said {
+                Some(Role::User) => Some(("running", "已收到新消息")),
+                Some(Role::Assistant) if !matches!(self.status, "done" | "error") => {
+                    Some(("running", "已收到助手消息"))
+                }
+                _ => None,
+            }),
             Source::Claude => {
                 if ty == "cost-state" && v["hasUnknownModelCost"] != true {
                     if let Some(total) = v["totalCostUSD"]
@@ -94,6 +151,31 @@ impl Record {
             self.summary = summary;
             self.updated = at;
         }
+    }
+
+    // Late events from a different turn cannot release a queued message.
+    fn track_turn(&mut self, ty: &str, payload: &Value) -> bool {
+        let kind = payload["type"].as_str().unwrap_or_default();
+        let start = ty == "event_msg" && matches!(kind, "task_started" | "turn_started");
+        if start {
+            self.turn_id.clear();
+        }
+        let id = match ty {
+            "event_msg" | "turn_context" => payload["turn_id"].as_str(),
+            "response_item" => {
+                payload["internal_chat_message_metadata_passthrough"]["turn_id"].as_str()
+            }
+            _ => None,
+        }
+        .filter(|s| uuid(s));
+        if let Some(id) = id {
+            if self.turn_id.is_empty() || ty == "turn_context" {
+                self.turn_id = id.to_ascii_lowercase();
+            } else if !self.turn_id.eq_ignore_ascii_case(id) {
+                return false;
+            }
+        }
+        true
     }
 
     fn remember(&mut self, delta: Value) {
@@ -128,11 +210,23 @@ impl Record {
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
                 self.plan = (0, 0);
+                self.preview = Preview::default();
                 Some(("running", "已开始新一轮任务"))
             }
             ("event_msg", "user_message") => Some(("running", "已收到新消息")),
             ("event_msg", "task_complete" | "turn_complete" | "turn_completed") => {
-                Some(("done", "本轮任务已完成"))
+                if (!p["error"].is_null() && p["error"] != "")
+                    || matches!(p["status"].as_str(), Some("failed" | "error"))
+                {
+                    Some(("error", "本轮执行失败，排队消息未发送"))
+                } else if matches!(
+                    p["status"].as_str(),
+                    Some("interrupted" | "cancelled" | "aborted")
+                ) {
+                    Some(("stale", "本轮任务已中止"))
+                } else {
+                    Some(("done", "本轮任务已完成"))
+                }
             }
             ("event_msg", "turn_aborted" | "task_cancelled") => Some(("stale", "本轮任务已中止")),
             ("event_msg", "error" | "task_failed") => {
@@ -327,6 +421,10 @@ impl Record {
             coverage
         );
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
+        row["turnId"] = json!(self.turn_id);
+        row["identityHint"] = json!(self.identity_hint);
+        row["lastUser"] = json!(self.preview.user);
+        row["lastAssistant"] = json!(self.preview.assistant);
         if let Some(total) = self.cost {
             row["costUsd"] = json!(total);
         }

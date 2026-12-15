@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Only the small logo and the pet are drag handles. Input fields and actions
+/// Only the message bubble and the pet are drag handles. Input fields and actions
 /// never get swallowed by a global mouse monitor.
 struct DragSurface: NSViewRepresentable {
     let click: () -> Void
@@ -131,49 +131,53 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         preferredScreen = screen
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
-        let margin: CGFloat = top ? 0 : 9
-        let available = visible.width - (vertical ? 128 : 18)
-        var gap: CGFloat = 0
-        if top && screen.safeAreaInsets.top > 0 {
-            let camera = (screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX + 88)
-                - (screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX - 88)
-            gap = max(156, camera + 12)
-        }
-        let width = min(available, max(564, gap + 504))
-        var desired: CGFloat = 510
-        if hub.page == .list {
+        let margin: CGFloat = 7
+        let available = visible.width - (vertical ? 136 : 18)
+        let width = min(available, 478)
+        var desired: CGFloat = 492
+        switch hub.page {
+        case .list:
             let count = hub.filter == 1 ? hub.snapshot.pending :
                 hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count
-            if count == 0 { desired = 342 }
-            if count == 1 { desired = 243 }
-            if count == 2 { desired = 370 }
-            if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
-                desired = min(510, desired + 52)
+            desired = count == 0 ? 338 : min(492, 89 + CGFloat(min(count, 5)) * 99)
+        case .detail(let key):
+            if let item = hub.snapshot.find(key) {
+                let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
+                if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
+                    desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
+                } else { desired = 512 }
             }
+        case .settings: desired = 436
+        case .start: desired = 410
+        case .usage: break
         }
-        let height = min(max(200, visible.height - 90), desired)
-        if hub.cameraGap != gap { hub.cameraGap = gap }
+        if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
+            desired = min(550, desired + 50)
+        }
+        let height = min(max(240, visible.height - 88), desired)
         if hub.panelWidth != width { hub.panelWidth = width }
         if hub.cardHeight != height { hub.cardHeight = height }
 
+        // Keep the pill centered and stationary when a tooltip appears. The
+        // transparent window is otherwise no larger than its interactive views.
+        let peeking = hub.preview != nil
         var target: NSRect
-        switch hub.placement {
-        case .top:
-            let h = 45 + (hub.expanded ? height : 0)
-            target = NSRect(x: screen.frame.midX - width / 2, y: screen.frame.maxY - h, width: width, height: h)
-        case .left, .right:
-            let w = hub.expanded ? 111 + width : 51
-            let h = hub.expanded ? max(296, height) : 368
+        if vertical {
+            let extra: CGFloat = hub.expanded ? width + 6 : (peeking ? 282 : 0)
+            let w = 112 + extra
+            let h = hub.expanded ? max(hub.stripHeight, height) : hub.stripHeight
             let x = hub.placement == .left ? visible.minX + margin : visible.maxX - w - margin
             target = NSRect(x: x, y: visible.midY - h / 2, width: w, height: h)
-        case .floating:
-            let w = hub.expanded ? width : min(width, 490)
-            let h: CGFloat = hub.expanded ? 58 + height : 49
-            let anchor = freeTopCenter ?? NSPoint(x: visible.midX, y: visible.maxY - 40)
+        } else {
+            let w = hub.expanded ? width : max(hub.stripWidth, peeking ? 282 : 0)
+            let h: CGFloat = 52 + (hub.expanded ? height + 4 : (peeking ? 35 : 0))
+            let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 4
+            let topCenter = NSPoint(x: visible.midX, y: safeTop)
+            let anchor = top ? topCenter : (freeTopCenter ?? NSPoint(x: visible.midX, y: safeTop - 48))
             let rect = NSRect(x: anchor.x - w / 2, y: anchor.y - h, width: w, height: h)
             target = confined(rect, to: visible.insetBy(dx: 4, dy: 4))
         }
-        let level: NSWindow.Level = top ? .statusBar : .floating
+        let level: NSWindow.Level = .floating
         if panel.level != level { panel.level = level }
         if panel.frame != target.integral { panel.setFrame(target.integral, display: true) }
         if !panel.isVisible { panel.orderFrontRegardless() }

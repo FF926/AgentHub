@@ -6,12 +6,12 @@ private extension Color {
         self.init(.sRGB, red: Double((value >> 16) & 255) / 255,
                   green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255, opacity: 1)
     }
-    static let shell = Color(rgb: 0x080809)
-    static let card = Color(rgb: 0x151517)
-    static let dim = Color(rgb: 0xa9a9b3)
-    static let sky = Color(rgb: 0xa5c7ff)
+    static let shell = Color(rgb: 0x050507)
+    static let card = Color(rgb: 0x17171b)
+    static let dim = Color(rgb: 0xb4b4be)
+    static let sky = Color(rgb: 0x8cbfff)
     static let honey = Color(rgb: 0xffb45b)
-    static let running = Color(rgb: 0x5fe2ab)
+    static let running = Color(rgb: 0x4befb0)
     static let coral = Color(rgb: 0xff8b87)
 }
 
@@ -65,16 +65,18 @@ private struct Tool: View {
     let text: String
     var active = false
     let action: () -> Void
+    @State private var hovered = false
     var body: some View {
         Button(action: action) {
             Image(systemName: system)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundColor(active ? .sky : .dim)
+                .foregroundColor(active ? .sky : (hovered ? .white : .dim))
                 .frame(width: 29, height: 29)
-                .background(active ? Color.sky.opacity(0.16) : Color.clear, in: Circle())
+                .background(active ? Color.sky.opacity(0.16) : Color.white.opacity(hovered ? 0.1 : 0), in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).help(text).accessibilityLabel(Text(text))
+        .onHover { hovered = $0 }
     }
 }
 
@@ -83,54 +85,78 @@ private func levelTint(_ value: Int?) -> Color {
     return value < 20 ? .coral : value < 40 ? .honey : .running
 }
 
-@MainActor
-private struct Quota: View {
+private struct Ring: View {
     let item: AgentInfo
-    let compact: Bool
-
-    private var meter: some View {
-        let value = item.primary ?? item.secondary
+    var body: some View {
+        let value = item.leadingPercent
         return ZStack {
-            Circle().stroke(Color.white.opacity(0.15), lineWidth: 2)
+            Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.75)
             if let value, value > 0 {
                 Circle().trim(from: 0, to: CGFloat(value) / 100)
-                    .stroke(levelTint(value), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .stroke(levelTint(value), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
             Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
                 .frame(width: 16, height: 16)
-        }.frame(width: 26, height: 26)
-    }
-
-    private var reading: some View {
-        VStack(spacing: 0) {
-            if let primary = item.primary {
-                Text("\(primary)%").foregroundColor(levelTint(primary))
-            }
-            if let secondary = item.secondary {
-                Text("周\(secondary)%").foregroundColor(levelTint(secondary))
-                    .font(.system(size: 10, weight: .medium))
-            }
-            if item.primary == nil && item.secondary == nil {
-                Text(item.price ?? "—").foregroundColor(item.price == nil ? .dim : .white)
-            }
         }
-        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-        .lineLimit(1).minimumScaleFactor(0.72)
-        .frame(width: 36)
+        .frame(width: 26, height: 26)
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+private struct Quota: View {
+    @ObservedObject var hub: HubState
+    let item: AgentInfo
+    @State private var hover = false
+    var body: some View {
+        Button {
+            hub.usageAnchor = item.agent
+            hub.open(.usage)
+        } label: {
+            HStack(spacing: 6) {
+                Ring(item: item)
+                if let value = item.stripValue {
+                    Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
+                        .foregroundColor(item.leadingPercent == nil ? .honey : levelTint(item.leadingPercent))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .frame(width: item.stripWidth, height: 32)
+            .background(hover ? Color.white.opacity(0.11) : .clear, in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hover = inside
+            hub.previewQuota(item.agent, inside: inside)
+        }
+        .accessibilityLabel(Text(item.summary))
+        .accessibilityHint("打开用量与接入")
+        .help(item.summary)
+    }
+}
+
+private struct Peek: View {
+    let item: AgentInfo
+    private func amount(_ name: String, _ value: Int?) -> some View {
+        HStack(spacing: 4) {
+            Text(name).foregroundColor(.dim)
+            Text(value.map { "\($0)%" } ?? "—").foregroundColor(levelTint(value))
+        }
     }
     var body: some View {
-        Group {
-            if compact {
-                VStack(spacing: 3) { meter; reading }
-            } else {
-                HStack(spacing: 4) { meter; reading }
-            }
+        HStack(spacing: 11) {
+            Text(item.agent).fontWeight(.semibold)
+            amount("5h", item.primary)
+            amount("周", item.secondary)
+            if let price = item.price { Text(price).foregroundColor(.honey) }
         }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(item.summary))
-        .help(item.summary)
+        .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
+        .minimumScaleFactor(0.8).padding(.horizontal, 13).frame(height: 30)
+        .background(Color.shell.opacity(0.96), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.10)))
+        .allowsHitTesting(false)
     }
 }
 
@@ -138,120 +164,85 @@ private struct Quota: View {
 private struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
+    @State private var messageHover = false
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    private func selectBubble() {
+        if hub.expanded && hub.pinned && hub.page == .list { hub.collapse() }
+        else { hub.filter = hub.snapshot.pending > 0 ? 1 : 0; hub.open(.list) }
+    }
     private var badge: some View {
-        let count = hub.snapshot.pending
-        let color: Color = count > 0 ? .honey : .running
-        return Button {
-            hub.focusPending()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: count > 0 ? "bell.badge" : "waveform.path.ecg")
-                if (vertical ? hub.expanded : (hub.cameraGap == 0 && hub.panelWidth >= 460)) {
-                    Text(count > 0 ? "待处理" : "运行中")
-                }
-                Text("\(count > 0 ? count : hub.snapshot.running)").monospacedDigit()
-            }.font(.system(size: 11, weight: .medium))
-                .foregroundColor(color)
-                .padding(.horizontal, vertical ? 5 : 8).padding(.vertical, 5)
-                .background(color.opacity(0.13), in: Capsule())
-        }.buttonStyle(.plain)
-    }
-    private var logo: some View {
-        HStack(spacing: 7) {
-            Image(nsImage: hub.icon).resizable().interpolation(.none).scaledToFit()
-                .frame(width: 27, height: 27)
-            if !vertical && hub.cameraGap == 0 && hub.placement == .top && hub.panelWidth >= 550 {
-                Text(hub.snapshot.demo ? "演示模式" : "AgentHub")
-                    .font(.system(size: 14, weight: .semibold))
+        let pending = hub.snapshot.pending
+        let count = pending > 0 ? pending : hub.snapshot.running
+        let color: Color = pending > 0 ? .honey : .running
+        return ZStack(alignment: .topTrailing) {
+            Image(systemName: "bubble.left")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(messageHover ? .running : .white)
+                .frame(width: 37, height: 37)
+                .background(messageHover ? Color.card : .shell, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.11)))
+            if count > 0 {
+                Text(count > 99 ? "99+" : "\(count)")
+                    .font(.system(size: 10, weight: .bold)).monospacedDigit()
+                    .foregroundColor(.black).padding(.horizontal, 4)
+                    .frame(minWidth: 16, minHeight: 16)
+                    .background(color, in: Capsule()).offset(x: 2, y: -2)
             }
-        }.overlay(DragSurface(click: { hub.toggle() }, moved: { hub.moveHUD(false) }))
-            .help("点击展开或收回，拖动靠近屏幕边缘即可吸附")
-    }
-    private func usage(_ entries: [AgentInfo]) -> some View {
-        ForEach(entries) { item in
-            Button {
-                hub.usageAnchor = item.agent
-                hub.open(.usage)
-            } label: {
-                Quota(item: item, compact: vertical && !hub.expanded)
-            }.buttonStyle(.plain)
         }
+        .overlay(DragSurface(click: selectBubble, moved: { hub.moveHUD(false) }))
+        .onHover { messageHover = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("会话，\(pending) 项待处理，\(hub.snapshot.running) 项运行中"))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { selectBubble() }
+        .help("点击查看会话，拖动气泡移动或吸附悬浮窗")
     }
-    private var foldIcon: String {
-        if vertical { return hub.expanded == (hub.placement == .left) ? "chevron.left" : "chevron.right" }
-        return hub.expanded ? "chevron.up" : "chevron.down"
-    }
-    private var fold: some View {
-        Tool(system: foldIcon, text: hub.expanded ? "收起悬浮窗" : "展开悬浮窗") {
-            if hub.expanded { hub.collapse() } else { hub.open(hub.page) }
-        }
-    }
-    var body: some View {
-        let entries = hub.snapshot.agents
+    private var strip: some View {
+        let background = RoundedRectangle(cornerRadius: vertical ? 19 : 21, style: .continuous)
         return Group {
             if vertical {
                 VStack(spacing: 8) {
-                    logo
-                    badge
-                    Divider().frame(width: 30)
-                    usage(entries)
-                    fold
+                    ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
                 }
-                .padding(.vertical, 12)
-                .frame(width: hub.expanded ? 102 : 51)
-                .background(Color.shell, in: RoundedRectangle(cornerRadius: 25))
+                .frame(width: 98).padding(.vertical, 9)
             } else {
-                HStack(spacing: 8) {
-                    if hub.cameraGap > 0 {
-                        HStack(spacing: 7) {
-                            logo
-                            badge
-                            usage(Array(entries.prefix(2)))
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        Color.clear.frame(width: hub.cameraGap)
-                        HStack(spacing: 7) {
-                            usage(Array(entries.dropFirst(2)))
-                            if !hub.snapshot.demo {
-                                Tool(system: "plus", text: "新建会话") { hub.open(.start) }
-                            }
-                            fold
-                        }.frame(maxWidth: .infinity, alignment: .trailing)
-                    } else {
-                        logo
-                        badge
-                        Spacer(minLength: 0)
-                        usage(entries)
-                        fold
-                    }
+                HStack(spacing: 5) {
+                    ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
                 }
-                .padding(.horizontal, 14)
-                .frame(height: hub.placement == .top ? 45 : 49)
-                .background(Color.shell)
-                .clipShape(RoundedRectangle(cornerRadius: hub.placement == .top ? 0 : 24))
+                .padding(.horizontal, 10).frame(height: 39)
+            }
+        }
+        .background(Color.shell, in: background)
+        .overlay(background.strokeBorder(hub.stripGlow ? Color.running.opacity(0.45) : Color.white.opacity(0.14),
+                                         lineWidth: 0.85))
+        .shadow(color: hub.stripGlow && !opaque ? Color.running.opacity(0.42) : .clear, radius: 6, y: 1)
+    }
+    var body: some View {
+        Group {
+            if vertical {
+                VStack(spacing: 9) { strip; badge }
+                    .frame(width: 112, height: hub.stripHeight)
+            } else {
+                HStack(spacing: 9) { strip; badge }
+                    .frame(width: hub.stripWidth, height: 52)
             }
         }
     }
 }
 
-@MainActor
 private struct SessionHeader: View {
     let item: Session
     var body: some View {
         HStack(spacing: 8) {
+            Text(item.project.isEmpty ? item.agent : item.project)
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle)
             Label(item.title, systemImage: item.symbol)
                 .font(.system(size: 11, weight: .medium)).foregroundColor(item.tint)
-                .padding(.horizontal, 6).padding(.vertical, 4)
-                .background(item.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                 .fixedSize()
-            Text(item.project).font(.system(size: 15, weight: .semibold))
-                .lineLimit(1).truncationMode(.middle)
-            Text("#" + String(item.id.suffix(6))).font(.system(size: 11, design: .monospaced))
-                .foregroundColor(.dim).fixedSize()
-            Spacer(minLength: 3)
-            Text(item.agent).foregroundColor(.dim).lineLimit(1)
-            Text(item.lastUpdate).foregroundColor(.dim).font(.system(size: 11))
-                .padding(4).background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
-        }.font(.system(size: 12))
+            Spacer(minLength: 2)
+            Text(item.lastUpdate).monospacedDigit().foregroundColor(.dim).font(.system(size: 11))
+        }
     }
 }
 
@@ -264,35 +255,37 @@ private struct SessionCard: View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 12) {
                 Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                    .frame(width: 30, height: 29)
+                    .frame(width: 23, height: 23).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 6) {
                     SessionHeader(item: item)
                     Text(item.summary.isEmpty ? item.title : item.summary)
-                        .font(.system(size: 14)).foregroundColor(Color.white.opacity(0.92))
+                        .font(.system(size: 13)).foregroundColor(Color.white.opacity(0.92))
                         .lineLimit(2).multilineTextAlignment(.leading)
                     HStack(spacing: 6) {
+                        Text(item.agent)
                         if item.total > 0 {
-                            Text("计划 \(item.step)/\(item.total)")
+                            Text("\(item.step)/\(item.total)").monospacedDigit()
                             ProgressView(value: Double(max(0, min(item.step, item.total))),
                                          total: Double(item.total))
-                                .progressViewStyle(.linear).tint(Color.running).frame(width: 72)
-                        } else if !item.cwd.isEmpty {
-                            Text(item.cwd).font(.system(size: 11, design: .monospaced))
-                                .lineLimit(1).truncationMode(.middle)
+                                .progressViewStyle(.linear).tint(Color.running).frame(width: 65)
+                        } else {
+                            Text("·").accessibilityHidden(true)
+                            Text("#" + item.threadTag).font(.system(size: 11, design: .monospaced))
                         }
                         Spacer(minLength: 4)
-                        Text(item.replyTitle).fixedSize().foregroundColor(item.pending ? .honey : .sky)
-                        Image(systemName: "chevron.right").font(.system(size: 10))
+                        Text(item.replyTitle).fixedSize()
+                            .foregroundColor(item.pending ? .honey : item.readonly && !item.canVerify ? .dim : .sky)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
                     }.font(.system(size: 12)).foregroundColor(.dim)
                 }
             }
-            .padding(.leading, 16).padding(.trailing, 14).padding(.vertical, 12)
-            .background(hover ? Color(rgb: 0x1c1c20) : Color.card)
-            .overlay(alignment: .leading) { item.tint.frame(width: 3) }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 10).padding(.vertical, 12)
+            .background(hover ? Color.white.opacity(0.075) : .clear,
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).onHover { hover = $0 }
+        .help(item.cwd.isEmpty ? item.agent : item.cwd)
     }
 }
 
@@ -334,12 +327,12 @@ private struct SessionList: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.card, in: RoundedRectangle(cornerRadius: 14))
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 6) {
+                    LazyVStack(spacing: 0) {
                         ForEach(rows) { row in
                             SessionCard(item: row) { hub.open(.detail(row.key)) }
+                            if row.id != rows.last?.id { Divider().padding(.leading, 45) }
                         }
                     }
                 }
@@ -354,24 +347,47 @@ private struct ReplyEditor: View {
     @Binding var text: String
     let label: String
     let valid: Bool
+    var placeholder = "输入消息…"
+    var busy = false
     let action: () -> Void
+    @FocusState private var focused: Bool
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextEditor(text: $text)
-                .font(.system(size: 14)).scrollContentBackground(.hidden)
-                .frame(height: 65).padding(7)
-                .background(Color.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
-                .accessibilityLabel(Text(label))
-                .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
-            HStack {
-                Text("⌘ + Enter").font(.caption).foregroundColor(.dim)
+        VStack(alignment: .leading, spacing: 4) {
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $text).focused($focused)
+                    .font(.system(size: 14)).scrollContentBackground(.hidden)
+                    .accessibilityLabel(Text(placeholder))
+                    .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
+                if text.isEmpty {
+                    Text(placeholder).font(.system(size: 14)).foregroundColor(.dim)
+                        .padding(.horizontal, 5).padding(.top, 1)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }.frame(height: 50)
+            HStack(spacing: 7) {
+                if busy { ProgressView().controlSize(.small) }
+                Text("⌘ ↩").foregroundColor(.dim).font(.system(size: 12))
+                    .help("按 Command 和回车键执行操作，单独回车换行")
                 Spacer()
-                Button(label, action: action)
-                    .buttonStyle(Chip(fg: .black, bg: .sky))
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!valid).opacity(valid ? 1 : 0.43)
+                Button(action: action) {
+                    HStack(spacing: 5) {
+                        Text(label)
+                        if !busy {
+                            Image(systemName: label == "连接原会话" ? "link" : "arrow.up")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                    }
+                }
+                .buttonStyle(Chip(fg: valid ? .black : .dim, bg: valid ? .running : Color.white.opacity(0.07)))
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!valid)
             }
         }
+        .padding(10)
+        .background(Color.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(focused ? Color.sky.opacity(0.85) : Color.white.opacity(0.12), lineWidth: 1))
     }
 }
 
@@ -380,169 +396,279 @@ private struct Detail: View {
     @ObservedObject var hub: HubState
     let key: RequestKey
     @State private var draftToConfirm: String?
+    @State private var separate = false
+    @State private var showIdentity = false
+
+    private var draft: Binding<String> {
+        Binding(get: { hub.drafts[key] ?? "" }, set: { hub.drafts[key] = $0 })
+    }
+
+    private func identity(_ row: Session) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(row.iconName).renderingMode(.original).resizable().scaledToFit().frame(width: 23, height: 23)
+                VStack(alignment: .leading, spacing: 4) {
+                    SessionHeader(item: row)
+                    HStack(spacing: 6) {
+                        Text(row.agent).fixedSize()
+                        if !row.cwd.isEmpty {
+                            Text("·")
+                            Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd)
+                        }
+                        Spacer(minLength: 2)
+                    }.font(.system(size: 12)).foregroundColor(.dim)
+                }
+                Tool(system: "info.circle", text: "核对会话来源", active: showIdentity) { showIdentity.toggle() }
+                    .popover(isPresented: $showIdentity) {
+                        metadata(row)
+                    }
+            }
+        }.padding(.horizontal, 7).padding(.vertical, 11)
+    }
+
+    private func metadata(_ row: Session) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("会话来源").font(.headline)
+            Text(row.sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? row.id)
+                .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+            if !row.cwd.isEmpty {
+                Text(row.cwd).textSelection(.enabled)
+            }
+            if row.tokens > 0 { Text("\(row.tokens.formatted()) tokens").monospacedDigit() }
+            if row.cwd.hasPrefix("/") && !row.cwd.hasPrefix("//") {
+                Button("在访达中显示目录") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.cwd)])
+                }
+            }
+            if row.removable {
+                Button("移出列表") { showIdentity = false; hub.remove(row) }
+            }
+        }
+        .frame(width: 295, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+        .padding(17).environment(\.colorScheme, .dark)
+    }
+
+    private func chatLine(author: String, text: String, mine: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(author).foregroundColor(mine ? .sky : .running).font(.system(size: 12, weight: .medium))
+            Text(text).font(.system(size: 14)).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func transcript(_ row: Session) -> some View {
+        let user = row.lastUser ?? ""
+        let reply = row.lastAssistant ?? ""
+        if !user.isEmpty { chatLine(author: "你", text: user, mine: true) }
+        if !reply.isEmpty { chatLine(author: row.agent, text: reply, mine: false) }
+        if !row.summary.isEmpty && row.summary != reply && row.summary != user && row.summary != row.guidance {
+            if reply.isEmpty || row.pending || row.status == "error" {
+                chatLine(author: row.pending ? row.title : row.agent, text: row.summary, mine: false)
+            } else {
+                Text(row.summary).foregroundColor(.dim).textSelection(.enabled)
+            }
+        }
+        if !row.detail.isEmpty && (row.status == "approval" ||
+            (row.detail != row.summary && row.detail != reply && row.detail != row.guidance &&
+             !row.detail.hasPrefix("会话 #") && !row.detail.hasPrefix("本机日志 ·"))) {
+            Text(row.detail).font(.system(size: 13, design: row.status == "approval" ? .monospaced : .default))
+                .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if row.status == "question" && !row.readonly {
+            ForEach(row.options.indices, id: \.self) { index in
+                let selected = hub.choices[key] == index
+                Button {
+                    if selected { hub.choices.removeValue(forKey: key) }
+                    else { hub.choices[key] = index }
+                } label: {
+                    HStack {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        Text(row.options[index]).fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                    }
+                }.buttonStyle(Chip(fg: selected ? .sky : .white,
+                                   bg: selected ? Color.sky.opacity(0.13) : Color.white.opacity(0.07)))
+            }
+        }
+    }
 
     private func confirmation(_ row: Session, _ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Label(row.relay == "queue" ? "确认排队" : "确认继续会话", systemImage: "bubble.left.and.bubble.right")
-                .font(.headline).foregroundColor(.honey)
-            Text("\(row.agent) · \(row.project) · #\(String(row.id.suffix(6)))")
-            Text(row.relay == "queue" ?
-                 "当前任务完成后，将自动调用本机 CLI 向此会话发送下一条消息，可能消耗额度。" :
-                 "将立即调用本机 CLI 继续此会话，可能消耗额度。")
-                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
-            Text(text).fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled).padding(.vertical, 4)
+        let note: String
+        if separate { note = "将在同一目录创建独立会话，不继承原会话记录。" }
+        else if row.relay == "queue" { note = "当前任务正常结束后，由本机 CLI 继续原会话。" }
+        else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
+        else { note = "本机 CLI 将立即继续此会话，可能消耗额度。" }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(separate ? "新建 \(row.agent) 会话" : "\(row.agent)  ·  #\(row.threadTag)")
+                .font(.headline)
+            Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd).foregroundColor(.dim)
+            Text(note).foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(height: min(70, hub.cardHeight * 0.15))
             HStack {
                 Button("返回编辑") { draftToConfirm = nil }.buttonStyle(Chip())
                 Spacer()
-                Button(row.relay == "queue" ? "确认完成后发送" : "确认发送") {
-                    hub.submit(key, confirmedText: text)
-                }.buttonStyle(Chip(fg: .black, bg: .sky))
-                    .disabled(hub.answer(for: row) != text)
+                Button(separate ? "新建并发送" : (row.relay == "queue" ? "确认排队" : "确认发送")) {
+                    draftToConfirm = nil
+                    if separate { hub.launchAlongside(row, text: text) }
+                    else { hub.submit(key, confirmedText: text) }
+                }.buttonStyle(Chip(fg: .black, bg: .running))
+                    .disabled(separate ? draft.wrappedValue != text : hub.answer(for: row) != text)
             }
-        }.padding(12).background(Color.sky.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
     }
 
-    @ViewBuilder private func answerControls(_ row: Session) -> some View {
-        if row.relay == "queued" {
-            Label(row.guidance, systemImage: "clock").foregroundColor(.honey)
-            Button("取消排队") { hub.cancelQueue(key) }.buttonStyle(Chip(fg: .coral))
-        } else if row.readonly {
-            Label(row.guidance, systemImage: "eye")
-                .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
-            Button("检查接入状态") { hub.open(.usage) }.buttonStyle(Chip())
-        } else if row.status == "approval" {
+    private func compose(_ row: Session) -> some View {
+        let verify = row.relay == "verify" || row.verifying
+        let ready = !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let eligible = separate ? ready && hub.canStartAlongside(row) :
+            (verify ? row.canVerify : hub.answer(for: row) != nil)
+        let label = separate ? "同项目新会话" : (row.status == "question" ? "提交回答" : row.replyTitle)
+        let prompt = separate ? "发送到同项目的新会话…" : (verify ? "先写消息，连接后再确认发送…" : "回复 \(row.agent)…")
+        return ReplyEditor(hub: hub, text: draft, label: label, valid: eligible,
+                           placeholder: prompt, busy: row.verifying) {
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+            if separate { draftToConfirm = draft.wrappedValue }
+            else if verify { hub.verify(key) }
+            else if row.needsConfirmation { draftToConfirm = hub.answer(for: row) }
+            else { hub.submit(key) }
+        }
+    }
+
+    @ViewBuilder private func controls(_ row: Session) -> some View {
+        if let draftToConfirm {
+            confirmation(row, draftToConfirm)
+        } else if row.relay == "queued" {
+            HStack {
+                Label(row.guidance, systemImage: "clock").foregroundColor(.honey)
+                Spacer()
+                Button("取消排队") { hub.cancelQueue(key) }.buttonStyle(Chip(fg: .coral))
+            }
+        } else if !row.readonly && row.status == "approval" {
             if row.detail.isEmpty {
                 Text("缺少完整操作说明，请在原客户端核对。").foregroundColor(.honey)
             } else {
                 HStack {
-                    Button("拒绝") { hub.submit(key, allow: false) }
-                        .buttonStyle(Chip(fg: .coral))
+                    Button("拒绝") { hub.submit(key, allow: false) }.buttonStyle(Chip(fg: .coral))
                     Spacer()
                     Button("仅允许本次") { hub.submit(key, allow: true) }
                         .buttonStyle(Chip(fg: .black, bg: .sky))
                 }
             }
-        } else if row.status == "question" || row.editable {
-            if row.status == "question" {
-                ForEach(row.options.indices, id: \.self) { index in
-                    let selected = hub.choices[key] == index
-                    Button {
-                        if selected { hub.choices.removeValue(forKey: key) }
-                        else { hub.choices[key] = index }
-                    } label: {
-                        HStack {
-                            Text("\(index + 1)").foregroundColor(.sky)
-                            Text(row.options[index]).fixedSize(horizontal: false, vertical: true)
-                                .multilineTextAlignment(.leading)
-                            Spacer()
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        }
-                    }.buttonStyle(Chip(fg: selected ? .sky : .white,
-                                       bg: selected ? Color.sky.opacity(0.13) : Color.white.opacity(0.07)))
+        } else if row.status == "question" && !row.readonly && !row.options.isEmpty &&
+                    (!row.editable || hub.choices[key] != nil) {
+            HStack {
+                if hub.choices[key] != nil && hub.drafts[key]?.isEmpty == false {
+                    Text("取消选项可恢复草稿。").foregroundColor(.dim)
                 }
+                Spacer()
+                Button("提交回答") { hub.submit(key) }
+                    .buttonStyle(Chip(fg: .black, bg: .running))
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(hub.answer(for: row) == nil)
             }
-            if row.editable && hub.choices[key] == nil {
-                if let draftToConfirm, row.needsConfirmation {
-                    confirmation(row, draftToConfirm)
-                } else {
-                    if !row.guidance.isEmpty {
-                        Text(row.guidance).foregroundColor(.sky).fixedSize(horizontal: false, vertical: true)
+        } else if row.relay == "sending" || row.relay == "delivered" {
+            HStack {
+                if row.relay == "sending" { ProgressView().controlSize(.small) }
+                else { Image(systemName: "checkmark.circle.fill").foregroundColor(.running) }
+                Text(row.guidance).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+            }
+        } else {
+            let fallback = hub.canStartAlongside(row) && (row.readonly || row.canVerify)
+            if !row.guidance.isEmpty && !separate && row.guidance != hub.message {
+                Text(row.guidance).font(.system(size: 12))
+                    .foregroundColor(row.verifyError?.isEmpty == false ? .honey : .dim)
+                    .lineLimit(3).help(row.guidance).textSelection(.enabled)
+            }
+            if fallback || (row.canVerify && row.relay != "verify") || (row.readonly && !row.verifying) {
+                HStack(spacing: 12) {
+                    if separate {
+                        Text("新会话不会继承上文").foregroundColor(.honey)
+                        Spacer()
+                        Button("返回原会话") { separate = false }
+                    } else {
+                        if row.canVerify && row.relay != "verify" {
+                            Button("连接原会话") { hub.verify(key) }
+                        }
+                        if row.readonly {
+                            Button("检查接入状态") {
+                                hub.usageAnchor = row.agent
+                                hub.open(.usage)
+                            }
+                        }
+                        Spacer()
+                        if fallback { Button("同项目新会话") { separate = true } }
                     }
-                    Text(row.status == "question" ? "自定义回复" : "下一条消息").foregroundColor(.dim)
-                    ReplyEditor(hub: hub, text: Binding(get: { hub.drafts[key] ?? "" }, set: { hub.drafts[key] = $0 }),
-                                label: row.status == "question" ? "提交回答" : row.replyTitle,
-                                valid: hub.answer(for: row) != nil) {
-                        if row.needsConfirmation { self.draftToConfirm = hub.answer(for: row) }
-                        else { hub.submit(key) }
-                    }
-                }
-            } else if !row.options.isEmpty {
-                HStack {
-                    if hub.choices[key] != nil && hub.drafts[key]?.isEmpty == false {
-                        Text("将提交所选项，取消选择可恢复草稿。").foregroundColor(.dim)
-                    }
-                    Spacer()
-                    Button("提交回答") { hub.submit(key) }
-                        .buttonStyle(Chip(fg: .black, bg: .sky))
-                        .disabled(hub.answer(for: row) == nil)
-                }
-            } else { Text("请在原客户端回答。").foregroundColor(.dim) }
+                }.buttonStyle(.plain).foregroundColor(.sky).font(.system(size: 12)).frame(minHeight: 26)
+            }
+            if separate || row.editable || row.verifying || row.relay == "verify" {
+                compose(row)
+            }
         }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 13) {
-                if let item = hub.snapshot.find(key) {
-                    SessionHeader(item: item)
-                    Text("会话 " + item.id).font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.dim).textSelection(.enabled)
-                    if let source = item.sourceId, !source.isEmpty {
-                        Text("来源 " + source).font(.system(size: 11, design: .monospaced))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .foregroundColor(.dim).textSelection(.enabled)
-                    }
-                    if !item.cwd.isEmpty {
-                        Text(item.cwd).foregroundColor(.dim).textSelection(.enabled)
-                    }
-                    Divider()
-                    Text(item.summary).font(.system(size: 16, weight: .semibold))
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    if item.editable && item.status != "question" { answerControls(item) }
-                    if !item.detail.isEmpty {
-                        Text(item.detail).font(.system(size: 13, design: .monospaced))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12).background(Color.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
-                    }
-                    if !item.editable || item.status == "question" { answerControls(item) }
-                    if item.removable {
-                        HStack {
-                            if !item.cwd.isEmpty && item.cwd.hasPrefix("/") {
-                                Button("在访达中显示目录") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.cwd)])
-                                }.buttonStyle(Chip())
-                            }
-                            Spacer()
-                            Button("移出列表") { hub.remove(item) }.buttonStyle(Chip())
-                        }
-                    }
-                } else {
-                    Label("此请求已更新或失效", systemImage: "exclamationmark.circle")
-                        .font(.headline).foregroundColor(.honey)
-                    if let old = hub.drafts[key], !old.isEmpty {
-                        Text("原草稿仅供复制。").foregroundColor(.dim)
-                        Text(old).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }
-                    Button("返回会话列表") { hub.open(.list) }.buttonStyle(Chip())
+        VStack(alignment: .leading, spacing: 0) {
+            if let row = hub.snapshot.find(key) {
+                identity(row)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        transcript(row)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 13)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(17)
-        }.background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                VStack(alignment: .leading, spacing: 7) {
+                    controls(row)
+                }.padding(.horizontal, 4).padding(.top, 9).padding(.bottom, 14)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("此请求已更新或失效", systemImage: "exclamationmark.circle")
+                            .font(.headline).foregroundColor(.honey)
+                        if let old = hub.drafts[key], !old.isEmpty {
+                            Text("原草稿仅供复制。").foregroundColor(.dim)
+                            Text(old).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                        Button("返回会话列表") { hub.open(.list) }.buttonStyle(Chip())
+                    }.padding(12)
+                }
+            }
+        }
     }
 }
 
-@MainActor
 private struct PeriodMeter: View {
     let title: String
     let value: Int?
     let reset: Double?
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text(title).foregroundColor(.dim)
-            if let value {
-                ProgressView(value: Double(value), total: 100)
-                    .progressViewStyle(.linear).tint(levelTint(value))
-                    .frame(minWidth: 38, maxWidth: 85)
-                Text("\(value)%").monospacedDigit().foregroundColor(levelTint(value))
-            } else {
-                Text("—").foregroundColor(.dim)
-            }
-            if let reset = AgentInfo.time(reset) {
-                Text("\(reset) 重置").foregroundColor(.dim).font(.caption)
-            }
-        }.font(.system(size: 12))
+        HStack(spacing: 8) {
+            Circle().fill(levelTint(value)).frame(width: 6, height: 6)
+            Text(title).fontWeight(.medium)
+            Spacer(minLength: 3)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.12))
+                    if let value, value > 0 {
+                        Capsule().fill(levelTint(value)).frame(width: g.size.width * CGFloat(value) / 100)
+                    }
+                }
+            }.frame(width: 102, height: 4)
+            Text(value.map { "\($0)%" } ?? "—").monospacedDigit().fontWeight(.medium)
+                .foregroundColor(levelTint(value)).frame(width: 49, alignment: .trailing)
+            Text(AgentInfo.time(reset).map { "\($0) 重置" } ?? "暂无重置时间")
+                .foregroundColor(.dim).font(.system(size: 11))
+                .frame(width: 120, alignment: .trailing).lineLimit(1).minimumScaleFactor(0.84)
+        }.font(.system(size: 13)).frame(minHeight: 22)
     }
 }
 
@@ -550,38 +676,39 @@ private struct PeriodMeter: View {
 private struct AgentUsage: View {
     @ObservedObject var hub: HubState
     let item: AgentInfo
+    @State private var more = false
 
     private var heading: some View {
         HStack(spacing: 8) {
             Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                .frame(width: 21, height: 21)
-            Text(item.agent).font(.headline)
+                .frame(width: 18, height: 18)
+            Text(item.agent).font(.system(size: 14, weight: .semibold))
             Text(hub.snapshot.demo ? "演示" : item.subtitle)
-                .font(.caption).foregroundColor(item.available == true ? .running : .dim)
+                .font(.system(size: 11)).foregroundColor(item.available == true ? .running : .dim)
             Spacer()
             if let price = item.price {
-                Text("费用 " + price).foregroundColor(.honey).monospacedDigit()
+                Text(price).foregroundColor(.honey).monospacedDigit()
             }
             if item.canStart == true && !hub.snapshot.demo {
-                Button("新建") {
+                Tool(system: "plus.bubble", text: "新建 \(item.agent) 会话") {
                     hub.selectedAgent = item.agent
                     hub.open(.start)
-                }.buttonStyle(Chip(fg: .sky, bg: Color.sky.opacity(0.12)))
+                }
+            }
+            Tool(system: "info.circle", text: "查看 \(item.agent) 读数来源和接入提示", active: more) {
+                more.toggle()
             }
         }
     }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 5) {
             heading
-            if item.primary != nil || item.secondary != nil ||
-                item.agent == "Codex" || item.agent == "Claude Code" {
-                HStack(spacing: 10) {
-                    PeriodMeter(title: "5 小时", value: item.primary, reset: item.resetAt)
-                    Spacer(minLength: 0)
-                    PeriodMeter(title: "周额度", value: item.secondary, reset: item.weeklyResetAt)
-                }
+            if item.primary != nil || item.secondary != nil {
+                PeriodMeter(title: "5 小时", value: item.primary, reset: item.resetAt)
+                PeriodMeter(title: "每周", value: item.secondary, reset: item.weeklyResetAt)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 if let source = item.source, !source.isEmpty { Text(source) }
                 if let at = AgentInfo.time(max(item.quotaAt ?? 0, item.weeklyAt ?? 0)) {
                     Text("\(at) 更新")
@@ -590,20 +717,61 @@ private struct AgentUsage: View {
                 if let tokens = item.tokens, tokens > 0 {
                     Text("\(tokens.formatted()) tokens").monospacedDigit()
                 }
-            }.font(.caption).foregroundColor(.dim)
+            }.font(.system(size: 11)).foregroundColor(.dim)
             if let error = item.usageError, !error.isEmpty {
-                Text(error).foregroundColor(.honey).font(.callout)
+                Text(error).foregroundColor(.honey).font(.system(size: 12))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let hint = item.hint, !hint.isEmpty {
-                Text(hint).foregroundColor(.dim).font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if item.primary == nil && item.secondary == nil && item.price == nil {
-                Text("尚未收到额度或费用数据。").foregroundColor(.dim).font(.callout)
+            if more || (item.primary == nil && item.secondary == nil && item.price == nil) {
+                if let hint = item.hint, !hint.isEmpty {
+                    Text(hint).foregroundColor(.dim).font(.system(size: 12))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
-        .padding(.horizontal, 13).padding(.vertical, 10)
-        .background(Color.card, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 9).padding(.vertical, 9)
+        .background(hub.usageAnchor == item.agent ? Color.white.opacity(0.05) : .clear,
+                    in: RoundedRectangle(cornerRadius: 11))
+    }
+}
+
+// This compares actual session readings, not a fabricated account time series.
+@MainActor
+private struct TokenBreakdown: View {
+    @ObservedObject var hub: HubState
+    @State private var hovered: String?
+    private func bar(_ row: Session, peak: Double) -> some View {
+        let amount = Double(row.tokens) / peak
+        return Button {
+            hub.open(.detail(row.key))
+        } label: {
+            HStack(spacing: 7) {
+                Image(row.iconName).resizable().scaledToFit().frame(width: 15, height: 15)
+                Text(row.project.isEmpty ? row.agent : row.project).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                GeometryReader { g in
+                    Capsule().fill(row.agentTint).frame(width: amount > 0 ? max(2, g.size.width * CGFloat(amount)) : 0)
+                }.frame(width: 84, height: 4)
+                Text(row.tokens > 0 ? row.tokens.formatted() : "—").monospacedDigit()
+                    .frame(width: 101, alignment: .trailing)
+            }.font(.system(size: 12)).foregroundColor(hovered == row.id ? .white : .dim)
+                .frame(minHeight: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in hovered = inside ? row.id : nil }
+        .help("\(row.agent) · #\(row.threadTag) · \(row.cwd)")
+    }
+    var body: some View {
+        let rows = hub.snapshot.sorted
+        let peak = max(1, Double(rows.map(\.tokens).max() ?? 0))
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("会话 Token").font(.headline)
+                Spacer()
+                Text("\(hub.snapshot.running) 项运行中").foregroundColor(.dim).font(.system(size: 12))
+            }.padding(.bottom, 6)
+            ForEach(rows) { row in bar(row, peak: peak) }
+        }.padding(.vertical, 10).padding(.horizontal, 9)
     }
 }
 
@@ -613,25 +781,15 @@ private struct UsageView: View {
     private var accountList: some View {
         ScrollViewReader { scroller in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(hub.snapshot.agents) { item in
                         AgentUsage(hub: hub, item: item).id(item.agent)
+                        Divider().padding(.horizontal, 8)
                     }
-                    Text("百分比是各周期剩余额度。横线表示尚无有效读数，Token 计数仅反映本机记录。")
-                        .font(.callout).foregroundColor(.dim).padding(.horizontal, 10)
+                    if !hub.snapshot.sessions.isEmpty { TokenBreakdown(hub: hub) }
+                    Text("百分比表示剩余额度，横线表示暂无数据。Token 仅包含本机记录。")
+                        .font(.system(size: 11)).foregroundColor(.dim).padding(9)
                         .fixedSize(horizontal: false, vertical: true)
-                    if !hub.snapshot.sessions.isEmpty {
-                        Text("会话 Token").font(.headline).padding(.top, 8)
-                        ForEach(hub.snapshot.sorted) { row in
-                            HStack {
-                                Text(row.agent).foregroundColor(row.agentTint).lineLimit(1)
-                                Text(row.project).lineLimit(1).truncationMode(.middle)
-                                Text("#" + String(row.id.suffix(6))).foregroundColor(.dim).font(.caption)
-                                Spacer()
-                                Text(row.tokens > 0 ? row.tokens.formatted() : "未报告").monospacedDigit()
-                            }
-                        }
-                    }
                 }.padding(.bottom, 10)
             }
             .onAppear {
@@ -644,19 +802,20 @@ private struct UsageView: View {
     }
     var body: some View {
         let busy = hub.snapshot.refreshing == true
-        return VStack(spacing: 6) {
-            HStack {
-                Text("剩余额度与费用").font(.headline)
-                Spacer()
-                if !hub.snapshot.demo {
+        return VStack(spacing: 4) {
+            if !hub.snapshot.demo {
+                HStack {
+                    Text("剩余额度与费用").font(.system(size: 12)).foregroundColor(.dim)
+                    Spacer()
                     if !hub.snapshot.watching {
                         Button("开启本机观察") { _ = hub.perform("watch", ["enabled": true]) }
                             .buttonStyle(Chip(fg: .sky))
                     }
                     Button(busy ? "刷新中…" : "刷新用量") { _ = hub.perform("refresh") }
                         .buttonStyle(Chip(fg: .black, bg: .sky)).disabled(busy)
-                }
-            }.padding(.horizontal, 10)
+                        .keyboardShortcut("r", modifiers: .command)
+                }.padding(.horizontal, 9).padding(.top, 7)
+            }
             accountList
         }
     }
@@ -678,7 +837,7 @@ private struct Preferences: View {
                     get: { hub.snapshot.watching },
                     set: { _ = hub.perform("watch", ["enabled": $0]) }
                 )).disabled(hub.snapshot.demo)
-                Text("读取本机任务日志并刷新用量。在支持的已有会话中可继续对话或排队发送，审批仅对接入的实时请求开放。")
+                Text("读取本机日志并刷新用量，展开卡片可见最近的对话片段。打开 Codex 会话时会核对来源，发送消息前需确认。")
                     .foregroundColor(.dim).font(.callout).fixedSize(horizontal: false, vertical: true)
                 if !hub.snapshot.demo {
                     Button("查看智能体接入状态") { hub.open(.usage) }.buttonStyle(Chip(fg: .sky))
@@ -696,7 +855,7 @@ private struct Preferences: View {
                 }
             }
             .toggleStyle(.switch).frame(maxWidth: .infinity, alignment: .leading).padding(17)
-        }.background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+        }
     }
 }
 
@@ -751,7 +910,7 @@ private struct StartView: View {
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(17)
-        }.background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+        }
     }
 }
 
@@ -760,38 +919,45 @@ private struct Cards: View {
     @ObservedObject var hub: HubState
 
     private func tab(_ name: String, count: Int, index: Int) -> some View {
-        Button {
+        let selected = hub.filter == index
+        return Button {
             hub.filter = index
             hub.open(.list)
         } label: {
-            HStack(spacing: 6) {
-                Text(name)
-                Text("\(count)").monospacedDigit().foregroundColor(index == 1 ? .honey : index == 2 ? .running : .dim)
+            HStack(spacing: 4) {
+                Text(name).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                Text("\(count)").monospacedDigit().font(.system(size: 12))
+                    .foregroundColor(index == 1 && count > 0 ? .honey : (index == 2 && count > 0 ? .running : .dim))
             }
-        }.buttonStyle(Chip(fg: hub.filter == index ? .white : .dim,
-                           bg: hub.filter == index ? Color.white.opacity(0.15) : .clear))
+            .foregroundColor(selected ? .white : .dim)
+            .padding(.horizontal, 8).frame(height: 29)
+            .background(selected ? Color.white.opacity(0.105) : .clear, in: Capsule())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var header: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             if hub.page == .list {
                 tab("全部", count: hub.snapshot.sessions.count, index: 0)
                 tab("待处理", count: hub.snapshot.pending, index: 1)
                 tab("运行中", count: hub.snapshot.running, index: 2)
             } else {
-                Tool(system: "arrow.left", text: "返回会话") { hub.open(.list) }
+                Tool(system: "chevron.left", text: "返回会话") { hub.open(.list) }
                 Text(hub.page.title).font(.headline)
             }
             Spacer(minLength: 3)
             if hub.snapshot.demo {
                 Button("退出演示") { hub.demonstration(false) }.buttonStyle(Chip(fg: .honey))
-            } else {
-                Tool(system: "plus", text: "新建托管会话") { hub.open(.start) }
+            } else if hub.page != .start {
+                Tool(system: "plus", text: "新建会话 ⌘N") { hub.open(.start) }
+                    .keyboardShortcut("n", modifiers: .command)
             }
             Tool(system: hub.muted ? "bell.slash" : "bell", text: "专注模式", active: hub.muted) { hub.muted.toggle() }
             Tool(system: hub.pinned ? "pin.fill" : "pin", text: "固定悬浮窗", active: hub.pinned) { hub.pin() }
-            Tool(system: "gearshape", text: "设置") { hub.open(.settings) }
-        }.padding(.horizontal, 5).frame(height: 46)
+            Tool(system: "xmark", text: "收起悬浮窗") { hub.collapse() }
+        }.padding(.horizontal, 1).frame(height: 46)
     }
 
     @ViewBuilder private var bodyPage: some View {
@@ -804,72 +970,100 @@ private struct Cards: View {
         }
     }
 
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Tool(system: "gearshape", text: "悬浮窗设置 ⌘,", active: hub.page == .settings) { hub.open(.settings) }
+                .keyboardShortcut(",", modifiers: .command)
+            Spacer(minLength: 0)
+            if hub.snapshot.demo { Text("演示数据").foregroundColor(.honey) }
+            else if hub.snapshot.refreshing == true { Text("正在刷新用量…") }
+            else if hub.snapshot.running > 0 {
+                Text("\(hub.snapshot.running) 项运行中").monospacedDigit()
+            }
+            Button {
+                hub.open(hub.page == .usage ? .list : .usage)
+            } label: {
+                Label(hub.page == .usage ? "返回会话" : "用量与接入",
+                      systemImage: hub.page == .usage ? "bubble.left" : "chart.bar.fill")
+                    .foregroundColor(.white).frame(height: 29).padding(.horizontal, 5)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .font(.system(size: 12)).foregroundColor(.dim).frame(height: 39)
+    }
+
+    private var displayFooter: Bool {
+        if case .detail = hub.page { return false }
+        return true
+    }
+    private var message: String {
+        if !hub.message.isEmpty { return hub.message }
+        if hub.snapshot.demo { return "" }
+        if case .detail(let key) = hub.page, let row = hub.snapshot.find(key),
+           row.relay == "delivered" || row.guidance == hub.snapshot.notice { return "" }
+        return hub.snapshot.notice
+    }
     var body: some View {
-        let visibleMessage = hub.message.isEmpty ? hub.snapshot.notice : hub.message
+        let notice = message
+        let surface = RoundedRectangle(cornerRadius: 21, style: .continuous)
         return VStack(spacing: 0) {
             header
-            if !visibleMessage.isEmpty {
+            Divider().padding(.horizontal, 5)
+            if !notice.isEmpty {
                 HStack {
-                    Text(visibleMessage).font(.callout).foregroundColor(.honey)
-                        .lineLimit(3).help(visibleMessage).textSelection(.enabled)
+                    Text(notice).font(.system(size: 12)).foregroundColor(.honey)
+                        .lineLimit(2).help(notice).textSelection(.enabled)
                     Spacer()
                     if !hub.message.isEmpty {
                         Tool(system: "xmark", text: "关闭提示") { hub.message = "" }
                     }
-                }.padding(.horizontal, 9).padding(.bottom, 8)
+                }.padding(.horizontal, 9).padding(.vertical, 6)
             }
             bodyPage.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Button {
-                hub.open(hub.page == .usage ? .list : .usage)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "chart.bar.fill")
-                    Text(hub.page == .usage ? "返回会话" : "查看用量")
-                    Spacer()
-                    if hub.snapshot.demo {
-                        Text("演示数据").foregroundColor(.honey)
-                    } else if hub.snapshot.refreshing == true {
-                        Text("正在刷新用量…")
-                    } else if let latest = hub.snapshot.agents.first(where: {
-                        $0.primary != nil || $0.secondary != nil || $0.price != nil
-                    }) {
-                        Text(latest.summary).lineLimit(1)
-                    } else {
-                        Text("查看四个智能体的接入状态")
-                    }
-                    Image(systemName: "chevron.right")
-                }.font(.system(size: 12)).foregroundColor(.dim).contentShape(Rectangle())
-            }.buttonStyle(.plain).frame(height: 39).padding(.horizontal, 11)
+            if displayFooter {
+                Divider().padding(.horizontal, 5)
+                footer
+            }
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 10)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(Color.shell)
-        .clipShape(RoundedRectangle(cornerRadius: hub.placement == .top ? 0 : 22, style: .continuous))
+        .background(Color.shell, in: surface)
+        .clipShape(surface)
+        .overlay(surface.strokeBorder(Color.white.opacity(0.115), lineWidth: 1))
     }
 }
 
 @MainActor
 struct HUD: View {
     @ObservedObject var hub: HubState
+
+    @ViewBuilder private var attached: some View {
+        if hub.expanded { Cards(hub: hub) }
+        else if let item = hub.preview { Peek(item: item).frame(width: 276) }
+    }
+
     var body: some View {
         Group {
             if hub.placement.vertical {
-                HStack(spacing: 9) {
-                    if hub.expanded && hub.placement == .right { Cards(hub: hub) }
+                HStack(spacing: 6) {
+                    if hub.placement == .right { attached }
                     Bar(hub: hub, vertical: true)
-                    if hub.expanded && hub.placement == .left { Cards(hub: hub) }
+                    if hub.placement == .left { attached }
                 }
             } else {
-                VStack(spacing: hub.placement == .top ? 0 : 9) {
+                VStack(spacing: 4) {
                     Bar(hub: hub, vertical: false)
-                        .frame(width: hub.placement == .top ? hub.panelWidth : min(hub.panelWidth, 490))
-                    if hub.expanded { Cards(hub: hub) }
-                }.clipShape(RoundedRectangle(cornerRadius: hub.placement == .top ? 17 : 0))
+                    attached
+                }
             }
         }
         .font(.system(size: 13)).foregroundColor(.white)
         .environment(\.colorScheme, .dark)
         .onHover { hub.hover($0) }
+        .onExitCommand {
+            if hub.page == .list { hub.collapse() }
+            else { hub.open(.list) }
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 //! Managed Codex threads. A private stdio process is the only authority for a
 //! connection. Completed external threads can be resumed via the same CLI.
+mod observed;
 mod prompt;
 mod resume;
+pub use observed::{enqueue_observed, verify_observed, VerifiedThread};
 pub(crate) use resume::is_thread_id;
 pub(crate) mod transport;
 use self::{
@@ -29,17 +31,37 @@ pub(crate) fn available() -> bool {
 }
 
 pub fn start(cwd: String, text: String) -> Result<(), String> {
-    launch(cwd, None, text)
+    launch(cwd, None, text, None)
 }
 
 pub fn resume(cwd: String, thread_id: String, text: String) -> Result<(), String> {
-    if !is_thread_id(&thread_id) {
-        return Err(BAD_REPLY.into());
-    }
-    launch(cwd, Some(thread_id), text)
+    resume_checked(cwd, thread_id, text, None)
 }
 
-fn launch(cwd: String, target: Option<String>, text: String) -> Result<(), String> {
+/// Preserve the last verified turn across a UI delay or a local queue.
+/// An unrelated new turn invalidates the pending continuation.
+pub fn resume_checked(
+    cwd: String,
+    thread_id: String,
+    text: String,
+    expected_turn: Option<String>,
+) -> Result<(), String> {
+    if !is_thread_id(&thread_id)
+        || expected_turn
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
+    {
+        return Err(BAD_REPLY.into());
+    }
+    launch(cwd, Some(thread_id), text, expected_turn)
+}
+
+fn launch(
+    cwd: String,
+    target: Option<String>,
+    text: String,
+    expected_turn: Option<String>,
+) -> Result<(), String> {
     let dir = Path::new(&cwd);
     if !dir.is_absolute()
         || !dir.is_dir()
@@ -70,8 +92,11 @@ fn launch(cwd: String, target: Option<String>, text: String) -> Result<(), Strin
     thread::Builder::new()
         .name("codex-session".into())
         .spawn(move || {
-            let result = Transport::open(Path::new(&cwd), rx)
-                .and_then(|io| Driver::new(&key, &cwd, io).run(target, lease, text));
+            let result = Transport::open(Path::new(&cwd), rx).and_then(|io| {
+                let mut driver = Driver::new(&key, &cwd, io);
+                driver.previous = expected_turn;
+                driver.run(target, lease, text)
+            });
             match result {
                 Err(e) => bridge::report(&key, e),
                 Ok(()) => bridge::closed(&key),

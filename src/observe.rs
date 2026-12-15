@@ -1,5 +1,9 @@
 //! Opt-in, local-only observer. Native change notifications are hints, not a ledger.
 //! A periodic, bounded reconciliation covers startup, missed events and clock changes.
+#[path = "observe/identity.rs"]
+mod identity;
+#[path = "observe/preview.rs"]
+mod preview;
 #[path = "observe/record.rs"]
 mod record;
 use crate::bridge;
@@ -11,7 +15,7 @@ use std::{
     env,
     fs::{self, File, Metadata},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{
         mpsc::{self, Receiver},
@@ -25,6 +29,9 @@ const MAX_FILES: usize = 48;
 const MAX_AGE: u64 = 7 * 24 * 3600;
 const TAIL: u64 = 256 * 1024;
 const MAX_LINE: usize = 128 * 1024;
+// Large desktop instructions can push session_meta over the normal line limit.
+// This exception applies to the header alone, never to large tool results.
+const MAX_HEADER: usize = 512 * 1024;
 const DEBOUNCE: Duration = Duration::from_millis(175);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -230,9 +237,15 @@ impl Cursor {
                 // entire startup history to locate its tail.
                 let mut head = Vec::new();
                 file.rewind()?;
-                file.by_ref().take(MAX_LINE as u64).read_to_end(&mut head)?;
-                if let Some(end) = head.iter().position(|b| *b == b'\n') {
-                    self.record.line(src, &head[..end], seconds(modified), true);
+                let limit = if src == Source::Codex {
+                    MAX_HEADER
+                } else {
+                    MAX_LINE
+                };
+                BufReader::new(file.by_ref().take(len.min(limit as u64)))
+                    .read_until(b'\n', &mut head)?;
+                if head.ends_with(b"\n") {
+                    self.record.line(src, &head, seconds(modified), true);
                 }
                 self.record.partial = true;
                 self.offset = len - TAIL;
@@ -249,7 +262,11 @@ impl Cursor {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if part.len() > MAX_LINE {
+            let oversized_header = src == Source::Codex
+                && self.offset == 0
+                && part.len() > MAX_LINE
+                && part.len() <= MAX_HEADER;
+            if part.len() > MAX_LINE && !oversized_header {
                 self.record.partial = true;
                 self.skip = true;
             }
@@ -261,7 +278,8 @@ impl Cursor {
                 break;
             }
             if !self.skip && part.len() > 1 {
-                self.record.line(src, part, seconds(modified), false);
+                self.record
+                    .line(src, part, seconds(modified), oversized_header);
             }
             self.skip = false;
             self.offset += part.len() as u64;
@@ -277,48 +295,6 @@ impl Cursor {
 struct Reader {
     files: HashMap<PathBuf, (Source, Cursor)>,
     sent: HashMap<String, (u64, bool)>,
-}
-
-// A text field from the transcript alone cannot grant a continuation. Require
-// independent evidence of the exact id from the canonical client filename.
-fn session_id<'a>(key: &'a str, source: Source, path: &Path, cwd: &str) -> Option<&'a str> {
-    let (prefix, id) = key.split_once(':')?;
-    if id.len() != 36
-        || !id.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-    {
-        return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    match source {
-        Source::Codex
-            if prefix == "codex"
-                && stem.starts_with("rollout-")
-                && stem.strip_suffix(id).is_some_and(|v| v.ends_with('-')) => {}
-        Source::Claude if prefix == "claude" && stem == id => {}
-        _ => return None,
-    }
-    let p = Path::new(cwd);
-    if !p.is_absolute()
-        || p.components().any(|c| matches!(c, Component::ParentDir))
-        || cwd
-            .chars()
-            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-    {
-        return None;
-    }
-    // Never touch a network share because a log names it as the working folder.
-    #[cfg(windows)]
-    if !matches!(p.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_)))
-    {
-        return None;
-    }
-    p.is_dir().then_some(id)
 }
 
 impl Reader {
@@ -380,35 +356,63 @@ impl Reader {
     fn emit(&mut self, now: u64, mut send: impl FnMut(&str, Value)) {
         // Logs may be copied, resumed, or split into segments. Publish at most one
         // read-only snapshot per actual session, preferring its newest activity.
-        type RankedRow<'a> = ((u64, Option<SystemTime>, &'a Path), Value);
+        type RankedRow<'a> = ((u64, Option<SystemTime>, &'a Path), Option<u64>, Value);
         let mut rows: HashMap<String, RankedRow> = HashMap::new();
         for (path, (src, c)) in &self.files {
             if let Some((id, mut v)) = c.record.snapshot(*src, now) {
-                v["sessionId"] = Value::from(
-                    session_id(&id, *src, path, v["cwd"].as_str().unwrap_or_default())
-                        .unwrap_or(""),
-                );
+                identity::annotate(&id, *src, path, &mut v);
                 let rank = (
                     v["updated"].as_u64().unwrap_or_default(),
                     c.modified,
                     path.as_path(),
                 );
-                if rows.get(&id).is_none_or(|(current, _)| *current < rank) {
-                    rows.insert(id, (rank, v));
+                if let Some((current, account, old)) = rows.get_mut(&id) {
+                    if *src == Source::Codex
+                        && *account == c.record.account
+                        && old["sessionId"] != ""
+                        && v["sessionId"] != ""
+                    {
+                        // A new segment may contain just one of the two billing windows.
+                        // Reuse only a still-valid reading for this thread and account.
+                        let (newer, older) = if *current < rank {
+                            (&mut v, &*old)
+                        } else {
+                            (old, &v)
+                        };
+                        for (key, stamp, reset) in crate::usage::WINDOWS {
+                            if older[key].as_i64().is_some_and(|n| n >= 0)
+                                && (newer[key] == -1
+                                    || older[stamp].as_u64() > newer[stamp].as_u64())
+                            {
+                                for field in [key, stamp, reset] {
+                                    newer[field] = older[field].clone();
+                                }
+                            }
+                        }
+                    }
+                    if *current >= rank {
+                        continue;
+                    }
                 }
+                rows.insert(id, (rank, c.record.account, v));
             }
         }
-        for (key, (_, running)) in &self.sent {
-            if *running && !rows.contains_key(key) {
+        for (key, (_, retained)) in &self.sent {
+            if *retained && !rows.contains_key(key) {
                 send(
                     key,
-                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1,"sessionId":""}),
+                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1,"weekly":-1,"sessionId":"","turnId":"","lastUser":"","lastAssistant":"","identityProbe":false,"identityHint":"日志已移出观察范围"}),
                 );
             }
         }
         self.sent.retain(|id, _| rows.contains_key(id));
-        for (id, (_, v)) in rows {
-            let state = (hash(&v), v["status"] == "running" || v["sessionId"] != "");
+        for (id, (_, _, v)) in rows {
+            let retain = v["status"] == "running"
+                || v["sessionId"] != ""
+                || v["identityProbe"] == true
+                || v["lastUser"] != ""
+                || v["lastAssistant"] != "";
+            let state = (hash(&v), retain);
             if self.sent.insert(id.clone(), state) != Some(state) {
                 send(&id, v);
             }
@@ -591,24 +595,6 @@ pub fn run(stop: Receiver<()>) {
 #[path = "observe/tests.rs"]
 mod tests;
 
-#[test]
-fn continuations_require_matching_source_file_id_and_project() {
-    let id = "12345678-1234-4321-b321-123456789abc";
-    let file = PathBuf::from(format!("rollout-2026-12-15T10-00-00-{id}.jsonl"));
-    let key = format!("codex:{id}");
-    let root = std::env::temp_dir();
-    let dir = root.to_str().unwrap();
-    assert_eq!(session_id(&key, Source::Codex, &file, dir), Some(id));
-    assert!(session_id(&key, Source::Codex, &file, "relative").is_none());
-    assert!(session_id(&key, Source::Claude, &file, dir).is_none());
-    assert!(session_id(&key, Source::Codex, Path::new("rollout-fake.jsonl"), dir).is_none());
-    assert_eq!(
-        session_id(
-            &format!("claude:{id}"),
-            Source::Claude,
-            Path::new(&format!("{id}.jsonl")),
-            dir
-        ),
-        Some(id)
-    );
-}
+#[cfg(test)]
+#[path = "observe/regression.rs"]
+mod regression;

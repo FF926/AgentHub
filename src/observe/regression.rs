@@ -1,0 +1,122 @@
+//! Regressions for observing an external desktop Codex in its original project.
+use super::*;
+use serde_json::json;
+
+const THREAD: &str = "01a0fdc1-6ed0-7cf0-a598-909c75581085";
+const SEGMENT: &str = "01a10216-a179-7500-b703-d6808442b07f";
+const TURN: &str = "01a27972-f160-7f81-9384-8f555f7038fd";
+
+#[test]
+fn codex_segment_uses_original_id_and_turn_after_large_header() {
+    let project = std::env::temp_dir();
+    for size in [MAX_LINE + 10, TAIL as usize + 2000] {
+        let path = project.join(format!(
+            "rollout-test-{}-{size}-{THREAD}_{SEGMENT}.jsonl",
+            std::process::id()
+        ));
+        let meta = json!({"type":"session_meta","payload":{"id":THREAD.to_ascii_uppercase(),"cwd":project,"base_instructions":"x".repeat(size)}});
+        let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}});
+        let user = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":THREAD,"turn_id":TURN,"item":{"type":"UserMessage","content":[{"type":"text","text":"检查项目"}]}}});
+        let tool = json!({"type":"response_item","payload":{"type":"function_call_output","output":"private output"}});
+        fs::write(
+            &path,
+            format!("\u{feff}{meta}\r\n{start}\r\n{user}\r\n{tool}\r\n"),
+        )
+        .unwrap();
+        let mut cursor = Cursor::default();
+        let result = cursor.refresh(&path, Source::Codex);
+        fs::remove_file(&path).unwrap();
+        result.unwrap();
+        let mut reader = Reader::default();
+        reader.files.insert(path, (Source::Codex, cursor));
+        let mut rows = vec![];
+        reader.emit(seconds(SystemTime::now()), |_, v| rows.push(v));
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r["sessionId"], THREAD);
+        assert_eq!(r["turnId"], TURN);
+        assert_eq!(r["lastUser"], "检查项目");
+        assert_eq!(r["status"], "running");
+        assert_eq!(r["summary"], "已收到工具结果");
+        assert_eq!(r["identityHint"], "");
+        assert!(!r.to_string().contains("private output"));
+    }
+}
+
+fn feed(record: &mut Record, v: Value, at: u64) {
+    record.line(Source::Codex, v.to_string().as_bytes(), at, false);
+}
+
+#[test]
+fn late_completion_and_error_cannot_release_the_wrong_turn() {
+    let mut r = Record::default();
+    feed(
+        &mut r,
+        json!({"type":"session_meta","payload":{"session_id":THREAD,"cwd":std::env::temp_dir()}}),
+        1000,
+    );
+    feed(
+        &mut r,
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}}),
+        1001,
+    );
+    feed(
+        &mut r,
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":SEGMENT}}),
+        1002,
+    );
+    let (id, v) = r.snapshot(Source::Codex, 1003).unwrap();
+    assert_eq!(id, format!("codex:{THREAD}"));
+    assert_eq!(v["turnId"], TURN);
+    assert_eq!(v["status"], "running");
+    feed(
+        &mut r,
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":TURN,"error":"private error"}}),
+        1004,
+    );
+    let (_, v) = r.snapshot(Source::Codex, 1005).unwrap();
+    assert_eq!(v["status"], "error");
+    assert!(!v.to_string().contains("private error"));
+}
+
+#[test]
+fn joins_live_windows_only_for_segments_of_same_account() {
+    for (account, short) in [("account1", 80), ("account2", -1)] {
+        let mut reader = Reader::default();
+        for (suffix, account, at, period) in [
+            (String::new(), "account1", 2000, 300),
+            (format!("_{SEGMENT}"), account, 2100, 10080),
+        ] {
+            let mut c = Cursor::default();
+            let path = PathBuf::from(format!(
+                "rollout-2026-12-15T10-00-00-{THREAD}{suffix}.jsonl"
+            ));
+            feed(
+                &mut c.record,
+                json!({"type":"session_meta","payload":{"id":THREAD,"cwd":std::env::temp_dir(),"creator_account_id":account}}),
+                at,
+            );
+            feed(
+                &mut c.record,
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}}),
+                at,
+            );
+            feed(
+                &mut c.record,
+                json!({"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":period,"used_percent":20,"resets_at":at+150}}}}),
+                at,
+            );
+            reader.files.insert(path, (Source::Codex, c));
+        }
+        let mut rows = vec![];
+        reader.emit(2110, |_, v| rows.push(v));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["weekly"], 80);
+        assert_eq!(rows[0]["quota"], short);
+        if short > 0 {
+            reader.emit(2160, |_, v| rows.push(v));
+            assert_eq!(rows[1]["weekly"], 80);
+            assert_eq!(rows[1]["quota"], -1);
+        }
+    }
+}

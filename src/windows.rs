@@ -4,6 +4,7 @@ mod draw;
 mod layout;
 mod model;
 use draw::*;
+use layout::{MAX_HEIGHT, MAX_WIDTH};
 use model::*;
 use serde_json::{json, Value};
 use std::{
@@ -22,7 +23,9 @@ use windows_sys::Win32::{
         Threading::CreateMutexW,
     },
     UI::{
-        Controls::{EM_SETLIMITTEXT, WM_MOUSEHOVER, WM_MOUSELEAVE},
+        Controls::{
+            EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER, WM_MOUSELEAVE,
+        },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
         Shell::*,
@@ -57,6 +60,7 @@ enum Page {
     Settings,
     Usage,
     Start(&'static str),
+    Project(&'static str, Target, String),
     Detail(Target),
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -67,9 +71,12 @@ enum Cmd {
     StartWith(&'static str),
     Refresh,
     CancelQueue(Target),
+    Verify(Target),
+    Project(Target),
     Browse,
     Back,
     Usage,
+    Meter(&'static str),
     Settings,
     Tab(u8),
     Open(Target),
@@ -94,6 +101,7 @@ struct Press {
     origin: RECT,
     cmd: Cmd,
     drag: bool,
+    draggable: bool,
     hwnd: HWND,
 }
 struct App {
@@ -118,6 +126,7 @@ struct App {
     choice_base: usize,
     dock: Dock,
     tab: u8,
+    preview: Option<&'static str>,
     expanded: bool,
     pinned: bool,
     offset: usize,
@@ -280,15 +289,55 @@ impl App {
             }
         }
     }
-    fn snapshot(&mut self) {
+    fn selected_cwd(&self) -> &str {
+        match &self.page {
+            Page::Project(_, _, path) => path,
+            _ => &self.cwd,
+        }
+    }
+    unsafe fn snapshot(&mut self) -> Value {
+        let before = self.snapshot.take();
         self.snapshot = agenthub::request(json!({"op":"snapshot"}));
         let count = filtered(&self.snapshot, self.tab).len();
-        self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4)
+        self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4);
+        // Verification and dispatch are asynchronous. Follow only an exact
+        // observed identity, even if the user moved away from its open card.
+        for old in sessions(&before) {
+            let old_page = Page::Detail(target(old));
+            if self.page != old_page && !self.drafts.contains_key(&old_page) {
+                continue;
+            }
+            let Some(new) = sessions(&self.snapshot)
+                .iter()
+                .find(|new| follows_thread(old, new))
+            else {
+                continue;
+            };
+            let next = Page::Detail(target(new));
+            if self.page == old_page {
+                self.page = next.clone();
+                if self.bound.as_ref() == Some(&old_page) {
+                    self.bound = if new["relay"] == "delivered" {
+                        None
+                    } else {
+                        Some(next.clone())
+                    };
+                }
+                if old["request"] != new["request"] {
+                    self.focused = None;
+                }
+            }
+            if let Some(text) = self.drafts.remove(&old_page) {
+                if new["relay"] != "delivered" {
+                    self.drafts.insert(next, text);
+                }
+            }
+        }
+        before
     }
     unsafe fn update(&mut self) {
         PENDING.store(false, Ordering::Release);
-        let before = self.snapshot.take();
-        self.snapshot();
+        let before = self.snapshot();
         let mut bounce = false;
         if !self.quiet && self.demo() == (before["demo"] == true) {
             let event = sessions(&self.snapshot).iter().find(|t| {
@@ -299,7 +348,7 @@ impl App {
                 }
                 let last = sessions(&before).iter().find(|v| v["id"] == t["id"]);
                 last.map_or(incoming || pending(t), |v| {
-                    v["status"] != t["status"] || v["request"] != t["request"]
+                    v["status"] != t["status"] || (pending(t) && v["request"] != t["request"])
                 })
             });
             if let Some(t) = event {
@@ -342,6 +391,7 @@ impl App {
         self.pinned = true;
         self.expanded = true;
         self.hidden = false;
+        self.preview = None;
         self.focused = None;
         SetFocus(self.hwnd);
         KillTimer(self.hwnd, AUTO_CLOSE);
@@ -379,8 +429,8 @@ impl App {
     unsafe fn refresh(&mut self) {
         let r = work(self.position);
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
-            .min(96 * (r.right - r.left) / 628)
-            .min(96 * (r.bottom - r.top) / 566)
+            .min(96 * (r.right - r.left) / MAX_WIDTH)
+            .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
             .max(48);
         let mut f = self.layout(d);
         let (w, h) = (px(d, f.width), px(d, f.height));
@@ -397,7 +447,9 @@ impl App {
                 || last.width != f.width
                 || last.height != f.height
                 || last.strip.0 != f.strip.0
-                || last.panel.map(|v| v.3) != f.panel.map(|v| v.3)
+                || last.strip.2 != f.strip.2
+                || last.strip.3 != f.strip.3
+                || last.panel.map(|v| (v.0, v.1, v.2, v.3)) != f.panel.map(|v| (v.0, v.1, v.2, v.3))
         });
         if reflow {
             f.region(self.hwnd);
@@ -430,6 +482,9 @@ impl App {
                 let v = self.drafts.get(&self.page).map_or("", String::as_str);
                 SetWindowTextW(self.input, wide(v).as_ptr());
                 self.bound = Some(self.page.clone());
+                // Reopening a draft resumes editing at its end.
+                SendMessageW(self.input, EM_SETSEL, usize::MAX, -1);
+                SendMessageW(self.input, EM_SCROLLCARET, 0, 0);
             }
             place_child(self.input, area, d);
         } else {
@@ -494,12 +549,13 @@ impl App {
             String::new()
         };
         let cmd = match &p {
-            Page::Start(agent) => {
-                if !self.cwd.is_empty() && read_text(self.detail) != self.cwd {
+            Page::Start(agent) | Page::Project(agent, _, _) => {
+                let cwd = self.selected_cwd();
+                if !cwd.is_empty() && read_text(self.detail) != cwd {
                     self.error = "请重新选择并核对项目目录。".into();
                     return;
                 }
-                let Some(req) = start_command(&self.snapshot, agent, &self.cwd, &typed) else {
+                let Some(req) = start_command(&self.snapshot, agent, cwd, &typed) else {
                     self.error = if provider(&self.snapshot, agent)["canStart"] != true {
                         format!("{agent} 暂不可用，请查看接入说明。")
                     } else {
@@ -519,6 +575,13 @@ impl App {
                     self.error = "请重新核对完整请求。".into();
                     return;
                 }
+                if matches!(
+                    s(t, "relay"),
+                    "verify" | "verifying" | "sending" | "delivered"
+                ) {
+                    self.error = "请先确认连接状态，再手动发送。".into();
+                    return;
+                }
                 let choice = self.choice.and_then(|i| choices(t).get(i).copied());
                 let text = if typed.trim().is_empty() {
                     choice.unwrap_or("")
@@ -529,8 +592,10 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
-                if matches!(s(t, "relay"), "resume" | "queue") {
-                    let timing = if t["relay"] == "queue" {
+                if matches!(s(t, "relay"), "resume" | "queue" | "enqueue") {
+                    let timing = if t["relay"] == "enqueue" {
+                        "提交至原客户端队列，使用原会话的权限。已提交的消息退出后仍然保留。"
+                    } else if t["relay"] == "queue" {
                         "本轮正常结束后自动续聊。排队 30 分钟后过期，关闭观察或退出将取消。"
                     } else {
                         "将恢复这条历史会话，请确认原窗口已停止操作。"
@@ -548,7 +613,15 @@ impl App {
             }
             _ => return,
         };
+        let native = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v|v["relay"]=="enqueue"));
         if self.operation(cmd) {
+            if native {
+                self.save_draft();
+                return;
+            }
+            if let Page::Project(_, original, _) = &p {
+                self.drafts.remove(&Page::Detail(original.clone()));
+            }
             self.bound = None;
             self.drafts.remove(&p);
             SetWindowTextW(self.input, wide("").as_ptr());
@@ -558,9 +631,13 @@ impl App {
         }
     }
     unsafe fn act(&mut self, c: Cmd) {
-        let focus_editor = matches!(c, Cmd::Open(_) | Cmd::StartWith(_) | Cmd::New);
+        let focus_editor = matches!(
+            c,
+            Cmd::Open(_) | Cmd::StartWith(_) | Cmd::New | Cmd::Project(_) | Cmd::Verify(_)
+        );
         self.error.clear();
         self.focused = None;
+        self.preview = None;
         match c {
             Cmd::Toggle | Cmd::Fold => {
                 if self.hidden || !self.expanded || (c == Cmd::Toggle && !self.pinned) {
@@ -578,8 +655,49 @@ impl App {
                 self.offset = 0;
                 self.page(Page::Tasks);
             }
-            Cmd::Open(key) => self.page(Page::Detail(key)),
-            Cmd::Usage => {
+            Cmd::Open(key) => {
+                let auto = resolve(&self.snapshot, &key).and_then(|t| {
+                    if self.demo()
+                        || !s(t, "verifyError").is_empty()
+                        || provider(&self.snapshot, "Codex")["canStart"] != true
+                    {
+                        None
+                    } else {
+                        verify_command(t)
+                    }
+                });
+                self.page(Page::Detail(key));
+                if let Some(req) = auto {
+                    self.operation(req);
+                }
+            }
+            Cmd::Verify(key) => {
+                if self.page == Page::Detail(key.clone()) && !self.demo() {
+                    if let Some(req) = resolve(&self.snapshot, &key).and_then(verify_command) {
+                        self.operation(req);
+                    } else {
+                        self.error = "会话已更新，请重新确认目标。".into();
+                    }
+                }
+            }
+            Cmd::Project(key) => {
+                if self.page != Page::Detail(key.clone()) || self.demo() {
+                    return;
+                }
+                let Some(t) = resolve(&self.snapshot, &key) else {
+                    return;
+                };
+                let Some(agent) = project_agent(t) else {
+                    return;
+                };
+                let next = Page::Project(agent, key, s(t, "cwd").to_owned());
+                self.save_draft();
+                if let Some(text) = self.drafts.get(&self.page).cloned() {
+                    self.drafts.entry(next.clone()).or_insert(text);
+                }
+                self.page(next);
+            }
+            Cmd::Usage | Cmd::Meter(_) => {
                 self.offset = 0;
                 self.page(Page::Usage)
             }
@@ -612,7 +730,17 @@ impl App {
                     self.cwd = path;
                 }
             }
-            Cmd::Back => self.page(Page::Tasks),
+            Cmd::Back => {
+                if let Page::Project(_, key, _) = &self.page {
+                    if resolve(&self.snapshot, key).is_some() {
+                        self.page(Page::Detail(key.clone()));
+                    } else {
+                        self.page(Page::Tasks);
+                    }
+                } else {
+                    self.page(Page::Tasks);
+                }
+            }
             Cmd::Choose(k, j) => {
                 if self.page == Page::Detail(k) {
                     self.choice = if self.choice == Some(j) {
@@ -764,18 +892,75 @@ impl App {
         let (Some(q), Some(a)) = (find("question"), find("approval")) else {
             return false;
         };
+        self.act(Cmd::Fold);
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp")) {
+            return false;
+        }
+        // Validate input-free, nonactivating hover previews on each docking edge.
+        let old_dock = self.dock;
+        self.preview = Some("Codex");
+        for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
+            self.dock = dock;
+            let tip = self.layout(144);
+            if tip.panel.is_none()
+                || tip.input.is_some()
+                || tip.detail.is_some()
+                || tip.hits.iter().any(|(a, _)| {
+                    a.0 < 0 || a.1 < 0 || a.0 + a.2 > tip.width || a.1 + a.3 > tip.height
+                })
+            {
+                return false;
+            }
+        }
+        self.dock = old_dock;
+        self.preview = None;
+        // Fictional observed session, never passed to the bridge. Exercise the
+        // exact detail composer, including native edits, without contacting a CLI.
+        let sample = json!({
+            "id":"display-only","agent":"Codex","project":"remote-sensing-platform",
+            "cwd":r"D:\Projects\remote-sensing-platform","sourceId":"codex:01234567-89ab-4cde-8000-000000000001",
+            "sessionId":"01234567-89ab-4cde-8000-000000000001","status":"running","summary":"正在核对地图切片",
+            "canReply":true,"canText":true,"readonly":false,"verified":true,"relay":"enqueue",
+            "request":"display-only","options":[],
+            "replyHint":"交给原 Codex，在当前任务后执行，沿用原会话权限。",
+            "lastUser":"帮我检查底图加载失败的原因。",
+            "lastAssistant":"发现两张切片请求超时，正在核对服务日志。"
+        });
+        let shown = Page::Detail(target(&sample));
+        let Some(rows) = self.snapshot["sessions"].as_array_mut() else {
+            return false;
+        };
+        rows.push(sample);
+        self.page(shown.clone());
+        self.refresh();
+        if self.bound.as_ref() != Some(&shown) || self.rendered.is_none() {
+            return false;
+        }
+        SetWindowTextW(
+            self.input,
+            wide("再查一下缓存命中率，列出超时的图幅编号。").as_ptr(),
+        );
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp")) {
+            return false;
+        }
+        self.bound = None;
+        self.page = Page::Tasks;
+        self.snapshot();
         self.act(Cmd::Open(q.clone()));
         if self.rendered.is_none() || self.bound.is_none() {
             return false;
         }
-        let draft = "测试草稿";
+        let draft = "先重试 3 次，仍然失败就记录图幅编号。";
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.act(Cmd::Usage);
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-usage.bmp")) {
+            return false;
+        }
         let usage = self.layout(96);
         if usage
             .hits
             .iter()
-            .filter(|(_, c)| matches!(c, Cmd::Usage))
+            .filter(|(_, c)| matches!(c, Cmd::Meter(_)))
             .count()
             < AGENTS.len()
         {
@@ -853,8 +1038,10 @@ impl App {
     }
     unsafe fn alert_open(&mut self, notify: bool) {
         // Never switch the target underneath a draft or an approval.
-        if matches!(self.page, Page::Detail(_) | Page::Start(_))
-            && (self.expanded || self.drafts.contains_key(&self.page))
+        if matches!(
+            self.page,
+            Page::Detail(_) | Page::Start(_) | Page::Project(..)
+        ) && (self.expanded || self.drafts.contains_key(&self.page))
         {
             self.hidden = false;
             self.pinned = true;
@@ -900,6 +1087,11 @@ impl App {
                     origin: bounds(m.hwnd),
                     cmd: c,
                     drag: false,
+                    draggable: pet
+                        || VIEW.with(|view| {
+                            let f = view.borrow();
+                            f.dpi > 0 && f.strip.contains(x * 96 / f.dpi, y * 96 / f.dpi)
+                        }),
                     hwnd: m.hwnd,
                 });
                 SetCapture(m.hwnd);
@@ -913,7 +1105,7 @@ impl App {
                     let at = cursor();
                     let dx = at.x - p.point.x;
                     let dy = at.y - p.point.y;
-                    if p.cmd == Cmd::Toggle && (dx.abs() + dy.abs() >= 5 || p.drag) {
+                    if p.draggable && (dx.abs() + dy.abs() >= px(self.dpi, 5) || p.drag) {
                         p.drag = true;
                         SetWindowPos(
                             m.hwnd,
@@ -929,11 +1121,25 @@ impl App {
                     KillTimer(self.hwnd, AUTO_CLOSE);
                     let mut tm = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE | if !self.expanded { TME_HOVER } else { 0 },
+                        dwFlags: TME_LEAVE | TME_HOVER,
                         hwndTrack: self.hwnd,
-                        dwHoverTime: 250,
+                        dwHoverTime: 210,
                     };
                     TrackMouseEvent(&mut tm);
+                    if self.preview.is_some() {
+                        match hit() {
+                            Some(Cmd::Meter(name)) if self.preview != Some(name) => {
+                                self.preview = Some(name);
+                                self.refresh();
+                            }
+                            Some(Cmd::Meter(_)) => {}
+                            _ if self.expanded => {
+                                self.preview = None;
+                                self.refresh();
+                            }
+                            _ => {}
+                        }
+                    }
                     VIEW.with(|v| {
                         let mut frame = v.borrow_mut();
                         let h = frame.at(x, y);
@@ -973,6 +1179,7 @@ impl App {
                             Dock::Free
                         };
                     }
+                    self.preview = None;
                     self.refresh();
                 } else if pet {
                     self.alert_open(false)
@@ -980,20 +1187,35 @@ impl App {
                     self.act(p.cmd);
                 }
             }
-            WM_MOUSEHOVER if !self.expanded && !pet && self.press.is_none() => {
-                self.expanded = true;
-                self.pinned = false;
-                self.refresh();
+            WM_MOUSEHOVER if !pet && self.press.is_none() => {
+                // Hover does not grab focus or expose a previous draft.
+                if let Some(Cmd::Meter(name)) = hit() {
+                    if self.preview != Some(name) {
+                        self.preview = Some(name);
+                        self.refresh();
+                    }
+                } else if !self.expanded && matches!(hit(), Some(Cmd::Tab(_) | Cmd::Toggle)) {
+                    self.preview = None;
+                    self.page = Page::Tasks;
+                    self.expanded = true;
+                    self.pinned = false;
+                    self.refresh();
+                }
             }
             WM_MOUSELEAVE if !pet => {
                 VIEW.with(|v| v.borrow_mut().hover = None);
                 invalidate(self.hwnd);
-                if self.expanded
-                    && !self.pinned
-                    && self.press.is_none()
-                    && matches!(self.page, Page::Tasks | Page::Usage)
+                if self.preview.is_some() && self.expanded {
+                    self.preview = None;
+                    self.refresh();
+                }
+                if self.press.is_none()
+                    && (self.preview.is_some()
+                        || (self.expanded
+                            && !self.pinned
+                            && matches!(self.page, Page::Tasks | Page::Usage)))
                 {
-                    SetTimer(self.hwnd, AUTO_CLOSE, 380, None);
+                    SetTimer(self.hwnd, AUTO_CLOSE, 340, None);
                 }
             }
             WM_MOUSEWHEEL if !pet && self.page == Page::Tasks => {
@@ -1015,8 +1237,26 @@ impl App {
             }
             return true;
         }
+        if ctrl && key == VK_N && !self.demo() {
+            self.act(Cmd::New);
+            return true;
+        }
+        if ctrl && key == VK_U {
+            self.act(Cmd::Usage);
+            return true;
+        }
+        if ctrl && key == VK_R && self.page == Page::Usage {
+            self.act(Cmd::Refresh);
+            return true;
+        }
         if m.hwnd == self.input && key == VK_RETURN && ctrl {
             if m.lParam & (1 << 30) == 0 {
+                if let Page::Detail(k) = &self.page {
+                    if resolve(&self.snapshot, k).is_some_and(|v| v["relay"] == "verify") {
+                        self.act(Cmd::Verify(k.clone()));
+                        return true;
+                    }
+                }
                 self.act(Cmd::Send(self.page.clone()))
             }
             return true;
@@ -1090,24 +1330,37 @@ impl App {
             HIDE => self.act(Cmd::Hide),
             POPUP => self.popup(),
             WM_KEYDOWN => return self.key(m),
+            WM_MOUSEWHEEL
+                if m.hwnd == self.input
+                    || m.hwnd == self.detail
+                    || (m.hwnd == self.hwnd && self.rendered.is_some()) =>
+            {
+                // Keep the IME-friendly native multiline edit without legacy
+                // white scrollbars. The wheel scrolls either text area.
+                let ctrl = if m.hwnd == self.input {
+                    self.input
+                } else {
+                    self.detail
+                };
+                let delta = (m.wParam >> 16) as i16;
+                SendMessageW(ctrl, EM_LINESCROLL, 0, if delta > 0 { -3 } else { 3 });
+            }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == AUTO_CLOSE => {
                 KillTimer(self.hwnd, AUTO_CLOSE);
                 let mut at = cursor();
                 ScreenToClient(self.hwnd, &mut at);
-                let r = VIEW.with(|v| {
+                let inside = VIEW.with(|v| {
                     let f = v.borrow();
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: px(f.dpi, f.width),
-                        bottom: px(f.dpi, f.height),
-                    }
+                    let strip = f.strip.scaled(f.dpi);
+                    let panel = f.panel.map(|a| a.scaled(f.dpi));
+                    PtInRect(&strip, at) != 0 || panel.is_some_and(|r| PtInRect(&r, at) != 0)
                 });
-                if !self.pinned
-                    && self.press.is_none()
-                    && PtInRect(&r, at) == 0
-                    && matches!(self.page, Page::Tasks | Page::Usage)
+                if self.press.is_none()
+                    && !inside
+                    && (self.preview.is_some()
+                        || (!self.pinned && matches!(self.page, Page::Tasks | Page::Usage)))
                 {
+                    self.preview = None;
                     self.expanded = false;
                     self.refresh();
                 }
@@ -1230,7 +1483,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
             0,
             wide("EDIT").as_ptr(),
             null(),
-            WS_CHILD | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | extra) as u32,
+            WS_CHILD | WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | extra) as u32,
             0,
             0,
             1,
@@ -1272,6 +1525,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         choice_base: 0,
         dock: Dock::Free,
         tab: 0,
+        preview: None,
         expanded: true,
         pinned: true,
         offset: 0,

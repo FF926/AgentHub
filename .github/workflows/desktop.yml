@@ -57,10 +57,20 @@ jobs:
           cargo -V
       - name: Run tests
         run: cargo test --locked
+      - name: Test observed Codex identities and segmented transcripts
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          cargo build --locked --bin agenthub
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python scripts/verify-observed.py --hub target/debug/agenthub.exe
+          else
+            python3 scripts/verify-observed.py --hub target/debug/agenthub
+          fi
       - name: Test quota windows and concurrent ACP sessions with local fixtures
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked --bin agenthub
           python3 scripts/verify-usage.py --hub target/debug/agenthub
           python3 scripts/verify-acp.py --hub target/debug/agenthub
       - name: Check the native IPC bridge
@@ -77,6 +87,19 @@ jobs:
           name: agenthub-windows.bmp
           path: dist/agenthub-windows.bmp
           archive: false
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      - name: Save Windows pill, conversation and usage screenshots
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agenthub-views
+          path: |
+            dist/agenthub-pill.bmp
+            dist/agenthub-detail.bmp
+            dist/agenthub-usage.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true

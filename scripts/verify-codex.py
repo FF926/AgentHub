@@ -27,6 +27,9 @@ NEXT = "next-450"
 EXTERNAL = "external-627"
 QUEUED = "queued-702"
 CANCELLED = "cancelled-331"
+NATIVE = "native-original-451"
+TO_ACTIVE = "原会话正在运行·143"
+TO_IDLE = "同一窗口再追问·572"
 
 
 def check(ok, msg):
@@ -43,15 +46,28 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             check(0 < size <= 8 * 1024 * 1024, "Invalid local request length")
             items = json.loads(self.rfile.read(size))["input"]
-            body = json.dumps(items)
-            hits = [marker for marker in (*TRIALS, EXTERNAL) if marker in body]
+            body = json.dumps(items, ensure_ascii=False)
+            hits = [marker for marker in (*TRIALS, EXTERNAL, NATIVE) if marker in body]
             check(len(hits) == 1, "Model saw mixed or missing conversation markers")
             marker = hits[0]
             follow = FOLLOW in body
             check(not follow or marker == "probe-M-821", "New turn targeted the wrong thread")
             answers = [i["output"] for i in items if i.get("type") == "function_call_output"]
             check(CANCELLED not in body, "A cancelled message was submitted")
-            if marker == EXTERNAL:
+            if marker == NATIVE:
+                check(QUEUED not in body, "Local queue crossed into the native test thread")
+                if TO_ACTIVE not in body:
+                    check(TO_IDLE not in body, "Missing first native submission")
+                    self.server.native_started.set()
+                    check(self.server.native_release.wait(35), "Native task was not released")
+                    stage = "original"
+                else:
+                    check(self.server.native_release.is_set(), "Submission ran into an unfinished turn")
+                    check(body.count(TO_ACTIVE) == 1 and body.count(TO_IDLE) <= 1, "Duplicate native submission")
+                    stage = "native-idle" if TO_IDLE in body else "native-active"
+                item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
+                            status="completed", content=[dict(type="output_text", text=stage + " " + marker)])
+            elif marker == EXTERNAL:
                 if QUEUED not in body:
                     self.server.external_started.set()
                     check(self.server.external_release.wait(35), "External task was not released")
@@ -336,8 +352,63 @@ enabled = false
             turns = reader.rpc(2, "thread/read", dict(threadId=tid, includeTurns=True))["thread"]["turns"]
             check(len(turns) == 2 and json.dumps(turns[1]).count(QUEUED) == 1 and
                   CANCELLED not in json.dumps(turns), "Queued turn missing, duplicated or misrouted")
+        # A different Codex still owns this thread. Check active AND idle
+        # submissions through the original client's real shared queue. The
+        # original app-server must never be stopped or replaced by AgentHub.
+        with Peer([codex, "app-server"], env, workspace) as original:
+            original.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_queue", version="0.3.0"),
+                                               capabilities=dict(experimentalApi=True)))
+            original.write({"method": "initialized"})
+            thread = original.rpc(2, "thread/start", dict(cwd=str(workspace), sandbox="read-only",
+                                  environments=[], ephemeral=False, approvalPolicy="on-request"))["thread"]
+            tid = thread["id"]
+            origin = "codex:" + tid
+            original.rpc(3, "turn/start", dict(threadId=tid,
+                         input=[dict(type="text", text=NATIVE, text_elements=[])]))
+            check(fixture.native_started.wait(15), "Original native turn did not start")
+
+            def verify_and_send(row, text):
+                hub.hub("verifyThread", ok=False, id=row["id"], request="outdated")
+                hub.hub("verifyThread", id=row["id"], request=row["request"])
+                verified = find(lambda r: r["id"] == row["id"] and r.get("relay") == "enqueue")
+                check(verified["status"] == row["status"], "Wrong external status")
+                cmd = dict(id=verified["id"], request=verified["request"], text=text)
+                hub.hub("send", **cmd)
+                hub.hub("send", ok=False, **cmd)
+
+            def completed(turn_count):
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    history = original.rpc(10 + turn_count, "thread/read",
+                                           dict(threadId=tid, includeTurns=True))["thread"]
+                    check(history["id"] == tid, "Wrong original thread")
+                    turns = history["turns"]
+                    if len(turns) == turn_count and all(t["status"] == "completed" for t in turns):
+                        return json.dumps(turns, ensure_ascii=False)
+                    time.sleep(0.1)
+                raise TimeoutError("Original Codex did not execute the queued turn")
+
+            try:
+                active = find(lambda r: r.get("relay") == "queue" and r["status"] == "running")
+                verify_and_send(active, TO_ACTIVE)
+                find(lambda r: r.get("relay") == "delivered")
+                queued = original.rpc(4, "thread/queue/list", dict(threadId=tid))["data"]
+                check(len(queued) == 1 and queued[0]["input"][0]["text"] == TO_ACTIVE,
+                      "Original client did not receive exactly one native submission")
+            finally:
+                fixture.native_release.set()
+            check(completed(2).count(TO_ACTIVE) == 1, "Lost native submission to running client")
+            idle = find(lambda r: r.get("relay") == "resume" and r["status"] == "done")
+            verify_and_send(idle, TO_IDLE)
+            history = completed(3)
+            check(history.count(TO_ACTIVE) == history.count(TO_IDLE) == 1, "Duplicate or missing native turn")
+            check(not original.rpc(5, "thread/queue/list", dict(threadId=tid))["data"],
+                  "Leftover submission after original client processed both messages")
+            check(fixture.failures.empty(), "Unexpected native fixture error")
         hub.hub("shutdown")
     print("PASS: external running CLI, queue, cancel and exact-once continuation after completion.")
+    print("PASS: verified original thread and workspace, native queue accepted exactly one Chinese message "
+          "each while running and idle; original Codex processed all three turns without releasing the writer.")
     print("PASS: restarted AgentHub, resumed observed thread, steered exact active turn, "
           "rejected duplicate actions, sent next turn and verified 3/2 persisted turns via Codex.")
 
@@ -358,6 +429,8 @@ def main():
         server.failures = queue.Queue()
         server.external_started = threading.Event()
         server.external_release = threading.Event()
+        server.native_started = threading.Event()
+        server.native_release = threading.Event()
         server.started = threading.Event()
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()

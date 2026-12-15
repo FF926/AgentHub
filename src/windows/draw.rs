@@ -1,16 +1,16 @@
 //! An immutable display list keeps Win32 paint callbacks independent of the model.
 //! Metrics in this module are device independent pixels, except inside paint().
 use super::*;
-pub(super) const BASE: u32 = 0x09090b;
-pub(super) const TILE: u32 = 0x17171a;
-pub(super) const WHITE: u32 = 0xf5f5fa;
-pub(super) const FAINT: u32 = 0xababb8;
-pub(super) const AMBER: u32 = 0xffbd71;
-pub(super) const MINT: u32 = 0x67dfb2;
-pub(super) const SKY: u32 = 0xaacbff;
-pub(super) const RED: u32 = 0xff978e;
-pub(super) const BTN: u32 = 0x2a2a31;
-pub(super) const INPUT: u32 = 0x101014;
+pub(super) const BASE: u32 = 0x040507;
+pub(super) const TILE: u32 = 0x101114;
+pub(super) const WHITE: u32 = 0xf4f5f6;
+pub(super) const FAINT: u32 = 0xa7aab2;
+pub(super) const AMBER: u32 = 0xffca56;
+pub(super) const MINT: u32 = 0x40edaa;
+pub(super) const SKY: u32 = 0x85bdff;
+pub(super) const RED: u32 = 0xff827d;
+pub(super) const BTN: u32 = 0x1c1d21;
+pub(super) const INPUT: u32 = 0x16181c;
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
     (hex >> 16) | (hex & 0xff00) | ((hex & 255) << 16)
@@ -38,6 +38,7 @@ enum Op {
     Fill(Area, i32, u32),
     Text(Area, String, i32, u32, bool),
     Badge(Area, i32, u32),
+    Glyph(Area, &'static str, u32),
     Otter(Area),
     Logo(Area, &'static [u8]),
 }
@@ -73,9 +74,10 @@ impl Frame {
         if self.dpi == 0 {
             return None;
         }
-        self.hits
-            .iter()
-            .rposition(|(a, _)| a.contains(x * 96 / self.dpi, y * 96 / self.dpi))
+        self.hits.iter().rposition(|(area, _)| {
+            let r = area.scaled(self.dpi);
+            (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+        })
     }
     pub fn fill(&mut self, r: Area, radius: i32, col: u32) {
         self.ops.push(Op::Fill(r, radius, col))
@@ -87,9 +89,12 @@ impl Frame {
         self.ops.push(Op::Text(r, s.into(), n, col, true))
     }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
-        self.fill(r, 8, bg);
+        self.fill(r, (r.3 / 2).min(13), bg);
         self.center(r, s, 13, col);
         self.hit(r, c);
+    }
+    pub fn glyph(&mut self, r: Area, name: &'static str, col: u32) {
+        self.ops.push(Op::Glyph(r, name, col));
     }
     pub fn ring(&mut self, r: Area, v: i32, col: u32) {
         self.ops.push(Op::Badge(r, v, col))
@@ -114,44 +119,85 @@ impl Frame {
     pub fn otter(&mut self, r: Area) {
         self.ops.push(Op::Otter(r))
     }
+    // The compact meter and the message button are separate islands. The gap
+    // must be click-through, even on monitors with fractional scaling.
+    fn islands(&self) -> [(Area, i32); 2] {
+        let Area(x, y, w, h) = self.strip;
+        if h > w {
+            [
+                (Area(x, y, w, h - w - 8), w / 2),
+                (Area(x, y + h - w, w, w), w / 2),
+            ]
+        } else {
+            [
+                (Area(x, y, w - h - 8, h), h / 2),
+                (Area(x + w - h, y, h, h), h / 2),
+            ]
+        }
+    }
     pub unsafe fn region(&self, hwnd: HWND) {
         let d = self.dpi;
-        let shape = |a: Area, n: i32| {
-            let r = a.scaled(d);
-            CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, px(d, n), px(d, n))
-        };
-        let h = shape(self.strip, 48);
-        if let Some(p) = self.panel {
-            let b = shape(p, 43);
-            CombineRgn(h, h, b, RGN_OR);
-            DeleteObject(b);
+        let h = CreateRectRgn(0, 0, 0, 0);
+        if h.is_null() {
+            return;
         }
-        // SetWindowRgn transfers ownership on success.
+        for (area, radius) in self
+            .islands()
+            .into_iter()
+            .chain(self.panel.map(|a| (a, 20)))
+        {
+            let r = area.scaled(d);
+            let diameter = px(d, radius * 2);
+            let b =
+                CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, diameter, diameter);
+            if !b.is_null() {
+                CombineRgn(h, h, b, RGN_OR);
+                DeleteObject(b);
+            }
+        }
         if SetWindowRgn(hwnd, h, 0) == 0 {
             DeleteObject(h);
         }
     }
-    unsafe fn render(&self, dc: HDC, pet: bool) {
+    unsafe fn render(&self, dst: &mut Dib, pet: bool) {
         let d = self.dpi;
         let mut fonts = HashMap::new();
+        let dc = dst.dc;
         SetBkMode(dc, TRANSPARENT as i32);
-        rect(
-            dc,
-            Area(0, 0, self.width, self.height).scaled(d),
-            0,
-            if pet { KEY } else { BASE },
-        );
-        for item in &self.ops {
-            match item {
-                Op::Fill(a, r, c) => rect(dc, a.scaled(d), px(d, *r), *c),
+        let mut surf = dst.surface();
+        if !pet {
+            let [(meter, _), (bubble, _)] = self.islands();
+            let mut hues = Vec::new();
+            for op in &self.ops {
+                if let Op::Badge(a, _, hue) = op {
+                    if meter.contains(a.0, a.1) && *hue != FAINT {
+                        hues.push(*hue);
+                    }
+                }
+            }
+            surf.pill(meter.scaled(d), d, &hues);
+            surf.pill(bubble.scaled(d), d, &[]);
+            if let Some(a) = self.panel {
+                let mut r = a.scaled(d);
+                surf.round(r, px(d, 20), 0x303335);
+                InflateRect(&mut r, -1, -1);
+                surf.round(r, px(d, 20) - 1, BASE);
+            }
+        }
+        for op in &self.ops {
+            match op {
+                Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), *c),
                 Op::Text(a, s, n, c, center) => {
-                    let f = *fonts.entry(*n).or_insert_with(|| font(d, *n));
+                    let latin = s.is_ascii();
+                    let f = *fonts
+                        .entry((*n, latin))
+                        .or_insert_with(|| make_font(d, *n, latin));
                     let old = SelectObject(dc, f);
                     SetTextColor(dc, rgb(*c));
-                    let mut t = wide(&s.replace(['\r', '\n', '\t'], " "));
+                    let mut text = wide(&s.replace(['\r', '\n', '\t'], " "));
                     DrawTextW(
                         dc,
-                        t.as_mut_ptr(),
+                        text.as_mut_ptr(),
                         -1,
                         &mut a.scaled(d),
                         DT_VCENTER
@@ -161,24 +207,19 @@ impl Frame {
                             | if *center { DT_CENTER } else { DT_LEFT },
                     );
                     SelectObject(dc, old);
+                    dst.pending = true;
                 }
-                Op::Otter(a) | Op::Logo(a, _) => {
+                Op::Otter(a) if pet => {
+                    // Pixel art uses a hard color key on its own transparent window.
+                    let bmp = include_bytes!("../../assets/otter.bmp");
                     let r = a.scaled(d);
-                    let (bmp, side): (&[u8], i32) = match item {
-                        Op::Logo(_, data) => (*data, 96),
-                        _ if pet => (include_bytes!("../../assets/otter.bmp"), 192),
-                        _ if a.2 >= 70 => {
-                            (include_bytes!("../../assets/icons/otter-card.bmp"), 192)
-                        }
-                        _ => (include_bytes!("../../assets/icons/otter-strip.bmp"), 192),
-                    };
                     let mut info = BITMAPINFO::default();
                     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-                    info.bmiHeader.biWidth = side;
-                    info.bmiHeader.biHeight = side;
+                    info.bmiHeader.biWidth = 192;
+                    info.bmiHeader.biHeight = 192;
                     info.bmiHeader.biPlanes = 1;
                     info.bmiHeader.biBitCount = 24;
-                    SetStretchBltMode(dc, if pet { COLORONCOLOR } else { HALFTONE });
+                    SetStretchBltMode(dc, COLORONCOLOR);
                     StretchDIBits(
                         dc,
                         r.left,
@@ -187,118 +228,97 @@ impl Frame {
                         r.bottom - r.top,
                         0,
                         0,
-                        side,
-                        side,
+                        192,
+                        192,
                         bmp[54..].as_ptr().cast(),
                         &info,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+                    dst.pending = true;
                 }
-                Op::Badge(a, v, c) => {
-                    let r = a.scaled(d);
-                    let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    let pen = CreatePen(PS_SOLID, px(d, 3).max(1), rgb(0x36363d));
-                    let old = SelectObject(dc, pen);
-                    Ellipse(dc, r.left, r.top, r.right, r.bottom);
-                    if *v > 0 {
-                        let line = CreatePen(PS_SOLID, px(d, 3).max(1), rgb(*c));
-                        SelectObject(dc, line);
-                        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                        let angle = std::f32::consts::TAU * (*v).clamp(0, 100) as f32 / 100.;
-                        // Arc goes counter-clockwise. End at twelve o'clock.
-                        Arc(
-                            dc,
-                            r.left,
-                            r.top,
-                            r.right,
-                            r.bottom,
-                            x + (angle.sin() * 1000.) as i32,
-                            y - (angle.cos() * 1000.) as i32,
-                            x,
-                            r.top,
-                        );
-                        SelectObject(dc, pen);
-                        DeleteObject(line);
-                    }
-                    SelectObject(dc, old);
-                    DeleteObject(pen);
-                    SelectObject(dc, brush);
+                Op::Otter(a) => {
+                    let bmp = if a.2 >= 70 {
+                        include_bytes!("../../assets/icons/otter-card.bmp")
+                    } else {
+                        include_bytes!("../../assets/icons/otter-strip.bmp")
+                    };
+                    dst.surface().logo(a.scaled(d), bmp, 192)
                 }
+                Op::Logo(a, bmp) => dst.surface().logo(a.scaled(d), bmp, 96),
+                Op::Badge(a, v, c) => dst.surface().ring(a.scaled(d), *v, *c, d),
+                Op::Glyph(a, name, c) => dst.surface().glyph(a.scaled(d), name, *c),
             }
         }
         for f in fonts.into_values() {
             DeleteObject(f);
         }
-        for (idx, c) in [(self.hover, 0x67677a), (self.focus, SKY)] {
-            if let Some((area, _)) = idx.and_then(|i| self.hits.get(i)) {
-                let r = area.scaled(d);
-                let pen = CreatePen(PS_SOLID, px(d, 1).max(1), rgb(c));
-                let old = SelectObject(dc, pen);
-                let b = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                RoundRect(dc, r.left, r.top, r.right, r.bottom, px(d, 15), px(d, 15));
-                SelectObject(dc, old);
-                SelectObject(dc, b);
-                DeleteObject(pen);
+        for (idx, focus) in [(self.hover, false), (self.focus, true)] {
+            if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
+                if matches!(cmd, Cmd::Toggle) {
+                    continue;
+                }
+                let mut r = area.scaled(d);
+                InflateRect(&mut r, -1, -1);
+                dst.surface().highlight(r, focus, d);
             }
         }
     }
     pub unsafe fn paint(&self, hwnd: HWND, pet: bool) {
         let mut p = PAINTSTRUCT::default();
         let dest = BeginPaint(hwnd, &mut p);
-        if self.dpi > 0 && !dest.is_null() {
+        if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
-            let dc = CreateCompatibleDC(dest);
-            let bmp = CreateCompatibleBitmap(dest, w, h);
-            if !dc.is_null() && !bmp.is_null() {
-                let old = SelectObject(dc, bmp);
-                self.render(dc, pet);
-                BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
-                SelectObject(dc, old);
-            } else {
-                self.render(dest, pet)
+            if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
+                self.render(&mut dst, pet);
+                BitBlt(dest, 0, 0, w, h, dst.dc, 0, 0, SRCCOPY);
             }
-            DeleteObject(bmp);
-            DeleteDC(dc);
         }
         EndPaint(hwnd, &p);
     }
-    /// Exercise the same drawing path in non-interactive Windows CI runners.
     pub unsafe fn smoke(&self, hwnd: HWND) -> bool {
+        self.smoke_named(hwnd, "")
+    }
+    /// Use the actual display list and native child controls for CI snapshots.
+    pub unsafe fn smoke_named(&self, hwnd: HWND, name: &str) -> bool {
         let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
-        if w <= 0 || h <= 0 || self.hits.is_empty() {
+        if self.hits.is_empty() {
             return false;
         }
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = w;
-        info.bmiHeader.biHeight = -h;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let mut bits = null_mut();
-        let dc = CreateCompatibleDC(null_mut());
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if dc.is_null() || bmp.is_null() || bits.is_null() {
-            DeleteObject(bmp);
-            DeleteDC(dc);
+        let Some(mut dst) = Dib::new(w, h, 0x101116) else {
             return false;
+        };
+        self.render(&mut dst, false);
+        let dc = dst.dc;
+        let mut child = GetWindow(hwnd, GW_CHILD);
+        while !child.is_null() {
+            if IsWindowVisible(child) != 0 {
+                let mut pt = POINT::default();
+                let mut rect = RECT::default();
+                GetClientRect(child, &mut rect);
+                MapWindowPoints(child, hwnd, &mut pt, 1);
+                let saved = SaveDC(dc);
+                SetViewportOrgEx(dc, pt.x, pt.y, null_mut());
+                IntersectClipRect(dc, 0, 0, rect.right, rect.bottom);
+                SendMessageW(child, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                RestoreDC(dc, saved);
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
         }
-        let old = SelectObject(dc, bmp);
-        self.render(dc, false);
-        SendMessageW(
-            hwnd,
-            WM_PRINTCLIENT,
-            dc as _,
-            (PRF_CHILDREN | PRF_CLIENT) as _,
-        );
-        GdiFlush();
-        let bytes = std::slice::from_raw_parts(bits.cast::<u8>(), (4 * w * h) as usize);
-        let mut ok = bytes
-            .chunks_exact(4)
-            .any(|b| b[2] > 200 && b[1] > 200 && b[0] > 200);
+        dst.pending = true;
+        let surf = dst.surface();
+        let mut ok = surf
+            .data
+            .iter()
+            .any(|&c| (c >> 16) & 255 > 200 && (c >> 8) & 255 > 200 && c & 255 > 200);
         if let Some(path) = std::env::var_os("AGENTHUB_SCREENSHOT") {
-            let mut data = b"BM".to_vec();
-            data.extend((54 + bytes.len() as u32).to_le_bytes());
+            let mut path = std::path::PathBuf::from(path);
+            if !name.is_empty() {
+                path.set_file_name(name);
+            }
+            let mut data = Vec::with_capacity(54 + surf.data.len() * 4);
+            data.extend(b"BM");
+            data.extend((54 + surf.data.len() as u32 * 4).to_le_bytes());
             data.extend([0; 4]);
             data.extend(54u32.to_le_bytes());
             data.extend(40u32.to_le_bytes());
@@ -306,16 +326,18 @@ impl Frame {
             data.extend((-h).to_le_bytes());
             data.extend([1, 0, 32, 0]);
             data.extend([0; 24]);
-            data.extend(bytes);
-            ok &= std::fs::write(path, data).is_ok()
+            for p in surf.data {
+                data.extend(p.to_le_bytes());
+            }
+            ok &= std::fs::write(path, data).is_ok();
         }
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
         ok
     }
 }
 pub(super) unsafe fn font(d: i32, size: i32) -> HFONT {
+    make_font(d, size, false)
+}
+unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
     CreateFontW(
         -px(d, size.abs()),
         0,
@@ -330,19 +352,481 @@ pub(super) unsafe fn font(d: i32, size: i32) -> HFONT {
         CLIP_DEFAULT_PRECIS as u32,
         CLEARTYPE_QUALITY as u32,
         0,
-        wide("Microsoft YaHei UI").as_ptr(),
+        wide(if latin {
+            "Segoe UI"
+        } else {
+            "Microsoft YaHei UI"
+        })
+        .as_ptr(),
     )
 }
-unsafe fn rect(dc: HDC, r: RECT, n: i32, c: u32) {
-    let b = CreateSolidBrush(rgb(c));
-    if n == 0 {
-        FillRect(dc, &r, b);
-    } else {
-        let ob = SelectObject(dc, b);
-        let op = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, n * 2, n * 2);
-        SelectObject(dc, op);
-        SelectObject(dc, ob);
+
+// A single top-down BGRA bitmap is shared by GDI text and the anti-aliased
+// geometry renderer. No hidden WebView, timer or permanent back buffer.
+struct Dib {
+    dc: HDC,
+    old: HGDIOBJ,
+    bitmap: HBITMAP,
+    ptr: *mut u32,
+    width: i32,
+    height: i32,
+    pending: bool,
+}
+impl Dib {
+    unsafe fn new(width: i32, height: i32, background: u32) -> Option<Self> {
+        if width <= 0 || height <= 0 || width.checked_mul(height)? > 16_777_216 {
+            return None;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let mut ptr = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bitmap.is_null() || ptr.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bitmap);
+        if old.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        // Initialize the returned allocation before creating typed slices.
+        let ptr = ptr.cast::<u32>();
+        for i in 0..(width * height) as usize {
+            ptr.add(i).write(background);
+        }
+        Some(Self {
+            dc,
+            old,
+            bitmap,
+            ptr,
+            width,
+            height,
+            pending: false,
+        })
     }
-    DeleteObject(b);
+    fn surface(&mut self) -> Surface<'_> {
+        unsafe {
+            if self.pending {
+                GdiFlush();
+                self.pending = false;
+            }
+            // A top-down 32 bpp DIB has no stride padding. The bitmap stays
+            // selected and exclusively owned until this borrow ends.
+            Surface {
+                w: self.width,
+                h: self.height,
+                data: std::slice::from_raw_parts_mut(self.ptr, (self.width * self.height) as usize),
+            }
+        }
+    }
+}
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+struct Surface<'a> {
+    data: &'a mut [u32],
+    w: i32,
+    h: i32,
+}
+fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
+    if alpha <= 0. {
+        return bg;
+    }
+    if alpha >= 1. {
+        return fg;
+    }
+    let a = (alpha * 256.) as u32;
+    let blend = |mask| (((fg & mask) * a + (bg & mask) * (256 - a)) >> 8) & mask;
+    blend(0xff00ff) | blend(0xff00)
+}
+impl Surface<'_> {
+    // Inset light follows the meter order on both axes. No extra layered
+    // windows or animation timer. Unknown readings produce a neutral outline.
+    fn pill(&mut self, r: RECT, dpi: i32, hues: &[u32]) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (length, breadth) = (w.max(h), w.min(h));
+        let radius = breadth as f32 / 2.;
+        let scale = dpi as f32 / 96.;
+        for i in 0..length {
+            let p = i as f32 + 0.5;
+            let dx = (radius - p).max(p + radius - length as f32).max(0.);
+            let (hue, strength) = if hues.is_empty() {
+                (0x9a9aa0, 0.35)
+            } else {
+                let at = (p * hues.len() as f32 / length as f32 - 0.5).max(0.);
+                let idx = at as usize;
+                let t = at.fract();
+                let a = hues[idx];
+                let b = hues.get(idx + 1).copied().unwrap_or(a);
+                (mix(a, b, t * t * (3. - 2. * t)), 0.47)
+            };
+            for j in 0..breadth {
+                let (x, y) = if w >= h {
+                    (i + r.left, j + r.top)
+                } else {
+                    (j + r.left, i + r.top)
+                };
+                if x < 0 || y < 0 || x >= self.w || y >= self.h {
+                    continue;
+                }
+                let dy = (j as f32 + 0.5 - radius).abs();
+                let edge = radius
+                    - if dx == 0. {
+                        dy
+                    } else {
+                        (dx * dx + dy * dy).sqrt()
+                    };
+                let pixel = &mut self.data[(y * self.w + x) as usize];
+                if edge >= 6. * scale {
+                    *pixel = BASE;
+                } else if edge > -0.5 {
+                    let t = 1. - (edge / scale).clamp(0., 6.) / 6.;
+                    let tint = mix(BASE, hue, strength * t * t * t);
+                    *pixel = mix(*pixel, tint, edge + 0.5);
+                }
+            }
+        }
+    }
+    fn round(&mut self, r: RECT, radius: i32, c: u32) {
+        let rad = radius
+            .min((r.bottom - r.top) / 2)
+            .min((r.right - r.left) / 2)
+            .max(0);
+        let (left, right) = (r.left.max(0), r.right.min(self.w));
+        if left >= right {
+            return;
+        }
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let offset = (y * self.w) as usize;
+            let row = &mut self.data[offset..offset + self.w as usize];
+            let edge = (y - r.top).min(r.bottom - 1 - y);
+            // Only two short runs in the corners need fractional coverage.
+            if edge < rad {
+                let dy = (rad - edge) as f32 - 0.5;
+                for dx in 0..rad {
+                    let x = (rad - dx) as f32 - 0.5;
+                    let alpha = rad as f32 + 0.5 - (dy * dy + x * x).sqrt();
+                    for ix in [r.left + dx, r.right - 1 - dx] {
+                        if let Some(p) = row.get_mut(ix as usize) {
+                            *p = mix(*p, c, alpha);
+                        }
+                    }
+                }
+                let a = (r.left + rad).max(left);
+                let b = (r.right - rad).min(right);
+                if a < b {
+                    row[a as usize..b as usize].fill(c);
+                }
+            } else {
+                row[left as usize..right as usize].fill(c);
+            }
+        }
+    }
+    fn highlight(&mut self, r: RECT, focus: bool, dpi: i32) {
+        let half_w = (r.right - r.left) as f32 / 2.;
+        let half_h = (r.bottom - r.top) as f32 / 2.;
+        let rad = half_h.min(half_w).min(px(dpi, 13) as f32);
+        let line = if focus {
+            (dpi as f32 / 64.).max(1.5)
+        } else {
+            1.
+        };
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let dy = ((y - r.top) as f32 + 0.5 - half_h).abs() - half_h + rad;
+            let offset = (y * self.w) as usize;
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let dx = ((x - r.left) as f32 + 0.5 - half_w).abs() - half_w + rad;
+                let edge = if dx > 0. && dy > 0. {
+                    (dx * dx + dy * dy).sqrt()
+                } else {
+                    dx.max(dy)
+                };
+                let dist = rad - edge;
+                let p = &mut self.data[offset + x as usize];
+                if !focus && dist > 0. {
+                    *p = mix(*p, WHITE, 0.057);
+                }
+                let a = (line * 0.5 + 0.5 - (dist - line * 0.5).abs()).min(1.);
+                *p = if focus {
+                    mix(*p, SKY, a)
+                } else {
+                    mix(*p, WHITE, a * 0.105)
+                };
+            }
+        }
+    }
+    fn ring(&mut self, r: RECT, n: i32, col: u32, dpi: i32) {
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let pen = (dpi as f32 / 96.).max(0.75);
+        let rad = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5 - pen;
+        let sweep = std::f32::consts::TAU * n.clamp(0, 100) as f32 / 100.;
+        let (ex, ey) = (sweep.sin() * rad, -sweep.cos() * rad);
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let dy = y as f32 + 0.5 - cy;
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                let a = pen + 0.5 - dist;
+                if a <= 0. {
+                    continue;
+                }
+                let p = &mut self.data[(y * self.w + x) as usize];
+                let mut color = 0x32353d;
+                if n > 0 {
+                    let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+                    if angle <= sweep {
+                        color = col;
+                    } else {
+                        let end = (dx - ex) * (dx - ex) + (dy - ey) * (dy - ey);
+                        let start = dx * dx + (dy + rad) * (dy + rad);
+                        color = mix(color, col, pen + 0.5 - end.min(start).sqrt());
+                    }
+                }
+                *p = mix(*p, color, a);
+            }
+        }
+    }
+    // Source artwork was matted onto the original card and ring colors.
+    // Remove that flat background while box-filtering to the actual DPI.
+    fn logo(&mut self, r: RECT, bmp: &[u8], side: i32) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let source = |xx: i32, yy: i32| {
+            let i = (54 + 3 * ((side - 1 - yy) * side + xx)) as usize;
+            [bmp[i] as u32, bmp[i + 1] as u32, bmp[i + 2] as u32]
+        };
+        let matte = source(0, 0);
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let y0 = (y - r.top) * side / h;
+            let y1 = (((y + 1 - r.top) * side) / h).max(y0 + 1);
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let x0 = (x - r.left) * side / w;
+                let x1 = (((x + 1 - r.left) * side) / w).max(x0 + 1);
+                let p = &mut self.data[(y * self.w + x) as usize];
+                let bg = [*p & 255, (*p >> 8) & 255, (*p >> 16) & 255];
+                let mut sum = [0u32; 3];
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let sample = source(xx, yy);
+                        let color = if sample == matte { bg } else { sample };
+                        for (s, c) in sum.iter_mut().zip(color) {
+                            *s += c;
+                        }
+                    }
+                }
+                let k = ((x1 - x0) * (y1 - y0)) as u32;
+                *p = (sum[2] / k) << 16 | (sum[1] / k) << 8 | (sum[0] / k);
+            }
+        }
+    }
+    fn glyph(&mut self, r: RECT, name: &str, c: u32) {
+        let scale = (r.right - r.left).min(r.bottom - r.top) as f32 / 24.;
+        if scale <= 0. {
+            return;
+        }
+        let ox = (r.right + r.left) as f32 / 2. - 12. * scale;
+        let oy = (r.bottom + r.top) as f32 / 2. - 12. * scale;
+        let mut draw = |cx: f32, cy: f32, x1: f32, y1: f32, rad: f32, pen: f32| {
+            let (cx, cy) = (ox + cx * scale, oy + cy * scale);
+            let (x1, y1) = (ox + x1 * scale, oy + y1 * scale);
+            let (dx, dy) = (x1 - cx, y1 - cy);
+            let len = (dx * dx + dy * dy).max(1e-5);
+            let reach = (pen * scale * 0.5).max(0.6) + 0.5;
+            let radius = rad * scale;
+            let pad = radius + reach;
+            for y in ((cy.min(y1) - pad).floor() as i32).max(0)
+                ..((cy.max(y1) + pad).ceil() as i32).min(self.h)
+            {
+                let v = y as f32 + 0.5 - cy;
+                for x in ((cx.min(x1) - pad).floor() as i32).max(0)
+                    ..((cx.max(x1) + pad).ceil() as i32).min(self.w)
+                {
+                    let u = x as f32 + 0.5 - cx;
+                    let along = ((u * dx + v * dy) / len).clamp(0., 1.);
+                    let (a, b) = (u - along * dx, v - along * dy);
+                    let dist = ((a * a + b * b).sqrt() - radius).abs();
+                    let p = &mut self.data[(y * self.w + x) as usize];
+                    *p = mix(*p, c, reach - dist);
+                }
+            }
+        };
+        let mut line = |points: &[(f32, f32)], pen: f32| {
+            for pair in points.windows(2) {
+                draw(pair[0].0, pair[0].1, pair[1].0, pair[1].1, 0., pen);
+            }
+        };
+        match name {
+            "bubble" => {
+                line(
+                    &[
+                        (6., 3.5),
+                        (18., 3.5),
+                        (19.6, 4.),
+                        (20.6, 5.),
+                        (21., 6.5),
+                        (21., 14.),
+                        (20.6, 15.5),
+                        (19.5, 16.6),
+                        (18., 17.),
+                        (11., 17.),
+                        (5., 21.),
+                        (5., 17.),
+                        (3.5, 16.),
+                        (3., 14.),
+                        (3., 6.5),
+                        (3.4, 5.),
+                        (4.5, 4.),
+                        (6., 3.5),
+                    ],
+                    1.65,
+                );
+                line(&[(7.5, 8.), (16.5, 8.)], 1.55);
+                line(&[(7.5, 12.), (14., 12.)], 1.55);
+            }
+            "plus" => {
+                line(&[(4., 12.), (20., 12.)], 2.1);
+                line(&[(12., 4.), (12., 20.)], 2.1);
+            }
+            "pin" => {
+                line(
+                    &[
+                        (14., 3.),
+                        (21., 10.),
+                        (18., 10.),
+                        (14., 14.),
+                        (13., 18.),
+                        (6., 11.),
+                        (10., 10.),
+                        (14., 6.),
+                        (14., 3.),
+                    ],
+                    1.8,
+                );
+                line(&[(9.5, 14.5), (3., 21.)], 1.8);
+            }
+            "gear" => {
+                for i in 0..8 {
+                    let a = std::f32::consts::TAU * i as f32 / 8.;
+                    let (x, y) = a.sin_cos();
+                    line(
+                        &[
+                            (12. + x * 7.5, 12. + y * 7.5),
+                            (12. + x * 9.3, 12. + y * 9.3),
+                        ],
+                        3.,
+                    );
+                }
+                draw(12., 12., 12., 12., 7.55, 1.9);
+                draw(12., 12., 12., 12., 3.25, 1.9);
+            }
+            "back" => line(&[(15.5, 4.5), (8., 12.), (15.5, 19.5)], 2.45),
+            "send" => {
+                line(&[(5.8, 11.), (12., 4.8), (18.2, 11.)], 2.4);
+                line(&[(12., 5.5), (12., 19.2)], 2.4);
+            }
+            "down" => line(&[(5., 9.), (12., 16.), (19., 9.)], 2.35),
+            "refresh" => {
+                line(&[(20., 4.), (20., 10.), (14., 10.)], 2.);
+                for i in 0..25 {
+                    let point = |k: i32| {
+                        let (y, x) = (0.29 + 5.62 * k as f32 / 25.).sin_cos();
+                        (12. + 8.25 * x, 12. + 8.25 * y)
+                    };
+                    line(&[point(i), point(i + 1)], 1.9);
+                }
+            }
+            "stats" => {
+                for (x, y) in [(4.5, 15.), (9.5, 9.), (14.5, 4.), (19.5, 11.)] {
+                    line(&[(x, y), (x, 19.5)], 3.);
+                }
+            }
+            "close" | "x" => {
+                line(&[(6., 6.), (18., 18.)], 2.05);
+                line(&[(6., 18.), (18., 6.)], 2.05);
+            }
+            "check" => line(&[(4.5, 12.), (10., 17.5), (20., 6.5)], 2.4),
+            "dot" => draw(12., 12., 12., 12., 0., 14.),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_meters_preserve_the_logo_and_report_progress_monotonically() {
+        for dpi in [96, 120, 144, 192] {
+            let dim = px(dpi, 28);
+            let mut pixels = vec![BASE; (dim * dim) as usize];
+            let mut surf = Surface {
+                w: dim,
+                h: dim,
+                data: &mut pixels,
+            };
+            let mut previous = 0;
+            for value in [0, 10, 25, 50, 75, 100] {
+                surf.data.fill(BASE);
+                surf.ring(Area(0, 0, 28, 28).scaled(dpi), value, MINT, dpi);
+                assert_eq!(surf.data[((dim / 2) * dim + dim / 2) as usize], BASE);
+                let bright = surf.data.iter().filter(|&&c| c == MINT).count();
+                if value == 0 {
+                    assert_eq!(bright, 0);
+                } else {
+                    assert!(bright > previous);
+                }
+                previous = bright;
+            }
+        }
+    }
+
+    #[test]
+    fn glyphs_scale_and_clip_to_the_destination_surface() {
+        let mut pixels = [BASE; 32 * 32];
+        let mut surf = Surface {
+            w: 32,
+            h: 32,
+            data: &mut pixels,
+        };
+        for name in [
+            "bubble", "plus", "pin", "gear", "back", "send", "down", "refresh", "stats", "close",
+            "check", "dot", "x",
+        ] {
+            surf.data.fill(BASE);
+            surf.glyph(Area(4, 4, 24, 24).scaled(96), name, WHITE);
+            assert!(surf.data.contains(&WHITE), "{name}");
+            assert_eq!(surf.data[0], BASE);
+            surf.glyph(Area(-8, -6, 24, 24).scaled(144), name, WHITE);
+        }
+        // Along either dock the first meter's color stays at the leading end.
+        surf.pill(Area(0, 0, 32, 10).scaled(96), 96, &[MINT, AMBER]);
+        let colors = [surf.data[8], surf.data[23]];
+        assert_ne!(colors[0], colors[1]);
+        surf.pill(Area(0, 0, 10, 32).scaled(96), 96, &[MINT, AMBER]);
+        assert_eq!(colors, [surf.data[8 * 32], surf.data[23 * 32]]);
+        surf.round(Area(-2, -2, 24, 24).scaled(144), 20, MINT);
+        assert_eq!(surf.data[16 * 32 + 16], MINT);
+    }
 }

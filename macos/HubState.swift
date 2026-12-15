@@ -43,9 +43,19 @@ enum Page: Equatable {
         !snapshot.demo && selectedProvider?.canStart == true &&
         !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    @Published var cameraGap: CGFloat = 0
+    @Published private(set) var hoverAgent: String?
     @Published var cardHeight: CGFloat = 480
-    @Published var panelWidth: CGFloat = 564
+    @Published var panelWidth: CGFloat = 482
+    var preview: AgentInfo? {
+        guard !expanded, let name = hoverAgent else { return nil }
+        return snapshot.stripAgents.first { $0.agent == name }
+    }
+    var stripWidth: CGFloat {
+        let items = snapshot.stripAgents
+        return 84 + items.reduce(CGFloat(0)) { $0 + $1.stripWidth } + CGFloat(items.count - 1) * 5
+    }
+    var stripHeight: CGFloat { 84 + CGFloat(snapshot.stripAgents.count * 40) }
+    var stripGlow: Bool { snapshot.running > 0 || snapshot.pending > 0 }
     @Published var drafts: [RequestKey: String] = [:]
     @Published var choices: [RequestKey: Int] = [:]
     var layout: () -> Void = {}
@@ -58,6 +68,7 @@ enum Page: Equatable {
     private var dismissWork: DispatchWorkItem?
     private var hovering = false
     private var loaded = false
+    private var waitingReceipt: [String: RequestKey] = [:]
 
     func refresh(alert: Bool = true) {
         do {
@@ -71,6 +82,7 @@ enum Page: Equatable {
                 item.deservesAlert(previous: prior.sessions.first { $0.id == item.id })
             }
             loaded = true
+            reconcile(previous: prior, next: next)
             snapshot = next
             // Preserve the open card and any matching draft. A new notification must not
             // take the keyboard or turn a draft into input for another request.
@@ -85,6 +97,41 @@ enum Page: Equatable {
         } catch {
             message = error.localizedDescription
         }
+    }
+
+    // CLI verification and receipts change the request key asynchronously.
+    // Follow only a known, identical local thread and never auto-send a draft.
+    private func reconcile(previous: Snapshot, next: Snapshot) {
+        guard previous.demo == next.demo else { waitingReceipt.removeAll(); return }
+        var tracked = Set(waitingReceipt.keys)
+        if case .detail(let key) = page { tracked.insert(key.id) }
+        for key in drafts.keys { tracked.insert(key.id) }
+        guard !tracked.isEmpty else { return }
+        for row in next.sessions where tracked.contains(row.id) && !row.pending {
+            guard let old = previous.sessions.first(where: { $0.id == row.id }),
+                  row.follows(old) else { continue }
+            let pending = waitingReceipt[row.id]
+            if row.relay == "delivered", let pending {
+                drafts.removeValue(forKey: pending)
+                drafts.removeValue(forKey: old.key)
+                waitingReceipt.removeValue(forKey: row.id)
+            } else if row.key != old.key, row.relay != "delivered",
+                      let text = drafts[old.key], drafts[row.key] == nil {
+                drafts[row.key] = text
+                drafts.removeValue(forKey: old.key)
+                if pending != nil { waitingReceipt[row.id] = row.key }
+            }
+            if row.relay != "sending" { waitingReceipt.removeValue(forKey: row.id) }
+            if page == .detail(old.key) && old.key != row.key { page = .detail(row.key) }
+        }
+        waitingReceipt = waitingReceipt.filter { id, key in
+            next.sessions.contains { $0.id == id && $0.key == key && $0.relay == "sending" }
+        }
+    }
+
+    func verify(_ key: RequestKey) {
+        guard let row = snapshot.find(key), row.canVerify, !snapshot.demo else { return }
+        _ = perform("verifyThread", ["id": key.id, "request": key.request])
     }
 
     @discardableResult
@@ -107,15 +154,21 @@ enum Page: Equatable {
         if target != .usage { usageAnchor = nil }
         page = target
         pinned = true
+        hoverAgent = nil
         expanded = true
         message = ""
         layout()
+        if case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
+           row.verifyError?.isEmpty != false {
+            verify(key)
+        }
     }
 
     func collapse() {
         hoverWork?.cancel()
         dismissWork?.cancel()
         pinned = false
+        hoverAgent = nil
         expanded = false
         layout()
     }
@@ -145,6 +198,17 @@ enum Page: Equatable {
         if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: 0.38) }
     }
 
+    func previewQuota(_ agent: String, inside: Bool) {
+        guard !expanded else { return }
+        if inside {
+            hoverWork?.cancel()
+            hoverAgent = agent
+        } else if hoverAgent == agent {
+            hoverAgent = nil
+        }
+        layout()
+    }
+
     func hover(_ inside: Bool) {
         hovering = inside
         hoverWork?.cancel()
@@ -152,14 +216,17 @@ enum Page: Equatable {
             dismissWork?.cancel()
             if !expanded {
                 let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.hovering else { return }
+                    guard let self, self.hovering, self.hoverAgent == nil else { return }
                     self.expanded = true
                     self.layout()
                 }
                 hoverWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
             }
-        } else { scheduleCollapse(after: 0.38) }
+        } else {
+            if hoverAgent != nil { hoverAgent = nil; layout() }
+            scheduleCollapse(after: 0.38)
+        }
     }
 
     private func scheduleCollapse(after seconds: Double) {
@@ -192,6 +259,28 @@ enum Page: Equatable {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         if perform("start", ["agent": selectedAgent, "cwd": folder, "text": prompt]) {
             prompts.removeValue(forKey: selectedAgent)
+            filter = 0
+            open(.list)
+        }
+    }
+
+    func canStartAlongside(_ row: Session) -> Bool {
+        guard !snapshot.demo && row.cwd.hasPrefix("/") && !row.cwd.hasPrefix("//"),
+              !row.channelBusy && !row.pending else { return false }
+        return snapshot.agents.contains { $0.agent == row.agent && $0.canStart == true }
+    }
+
+    func launchAlongside(_ original: Session, text: String) {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+        guard let row = snapshot.find(original.key), canStartAlongside(row),
+              row.agent == original.agent, row.cwd == original.cwd, row.sourceId == original.sourceId,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              drafts[row.key] == text else {
+            message = "会话或草稿已更新，请重新核对。"
+            return
+        }
+        if perform("start", ["agent": row.agent, "cwd": row.cwd, "text": text]) {
+            drafts.removeValue(forKey: row.key)
             filter = 0
             open(.list)
         }
@@ -238,6 +327,11 @@ enum Page: Equatable {
             }
             op = "send"
             fields["text"] = answer
+        }
+        if item.relay == "enqueue" {
+            waitingReceipt[key.id] = key
+            if !perform(op, fields) { waitingReceipt.removeValue(forKey: key.id) }
+            return
         }
         if perform(op, fields) {
             drafts.removeValue(forKey: key)

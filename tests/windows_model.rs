@@ -107,8 +107,106 @@ fn continuation_and_one_shot_queue_bind_to_an_exact_request() {
 
 #[test]
 fn short_list_uses_less_space() {
-    assert_eq!(panel_height(4, 0), 507);
-    assert_eq!(panel_height(10, 8), 301);
-    assert_eq!(panel_height(1, 0), 198);
-    assert_eq!(panel_height(15, 12), 404);
+    assert_eq!(panel_height(4, 0), 398);
+    assert_eq!(panel_height(10, 8), 246);
+    assert_eq!(panel_height(1, 0), 170);
+    assert_eq!(panel_height(15, 12), 322);
+}
+
+#[test]
+fn connect_and_submit_are_separate_actions_with_their_own_nonce() {
+    let mut t = json!({"id":"one","request":"r1","agent":"Codex","sourceId":"codex:demo","cwd":r"D:\project","status":"running","relay":"verify","readonly":true});
+    assert_eq!(
+        verify_command(&t).unwrap(),
+        json!({"op":"verifyThread","id":"one","request":"r1"})
+    );
+    assert!(can_draft(&t));
+    assert!(submitted(&t, "测试草稿").is_none());
+    let initial = t.clone();
+    t["request"] = json!("r2");
+    t["relay"] = json!("verifying");
+    assert!(verify_command(&t).is_none());
+    assert!(can_draft(&t));
+    assert!(submitted(&t, "测试草稿").is_none());
+    assert!(follows_thread(&initial, &t));
+    t["request"] = json!("r3");
+    t["relay"] = json!("enqueue");
+    t["readonly"] = json!(false);
+    t["canReply"] = json!(true);
+    assert!(submitted(&t, "测试草稿").is_none());
+    t["verified"] = json!(true);
+    assert_eq!(submitted(&t, "测试草稿").unwrap()["request"], "r3");
+    assert!(follows_thread(&initial, &t));
+    assert!(verify_command(&t).is_none());
+    t["relay"] = json!("sending");
+    assert!(follows_thread(&initial, &t));
+    assert!(!can_draft(&t));
+    assert!(submitted(&t, "测试草稿").is_none());
+    t["relay"] = json!("delivered");
+    assert!(submitted(&t, "测试草稿").is_none());
+}
+
+#[test]
+fn draft_never_moves_to_a_different_thread_directory_agent_or_approval() {
+    let a = json!({"id":"one","agent":"Codex","sourceId":"codex:example","cwd":r"D:\project","status":"running","relay":"verify"});
+    for (key, value) in [
+        ("id", "two"),
+        ("sourceId", "codex:other"),
+        ("agent", "Claude Code"),
+        ("cwd", r"D:\other"),
+        ("status", "approval"),
+        ("status", "question"),
+    ] {
+        let mut b = a.clone();
+        b[key] = json!(value);
+        assert!(!follows_thread(&a, &b));
+    }
+    let mut b = a.clone();
+    b["status"] = json!("question");
+    assert_eq!(project_agent(&a), Some("Codex"));
+    assert!(project_agent(&b).is_none());
+    b["status"] = json!("done");
+    b["cwd"] = json!("");
+    assert!(project_agent(&b).is_none());
+}
+
+#[test]
+fn compact_strip_hides_empty_slots_and_shows_only_available_readings() {
+    let snapshot = json!({"providers":[{"agent":"Codex","weekly":86},{"agent":"ZCode","costUsd":3.73},{"agent":"Claude Code","detected":true},{"agent":"Antigravity","detected":false}]});
+    assert_eq!(
+        strip_agents(&snapshot, 0),
+        ["Codex", "Claude Code", "ZCode"]
+    );
+    assert_eq!(pill_value(provider(&snapshot, "Codex"), 0), "周 86%");
+    assert_eq!(pill_value(provider(&snapshot, "ZCode"), 0), "$3.73");
+    assert_eq!(pill_value(provider(&snapshot, "Claude Code"), 0), "");
+    assert_eq!(strip_agents(&json!({}), 0), AGENTS);
+}
+
+#[test]
+fn detail_shows_context_without_duplicate_identity_and_keeps_pending_tool_arguments() {
+    let mut t = json!({"id":"internal","agent":"Codex","cwd":"D:\\project","lastUser":"核对","lastAssistant":"已检查","status":"running","summary":"工具结果","detail":"原始命令","replyHint":"连接会话"});
+    let text = disclosure(&t);
+    assert!(text.contains("核对") && text.contains("已检查"));
+    for hidden in ["internal", "D:\\project", "工具结果", "连接会话"] {
+        assert!(!text.contains(hidden));
+    }
+    t["status"] = json!("approval");
+    let prompt = disclosure(&t);
+    assert!(prompt.contains("原始命令") && prompt.contains("D:\\project"));
+    assert!(!prompt.contains("已检查"));
+}
+#[test]
+fn no_carry_across_turn_boundaries_or_missing_receipt() {
+    let a = json!({"id":"one","agent":"Codex","sourceId":"codex:demo","cwd":r"D:\project","status":"running","verifiedTurn":"t1","relay":"sending"});
+    let mut b = a.clone();
+    b["relay"] = json!("verify");
+    b["verifiedTurn"] = json!("");
+    b["turnId"] = json!("t1");
+    assert!(follows_thread(&a, &b));
+    b["turnId"] = json!("t2");
+    assert!(!follows_thread(&a, &b));
+    b["turnId"] = json!("");
+    b["relay"] = json!("queue");
+    assert!(!follows_thread(&a, &b));
 }

@@ -41,12 +41,17 @@ try {
     $exe = Join-Path $staging 'AgentHub.exe'
     Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
     $screenshot = Join-Path $dist 'agenthub-windows.bmp'
-    if (Test-Path -LiteralPath $screenshot) { Remove-Item -LiteralPath $screenshot -Force }
+    $views = @('windows', 'detail', 'usage', 'pill') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
+    foreach ($view in $views) {
+        if (Test-Path -LiteralPath $view) { Remove-Item -LiteralPath $view -Force }
+    }
     Invoke-AgentHubSmoke -Executable $exe -Flag '--smoke-test'
     Invoke-AgentHubSmoke -Executable $exe -Flag '--ui-smoke' -Screenshot $screenshot
-    $bitmap = [IO.File]::ReadAllBytes($screenshot)
-    if ($bitmap.Length -le 54 -or $bitmap[0] -ne 0x42 -or $bitmap[1] -ne 0x4d) {
-        throw 'The UI smoke test did not produce a BMP screenshot.'
+    foreach ($view in $views) {
+        $bitmap = [IO.File]::ReadAllBytes($view)
+        if ($bitmap.Length -le 54 -or $bitmap[0] -ne 0x42 -or $bitmap[1] -ne 0x4d) {
+            throw "Missing or malformed native UI screenshot $view"
+        }
     }
 
     $name = 'AgentHub-Windows-x64.zip'

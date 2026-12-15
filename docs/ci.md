@@ -1,19 +1,19 @@
-# AgentHub 0.2.0 Alpha 构建、下载与校验
+# AgentHub 0.3.0 Alpha 构建、下载与校验
 
 仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
 
 ## 从 GitHub 下载
 
-在仓库选择 **Actions → AgentHub desktop**，打开目标提交的运行记录。不同版本的 ZIP 文件名相同，请核对分支与提交号，避免误用 0.1.0 的产物。四个系统任务各自运行 `cargo test --locked` 和本机通信测试。确认 **Verify distribution** 通过后，在 **Artifacts** 下载目标 ZIP 和 `SHA256SUMS`。日常构建的包与校验清单保留 14 天，仓库上限更短时以仓库设置为准。
+在仓库选择 **Actions → AgentHub desktop**，打开目标提交的运行记录。不同版本的 ZIP 文件名相同，请核对分支与提交号。四个系统任务各自运行 `cargo test --locked` 和本机通信测试。确认 **Verify distribution** 通过后，在 **Artifacts** 下载目标 ZIP 和 `SHA256SUMS`。日常构建的包与校验清单保留 14 天，仓库上限更短时以仓库设置为准。
 
 | 运行环境 | 可下载文件 | 自动检查 |
 |---|---|---|
 | Windows Server 2025 x64 | `AgentHub-Windows-x64.zip` | 构建、核心自检、窗口自检、演示界面 BMP、PE 架构与 ZIP 完整性 |
 | macOS 15 Apple Silicon | `AgentHub-macOS-arm64.zip` | 原生构建、程序与助手架构、签名结构、启动自检和压缩包内的可执行权限 |
 | macOS 15 Intel | `AgentHub-macOS-x86_64.zip` | 与 Apple Silicon 相同，在 Intel 机器上执行 |
-| Ubuntu 24.04 x64 | 无桌面包 | Rust 测试及汇总校验 |
+| Ubuntu 24.04 x64 | 无桌面包 | Rust 测试、模拟额度和并发 ACP 会话测试、汇总校验 |
 
-Windows 的界面自检额外保存 `agenthub-windows.bmp`，保留 7 天。截图只用于检查演示界面，不放入发布包。工作流会检查基本文件格式。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
+Windows 的界面自检另存演示截图。会话列表为 `agenthub-windows.bmp`，详情、用量和收起的悬浮条打包为 `agenthub-views`。截图保留 7 天，不放入桌面应用包。截图中的额度与消息均为演示数据。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
 
 构建结束后，可在运行记录的 **Summary** 查看任务结果与 SHA-256。希望收到构建完成提醒时，先关注仓库，再到 [GitHub 通知设置](https://github.com/settings/notifications) 的 **System → Actions** 中选择 **On GitHub** 或 **Email**，并关闭 **Only notify for failed workflows**。工作流本身不发送邮件，不接入第三方消息服务。
 
@@ -58,29 +58,41 @@ bash scripts/build-macos.sh
 dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
 ```
 
-## 0.2.0 Alpha 手工验收
+## 0.3.0 Alpha 手工验收
 
 打包自检无法证明真实账号接入成功。请用可信测试目录在目标设备上逐项核对。以下为验收步骤，实际执行结果以对应提交的记录为准。
 
 | 项目 | 操作和预期 |
 | --- | --- |
 | 发现已有会话 | 退出演示并开启本机观察，选择「全部」。核对不同来源的近期会话。重启确认开关保留，关闭后确认停止观察 |
-| 外部会话回复 | 选有明确会话编号和项目路径的 Codex 或 Claude Code 记录，完成后发一条追问，核实仍为同一会话。运行中先排队再取消，确认没有发送。另测正常结束后发送、中断和超时取消 |
+| 原会话发送 | 在同一项目打开两条 Codex 会话，选择其中仍在运行的一条。核对最近消息，输入草稿，确认完成连接后未自动发出。点「发到原会话」，分别核对入队回执、原客户端后续执行和另一条会话未收到消息 |
+| 分段日志与目标变化 | 在 Codex 编辑重发后，检查同一线程的分段日志能正确识别。核对期间进入新回合时，不应向已经变化的目标自动发送。连接失败时可手动重新核对，「同项目新会话」应在确认后创建独立对话 |
+| 本机续聊和排队 | 选已释放的 Codex 或 Claude Code 会话，追问后核实仍为同一线程。对提供本机排队的任务，先排队再取消，确认没有发送。另测正常结束后发送、中断和超时取消 |
 | 托管会话 | 新建 Codex，运行中追加指令。新建 Claude Code 检查受限对话。ZCode 与 Antigravity 需按[接入指南](signals.md)另装对应 ACP 客户端，分别验证新建、首轮回复和追问 |
-| 套餐与费用 | 点「刷新用量」，对照客户端的剩余比例、周期及重置时间。Antigravity 仅核对 Gemini。缺少有效读数应显示未知，不能用 Token 推算比例或费用 |
+| 悬浮条和详情 | 在 Windows 常用缩放比例下检查消息气泡、用量图标和输入框。切换页面再返回，核对草稿仍属于原会话。检查中文输入法选词、回车换行和快捷键发送 |
+| 套餐与费用 | 点「刷新用量」，对照客户端的剩余比例、周期及重置时间。仅有周读数时悬浮条应标注「周」。Antigravity 仅核对 Gemini。缺少读数时不用 Token 推算比例或费用 |
 
-在 Unix 环境可用以下命令运行离线用量协议测试。模拟客户端不连接真实账号，不能验证实际登录情况或服务端兼容性。
+在 Unix 环境可运行与 Linux 工作流对应的两项离线模拟测试。
 
 ```bash
 cargo build --locked
+python3 scripts/verify-observed.py --hub target/debug/agenthub
 python3 scripts/verify-usage.py --hub target/debug/agenthub
+python3 scripts/verify-acp.py --hub target/debug/agenthub
+```
+
+在装有相应原生命令行程序的 Linux 环境中，可另选以下测试。脚本使用临时主目录和本机模拟模型。它们不验证实际云端登录、计费或桌面窗口交互。
+
+```bash
+python3 scripts/verify-codex.py --hub target/debug/agenthub --codex /path/to/codex
+python3 scripts/verify-claude-cli.py --hub target/debug/agenthub --claude /path/to/claude
 ```
 
 ## 版本发布与权限
 
 普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
 
-示例标签 `v0.2.0-alpha.1` 生成预发布，`v0.2.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+示例标签 `v0.3.0-alpha.1` 生成预发布，`v0.3.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
 
 若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
 

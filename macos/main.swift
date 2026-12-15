@@ -90,6 +90,17 @@ private func signalChange() { changes.add(data: 1) }
         item.menu = menu
 
         let main = NSMenu()
+        let actionsMenu = NSMenu(title: "AgentHub")
+        let commands: [(String, Selector, String)] = [
+            ("新建会话…", #selector(start), "n"), ("显示会话", #selector(showList), "1"),
+            ("查看用量", #selector(usage), "2"), ("悬浮窗设置…", #selector(settings), ",")
+        ]
+        for (title, handler, key) in commands {
+            actionsMenu.addItem(withTitle: title, action: handler, keyEquivalent: key).target = self
+        }
+        actionsMenu.addItem(.separator())
+        actionsMenu.addItem(withTitle: "退出 AgentHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        main.addItem(withTitle: "AgentHub", action: nil, keyEquivalent: "").submenu = actionsMenu
         let edit = NSMenu(title: "编辑")
         let actions: [(String, Selector, String)] = [
             ("撤销", NSSelectorFromString("undo:"), "z"),
@@ -138,7 +149,8 @@ private func signalChange() { changes.add(data: 1) }
               let question = hub.snapshot.sessions.first(where: { $0.status == "question" && $0.canText }),
               let approval = hub.snapshot.sessions.first(where: { $0.status == "approval" }),
               !approval.detail.isEmpty, hub.snapshot.providers?.map(\.agent) == AgentInfo.names,
-              hub.snapshot.agents.contains(where: { $0.primary != nil }),
+              hub.snapshot.stripAgents.contains(where: { $0.primary != nil }),
+              hub.snapshot.stripAgents.allSatisfy({ $0.stripWidth >= 30 }),
               hub.icon.isValid, !hub.icon.representations.isEmpty else { throw fail }
         hub.prompts["Codex"] = "留给 Codex 的草稿"
         hub.selectedAgent = "Claude Code"
@@ -148,12 +160,23 @@ private func signalChange() { changes.add(data: 1) }
         hub.prompts.removeAll()
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
+        if let provider = hub.snapshot.stripAgents.first {
+            hub.previewQuota(provider.agent, inside: true)
+            guard hub.preview?.id == provider.id else { throw fail }
+            let host = NSHostingView(rootView: HUD(hub: hub))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setContentSize(NSSize(width: max(hub.stripWidth, 282), height: 87))
+            host.layoutSubtreeIfNeeded()
+            guard host.bounds.width > 0 else { throw fail }
+            hub.previewQuota(provider.agent, inside: false)
+        }
         for page in [Page.list, .detail(question.key), .detail(approval.key), .usage, .settings, .start] {
             hub.open(page)
             let host = NSHostingView(rootView: HUD(hub: hub))
             host.sizingOptions = []
             panel.contentView = host
-            panel.setContentSize(NSSize(width: 720, height: 600))
+            panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
             host.layoutSubtreeIfNeeded()
             guard host.bounds.width > 0 && host.bounds.height > 0 else { throw fail }
         }
