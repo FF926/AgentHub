@@ -86,7 +86,7 @@ const FOOT: i32 = 44;
 const GAP: i32 = 8;
 const USAGE_ROW: i32 = 91;
 pub(super) const MAX_WIDTH: i32 = W + SIDE + GAP;
-pub(super) const MAX_HEIGHT: i32 = H + GAP + 508;
+pub(super) const MAX_HEIGHT: i32 = H + GAP + 554;
 const DIVIDER: u32 = 0x25272a;
 const SUBTLE: u32 = 0x989da8;
 const TINT: u32 = 0x103428;
@@ -120,16 +120,23 @@ fn options(t: &Value) -> Vec<&str> {
     }
 }
 
-fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize) -> i32 {
+fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, reading: bool) -> i32 {
     match page {
         Page::Tasks => panel_height(count, offset),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 395,
-        Page::Start(_) | Page::Project(..) => 402,
+        Page::Start(_) => 402,
+        Page::Project(_, _, _, true) => 492,
+        Page::Project(..) => 402,
         Page::Detail(k) => resolve(snapshot, k).map_or(274, |t| {
+            if (!history(t).is_empty() && (reading || !pending(t)))
+                || t["historyLoading"] == true && !pending(t)
+            {
+                return 554;
+            }
             let body = expanded_text_height(&disclosure(t));
             let choices = if options(t).is_empty() { 0 } else { 40 };
-            let form = if can_draft(t) { 120 } else { 60 };
+            let form = form_height(t);
             HEAD + 44 + body + 32 + choices + form + FOOT
         }),
     }
@@ -140,10 +147,16 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize) -> i32
 impl App {
     pub(super) fn layout(&self, d: i32) -> Frame {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
-        let open = self.expanded;
+        let open = self.expanded && !self.hidden;
         let data = sessions(&self.snapshot);
         let rows = filtered(&self.snapshot, self.tab);
-        let ph = panel_size(&self.page, &self.snapshot, rows.len(), self.offset);
+        let ph = panel_size(
+            &self.page,
+            &self.snapshot,
+            rows.len(),
+            self.offset,
+            self.reading,
+        );
         let wait = data.iter().filter(|t| pending(t)).count();
         let running = data.iter().filter(|t| t["status"] == "running").count();
         let now = std::time::UNIX_EPOCH
@@ -409,10 +422,17 @@ impl App {
             let title = match &self.page {
                 Page::Usage => "用量与接入",
                 Page::Settings => "悬浮窗设置",
-                Page::Project(..) => "同项目新会话",
+                Page::Project(_, _, _, true) => "带上下文新建 · 预览",
+                Page::Project(..) => "独立新会话",
                 Page::Start(_) => "新建会话",
                 Page::Detail(k) => resolve(&self.snapshot, k)
-                    .map(|t| s(t, "project"))
+                    .map(|t| {
+                        if external_agy(t) && t["project"] == t["agent"] {
+                            "对话记录"
+                        } else {
+                            s(t, "project")
+                        }
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or("会话详情"),
                 Page::Tasks => "会话",
@@ -436,8 +456,13 @@ impl App {
                 f.glyph(Area(x + 341, top + 6, 20, 20), "plus", MINT);
                 f.text(Area(x + 364, top, 38, 32), "新建", -13, MINT);
                 f.hit(Area(x + 337, top, 66, 32), Cmd::New);
-            } else if matches!(self.page, Page::Detail(_)) {
-                tool(f, x + 371, top, "plus", MINT, Cmd::New);
+            } else if let Page::Detail(k) = &self.page {
+                let cmd = if resolve(&self.snapshot, k).is_some_and(external_agy) {
+                    Cmd::Project(k.clone())
+                } else {
+                    Cmd::New
+                };
+                tool(f, x + 371, top, "plus", MINT, cmd);
             }
         } else {
             f.center(Area(x + 334, top, 66, 32), "演示", 12, AMBER);
@@ -778,15 +803,9 @@ impl App {
         let info = provider(&self.snapshot, agent);
         let hint = provider_hint(info, self.watching());
         let linked = matches!(self.page, Page::Project(..));
-        if linked {
-            f.logo(Area(x + 18, y + 65, 21, 21), agent, true);
-            f.text(
-                Area(x + 49, y + 60, W - 64, 30),
-                format!("{agent}  ·  新对话不会继承原会话上下文"),
-                13,
-                AMBER,
-            );
-        } else {
+        let context = matches!(self.page, Page::Project(_, _, _, true));
+        let extra = if context { 90 } else { 0 };
+        {
             f.fill(Area(x + 17, y + 61, W - 34, 34), 17, TILE);
             for (i, item) in AGENTS.into_iter().enumerate() {
                 let selected = agent == item;
@@ -807,7 +826,7 @@ impl App {
         }
         if info["canStart"] == true {
             f.text(Area(x + 20, y + 104, 249, 28), "项目目录", -13, WHITE);
-            if !linked {
+            {
                 f.center(Area(x + 354, y + 102, 114, 30), "选择文件夹…", 13, MINT);
                 f.hit(Area(x + 354, y + 102, 114, 30), Cmd::Browse);
             }
@@ -818,25 +837,35 @@ impl App {
             };
             f.fill(Area(x + 17, y + 136, W - 34, 54), 12, TILE);
             f.detail = Some((Area(x + 28, y + 145, W - 56, 38), path.to_owned()));
-            f.fill(Area(x + 17, y + 202, W - 34, 136), 15, DIVIDER);
-            f.fill(Area(x + 18, y + 203, W - 36, 134), 14, INPUT);
+            f.fill(Area(x + 17, y + 202, W - 34, 136 + extra), 15, DIVIDER);
+            f.fill(Area(x + 18, y + 203, W - 36, 134 + extra), 14, INPUT);
             f.text(
                 Area(x + 30, y + 208, W - 60, 21),
-                format!("发给 {agent} 的任务"),
+                if context {
+                    format!("发给 {agent} 的历史节选与草稿 · 请先核对并编辑")
+                } else if linked {
+                    format!("新会话 · 以下消息将发送给 {agent}，不含原对话")
+                } else {
+                    format!("发给 {agent} 的任务")
+                },
                 12,
                 FAINT,
             );
-            f.input = Some(Area(x + 29, y + 235, W - 58, 52));
+            f.input = Some(Area(x + 29, y + 235, W - 58, 52 + extra));
             f.text(
-                Area(x + 30, y + 295, 282, 32),
-                "使用已登录的 CLI，发送可能消耗额度。",
+                Area(x + 30, y + 295 + extra, 282, 32),
+                if context {
+                    "只会发送编辑框中的内容，使用所选账号额度。"
+                } else {
+                    "使用已登录的 CLI，发送可能消耗额度。"
+                },
                 12,
                 FAINT,
             );
             send_button(
                 f,
                 x + 329,
-                y + 295,
+                y + 295 + extra,
                 "创建并发送",
                 Cmd::Send(self.page.clone()),
             );
@@ -917,7 +946,9 @@ impl App {
             };
             let a = Area(x + 53, y + 7, span, 30);
             f.text(a, msg, 12, color);
-            f.hit(a, Cmd::Notice(msg.into()));
+            if !matches!(self.page, Page::Detail(_)) {
+                f.hit(a, Cmd::Notice(msg.into()));
+            }
         } else if !self.watching() && !self.demo() && matches!(self.page, Page::Tasks | Page::Usage)
         {
             f.text(Area(x + 54, y + 6, 170, 32), "开启本机观察", 13, MINT);
@@ -925,8 +956,8 @@ impl App {
         } else if let Page::Detail(k) = &self.page {
             if let Some(t) = resolve(&self.snapshot, k) {
                 if matches!(s(t, "status"), "stale" | "done" | "error")
-                    && !can_draft(t)
-                    && !matches!(s(t, "relay"), "sending" | "queued")
+                    && (!can_draft(t) || external_agy(t))
+                    && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
                 {
                     f.text(Area(x + 53, y + 7, 130, 30), "从列表移除", 12, FAINT);
                     f.hit(Area(x + 49, y + 7, 98, 30), Cmd::Dismiss(k.clone()));
@@ -971,6 +1002,102 @@ impl App {
         }
     }
 
+    fn agy_composer(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
+        let verified = can_edit(t);
+        let error = s(t, "verifyError");
+        let hint = if !error.is_empty() {
+            error
+        } else if matches!(s(t, "agyOrigin"), "app" | "ide")
+            && !self.demo()
+            && provider(&self.snapshot, "Antigravity")["canStart"] != true
+        {
+            "此会话需在原窗口发送。可复制草稿，或在新会话中选择其他客户端。"
+        } else if !s(t, "replyHint").is_empty() {
+            s(t, "replyHint")
+        } else {
+            "本地草稿，可复制到原窗口，或另开新会话。"
+        };
+        f.fill(
+            Area(x + 17, y, W - 34, 126),
+            16,
+            if verified { 0x285545 } else { 0x34363b },
+        );
+        f.fill(Area(x + 18, y + 1, W - 36, 124), 15, INPUT);
+        let mut rest = hint;
+        for i in 0..2 {
+            let mut units = 0;
+            let end = if i == 0 {
+                rest.char_indices()
+                    .find_map(|(idx, c)| {
+                        units += if c.is_ascii() { 1 } else { 2 };
+                        (units > 63 || c == '\n').then_some(idx)
+                    })
+                    .unwrap_or(rest.len())
+            } else {
+                rest.len()
+            };
+            f.text(
+                Area(x + 29, y + 5 + i * 17, W - 58, 18),
+                &rest[..end],
+                12,
+                if error.is_empty() { FAINT } else { AMBER },
+            );
+            rest = rest[end..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+        f.input = Some(Area(x + 29, y + 44, W - 58, 37));
+        let row = y + 86;
+        let context = can_copy_context(&self.snapshot, t);
+        f.button(
+            Area(x + 25, row, 92, 31),
+            if self.copied {
+                "已复制 ✓"
+            } else {
+                "复制草稿"
+            },
+            if self.copied { MINT } else { WHITE },
+            BTN,
+            Cmd::CopyDraft(k.clone()),
+        );
+        if t["relay"] == "agyChecking" {
+            f.center(Area(x + 322, row, 130, 31), "正在连接…", 13, FAINT);
+            return;
+        }
+        if t["relay"] == "agyUnsupported" && !context {
+            f.button(
+                Area(x + 326, row, 128, 32),
+                "新建会话",
+                BASE,
+                MINT,
+                Cmd::Project(k.clone()),
+            );
+        } else {
+            f.center(Area(x + 126, row, 106, 31), "新建会话  ›", 13, SKY);
+            f.hit(Area(x + 126, row, 106, 31), Cmd::Project(k.clone()));
+        }
+        if t["relay"] == "agyCheck" {
+            f.button(
+                Area(x + 326, row, 128, 32),
+                "连接原会话",
+                BASE,
+                MINT,
+                Cmd::Verify(k.clone()),
+            );
+        } else if context {
+            f.button(
+                Area(x + 309, row, 145, 32),
+                "带上下文新建",
+                BASE,
+                MINT,
+                Cmd::WithContext(k.clone()),
+            );
+        } else if verified {
+            send_button(f, x + 326, row, "继续原会话", Cmd::Send(self.page.clone()));
+        }
+    }
+
     fn detail(&self, f: &mut Frame, x: i32, y: i32, ph: i32, key: &Target) {
         let Some(t) = resolve(&self.snapshot, key) else {
             f.text(
@@ -1003,9 +1130,33 @@ impl App {
         f.text(Area(x + 49, meta + 6, 93, 28), agent, -13, WHITE);
         f.fill(Area(x + 151, meta + 17, 7, 7), 4, color);
         f.text(Area(x + 164, meta + 6, 56, 28), label, 12, color);
-        if verified {
+        let has_chat = !history(t).is_empty();
+        if pending(t) && has_chat {
+            f.text(
+                Area(x + 232, meta + 6, 120, 28),
+                if self.reading {
+                    "返回当前请求  ›"
+                } else {
+                    "历史消息  ›"
+                },
+                12,
+                SKY,
+            );
+            f.hit(
+                Area(x + 224, meta + 6, 123, 28),
+                Cmd::HistoryView(key.clone()),
+            );
+        } else if verified {
             f.glyph(Area(x + 229, meta + 11, 18, 18), "check", MINT);
             f.text(Area(x + 250, meta + 6, 90, 28), "已核对", 12, MINT);
+        } else if external_agy(t) {
+            let origin = match s(t, "agyOrigin") {
+                "app" => "桌面应用",
+                "ide" => "IDE",
+                "cli" => "CLI",
+                _ => "本机日志",
+            };
+            f.text(Area(x + 233, meta + 6, 122, 28), origin, 12, FAINT);
         }
         f.center(
             Area(x + 363, meta + 6, 105, 28),
@@ -1030,14 +1181,75 @@ impl App {
             },
             s(t, "summary")
         );
-        f.hit(Area(x + 13, meta + 4, W - 26, 32), Cmd::Notice(info));
-        let body = disclosure(t);
-        let body_h = expanded_text_height(&body);
+        f.hit(Area(x + 358, meta + 4, 112, 32), Cmd::Notice(info));
         let top = meta + 42;
-        f.fill(Area(x + 17, top, W - 34, body_h + 18), 14, TILE);
-        f.detail = Some((Area(x + 30, top + 10, W - 60, body_h), body));
         let foot = y + ph - FOOT;
-        let form = foot - if editable { 120 } else { 60 };
+        let form = foot - form_height(t);
+        if has_chat && (self.reading || !pending(t)) {
+            let end = if pending(t) { foot - 60 } else { form };
+            f.fill(Area(x + 17, top, W - 34, end - top - 12), 14, TILE);
+            let count = history(t).len();
+            let earlier = history_request(t, true).is_some();
+            let label = if t["historyLoading"] == true {
+                "读取中…".into()
+            } else if earlier {
+                "↑  加载更早".into()
+            } else if count >= 256 {
+                "仅最近 256 条".into()
+            } else {
+                format!("{count} 条消息")
+            };
+            f.text(
+                Area(x + 30, top + 3, 112, 29),
+                label,
+                12,
+                if earlier { SKY } else { FAINT },
+            );
+            if earlier {
+                f.hit(
+                    Area(x + 24, top + 3, 109, 29),
+                    Cmd::LoadEarlier(key.clone()),
+                );
+            }
+            let note = s(t, "historyHint");
+            if earlier || !note.is_empty() {
+                let message = if note.is_empty() {
+                    format!("已加载 {count} 条")
+                } else {
+                    note.into()
+                };
+                f.center(Area(x + 132, top + 3, 217, 29), message, 12, SUBTLE);
+            }
+            f.center(Area(x + 357, top + 3, 99, 29), "回到最新  ↓", 12, SKY);
+            f.hit(Area(x + 355, top + 3, 104, 29), Cmd::Latest(key.clone()));
+            f.fill(Area(x + 29, top + 34, W - 58, 1), 0, DIVIDER);
+            f.chat = Some(Area(x + 30, top + 45, W - 60, end - top - 64));
+            if pending(t) {
+                f.text(
+                    Area(x + 18, foot - 52, 295, 36),
+                    "正在查看历史，返回当前请求后才能处理。",
+                    12,
+                    FAINT,
+                );
+                f.button(
+                    Area(x + 326, foot - 52, 137, 34),
+                    "返回当前请求",
+                    BASE,
+                    MINT,
+                    Cmd::HistoryView(key.clone()),
+                );
+                return;
+            }
+        } else {
+            let body = disclosure(t);
+            let body_h = expanded_text_height(&body);
+            f.fill(Area(x + 17, top, W - 34, body_h + 18), 14, TILE);
+            f.detail = Some((Area(x + 30, top + 10, W - 60, body_h), body));
+        }
+        if external_agy(t) {
+            self.agy_composer(f, x, form, key, t);
+            return;
+        }
         if !opt.is_empty() {
             for (i, txt) in opt.iter().enumerate().skip(self.choice_base).take(3) {
                 let active = self.choice == Some(i);
@@ -1136,7 +1348,7 @@ impl App {
             };
             let note_area = Area(x + 29, form + 4, W - 58, 22);
             f.text(note_area, &note, 12, hint_color);
-            f.hit(note_area, Cmd::Notice(note));
+
             f.input = Some(Area(x + 29, form + 31, W - 58, 34));
             let button_y = form + 68;
             if project {
@@ -1186,7 +1398,7 @@ impl App {
                 34,
             );
             f.text(hint_area, hint, 12, hint_color);
-            f.hit(hint_area, Cmd::Notice(hint.to_owned()));
+
             if !opt.is_empty() {
                 send_button(
                     f,
@@ -1205,6 +1417,15 @@ impl App {
                 );
             }
         }
+    }
+}
+fn form_height(t: &Value) -> i32 {
+    if external_agy(t) {
+        138
+    } else if can_draft(t) {
+        120
+    } else {
+        60
     }
 }
 fn send_button(f: &mut Frame, x: i32, y: i32, label: &str, cmd: Cmd) {

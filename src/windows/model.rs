@@ -41,7 +41,27 @@ pub fn pending(t: &Value) -> bool {
 pub fn can_write(t: &Value) -> bool {
     t["readonly"] == false && !s(t, "request").is_empty() && !s(t, "id").is_empty()
 }
+fn agy_route(t: &Value) -> bool {
+    matches!(
+        s(t, "relay"),
+        "agyCheck" | "agyChecking" | "agyResume" | "agyUnsupported"
+    )
+}
+pub fn external_agy(t: &Value) -> bool {
+    s(t, "agent") == "Antigravity" && !pending(t) && agy_route(t)
+}
+
 pub fn can_edit(t: &Value) -> bool {
+    if agy_route(t) {
+        return external_agy(t)
+            && t["status"] == "done"
+            && can_write(t)
+            && t["canReply"] == true
+            && t["verified"] == true
+            && s(t, "relay") == "agyResume"
+            && s(t, "agyOrigin") == "cli"
+            && !s(t, "cwd").is_empty();
+    }
     can_write(t)
         && match s(t, "status") {
             "question" => t["canText"] == true,
@@ -58,10 +78,21 @@ pub fn can_edit(t: &Value) -> bool {
 }
 // Capability to write into a local draft is distinct from permission to transmit.
 pub fn can_draft(t: &Value) -> bool {
-    can_edit(t) || (s(t, "agent") == "Codex" && matches!(s(t, "relay"), "verify" | "verifying"))
+    external_agy(t)
+        || can_edit(t)
+        || (s(t, "agent") == "Codex" && matches!(s(t, "relay"), "verify" | "verifying"))
 }
 
 pub fn verify_command(t: &Value) -> Option<Value> {
+    if external_agy(t)
+        && t["relay"] == "agyCheck"
+        && t["agyOrigin"] == "cli"
+        && t["status"] == "done"
+        && !s(t, "id").is_empty()
+        && !s(t, "request").is_empty()
+    {
+        return Some(json!({"op":"checkAgy","id":t["id"],"request":t["request"]}));
+    }
     if s(t, "agent") != "Codex"
         || !matches!(s(t, "relay"), "verify" | "resume" | "queue")
         || s(t, "request").is_empty()
@@ -76,6 +107,16 @@ pub fn verify_command(t: &Value) -> Option<Value> {
 // An observed thread may get a fresh request nonce between verification and
 // its reply. Transfer *only* the draft, never a previous send/approval.
 pub fn follows_thread(a: &Value, b: &Value) -> bool {
+    if external_agy(a) || external_agy(b) {
+        // An ACP lookup can supply a missing directory. An existing one
+        // changing is a different binding and must never inherit a draft.
+        return external_agy(a)
+            && external_agy(b)
+            && ["id", "sourceId", "agyOrigin"]
+                .iter()
+                .all(|k| !s(a, k).is_empty() && s(a, k) == s(b, k))
+            && (s(a, "cwd").is_empty() || s(a, "cwd") == s(b, "cwd"));
+    }
     let eligible = |t: &Value| {
         matches!(
             s(t, "relay"),
@@ -106,7 +147,7 @@ pub fn follows_thread(a: &Value, b: &Value) -> bool {
 }
 
 pub fn project_agent(t: &Value) -> Option<&'static str> {
-    if s(t, "cwd").is_empty()
+    if (s(t, "cwd").is_empty() && !external_agy(t))
         || pending(t)
         || matches!(s(t, "relay"), "sending" | "queued" | "delivered")
     {
@@ -147,10 +188,71 @@ pub fn submitted(t: &Value, text: &str) -> Option<Value> {
         None
     }
 }
+pub fn history(t: &Value) -> &[Value] {
+    t["history"].as_array().map_or(&[], Vec::as_slice)
+}
+
+pub fn can_copy_context(snapshot: &Value, t: &Value) -> bool {
+    external_agy(t)
+        && t["relay"] == "agyUnsupported"
+        && t["agyOrigin"] != "conflict"
+        && (snapshot["demo"] == true || provider(snapshot, "Antigravity")["canStart"] == true)
+        && !history(t).is_empty()
+        && t["historyLoading"] != true
+}
+pub fn with_history(prefix: &str, body: &str) -> Option<String> {
+    if prefix.trim().is_empty() || prefix.contains('\0') {
+        return None;
+    }
+    let prefix = prefix.trim_end();
+    let result = format!("{prefix}\n\n{body}")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n");
+    (result.len() <= 32768).then_some(result)
+}
+pub fn history_request(t: &Value, more: bool) -> Option<Value> {
+    if s(t, "id").is_empty() {
+        return None;
+    }
+    let current = n(t, "historyLimit")
+        .max(history(t).len() as u64)
+        .clamp(32, 256);
+    if more && (t["historyMore"] != true || t["historyLoading"] == true || current >= 256) {
+        return None;
+    }
+    let limit = if more { (current + 32).min(256) } else { 32 };
+    Some(json!({"op":"history","id":t["id"],"limit":limit}))
+}
+
+/// Precision touchpads may deliver partial detents. Retain the residual
+/// rather than turning each one-pixel gesture into three lines of scrolling.
+pub fn wheel_lines(remainder: &mut i32, delta: i16) -> i32 {
+    if (*remainder > 0 && delta < 0) || (*remainder < 0 && delta > 0) {
+        *remainder = 0;
+    }
+    *remainder += i32::from(delta);
+    let lines = -*remainder / 40;
+    *remainder %= 40;
+    lines
+}
 pub fn disclosure(t: &Value) -> String {
     // Identity, route and project live in the header and composer. Keep the
     // complete request text here, in particular approval arguments and options.
     let mut out = String::new();
+    if external_agy(t)
+        && history(t).is_empty()
+        && s(t, "lastUser").is_empty()
+        && s(t, "lastAssistant").is_empty()
+    {
+        return if t["historyLoading"] == true {
+            "正在读取本机对话…".to_owned()
+        } else if !s(t, "historyHint").is_empty() {
+            s(t, "historyHint").replace('\0', "␀")
+        } else {
+            "暂未找到可读取的本机消息。".to_owned()
+        };
+    }
     let (user, assistant) = (s(t, "lastUser"), s(t, "lastAssistant"));
     if !pending(t) && (!user.is_empty() || !assistant.is_empty()) {
         if !user.is_empty() {
@@ -248,6 +350,9 @@ pub fn cost(v: &Value) -> Option<String> {
 
 pub fn card_action(v: &Value) -> &'static str {
     match s(v, "relay") {
+        "agyResume" => return "继续对话",
+        "agyCheck" | "agyUnsupported" => return "查看对话",
+        "agyChecking" => return "连接中",
         "queued" => return "已排队",
         "verify" => return "连接会话",
         "verifying" => return "连接中",

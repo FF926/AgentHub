@@ -197,7 +197,7 @@ struct Driver<'a> {
     previous: Option<String>,
     writer_waits: usize,
     provider: String,
-    first: String,
+    pending_text: String,
     turn_id: Option<String>,
     serial: u64,
     waiting: Option<Rpc>,
@@ -222,7 +222,7 @@ impl<'a> Driver<'a> {
             previous: None,
             writer_waits: 0,
             provider: String::new(),
-            first: String::new(),
+            pending_text: String::new(),
             turn_id: None,
             serial: 0,
             waiting: None,
@@ -253,7 +253,7 @@ impl<'a> Driver<'a> {
     ) -> Result<(), Failure> {
         self.target = target;
         self.lease = lease;
-        self.first = text;
+        self.pending_text = text;
         bridge::update(self.id, json!({"summary":"正在连接 Codex CLI…"}));
         self.call(Rpc::Init,json!({
             "clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},
@@ -304,7 +304,8 @@ impl<'a> Driver<'a> {
             self.id,
             json!({"summary":"等待 Codex 接收新一轮…","detail":"","step":0,"total":0}),
         );
-        self.call(Rpc::Turn,json!({"threadId":self.thread_id,"input":[{"type":"text","text":text,"text_elements":[]}]}))
+        self.pending_text = text;
+        self.call(Rpc::Turn,json!({"threadId":self.thread_id,"input":[{"type":"text","text":self.pending_text,"text_elements":[]}]}))
     }
     fn response(&mut self, msg: &Value) -> Result<(), Failure> {
         if msg["id"] != self.serial {
@@ -317,6 +318,10 @@ impl<'a> Driver<'a> {
                     .turn_id
                     .as_ref()
                     .is_some_and(|id| msg["result"]["turnId"] == *id);
+            let submitted = std::mem::take(&mut self.pending_text);
+            if accepted {
+                bridge::chat(self.id, "user", &submitted);
+            }
             if let Some(done) = self.completed.take() {
                 return self.complete(&done, !accepted);
             }
@@ -415,7 +420,7 @@ impl<'a> Driver<'a> {
                     return Err("原会话刚刚新增了回合，本次回复未发送，请刷新后重试。");
                 }
                 self.thread_id = self.target.take().ok_or(BAD_REPLY)?;
-                let text = std::mem::take(&mut self.first);
+                let text = std::mem::take(&mut self.pending_text);
                 self.turn(text)
             }
             Rpc::Start => {
@@ -426,7 +431,7 @@ impl<'a> Driver<'a> {
                     self.id,
                     json!({"sourceId":format!("codex:{}",self.thread_id)}),
                 );
-                let text = std::mem::take(&mut self.first);
+                let text = std::mem::take(&mut self.pending_text);
                 self.turn(text)
             }
             Rpc::Turn => {
@@ -435,6 +440,8 @@ impl<'a> Driver<'a> {
                     return Err(BAD_REPLY);
                 }
                 self.turn_id = Some(id);
+                // Only show a submitted input once Codex has acknowledged the turn.
+                bridge::chat(self.id, "user", &std::mem::take(&mut self.pending_text));
                 self.ready("Codex 已开始处理…")
             }
             Rpc::Steer => unreachable!(),
@@ -466,6 +473,9 @@ impl<'a> Driver<'a> {
         if let Some(p) = self.prompts.front() {
             if let Some(result) = p.answer(&action) {
                 self.io.send(result)?;
+                if let Action::Send { text, .. } = &action {
+                    bridge::chat_ephemeral(self.id, "user", text);
+                }
                 self.prompts.pop_front();
                 self.show_next("决定已发出，等待执行结果…")?;
             }
@@ -482,10 +492,11 @@ impl<'a> Driver<'a> {
                 && !text.trim().is_empty()
             {
                 self.steer = None;
+                self.pending_text = text;
                 self.call(
                     Rpc::Steer,
                     json!({"threadId":self.thread_id,"expectedTurnId":self.turn_id,
-                    "input":[{"type":"text","text":text,"text_elements":[]}]}),
+                    "input":[{"type":"text","text":self.pending_text,"text_elements":[]}]}),
                 )?;
             }
         }
@@ -497,6 +508,11 @@ impl<'a> Driver<'a> {
         }
         self.steer = None;
         if let Some(p) = self.prompts.front_mut() {
+            if p.card["status"] == "question" {
+                if let Some(question) = p.card["summary"].as_str() {
+                    bridge::chat_ephemeral(self.id, "assistant", question);
+                }
+            }
             p.token = bridge::update(self.id, p.card.take());
             if p.token.is_empty() {
                 return Err(BAD_REPLY);
@@ -595,6 +611,7 @@ impl<'a> Driver<'a> {
         let summary = match item["type"].as_str().unwrap_or_default() {
             "agentMessage" if done => {
                 if let Some(text) = item["text"].as_str() {
+                    bridge::chat(self.id, "assistant", text);
                     self.output = text.chars().take(4096).collect();
                 }
                 self.output.lines().next().unwrap_or("Codex 返回了消息")

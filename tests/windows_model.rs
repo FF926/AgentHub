@@ -210,3 +210,121 @@ fn no_carry_across_turn_boundaries_or_missing_receipt() {
     b["relay"] = json!("queue");
     assert!(!follows_thread(&a, &b));
 }
+
+#[test]
+fn observed_antigravity_drafts_do_not_imply_permission_to_reply() {
+    let mut t = json!({"id":"one","request":"r1","agent":"Antigravity","sourceId":"antigravity:abc",
+        "status":"done","relay":"agyUnsupported","agyOrigin":"app","cwd":"","readonly":true,
+        "historyHint":"请在原客户端查看","replyHint":"请在原窗口发送"});
+    assert!(can_draft(&t));
+    assert_eq!(project_agent(&t), Some("Antigravity"));
+    assert!(verify_command(&t).is_none());
+    assert!(submitted(&t, "测试草稿").is_none());
+    assert_eq!(disclosure(&t), "请在原客户端查看");
+    t["relay"] = json!("agyCheck");
+    assert!(verify_command(&t).is_none());
+    t["agyOrigin"] = json!("cli");
+    assert_eq!(
+        verify_command(&t),
+        Some(json!({"op":"checkAgy","id":"one","request":"r1"}))
+    );
+    let initial = t.clone();
+    t["relay"] = json!("agyChecking");
+    t["request"] = json!("r2");
+    assert!(follows_thread(&initial, &t));
+    assert!(can_draft(&t));
+    assert!(verify_command(&t).is_none());
+    assert!(submitted(&t, "测试草稿").is_none());
+
+    t["relay"] = json!("agyResume");
+    t["request"] = json!("r3");
+    t["readonly"] = json!(false);
+    t["canReply"] = json!(true);
+    t["cwd"] = json!(r"D:\目录");
+    assert!(follows_thread(&initial, &t));
+    assert!(submitted(&t, "测试草稿").is_none());
+    t["verified"] = json!(true);
+    assert_eq!(
+        submitted(&t, "测试草稿"),
+        Some(json!({"op":"send","id":"one","request":"r3","text":"测试草稿"}))
+    );
+    for (field, value) in [
+        ("cwd", ""),
+        ("agent", "Codex"),
+        ("agyOrigin", "ide"),
+        ("status", "running"),
+        ("request", ""),
+    ] {
+        let mut altered = t.clone();
+        altered[field] = json!(value);
+        assert!(submitted(&altered, "测试草稿").is_none());
+    }
+    for (field, value) in [
+        ("id", "two"),
+        ("sourceId", "antigravity:def"),
+        ("agyOrigin", "app"),
+        ("cwd", r"D:\另一个目录"),
+        ("status", "approval"),
+    ] {
+        let mut altered = t.clone();
+        altered[field] = json!(value);
+        assert!(!follows_thread(&t, &altered));
+    }
+}
+
+#[test]
+fn history_pages_are_bounded_and_loading_never_requests_another_page() {
+    let mut row = json!({"id":"one","historyMore":true,"historyLimit":32});
+    assert_eq!(
+        history_request(&row, false),
+        Some(json!({"op":"history","id":"one","limit":32}))
+    );
+    assert_eq!(
+        history_request(&row, true),
+        Some(json!({"op":"history","id":"one","limit":64}))
+    );
+    row["historyLoading"] = json!(true);
+    assert!(history_request(&row, true).is_none());
+    row["historyLoading"] = json!(false);
+    row["historyLimit"] = json!(250);
+    assert_eq!(history_request(&row, true).unwrap()["limit"], 256);
+    row["historyLimit"] = json!(256);
+    assert!(history_request(&row, true).is_none());
+    assert!(history_request(&json!({"id":"one"}), true).is_none());
+}
+
+#[test]
+fn context_is_for_an_explicit_local_preview_with_the_same_client() {
+    let mut t = json!({"agent":"Antigravity","relay":"agyUnsupported","agyOrigin":"app",
+        "history":[{"role":"user","text":"归档内容"}]});
+    let view = json!({"providers":[{"agent":"Antigravity","canStart":true}]});
+    assert!(can_copy_context(&view, &t));
+    assert!(!can_copy_context(
+        &json!({"providers":[{"agent":"Codex","canStart":true}]}),
+        &t
+    ));
+    t["historyLoading"] = json!(true);
+    assert!(!can_copy_context(&view, &t));
+    t["historyLoading"] = json!(false);
+    t["history"] = json!([]);
+    assert!(!can_copy_context(&view, &t));
+    assert_eq!(
+        with_history("背景\n我的请求\n", "核对\r\n进度").as_deref(),
+        Some("背景\r\n我的请求\r\n\r\n核对\r\n进度")
+    );
+    assert!(with_history("", "核对").is_none());
+    assert!(with_history("背景\0隐藏", "核对").is_none());
+    assert!(with_history("背景", &"字".repeat(32768)).is_none());
+}
+
+#[test]
+fn precision_wheel_accumulates_small_deltas_and_discards_opposite_remainders() {
+    let mut remainder = 0;
+    for expected in [0, 0, 0, -1] {
+        assert_eq!(wheel_lines(&mut remainder, 10), expected);
+    }
+    assert_eq!(wheel_lines(&mut remainder, 120), -3);
+    assert_eq!(wheel_lines(&mut remainder, 25), 0);
+    assert_eq!(wheel_lines(&mut remainder, -40), 1);
+    assert_eq!(remainder, 0);
+}

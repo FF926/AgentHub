@@ -57,22 +57,23 @@ jobs:
           cargo -V
       - name: Run tests
         run: cargo test --locked
-      - name: Test observed Codex identities and segmented transcripts
+      - name: Test original thread identity and scrollable conversation history
         shell: bash
         env:
           PYTHONUTF8: '1'
         run: |
           cargo build --locked --bin agenthub
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            python scripts/verify-observed.py --hub target/debug/agenthub.exe
-          else
-            python3 scripts/verify-observed.py --hub target/debug/agenthub
-          fi
+          python_bin=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python_bin=python; fi
+          for test in observed log-history extra-history; do
+            "$python_bin" "scripts/verify-$test.py" --hub target/debug/agenthub
+          done
       - name: Test quota windows and concurrent ACP sessions with local fixtures
         if: runner.os == 'Linux'
         run: |
           python3 scripts/verify-usage.py --hub target/debug/agenthub
           python3 scripts/verify-acp.py --hub target/debug/agenthub
+          python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
       - name: Check the native IPC bridge
         run: cargo test --locked --test native_ipc -- --ignored
 

@@ -1,5 +1,6 @@
 //! Event-driven Win32 shell. Callbacks draw the last display list and defer
 //! actions to the main loop. Only the latter owns the mutable view model.
+mod chat;
 mod draw;
 mod layout;
 mod model;
@@ -19,12 +20,14 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{
         Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        DataExchange::GetClipboardSequenceNumber,
         LibraryLoader::GetModuleHandleW,
         Threading::CreateMutexW,
     },
     UI::{
         Controls::{
-            EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER, WM_MOUSELEAVE,
+            EM_GETSEL, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER,
+            WM_MOUSELEAVE,
         },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
@@ -41,6 +44,7 @@ const REOPEN: u32 = CHANGE + 5;
 const TRAY_LOST: u32 = CHANGE + 6;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
+const COPY_ACK: usize = 43;
 static PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
  static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
@@ -60,7 +64,7 @@ enum Page {
     Settings,
     Usage,
     Start(&'static str),
-    Project(&'static str, Target, String),
+    Project(&'static str, Target, String, bool),
     Detail(Target),
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -72,6 +76,11 @@ enum Cmd {
     Refresh,
     CancelQueue(Target),
     Verify(Target),
+    LoadEarlier(Target),
+    Latest(Target),
+    HistoryView(Target),
+    CopyDraft(Target),
+    WithContext(Target),
     Project(Target),
     Browse,
     Back,
@@ -109,6 +118,12 @@ struct App {
     pet: HWND,
     input: HWND,
     detail: HWND,
+    chat: chat::Chat,
+    chat_target: Option<Target>,
+    history_id: Option<String>,
+    reading: bool,
+    copied: bool,
+    delta: i32,
     font: HFONT,
     dpi: i32,
     icon: HICON,
@@ -291,7 +306,7 @@ impl App {
     }
     fn selected_cwd(&self) -> &str {
         match &self.page {
-            Page::Project(_, _, path) => path,
+            Page::Project(_, _, path, _) => path,
             _ => &self.cwd,
         }
     }
@@ -386,6 +401,9 @@ impl App {
     unsafe fn page(&mut self, p: Page) {
         self.save_draft();
         self.page = p;
+        self.reading = false;
+        self.copied = false;
+        self.delta = 0;
         self.choice = None;
         self.choice_base = 0;
         self.pinned = true;
@@ -426,7 +444,38 @@ impl App {
         );
         invalidate(self.pet);
     }
+    // The core keeps only one history window alive. Changes in the rest of
+    // the HUD must not cause file reads or reset an in-progress scroll.
+    fn sync_history(&mut self) {
+        let next = match &self.page {
+            Page::Detail(k)
+                if self.expanded && !self.hidden && resolve(&self.snapshot, k).is_some() =>
+            {
+                Some(k.id.clone())
+            }
+            _ => None,
+        };
+        if next == self.history_id {
+            return;
+        }
+        if let Some(id) = self.history_id.take() {
+            let _ = agenthub::request(json!({"op":"historyClose","id":id}));
+        }
+        self.reading = false;
+        self.delta = 0;
+        if let Some(id) = next {
+            if let Some(row) = sessions(&self.snapshot).iter().find(|t| t["id"] == id) {
+                if !self.demo() || history(row).is_empty() {
+                    if let Some(cmd) = history_request(row, false) {
+                        self.operation(cmd);
+                    }
+                }
+                self.history_id = Some(id);
+            }
+        }
+    }
     unsafe fn refresh(&mut self) {
+        self.sync_history();
         let r = work(self.position);
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
@@ -456,6 +505,7 @@ impl App {
         }
         if self.dpi != d {
             let new = font(d, 14);
+            self.chat.hide();
             for ctrl in [self.input, self.detail] {
                 SendMessageW(ctrl, WM_SETFONT, new as usize, 1);
             }
@@ -519,6 +569,22 @@ impl App {
             self.rendered = None;
             ShowWindow(self.detail, SW_HIDE);
         }
+        self.chat_target = None;
+        if let (Some(area), Page::Detail(key)) = (f.chat, &self.page) {
+            if let Some(row) = resolve(&self.snapshot, key) {
+                if self
+                    .chat
+                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"))
+                {
+                    self.chat_target = Some(key.clone());
+                } else {
+                    self.error = "记录显示失败，请重新打开会话。".into();
+                    f.hits.retain(|(_, c)| !matches!(c, Cmd::Send(..)));
+                }
+            }
+        } else {
+            self.chat.hide();
+        }
         // Reordering cannot move keyboard focus onto a different action.
         self.focused = self.focused.filter(|&i| {
             VIEW.with(|old| {
@@ -549,7 +615,7 @@ impl App {
             String::new()
         };
         let cmd = match &p {
-            Page::Start(agent) | Page::Project(agent, _, _) => {
+            Page::Start(agent) | Page::Project(agent, ..) => {
                 let cwd = self.selected_cwd();
                 if !cwd.is_empty() && read_text(self.detail) != cwd {
                     self.error = "请重新选择并核对项目目录。".into();
@@ -563,21 +629,37 @@ impl App {
                     };
                     return;
                 };
+                if matches!(p, Page::Project(_, _, _, true)) {
+                    let prompt = format!(
+                        "将把编辑框中的历史节选和消息发送给 {agent}，创建独立新会话。请核对内容和目录，避免分享敏感信息。\r\n\r\n{cwd}\r\n\r\n确认新建并发送吗？"
+                    );
+                    if !confirm(self.hwnd, &prompt) {
+                        return;
+                    }
+                }
                 req
             }
             Page::Detail(key) => {
                 let Some(t) = resolve(&self.snapshot, key) else {
                     return;
                 };
-                if self.rendered.as_ref() != Some(&(key.clone(), disclosure(t)))
-                    || read_text(self.detail) != disclosure(t)
+                let chat_visible = self.chat_target.as_ref() == Some(key) && !pending(t);
+                if !chat_visible
+                    && (self.rendered.as_ref() != Some(&(key.clone(), disclosure(t)))
+                        || read_text(self.detail) != disclosure(t))
                 {
                     self.error = "请重新核对完整请求。".into();
                     return;
                 }
                 if matches!(
                     s(t, "relay"),
-                    "verify" | "verifying" | "sending" | "delivered"
+                    "verify"
+                        | "verifying"
+                        | "sending"
+                        | "delivered"
+                        | "agyCheck"
+                        | "agyChecking"
+                        | "agyUnsupported"
                 ) {
                     self.error = "请先确认连接状态，再手动发送。".into();
                     return;
@@ -592,15 +674,21 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
-                if matches!(s(t, "relay"), "resume" | "queue" | "enqueue") {
-                    let timing = if t["relay"] == "enqueue" {
+                if matches!(s(t, "relay"), "resume" | "queue" | "enqueue" | "agyResume") {
+                    let timing = if t["relay"] == "agyResume" {
+                        "将通过 agy 继续此 CLI 会话。请先确认原客户端已停止执行。"
+                    } else if t["relay"] == "enqueue" {
                         "提交至原客户端队列，使用原会话的权限。已提交的消息退出后仍然保留。"
                     } else if t["relay"] == "queue" {
                         "本轮正常结束后自动续聊。排队 30 分钟后过期，关闭观察或退出将取消。"
                     } else {
                         "将恢复这条历史会话，请确认原窗口已停止操作。"
                     };
-                    let session = s(t, "sessionId");
+                    let session = if s(t, "sessionId").is_empty() {
+                        s(t, "sourceId")
+                    } else {
+                        s(t, "sessionId")
+                    };
                     let prompt=format!(
                         "{} · {}\r\n{}\r\n\r\n{timing}\r\n\r\n本机 CLI 发送消息可能消耗账户额度。请确认项目和会话无误。继续吗？",
                         s(t,"agent"), if session.is_empty(){s(t,"id")}else{session}, s(t,"cwd")
@@ -619,7 +707,7 @@ impl App {
                 self.save_draft();
                 return;
             }
-            if let Page::Project(_, original, _) = &p {
+            if let Page::Project(_, original, ..) = &p {
                 self.drafts.remove(&Page::Detail(original.clone()));
             }
             self.bound = None;
@@ -630,12 +718,31 @@ impl App {
             self.page(Page::Tasks);
         }
     }
+    // Switching a draft's directory or provider only updates the explicitly
+    // labelled new-session composer. Never transmit while changing a target.
+    unsafe fn retarget_project(&mut self, agent: &'static str, key: Target, path: String) {
+        self.save_draft();
+        let prev = self.page.clone();
+        let context = matches!(prev, Page::Project(_, _, _, true));
+        self.page(Page::Project(agent, key, path, context));
+        if let Some(draft) = self.drafts.remove(&prev) {
+            self.drafts.insert(self.page.clone(), draft);
+        }
+        self.bound = None;
+    }
     unsafe fn act(&mut self, c: Cmd) {
         let focus_editor = matches!(
             c,
-            Cmd::Open(_) | Cmd::StartWith(_) | Cmd::New | Cmd::Project(_) | Cmd::Verify(_)
+            Cmd::Open(_)
+                | Cmd::StartWith(_)
+                | Cmd::New
+                | Cmd::Project(_)
+                | Cmd::WithContext(_)
+                | Cmd::Verify(_)
         );
+        let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
+        self.copied = false;
         self.focused = None;
         self.preview = None;
         match c {
@@ -658,6 +765,7 @@ impl App {
             Cmd::Open(key) => {
                 let auto = resolve(&self.snapshot, &key).and_then(|t| {
                     if self.demo()
+                        || external_agy(t)
                         || !s(t, "verifyError").is_empty()
                         || provider(&self.snapshot, "Codex")["canStart"] != true
                     {
@@ -680,8 +788,65 @@ impl App {
                     }
                 }
             }
-            Cmd::Project(key) => {
-                if self.page != Page::Detail(key.clone()) || self.demo() {
+            Cmd::Latest(key) => {
+                if self.chat_target.as_ref() == Some(&key) {
+                    self.chat.bottom();
+                    self.delta = 0;
+                }
+            }
+            Cmd::LoadEarlier(key) => {
+                if self.chat_target.as_ref() == Some(&key) {
+                    if let Some(cmd) =
+                        resolve(&self.snapshot, &key).and_then(|r| history_request(r, true))
+                    {
+                        self.operation(cmd);
+                    }
+                }
+            }
+            Cmd::HistoryView(key) => {
+                if self.page == Page::Detail(key.clone())
+                    && resolve(&self.snapshot, &key)
+                        .is_some_and(|r| pending(r) && !history(r).is_empty())
+                {
+                    self.reading = !self.reading;
+                    self.delta = 0;
+                }
+            }
+            Cmd::CopyDraft(key) => {
+                if self.page == Page::Detail(key.clone())
+                    && self.bound.as_ref() == Some(&self.page)
+                    && resolve(&self.snapshot, &key).is_some_and(external_agy)
+                {
+                    if read_text(self.input).trim().is_empty() {
+                        self.error = "请先输入要复制的消息。".into();
+                        SetFocus(self.input);
+                    } else {
+                        let before = GetClipboardSequenceNumber();
+                        let sel = SendMessageW(self.input, EM_GETSEL, 0, 0) as u32;
+                        SendMessageW(self.input, EM_SETSEL, 0, -1);
+                        SendMessageW(self.input, WM_COPY, 0, 0);
+                        SendMessageW(
+                            self.input,
+                            EM_SETSEL,
+                            (sel & 65535) as usize,
+                            (sel >> 16) as isize,
+                        );
+                        if GetClipboardSequenceNumber() != before {
+                            self.copied = true;
+                            SetTimer(self.hwnd, COPY_ACK, 2100, None);
+                        } else {
+                            self.error = "剪贴板暂不可用，请重试或手动复制。".into();
+                        }
+                    }
+                }
+            }
+            Cmd::Project(key) | Cmd::WithContext(key) => {
+                if self.page != Page::Detail(key.clone()) {
+                    return;
+                }
+                if self.demo() {
+                    self.error = "演示模式不会创建会话。请先在设置中退出演示。".into();
+                    self.refresh();
                     return;
                 }
                 let Some(t) = resolve(&self.snapshot, &key) else {
@@ -690,10 +855,38 @@ impl App {
                 let Some(agent) = project_agent(t) else {
                     return;
                 };
-                let next = Page::Project(agent, key, s(t, "cwd").to_owned());
-                self.save_draft();
-                if let Some(text) = self.drafts.get(&self.page).cloned() {
-                    self.drafts.entry(next.clone()).or_insert(text);
+                let next = Page::Project(agent, key.clone(), s(t, "cwd").to_owned(), with_context);
+                if with_context {
+                    if !can_copy_context(&self.snapshot, t) {
+                        return;
+                    }
+                    let result = agenthub::request(json!({"op":"historyDraft","id":key.id}));
+                    if result["ok"] != true || s(&result, "draft").is_empty() {
+                        self.error = if s(&result, "error").is_empty() {
+                            "暂时无法读取历史节选，请稍后重试。".into()
+                        } else {
+                            s(&result, "error").into()
+                        };
+                        self.refresh();
+                        return;
+                    }
+                    self.save_draft();
+                    let body = self.drafts.get(&self.page).map_or("", String::as_str);
+                    let preview = with_history(s(&result, "draft"), body);
+                    if let Some(preview) = preview {
+                        self.drafts.insert(next.clone(), preview);
+                    } else {
+                        self.error = "历史节选和草稿合计过长。请先缩短草稿。".into();
+                        self.refresh();
+                        return;
+                    }
+                } else {
+                    self.save_draft();
+                    if let Some(text) = self.drafts.get(&self.page).cloned() {
+                        self.drafts.insert(next.clone(), text);
+                    } else {
+                        self.drafts.remove(&next);
+                    }
                 }
                 self.page(next);
             }
@@ -707,7 +900,13 @@ impl App {
                     self.page(Page::Start(default_agent(&self.snapshot)));
                 }
             }
-            Cmd::StartWith(agent) => self.page(Page::Start(agent)),
+            Cmd::StartWith(agent) => {
+                if let Page::Project(_, k, path, _) = self.page.clone() {
+                    self.retarget_project(agent, k, path);
+                } else {
+                    self.page(Page::Start(agent));
+                }
+            }
             Cmd::Refresh => {
                 if !self.demo() && self.snapshot["refreshing"] != true {
                     self.operation(json!({"op":"refresh"}));
@@ -727,11 +926,17 @@ impl App {
             }
             Cmd::Browse => {
                 if let Some(path) = folder(self.hwnd) {
-                    self.cwd = path;
+                    if let Page::Project(agent, k, ..) = self.page.clone() {
+                        self.retarget_project(agent, k, path);
+                    } else {
+                        self.cwd = path;
+                    }
                 }
             }
             Cmd::Back => {
-                if let Page::Project(_, key, _) = &self.page {
+                if self.reading {
+                    self.reading = false;
+                } else if let Page::Project(_, key, ..) = &self.page {
                     if resolve(&self.snapshot, key).is_some() {
                         self.page(Page::Detail(key.clone()));
                     } else {
@@ -809,7 +1014,7 @@ impl App {
                 let on = !self.watching();
                 let proceed = if on {
                     confirm(self.hwnd, concat!(
-                    "启用后会读取本机受支持的会话记录、项目路径和用量，并通过本机 CLI 查询可用额度。",
+                    "启用后读取本机会话、目录和用量，点开详情时按需读取聊天正文。CLI 会查询可用额度。",
                     "下次启动时自动恢复。只有你主动发送或排队的消息才会提交。是否启用？"
                 ))
                 } else {
@@ -916,15 +1121,43 @@ impl App {
         self.preview = None;
         // Fictional observed session, never passed to the bridge. Exercise the
         // exact detail composer, including native edits, without contacting a CLI.
+        let mut history = Vec::new();
+        for (idx, (user, agent)) in [
+            (
+                "帮我核对这两期影像的时间。",
+                "第一期为 6 月 18 日，第二期为 9 月 20 日。",
+            ),
+            (
+                "两期的覆盖范围一致吗？",
+                "西北角有少量缺失，建议按共同覆盖区域统计。",
+            ),
+            (
+                "把云层和阴影也过滤掉。",
+                "已排除云层及阴影，剩余有效区域 42.6 平方公里。",
+            ),
+            (
+                "哪里变化最明显？",
+                "西岸和北侧河口变化明显。北侧连续斑块面积最大。",
+            ),
+            (
+                "能按区域汇总一下吗？",
+                "西岸新增水面约 0.7 平方公里，北侧河口约 1.2 平方公里。",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stamp = 1800000000u64 + idx as u64 * 120;
+            history.push(json!({"role":"user","text":user,"at":stamp}));
+            history.push(json!({"role":"assistant","text":agent,"at":stamp+45}));
+        }
         let sample = json!({
-            "id":"display-only","agent":"Codex","project":"remote-sensing-platform",
-            "cwd":r"D:\Projects\remote-sensing-platform","sourceId":"codex:01234567-89ab-4cde-8000-000000000001",
-            "sessionId":"01234567-89ab-4cde-8000-000000000001","status":"running","summary":"正在核对地图切片",
-            "canReply":true,"canText":true,"readonly":false,"verified":true,"relay":"enqueue",
-            "request":"display-only","options":[],
-            "replyHint":"交给原 Codex，在当前任务后执行，沿用原会话权限。",
-            "lastUser":"帮我检查底图加载失败的原因。",
-            "lastAssistant":"发现两张切片请求超时，正在核对服务日志。"
+            "id":"display-only","agent":"Antigravity","project":"湖区变化监测",
+            "cwd":"","sourceId":"antigravity:01234567-89ab-4cde-8000-000000000001",
+            "status":"done","summary":"本轮已结束","agyOrigin":"app",
+            "canReply":false,"canText":false,"readonly":true,"verified":false,"relay":"agyUnsupported",
+            "request":"display-only","options":[],"history":history,"historyMore":true,"historyLimit":32,
+            "replyHint":"桌面会话可在此回看，复制草稿到原窗口或开新对话。"
         });
         let shown = Page::Detail(target(&sample));
         let Some(rows) = self.snapshot["sessions"].as_array_mut() else {
@@ -933,14 +1166,43 @@ impl App {
         rows.push(sample);
         self.page(shown.clone());
         self.refresh();
-        if self.bound.as_ref() != Some(&shown) || self.rendered.is_none() {
+        if self.bound.as_ref() != Some(&shown)
+            || self.chat_target.is_none()
+            || self.rendered.is_some()
+        {
             return false;
         }
-        SetWindowTextW(
-            self.input,
-            wide("再查一下缓存命中率，列出超时的图幅编号。").as_ptr(),
-        );
-        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp")) {
+        let example = "把变化最明显的区域标在地图上。";
+        SetWindowTextW(self.input, wide(example).as_ptr());
+        let end = self.chat.first();
+        self.chat.scroll(-4);
+        let earlier = self.chat.first();
+        if end <= 0 || earlier >= end {
+            return false;
+        }
+        self.refresh();
+        if self.chat.first() != earlier || read_text(self.input) != example {
+            return false;
+        }
+        self.chat.bottom();
+        let actions = self.layout(self.dpi);
+        for action in ["copy", "context", "latest", "earlier"] {
+            let exists = actions.hits.iter().any(|(_, cmd)| {
+                matches!(
+                    (action, cmd),
+                    ("copy", Cmd::CopyDraft(_))
+                        | ("context", Cmd::WithContext(_))
+                        | ("latest", Cmd::Latest(_))
+                        | ("earlier", Cmd::LoadEarlier(_))
+                )
+            });
+            if !exists {
+                return false;
+            }
+        }
+        if self.chat.first() <= earlier
+            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
+        {
             return false;
         }
         self.bound = None;
@@ -1228,6 +1490,23 @@ impl App {
     unsafe fn key(&mut self, m: &MSG) -> bool {
         let key = m.wParam as u16;
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if ctrl && key == VK_A && [self.chat.hwnd, self.input, self.detail].contains(&m.hwnd) {
+            SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
+            return true;
+        }
+        if self.chat_target.is_some() {
+            match key {
+                VK_PRIOR | VK_NEXT => {
+                    self.chat.scroll(if key == VK_PRIOR { -9 } else { 9 });
+                    return true;
+                }
+                VK_END if ctrl && m.hwnd != self.input => {
+                    self.chat.bottom();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if key == VK_ESCAPE {
             if self.page != Page::Tasks {
                 self.act(Cmd::Back)
@@ -1252,9 +1531,16 @@ impl App {
         if m.hwnd == self.input && key == VK_RETURN && ctrl {
             if m.lParam & (1 << 30) == 0 {
                 if let Page::Detail(k) = &self.page {
-                    if resolve(&self.snapshot, k).is_some_and(|v| v["relay"] == "verify") {
-                        self.act(Cmd::Verify(k.clone()));
-                        return true;
+                    if let Some(t) = resolve(&self.snapshot, k) {
+                        if matches!(s(t, "relay"), "verify" | "agyCheck") {
+                            self.act(Cmd::Verify(k.clone()));
+                            return true;
+                        }
+                        if external_agy(t) && !can_edit(t) {
+                            self.error = "可复制草稿到原窗口，或选择新建独立会话。".into();
+                            self.refresh();
+                            return true;
+                        }
                     }
                 }
                 self.act(Cmd::Send(self.page.clone()))
@@ -1265,7 +1551,11 @@ impl App {
             let backwards = GetKeyState(VK_SHIFT as i32) < 0;
             let (count, input, detail) = VIEW.with(|v| {
                 let f = v.borrow();
-                (f.hits.len(), f.input.is_some(), f.detail.is_some())
+                (
+                    f.hits.len(),
+                    f.input.is_some(),
+                    f.detail.is_some() || f.chat.is_some(),
+                )
             });
             let len = count + usize::from(detail) + usize::from(input);
             if len == 0 {
@@ -1273,7 +1563,7 @@ impl App {
             }
             let idx = if m.hwnd == self.input {
                 Some(len - 1)
-            } else if m.hwnd == self.detail {
+            } else if m.hwnd == self.detail || m.hwnd == self.chat.hwnd {
                 Some(count)
             } else {
                 self.focused
@@ -1287,7 +1577,11 @@ impl App {
             SetFocus(if next < count {
                 self.hwnd
             } else if next == count && detail {
-                self.detail
+                if self.chat_target.is_some() {
+                    self.chat.hwnd
+                } else {
+                    self.detail
+                }
             } else {
                 self.input
             });
@@ -1333,17 +1627,33 @@ impl App {
             WM_MOUSEWHEEL
                 if m.hwnd == self.input
                     || m.hwnd == self.detail
-                    || (m.hwnd == self.hwnd && self.rendered.is_some()) =>
+                    || m.hwnd == self.chat.hwnd
+                    || (m.hwnd == self.hwnd
+                        && (self.rendered.is_some() || self.chat_target.is_some())) =>
             {
-                // Keep the IME-friendly native multiline edit without legacy
-                // white scrollbars. The wheel scrolls either text area.
-                let ctrl = if m.hwnd == self.input {
-                    self.input
-                } else {
-                    self.detail
-                };
-                let delta = (m.wParam >> 16) as i16;
-                SendMessageW(ctrl, EM_LINESCROLL, 0, if delta > 0 { -3 } else { 3 });
+                let lines = wheel_lines(&mut self.delta, (m.wParam >> 16) as i16);
+                if lines != 0 {
+                    if self.chat_target.is_some()
+                        && (m.hwnd != self.input
+                            || PtInRect(&bounds(self.chat.hwnd), cursor()) != 0)
+                    {
+                        self.chat.scroll(lines);
+                    } else {
+                        let ctrl = if m.hwnd == self.input {
+                            self.input
+                        } else {
+                            self.detail
+                        };
+                        SendMessageW(ctrl, EM_LINESCROLL, 0, lines as isize);
+                    }
+                }
+            }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == COPY_ACK => {
+                KillTimer(self.hwnd, COPY_ACK);
+                if self.copied {
+                    self.copied = false;
+                    self.refresh();
+                }
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == AUTO_CLOSE => {
                 KillTimer(self.hwnd, AUTO_CLOSE);
@@ -1496,10 +1806,11 @@ unsafe fn create(smoke: bool) -> Option<App> {
     };
     let input = edit(ES_WANTRETURN, 11);
     let detail = edit(ES_READONLY, 12);
-    if input.is_null() || detail.is_null() {
+    let chat = chat::Chat::create(hwnd);
+    if input.is_null() || detail.is_null() || chat.hwnd.is_null() {
         return None;
     }
-    SendMessageW(input, EM_SETLIMITTEXT, 16384, 0);
+    SendMessageW(input, EM_SETLIMITTEXT, 32768, 0);
     SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
     let snapshot = agenthub::request(json!({"op":"snapshot"}));
     let demo_launch = snapshot["demo"] == true;
@@ -1508,6 +1819,12 @@ unsafe fn create(smoke: bool) -> Option<App> {
         pet,
         input,
         detail,
+        chat,
+        chat_target: None,
+        history_id: None,
+        reading: false,
+        copied: false,
+        delta: 0,
         font: null_mut(),
         dpi: 0,
         icon,

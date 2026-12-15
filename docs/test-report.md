@@ -1,3 +1,17 @@
+# 0.4.0 Alpha 聊天记录与 Antigravity 续聊
+
+在隔离目录下运行以下本地检查。桌面版原生界面、IPC、签名与构建结果以[本次提交对应的工作流](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml)为准。
+
+| 检查 | 结果 |
+| --- | --- |
+| 聊天记录 | Codex 两段日志首次 32 条，展开共 80 条。切换到 Claude Code 并关闭后，上一条会话的正文不再出现。通过 |
+| 本机其他来源 | Antigravity App、CLI、IDE 每组 80 条模拟消息，另测 ZCode、OpenCode 本地库。工具日志、思考内容和来源冲突均不展示。通过 |
+| 续聊 | 模拟 agy acp 分页定位并恢复指定会话，合并新旧对话。拒绝错误路径、忙碌、缺失或来自 App、IDE 的原位发送。通过 |
+| 表单问答 | 本地模拟模型与真实 Codex、Claude Code 客户端验证中文问答、追问和重启。单元测试覆盖问答只在内存中时的去重、保留连续相同消息及切换会话。通过 |
+| 桌面截图 | 使用内置演示数据，不包含个人账号或真实聊天记录 |
+
+未使用个人账号联调 Antigravity，能否恢复取决于本地版本提供的会话列表和恢复能力。若原应用没有保存可读取的记录，不能从状态摘要还原对话。
+
 # 0.3.0 Alpha 原会话发送与悬浮条
 
 以下联调使用 Linux 和隔离的临时目录，没有接触用户的真实会话或账号。Windows 和两种 Mac 的原生检查记录见[对应提交的工作流](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml)。

@@ -2,6 +2,7 @@
 //! positive message roles, never reasoning blocks, tool arguments or outputs.
 use super::Source;
 use serde_json::Value;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct Preview {
@@ -20,7 +21,7 @@ fn context(s: &str) -> bool {
     s.starts_with('<') || s.starts_with("# AGENTS.md") || s.starts_with("[Request interrupted")
 }
 
-fn sensitive(s: &str) -> bool {
+pub(crate) fn sensitive(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
     [
         "bearer ",
@@ -69,76 +70,87 @@ fn snippet(text: &str, max: usize) -> String {
     out
 }
 
-impl Preview {
-    pub fn update(&mut self, source: Source, v: &Value) -> Option<Role> {
-        use Role::*;
-        let p = &v["payload"];
-        let ty = v["type"].as_str()?;
-        let mut kinds = None;
-        let (role, body, text_type) = match source {
-            Source::Codex => match (ty, p["type"].as_str()?) {
-                ("response_item", "message") => match p["role"].as_str()? {
-                    "user" => {
-                        kinds = p["internal_chat_message_metadata_passthrough"]
-                            ["content_item_kinds"]
-                            .as_array()
-                            .filter(|v| !v.is_empty());
-                        (User, &p["content"], "input_text")
-                    }
-                    "assistant" => (Assistant, &p["content"], "output_text"),
-                    _ => return None,
-                },
-                ("event_msg", "item_completed") => match p["item"]["type"].as_str()? {
-                    "UserMessage" => (User, &p["item"]["content"], "text"),
-                    "AgentMessage" => (Assistant, &p["item"]["content"], "Text"),
-                    _ => return None,
-                },
-                ("event_msg", "user_message") => (User, &p["message"], ""),
-                ("event_msg", "agent_message") => (Assistant, &p["message"], ""),
+// One allowlist for both the compact preview and the on-demand conversation.
+pub(super) fn visible(source: Source, v: &Value) -> Option<(Role, Cow<'_, str>)> {
+    use Role::*;
+    let p = &v["payload"];
+    let ty = v["type"].as_str()?;
+    let mut kinds = None;
+    let (role, body, text_type) = match source {
+        Source::Codex => match (ty, p["type"].as_str()?) {
+            ("response_item", "message") => match p["role"].as_str()? {
+                "user" => {
+                    kinds = p["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+                        .as_array()
+                        .filter(|v| !v.is_empty());
+                    (User, &p["content"], "input_text")
+                }
+                "assistant" => (Assistant, &p["content"], "output_text"),
                 _ => return None,
             },
-            Source::Claude
-                if v["isMeta"] != true
-                    && v["isApiErrorMessage"] != true
-                    && v["message"]["model"] != "<synthetic>"
-                    && v.get("toolUseResult").is_none() =>
-            {
-                let role = match ty {
-                    "user" => User,
-                    "assistant" => Assistant,
-                    _ => return None,
-                };
-                let content = &v["message"]["content"];
-                if content
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_result"))
-                {
-                    return None;
-                }
-                (role, content, "text")
-            }
+            ("event_msg", "item_completed") => match p["item"]["type"].as_str()? {
+                "UserMessage" => (User, &p["item"]["content"], "text"),
+                "AgentMessage" => (Assistant, &p["item"]["content"], "Text"),
+                _ => return None,
+            },
+            ("event_msg", "user_message") => (User, &p["message"], ""),
+            ("event_msg", "agent_message") => (Assistant, &p["message"], ""),
             _ => return None,
-        };
-        let text = if let Some(s) = body.as_str() {
-            s
-        } else {
-            body.as_array()?.iter().enumerate().find_map(|(i, part)| {
-                if part["type"] != text_type
-                    || kinds.is_some_and(|k| k.get(i).and_then(Value::as_str) != Some("user.text"))
-                {
-                    return None;
-                }
-                part["text"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && !context(s))
-            })?
-        };
-        if text.trim().is_empty() || context(text) {
+        },
+        Source::Claude
+            if v["isSidechain"] != true
+                && v["isMeta"] != true
+                && v["isCompactSummary"] != true
+                && v["isApiErrorMessage"] != true
+                && v["message"]["model"] != "<synthetic>"
+                && v["message"]["role"].as_str().is_none_or(|r| r == ty)
+                && v.get("toolUseResult").is_none() =>
+        {
+            let role = match ty {
+                "user" => User,
+                "assistant" => Assistant,
+                _ => return None,
+            };
+            let content = &v["message"]["content"];
+            if content
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_result"))
+            {
+                return None;
+            }
+            (role, content, "text")
+        }
+        _ => return None,
+    };
+    let visible = |s: &str| !s.trim().is_empty() && !context(s);
+    if let Some(text) = body.as_str() {
+        if kinds.is_some_and(|k| k.first().and_then(Value::as_str) != Some("user.text")) {
             return None;
         }
+        return visible(text).then_some((role, Cow::Borrowed(text)));
+    }
+    let mut blocks = body.as_array()?.iter().enumerate().filter_map(|(i, part)| {
+        if part["type"] != text_type
+            || kinds.is_some_and(|k| k.get(i).and_then(Value::as_str) != Some("user.text"))
+        {
+            return None;
+        }
+        part["text"].as_str().filter(|s| visible(s))
+    });
+    let mut text = Cow::Borrowed(blocks.next()?);
+    for next in blocks {
+        text.to_mut().push('\n');
+        text.to_mut().push_str(next);
+    }
+    Some((role, text))
+}
+
+impl Preview {
+    pub fn update(&mut self, source: Source, v: &Value) -> Option<Role> {
+        let (role, text) = visible(source, v)?;
         match role {
-            User => self.user = snippet(text, 240),
-            Assistant => self.assistant = snippet(text, 500),
+            Role::User => self.user = snippet(&text, 240),
+            Role::Assistant => self.assistant = snippet(&text, 500),
         }
         Some(role)
     }

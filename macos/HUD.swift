@@ -351,6 +351,12 @@ private struct ReplyEditor: View {
     var busy = false
     let action: () -> Void
     @FocusState private var focused: Bool
+    private var editorSymbol: String {
+        if label == "连接原会话" { return "link" }
+        if label == "复制草稿" { return "doc.on.doc" }
+        if label == "已复制" { return "checkmark" }
+        return "arrow.up"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -374,7 +380,7 @@ private struct ReplyEditor: View {
                     HStack(spacing: 5) {
                         Text(label)
                         if !busy {
-                            Image(systemName: label == "连接原会话" ? "link" : "arrow.up")
+                            Image(systemName: editorSymbol)
                                 .font(.system(size: 11, weight: .bold))
                         }
                     }
@@ -391,6 +397,212 @@ private struct ReplyEditor: View {
     }
 }
 
+/// History is requested by the navigation model, never by a redraw or a row
+/// appearing in the list. Paging and scrolling do not change the reply target.
+@MainActor
+private struct ConversationPane: View {
+    @ObservedObject var hub: HubState
+    let row: Session
+    @State private var jump = 0
+
+    private var rows: [HistoryMessage] { row.history ?? [] }
+
+    private var pages: some View {
+        HStack(spacing: 10) {
+            let more = row.historyMore == true && (row.historyLimit ?? rows.count) < 256
+            if row.historyLoading == true {
+                ProgressView().controlSize(.small)
+                Text("读取中…").foregroundColor(.dim)
+            } else if more {
+                Button { hub.earlier(row.key) } label: {
+                    Label("加载更早", systemImage: "chevron.up")
+                }.foregroundColor(.sky).frame(height: 28)
+            } else {
+                Image(systemName: "text.bubble").foregroundColor(.dim)
+                Text(row.historyMore == true ? "已达预览上限" : "聊天记录").foregroundColor(.dim)
+            }
+            if !rows.isEmpty { Text("\(rows.count) 条").monospacedDigit().foregroundColor(.dim) }
+            Spacer(minLength: 4)
+            Button { jump += 1 } label: {
+                Label("回到底部", systemImage: "arrow.down.to.line")
+            }.foregroundColor(.sky).frame(height: 28).disabled(rows.isEmpty)
+        }
+        .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        .frame(height: 30).padding(.horizontal, 8)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            pages
+            if !rows.isEmpty {
+                GeometryReader { size in
+                    ConversationText(agent: row.agent, rows: rows, jump: jump)
+                        .frame(width: size.size.width, height: size.size.height)
+                }
+            } else {
+                VStack(spacing: 9) {
+                    if row.historyLoading != true {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 24)).foregroundColor(.dim)
+                        Text("暂无可读的聊天记录").fontWeight(.medium)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if let hint = row.historyHint, !hint.isEmpty, hint != row.guidance {
+                Text(hint).font(.system(size: 12)).foregroundColor(.dim)
+                    .lineLimit(rows.isEmpty ? 3 : 1).help(hint).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 6)
+            }
+        }
+    }
+}
+
+private struct AgyDraft {
+    let directory: String
+    let text: String
+    let withContext: Bool
+}
+
+/// Context is presented verbatim for review. The text remains editable, and
+/// switching back never overwrites the user's reply draft on the original row.
+@MainActor
+private struct AgyReview: View {
+    @ObservedObject var hub: HubState
+    let row: Session
+    let draft: AgyDraft
+    let back: () -> Void
+    @State private var message: String
+    @State private var reviewing = false
+
+    init(hub: HubState, row: Session, draft: AgyDraft, back: @escaping () -> Void) {
+        self.hub = hub
+        self.row = row
+        self.draft = draft
+        self.back = back
+        _message = State(initialValue: draft.text)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("新建 Antigravity 会话", systemImage: "square.and.pencil")
+                .font(.system(size: 15, weight: .semibold))
+            Text(draft.directory).lineLimit(1).truncationMode(.middle)
+                .help(draft.directory).textSelection(.enabled).foregroundColor(.dim)
+            Text(draft.withContext ?
+                 "这是独立会话。请审阅下方的对话摘录，移除不想发送的内容。" :
+                 "这是独立会话，不会继承原会话的聊天记录。")
+                .foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
+            if reviewing {
+                ScrollView {
+                    Text(message).fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled).lineSpacing(3)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                }.background(Color.card, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TextEditor(text: $message).font(.system(size: 14)).scrollContentBackground(.hidden)
+                    .padding(9).background(Color.card, in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityLabel("独立会话的消息，发送前可修改")
+                    .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
+            }
+            Text(message.utf8.count > 32768 ? "文本过长，请缩短后再试。" :
+                 "通过本机 agy 发送，可能消耗额度。")
+                .foregroundColor(message.utf8.count > 32768 ? .honey : .dim)
+                .font(.system(size: 12))
+            HStack {
+                Button(reviewing ? "返回编辑" : "返回原会话") {
+                    if reviewing { reviewing = false } else { back() }
+                }.buttonStyle(Chip())
+                Spacer()
+                Button(reviewing ? "确认新建并发送" : "检查消息") {
+                    if let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.hasMarkedText() { return }
+                    if reviewing { hub.launchAgy(row, directory: draft.directory, text: message) }
+                    else { reviewing = true }
+                }
+                .buttonStyle(Chip(fg: .black, bg: .running))
+                .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          message.utf8.count > 32768 || !hub.canCreateAgy(row))
+            }
+        }.padding(12)
+    }
+}
+
+@MainActor
+private struct AgyComposer: View {
+    @ObservedObject var hub: HubState
+    let row: Session
+    @Binding var draft: String
+    @Binding var create: AgyDraft?
+    @Binding var confirm: String?
+    @State private var copied = false
+
+    private var ready: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canConnect: Bool { row.canCheckAgy && !hub.snapshot.demo }
+    private var canReply: Bool { row.editable && !hub.snapshot.demo }
+    private var copyOnly: Bool { !canConnect && !canReply && !row.verifying }
+    private var title: String {
+        if row.verifying { return "正在连接…" }
+        if canConnect { return "连接原会话" }
+        if canReply { return "继续原会话" }
+        return copied ? "已复制" : "复制草稿"
+    }
+
+    private func copy() {
+        copied = hub.copyAgyDraft(row.key)
+    }
+
+    private func prepare(_ withContext: Bool) {
+        guard let directory = hub.chooseAgyFolder(row),
+              let proposed = hub.previewAgy(row, withContext: withContext) else { return }
+        create = AgyDraft(directory: directory, text: proposed, withContext: withContext)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 10) {
+            if !copyOnly {
+                Button(copied ? "已复制" : "复制草稿") { copy() }.disabled(!ready)
+            }
+            if !hub.canCreateAgy(row) && !row.verifying {
+                Button("查看接入") { hub.usageAnchor = row.agent; hub.open(.usage) }
+            }
+            Spacer(minLength: 2)
+            if row.relay == "agyUnsupported" && row.history?.isEmpty == false && hub.canCreateAgy(row) && row.historyLoading != true {
+                Menu("新建会话") {
+                    Button("独立新会话…") { prepare(false) }
+                    Button("带上下文新建…") { prepare(true) }
+                }.menuStyle(.borderlessButton).fixedSize()
+            } else {
+                Button("新建会话…") {
+                    if hub.canCreateAgy(row) { prepare(false) }
+                    else { hub.selectedAgent = row.agent; hub.open(.start) }
+                }.disabled(row.verifying || hub.snapshot.demo)
+            }
+        }
+        .buttonStyle(.plain).foregroundColor(.sky).font(.system(size: 12, weight: .medium))
+        .frame(minHeight: 25)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !row.guidance.isEmpty && row.guidance != hub.message {
+                Text(row.guidance).foregroundColor(row.verifyError?.isEmpty == false ? .honey : .dim)
+                    .font(.system(size: 12)).lineLimit(2).help(row.guidance).textSelection(.enabled)
+            }
+            actions
+            ReplyEditor(hub: hub, text: $draft, label: title,
+                        valid: canConnect || ((copyOnly || canReply) && ready),
+                        placeholder: copyOnly ? "写好回复后，复制到原窗口…" : "输入给 Antigravity 的消息…",
+                        busy: row.verifying) {
+                if let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.hasMarkedText() { return }
+                if canConnect { hub.checkAgy(row.key) }
+                else if canReply { confirm = hub.answer(for: row) }
+                else if copyOnly { copy() }
+            }
+        }.onChange(of: draft) { _ in copied = false }
+    }
+}
+
+
 @MainActor
 private struct Detail: View {
     @ObservedObject var hub: HubState
@@ -398,6 +610,8 @@ private struct Detail: View {
     @State private var draftToConfirm: String?
     @State private var separate = false
     @State private var showIdentity = false
+    @State private var agyDraft: AgyDraft?
+    @State private var showEarlierTurns = false
 
     private var draft: Binding<String> {
         Binding(get: { hub.drafts[key] ?? "" }, set: { hub.drafts[key] = $0 })
@@ -410,13 +624,17 @@ private struct Detail: View {
                 VStack(alignment: .leading, spacing: 4) {
                     SessionHeader(item: row)
                     HStack(spacing: 6) {
-                        Text(row.agent).fixedSize()
+                        Text(row.agent + (row.agyLabel.map { " · " + $0 } ?? "")).fixedSize()
                         if !row.cwd.isEmpty {
                             Text("·")
                             Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd)
                         }
                         Spacer(minLength: 2)
                     }.font(.system(size: 12)).foregroundColor(.dim)
+                }
+                if row.pending && row.history?.isEmpty == false {
+                    Button(showEarlierTurns ? "当前请求" : "历史记录") { showEarlierTurns.toggle() }
+                        .buttonStyle(Chip(fg: .sky))
                 }
                 Tool(system: "info.circle", text: "核对会话来源", active: showIdentity) { showIdentity.toggle() }
                     .popover(isPresented: $showIdentity) {
@@ -498,6 +716,7 @@ private struct Detail: View {
     private func confirmation(_ row: Session, _ text: String) -> some View {
         let note: String
         if separate { note = "将在同一目录创建独立会话，不继承原会话记录。" }
+        else if row.relay == "agyResume" { note = "将使用 agy CLI 继续已核对的原会话，可能消耗额度。" }
         else if row.relay == "queue" { note = "当前任务正常结束后，由本机 CLI 继续原会话。" }
         else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
         else { note = "本机 CLI 将立即继续此会话，可能消耗额度。" }
@@ -543,6 +762,8 @@ private struct Detail: View {
     @ViewBuilder private func controls(_ row: Session) -> some View {
         if let draftToConfirm {
             confirmation(row, draftToConfirm)
+        } else if row.externalAgy {
+            AgyComposer(hub: hub, row: row, draft: draft, create: $agyDraft, confirm: $draftToConfirm)
         } else if row.relay == "queued" {
             HStack {
                 Label(row.guidance, systemImage: "clock").foregroundColor(.honey)
@@ -616,18 +837,30 @@ private struct Detail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let row = hub.snapshot.find(key) {
-                identity(row)
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        transcript(row)
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 13)
+                if let agyDraft, row.externalAgy {
+                    AgyReview(hub: hub, row: row, draft: agyDraft) { self.agyDraft = nil }
+                } else {
+                    identity(row)
+                    Divider()
+                    if showEarlierTurns || (!row.pending && (row.externalAgy || row.history?.isEmpty == false)) {
+                        ConversationPane(hub: hub, row: row)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                transcript(row)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 13)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    Divider()
+                    VStack(alignment: .leading, spacing: 7) {
+                        if showEarlierTurns && row.pending {
+                            Button("返回当前请求") { showEarlierTurns = false }.buttonStyle(Chip(fg: .sky))
+                        } else {
+                            controls(row)
+                        }
+                    }.padding(.horizontal, 4).padding(.top, 9).padding(.bottom, 14)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Divider()
-                VStack(alignment: .leading, spacing: 7) {
-                    controls(row)
-                }.padding(.horizontal, 4).padding(.top, 9).padding(.bottom, 14)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -641,6 +874,12 @@ private struct Detail: View {
                     }.padding(12)
                 }
             }
+        }
+        .onChange(of: key) { _ in
+            draftToConfirm = nil
+            separate = false
+            showEarlierTurns = false
+            showIdentity = false
         }
     }
 }
@@ -837,7 +1076,7 @@ private struct Preferences: View {
                     get: { hub.snapshot.watching },
                     set: { _ = hub.perform("watch", ["enabled": $0]) }
                 )).disabled(hub.snapshot.demo)
-                Text("读取本机日志并刷新用量，展开卡片可见最近的对话片段。打开 Codex 会话时会核对来源，发送消息前需确认。")
+                Text("读取本机日志并刷新用量。打开详情后按需读取聊天记录，关闭详情后释放。发送到已有会话前需确认。")
                     .foregroundColor(.dim).font(.callout).fixedSize(horizontal: false, vertical: true)
                 if !hub.snapshot.demo {
                     Button("查看智能体接入状态") { hub.open(.usage) }.buttonStyle(Chip(fg: .sky))
@@ -963,7 +1202,8 @@ private struct Cards: View {
     @ViewBuilder private var bodyPage: some View {
         switch hub.page {
         case .list: SessionList(hub: hub)
-        case .detail(let key): Detail(hub: hub, key: key).id(key)
+        case .detail(let key):
+            Detail(hub: hub, key: key).id(hub.snapshot.find(key)?.panelIdentity ?? key)
         case .start: StartView(hub: hub)
         case .usage: UsageView(hub: hub)
         case .settings: Preferences(hub: hub)

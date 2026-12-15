@@ -82,6 +82,18 @@ def main():
         def answer(row, text):
             return op("send", id=row["id"], request=row["request"], text=text)["ok"]
 
+        def timeline(record):
+            key = record["id"]
+            check(op("history", id=key, limit=32)["ok"], "Could not open Claude conversation")
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                for row in op("snapshot")["sessions"]:
+                    if row["id"] == key and "history" in row and not row["historyLoading"]:
+                        check(op("historyClose", id=key)["ok"], "Could not close Claude conversation")
+                        return [(m["role"], m["text"]) for m in row["history"]]
+                time.sleep(.04)
+            raise TimeoutError("Claude transcript did not load")
+
         try:
             prompt = "请选择一个图层。"
             check(op("start", agent="Claude Code", cwd=str(server.case), text=prompt)["ok"], "Start failed")
@@ -108,6 +120,17 @@ def main():
                   "Provider did not see earlier and current turns")
             check(all(t["name"] in ("AskUserQuestion", "DeferredToolPlaceholder")
                       for r in server.requests for t in r.get("tools", [])), "Unexpected tool exposure")
+            # Tool answers are shown while live, but never read from raw tool results.
+            saved = [("user", prompt), ("assistant", "complete"), ("user", followup), ("assistant", "complete")]
+            live = saved[:1] + [("assistant", "Which layer?"), ("user", "卫星与地形")] + saved[1:]
+            check(timeline(second) == live, "Missing or duplicate live Claude message")
+            revision = op("snapshot")["revision"]
+            check(op("watch", enabled=True)["ok"], "Observer did not start")
+            end = time.monotonic() + 10
+            while op("snapshot")["revision"] <= revision + 1:
+                check(time.monotonic() < end, "No observer publication after enabling local logs")
+                time.sleep(.04)
+            check(timeline(second) == live, "Lost a question or duplicated persisted Claude turns")
             # Simulate closing AgentHub, then discover the completed external
             # conversation using only Claude's own persisted JSONL and metadata.
             proc.stdin.close()
@@ -121,6 +144,7 @@ def main():
             external = wait("done")
             check(external["sourceId"] == first["sourceId"] and external["relay"] == "resume",
                   "Expected a resumable completed Claude transcript")
+            check(timeline(external) == saved, "Missing chat or leaked tool data after restart")
             check(answer(external, "重启后继续"), "Could not answer from observed transcript")
             check(not answer(external, "ignored"), "Duplicate observer message accepted")
             third = wait("done")
@@ -130,8 +154,11 @@ def main():
             history = json.dumps(server.requests[-1]["messages"], ensure_ascii=False)
             check(prompt in history and "继续解析" in history and "重启后继续" in history
                   and "ignored" not in history, "Resuming from disk lost history")
+            check(timeline(third) == saved + [("user", "重启后继续"), ("assistant", "complete")],
+                  "Wrong merged transcript after resuming Claude")
             print("PASS Claude Code real CLI: Chinese question + answer, duplicate rejection, "
-                  "same-session follow-up, external resume after restart, 28→42→56 tokens, no shell execution.")
+                  "same-session follow-up, merged chat, external resume after restart, 28→42→56 tokens, "
+                  "no shell execution.")
         finally:
             proc.stdin.close()
             proc.wait(timeout=8)

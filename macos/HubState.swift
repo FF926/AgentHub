@@ -68,6 +68,7 @@ enum Page: Equatable {
     private var dismissWork: DispatchWorkItem?
     private var hovering = false
     private var loaded = false
+    private var historyID: String?
     private var waitingReceipt: [String: RequestKey] = [:]
 
     func refresh(alert: Bool = true) {
@@ -84,6 +85,8 @@ enum Page: Equatable {
             loaded = true
             reconcile(previous: prior, next: next)
             snapshot = next
+            // An expired approval must never silently become another thread.
+            if case .detail(let key) = page, next.find(key) == nil { closeHistory() }
             // Preserve the open card and any matching draft. A new notification must not
             // take the keyboard or turn a draft into input for another request.
             if newAlert && !expanded {
@@ -129,6 +132,36 @@ enum Page: Equatable {
         }
     }
 
+    private func closeHistory() {
+        guard let id = historyID else { return }
+        historyID = nil
+        _ = try? HubClient.call("historyClose", ["id": id])
+    }
+
+    private func syncHistory() {
+        guard expanded, case .detail(let key) = page, snapshot.find(key) != nil else {
+            closeHistory()
+            return
+        }
+        guard historyID != key.id else { return }
+        closeHistory()
+        historyID = key.id
+        if !perform("history", ["id": key.id, "limit": 32]) { historyID = nil }
+    }
+
+    func earlier(_ key: RequestKey) {
+        guard expanded, page == .detail(key), let row = snapshot.find(key),
+              historyID == row.id, row.historyMore == true, row.historyLoading != true else { return }
+        let limit = max(32, row.historyLimit ?? 32, row.history?.count ?? 0)
+        guard limit < 256 else { return }
+        _ = perform("history", ["id": key.id, "limit": min(256, limit + 32)])
+    }
+
+    func checkAgy(_ key: RequestKey) {
+        guard let row = snapshot.find(key), row.canCheckAgy, !snapshot.demo else { return }
+        _ = perform("checkAgy", ["id": key.id, "request": key.request])
+    }
+
     func verify(_ key: RequestKey) {
         guard let row = snapshot.find(key), row.canVerify, !snapshot.demo else { return }
         _ = perform("verifyThread", ["id": key.id, "request": key.request])
@@ -157,6 +190,7 @@ enum Page: Equatable {
         hoverAgent = nil
         expanded = true
         message = ""
+        syncHistory()
         layout()
         if case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
            row.verifyError?.isEmpty != false {
@@ -170,6 +204,7 @@ enum Page: Equatable {
         pinned = false
         hoverAgent = nil
         expanded = false
+        closeHistory()
         layout()
     }
 
@@ -218,6 +253,7 @@ enum Page: Equatable {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.hovering, self.hoverAgent == nil else { return }
                     self.expanded = true
+                    self.syncHistory()
                     self.layout()
                 }
                 hoverWork = work
@@ -259,6 +295,82 @@ enum Page: Equatable {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         if perform("start", ["agent": selectedAgent, "cwd": folder, "text": prompt]) {
             prompts.removeValue(forKey: selectedAgent)
+            filter = 0
+            open(.list)
+        }
+    }
+
+    func copyAgyDraft(_ key: RequestKey) -> Bool {
+        guard let row = snapshot.find(key), row.externalAgy,
+              let draft = drafts[key], !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(draft, forType: .string) else {
+            message = "无法复制，请在输入框中选中内容后按 ⌘C。"
+            return false
+        }
+        message = ""
+        return true
+    }
+
+    // Keep the independent workspace choice local to this sheet. Never fall
+    // back to the global folder or the last agent selected on the Start page.
+    func chooseAgyFolder(_ row: Session) -> String? {
+        guard row.externalAgy && !snapshot.demo && !row.channelBusy else { return nil }
+        guard snapshot.agents.contains(where: { $0.agent == row.agent && $0.canStart == true }) else {
+            message = "请安装并登录 agy CLI，然后在用量页刷新接入状态。"
+            return nil
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let picker = NSOpenPanel()
+        picker.title = "选择独立 Antigravity 会话的工作目录"
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        if row.cwd.hasPrefix("/") && !row.cwd.hasPrefix("//") {
+            picker.directoryURL = URL(fileURLWithPath: row.cwd, isDirectory: true)
+        }
+        defer { activateEditor() }
+        guard picker.runModal() == .OK, let path = picker.url?.path,
+              page == .detail(row.key), snapshot.find(row.key)?.sourceId == row.sourceId else { return nil }
+        return path
+    }
+
+    func canCreateAgy(_ row: Session) -> Bool {
+        row.externalAgy && !snapshot.demo && !row.channelBusy &&
+            snapshot.agents.contains { $0.agent == row.agent && $0.canStart == true }
+    }
+
+    func previewAgy(_ row: Session, withContext: Bool) -> String? {
+        guard page == .detail(row.key), canCreateAgy(row),
+              snapshot.find(row.key)?.sourceId == row.sourceId else { return nil }
+        let original = drafts[row.key] ?? ""
+        if !withContext { return original }
+        guard row.relay == "agyUnsupported", row.history?.isEmpty == false else {
+            message = "暂无可带入的聊天记录。"
+            return nil
+        }
+        do {
+            let prefix = try HubClient.historyDraft(row.id)
+            return original.isEmpty ? prefix : prefix + "\n\n" + original
+        } catch {
+            message = error.localizedDescription
+            return nil
+        }
+    }
+
+    // This is an explicit independent start. Never reuse the resume operation,
+    // another agent's draft, or an implicit default working directory.
+    func launchAgy(_ original: Session, directory: String, text: String) {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+        guard page == .detail(original.key), let row = snapshot.find(original.key), canCreateAgy(row),
+              row.sourceId == original.sourceId, row.agyOrigin == original.agyOrigin,
+              directory.hasPrefix("/"), !directory.hasPrefix("//"),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 32768 else {
+            message = "请核对会话来源、工作目录和文本长度。"
+            return
+        }
+        if perform("start", ["agent": "Antigravity", "cwd": directory, "text": text]) {
             filter = 0
             open(.list)
         }

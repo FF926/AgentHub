@@ -4,8 +4,11 @@
 mod identity;
 #[path = "observe/preview.rs"]
 mod preview;
+pub(crate) use preview::sensitive;
 #[path = "observe/record.rs"]
 mod record;
+#[path = "observe/transcript.rs"]
+mod transcript;
 use crate::bridge;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use record::Record;
@@ -24,6 +27,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub(crate) use transcript::history;
 
 const MAX_FILES: usize = 48;
 const MAX_AGE: u64 = 7 * 24 * 3600;
@@ -358,8 +362,18 @@ impl Reader {
         // read-only snapshot per actual session, preferring its newest activity.
         type RankedRow<'a> = ((u64, Option<SystemTime>, &'a Path), Option<u64>, Value);
         let mut rows: HashMap<String, RankedRow> = HashMap::new();
+        let mut index = transcript::Index::new();
         for (path, (src, c)) in &self.files {
             if let Some((id, mut v)) = c.record.snapshot(*src, now) {
+                index
+                    .entry(id.clone())
+                    .or_default()
+                    .push(transcript::Segment {
+                        path: path.clone(),
+                        account: c.record.account,
+                        modified: c.modified,
+                        updated: v["updated"].as_u64().unwrap_or_default(),
+                    });
                 identity::annotate(&id, *src, path, &mut v);
                 let rank = (
                     v["updated"].as_u64().unwrap_or_default(),
@@ -397,6 +411,7 @@ impl Reader {
                 rows.insert(id, (rank, c.record.account, v));
             }
         }
+        transcript::publish(index);
         for (key, (_, retained)) in &self.sent {
             if *retained && !rows.contains_key(key) {
                 send(
@@ -464,9 +479,9 @@ impl Batch {
 /// Called on a single dedicated thread after explicit opt-in. On stop, the owner
 /// sends on the channel then unparks this thread, so idle observation needs no timer loop.
 pub fn run(stop: Receiver<()>) {
-    if stopped(&stop) {
+    let Some(_catalog) = transcript::Scope::begin(&stop) else {
         return;
-    }
+    };
     let roots = roots();
     let owner = thread::current();
     let queue = Arc::new(Mutex::new(Batch::default()));

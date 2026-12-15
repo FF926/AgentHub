@@ -365,6 +365,7 @@ impl Session {
                         return Err(INVALID);
                     }
                     initialized = true;
+                    bridge::chat(&self.conn.id, "user", text);
                     bridge::update(
                         &self.conn.id,
                         json!({"status":"running","summary":"Claude Code 正在处理…","detail":"对话模式 · 不执行文件操作或命令"}),
@@ -377,6 +378,12 @@ impl Session {
                         .ok_or(INVALID)?;
                     let response = self.answer(&event["request"]);
                     conn.put(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))?;
+                    if let Some(text) = response["updatedInput"]["answers"]
+                        .as_object()
+                        .and_then(|answers| answers.values().next()?.as_str())
+                    {
+                        bridge::chat_ephemeral(&self.conn.id, "user", text);
+                    }
                 }
                 "rate_limit_event" => {
                     let delta = crate::usage::claude_limits(&event, bridge::now());
@@ -407,6 +414,7 @@ impl Session {
                         delta["costUsd"] = json!(cost);
                     }
                     conn.finish()?;
+                    bridge::chat(&self.conn.id, "assistant", answer);
                     return Ok(delta);
                 }
                 _ => {}
@@ -418,6 +426,7 @@ impl Session {
         let Some((q, opts, detail)) = question(req) else {
             return deny;
         };
+        bridge::chat_ephemeral(&self.conn.id, "assistant", q);
         let id = bridge::update(
             &self.conn.id,
             json!({"status":"question","summary":q,"detail":detail,"options":opts,"canText":true}),

@@ -1,0 +1,327 @@
+//! On-demand chat pages. Only the opt-in watcher publishes paths; callers
+//! pass a source key, never a filesystem path. The index stores no chat text.
+use super::*;
+use crate::history::{message, Page, MAX_MESSAGES};
+use std::sync::LazyLock;
+
+#[derive(Clone)]
+pub(super) struct Segment {
+    pub path: PathBuf,
+    pub account: Option<u64>,
+    pub updated: u64,
+    pub modified: Option<SystemTime>,
+}
+
+pub(super) type Index = HashMap<String, Vec<Segment>>;
+type Owner = thread::ThreadId;
+static INDEX: LazyLock<Mutex<(Option<Owner>, Index)>> = LazyLock::new(Default::default);
+
+pub(super) struct Scope(Owner);
+impl Scope {
+    pub fn begin(stop: &Receiver<()>) -> Option<Self> {
+        // An older watcher may not have started before the user toggled
+        // observation off and on again. Do not let it replace the new index.
+        let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        if stopped(stop) {
+            return None;
+        }
+        let owner = thread::current().id();
+        *index = (Some(owner), Index::new());
+        Some(Self(owner))
+    }
+}
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        if index.0 == Some(self.0) {
+            *index = Default::default();
+        }
+    }
+}
+pub(super) fn publish(next: Index) {
+    let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if index.0 == Some(thread::current().id()) {
+        index.1 = next;
+    }
+}
+
+pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
+    let (kind, id) = key.split_once(':')?;
+    if !identity::uuid(id) {
+        return None;
+    }
+    let source = match kind {
+        "codex" => Source::Codex,
+        "claude" => Source::Claude,
+        _ => return None,
+    };
+    let segments = INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .get(key)?
+        .clone();
+    let (_, root) = roots().into_iter().find(|(s, _)| *s == source)?;
+    read(&root, source, id, segments, limit)
+}
+
+const CHUNK: u64 = 256 * 1024;
+const MAX_BYTES: u64 = 12 * 1024 * 1024;
+
+fn open(root: &Path, source: Source, path: &Path) -> Option<File> {
+    if !valid_directory(root) {
+        return None;
+    }
+    valid_file(source, root, path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path).ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() || !valid_directory(root) {
+        return None;
+    }
+    valid_file(source, root, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = plain(path)?;
+        if current.dev() != md.dev() || current.ino() != md.ino() {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+// A segment must independently match the selected thread. Claude carries its
+// identity on each message; Codex stores it in a sometimes large first record.
+fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -> Option<u64> {
+    if source == Source::Claude {
+        return Some(0);
+    }
+    let mut head = Vec::new();
+    BufReader::new(file.by_ref().take(MAX_HEADER as u64))
+        .read_until(b'\n', &mut head)
+        .ok()?;
+    if !head.ends_with(b"\n") {
+        return None;
+    }
+    let value: Value =
+        serde_json::from_slice(head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&head)).ok()?;
+    let p = &value["payload"];
+    let mut ids = ["id", "thread_id", "session_id"]
+        .into_iter()
+        .filter_map(|k| p[k].as_str())
+        .filter(|s| identity::uuid(s))
+        .peekable();
+    if value["type"] != "session_meta"
+        || ids.peek().is_none()
+        || !ids.all(|s| s.eq_ignore_ascii_case(id))
+        || p["creator_account_id"].as_str().map(|s| hash(&s)) != account
+    {
+        return None;
+    }
+    Some(head.len() as u64)
+}
+
+#[derive(Default)]
+struct Chat {
+    items: Vec<Value>,
+    seen: HashSet<u64>,
+    previous: Option<(u64, u64)>,
+    partial: bool,
+}
+
+impl Chat {
+    fn add(&mut self, source: Source, id: &str, line: &[u8]) {
+        if line.len() > MAX_LINE || line.is_empty() {
+            return;
+        }
+        let Ok(v) =
+            serde_json::from_slice::<Value>(line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line))
+        else {
+            return;
+        };
+        let p = &v["payload"];
+        if source == Source::Claude {
+            if !v["sessionId"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(id))
+            {
+                return;
+            }
+        } else {
+            if p["thread_id"]
+                .as_str()
+                .is_some_and(|s| !s.eq_ignore_ascii_case(id))
+            {
+                return;
+            }
+            if v["type"] == "event_msg"
+                && matches!(p["type"].as_str(), Some("task_started" | "turn_started"))
+            {
+                self.previous = None;
+                return;
+            }
+        }
+        let Some((role, text)) = preview::visible(source, &v) else {
+            return;
+        };
+        let role = match role {
+            preview::Role::User => "user",
+            preview::Role::Assistant => "assistant",
+        };
+        let at = v["timestamp"]
+            .as_str()
+            .and_then(crate::usage::event_time)
+            .unwrap_or_default();
+        // One Codex message often appears as response_item, event_msg and
+        // item_completed. Collapse mirrors without merging separate turns.
+        let fingerprint = hash(&(role, text.trim()));
+        let projection = hash(&(v["type"].as_str(), p["type"].as_str()));
+        if source == Source::Codex
+            && self
+                .previous
+                .is_some_and(|(fp, kind)| fp == fingerprint && kind != projection)
+        {
+            return;
+        }
+        self.previous = Some((fingerprint, projection));
+        let uid = match source {
+            Source::Claude => v["uuid"].as_str().or_else(|| v["message"]["id"].as_str()),
+            Source::Codex => p["item"]["id"].as_str().or_else(|| p["id"].as_str()),
+        };
+        if (uid.is_some() || v["timestamp"].is_string())
+            && !self.seen.insert(hash(&(
+                role,
+                fingerprint,
+                uid,
+                uid.is_none().then_some(v["timestamp"].as_str()),
+            )))
+        {
+            return;
+        }
+        if let Some(row) = message(role, &text, at) {
+            self.items.push(row);
+        }
+    }
+    // Scan line endings backwards. The prefix overlap means an incomplete
+    // split at a chunk boundary never yields a partial UTF-8/JSON message.
+    fn append(
+        &mut self,
+        mut file: File,
+        source: Source,
+        id: &str,
+        start: u64,
+        limit: usize,
+        budget: &mut u64,
+    ) -> io::Result<()> {
+        let mut end = file.metadata()?.len();
+        while end > start && self.items.len() <= limit && *budget > 0 {
+            let bytes = (end - start).min(CHUNK).min(*budget);
+            let split = end - bytes;
+            let begin = split.saturating_sub(MAX_LINE as u64).max(start);
+            *budget -= bytes;
+            let mut data = vec![0u8; (end - begin) as usize];
+            file.seek(SeekFrom::Start(begin))?;
+            file.read_exact(&mut data)?;
+            let mut pos = data.len();
+            for line in data.split_inclusive(|b| *b == b'\n').rev() {
+                if pos as u64 + begin <= split {
+                    break;
+                }
+                pos -= line.len();
+                if (pos != 0 || begin == start) && line.ends_with(b"\n") {
+                    self.add(source, id, line);
+                    if self.items.len() > limit {
+                        break;
+                    }
+                }
+            }
+            end = split;
+        }
+        if end > start {
+            self.partial = true;
+        }
+        Ok(())
+    }
+}
+
+fn read(
+    root: &Path,
+    source: Source,
+    id: &str,
+    mut segments: Vec<Segment>,
+    limit: usize,
+) -> Option<Page> {
+    let limit = limit.clamp(1, MAX_MESSAGES);
+    segments
+        .sort_by(|a, b| (b.updated, b.modified, &b.path).cmp(&(a.updated, a.modified, &a.path)));
+    let first = segments.first()?;
+    let account = first.account;
+    let matches = |s: &Segment| {
+        identity::log_id(source, &s.path).is_some_and(|named| named.eq_ignore_ascii_case(id))
+            && s.account == account
+    };
+    if !matches(first) {
+        return None;
+    }
+    let mut chat = Chat::default();
+    let mut budget = MAX_BYTES;
+    for (i, segment) in segments.iter().filter(|s| matches(s)).enumerate() {
+        if i >= 12 || budget == 0 {
+            chat.partial = true;
+            break;
+        }
+        let mut file = open(root, source, &segment.path)?;
+        let Some(start) = body_start(&mut file, source, id, account) else {
+            if i == 0 {
+                return None;
+            }
+            chat.partial = true;
+            continue;
+        };
+        chat.append(file, source, id, start, limit, &mut budget)
+            .ok()?;
+        if chat.items.len() > limit {
+            break;
+        }
+    }
+    let more = chat.items.len() > limit && limit < MAX_MESSAGES;
+    let hint = if more {
+        ""
+    } else if chat.partial || chat.items.len() > limit {
+        "已显示近期可读消息，较早记录请在原客户端查看。"
+    } else if chat.items.is_empty() {
+        "当前记录中没有可显示的用户或助手消息。"
+    } else {
+        ""
+    };
+    chat.items.truncate(limit);
+    chat.items.reverse();
+    Some(Page {
+        messages: chat.items,
+        more,
+        hint: hint.into(),
+    })
+}
+
+#[cfg(test)]
+#[path = "transcript/tests.rs"]
+mod tests;

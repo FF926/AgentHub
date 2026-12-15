@@ -7,6 +7,15 @@ struct RequestKey: Hashable {
     let request: String
 }
 
+struct HistoryMessage: Decodable, Equatable {
+    let role: String
+    let text: String
+    let at: Double
+
+    var mine: Bool { role == "user" }
+    var displayTime: String? { AgentInfo.time(at) }
+}
+
 struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
     let sourceId: String?
@@ -14,6 +23,11 @@ struct Session: Decodable, Identifiable {
     let liveHook: Bool?
     let relay, replyHint, verifyError, lastUser, lastAssistant: String?
     let verified: Bool?
+    let agyOrigin: String?
+    let history: [HistoryMessage]?
+    let historyMore, historyLoading: Bool?
+    let historyLimit: Int?
+    let historyHint: String?
     let options: [String]
     let canText, canReply, readonly: Bool
     let step, total: Int
@@ -22,18 +36,44 @@ struct Session: Decodable, Identifiable {
 
     var key: RequestKey { RequestKey(id: id, request: request) }
     var pending: Bool { status == "question" || status == "approval" }
+    var externalAgy: Bool {
+        agent == "Antigravity" && agyOrigin?.isEmpty == false &&
+            ["agyCheck", "agyChecking", "agyUnsupported", "agyResume"].contains(relay ?? "")
+    }
+    // Keep the native scroll view anchored when the same external row gains
+    // a fresh request token. Sends still bind to the actual key, never this one.
+    var panelIdentity: RequestKey {
+        guard externalAgy, let sourceId, !sourceId.isEmpty, let agyOrigin else { return key }
+        return RequestKey(id: id, request: "history/" + agyOrigin + "/" + sourceId)
+    }
+    var agyLabel: String? {
+        guard externalAgy else { return nil }
+        switch agyOrigin {
+        case "cli": return "CLI"
+        case "app": return "App"
+        case "ide": return "IDE"
+        default: return "本机"
+        }
+    }
+    var canCheckAgy: Bool {
+        externalAgy && agyOrigin == "cli" && relay == "agyCheck" && !request.isEmpty
+    }
     var editable: Bool {
         guard !readonly, !request.isEmpty, relay != "queued" else { return false }
+        if externalAgy {
+            return agyOrigin == "cli" && relay == "agyResume" && verified == true &&
+                canReply && cwd.hasPrefix("/") && !cwd.hasPrefix("//") && !pending
+        }
         return (status == "question" && canText) ||
             ((status == "done" || status == "running") && canReply)
     }
-    var verifying: Bool { relay == "verifying" }
+    var verifying: Bool { relay == "verifying" || relay == "agyChecking" }
     var canVerify: Bool {
         agent == "Codex" && verified != true && !request.isEmpty &&
         (relay == "verify" || relay == "queue" || relay == "resume")
     }
     var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" }
-    var needsConfirmation: Bool { relay == "resume" || relay == "queue" || relay == "enqueue" }
+    var needsConfirmation: Bool { relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
     var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
     var threadTag: String {
         String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
@@ -45,6 +85,12 @@ struct Session: Decodable, Identifiable {
     // request key. A question, approval or new client request is never eligible.
     func follows(_ old: Session) -> Bool {
         if let turn = knownTurn, let prior = old.knownTurn, turn != prior { return false }
+        if externalAgy || old.externalAgy {
+            // ACP can supply a verified directory that wasn't present in the log.
+            return externalAgy && old.externalAgy && id == old.id &&
+                agyOrigin == old.agyOrigin && sourceId?.isEmpty == false && sourceId == old.sourceId &&
+                (cwd == old.cwd || (old.cwd.isEmpty && verified == true)) && !pending && !old.pending
+        }
         let channels = ["queue", "resume", "verify", "verifying", "enqueue", "sending", "delivered"]
         return id == old.id && agent == "Codex" && old.agent == agent &&
             sourceId?.isEmpty == false && sourceId == old.sourceId && !cwd.isEmpty && cwd == old.cwd &&
@@ -52,7 +98,9 @@ struct Session: Decodable, Identifiable {
             !pending && !old.pending
     }
     var replyTitle: String {
-        if relay == "verify" { return "连接原会话" }
+        if relay == "verify" || canCheckAgy { return "连接原会话" }
+        if relay == "agyResume" && editable { return "继续原会话" }
+        if relay == "agyUnsupported" { return "查看对话" }
         if verifying { return "连接中…" }
         if relay == "sending" { return "发送中…" }
         if relay == "delivered" { return "已交给 Codex" }
@@ -74,6 +122,12 @@ struct Session: Decodable, Identifiable {
     var guidance: String {
         if let error = verifyError, !error.isEmpty { return error }
         if let hint = replyHint, !hint.isEmpty { return hint }
+        if externalAgy {
+            if verifying { return "正在核对原会话与工作目录…" }
+            if canCheckAgy { return "先连接并核对会话，再确认发送。" }
+            if editable { return "将继续已核对的 Antigravity CLI 会话。" }
+            return "可复制草稿到原窗口，或另建独立会话。"
+        }
         if relay == "queued" { return "已排队，当前任务结束后将通过本机命令行继续会话。" }
         if relay == "queue" { return "等原任务结束后，再通过本机命令行继续会话，可能消耗额度。" }
         if relay == "resume" { return "使用本机命令行继续此会话，可能消耗额度。" }
@@ -228,6 +282,17 @@ enum HubClient {
         let response = try JSONDecoder().decode(Response.self, from: data)
         if !response.ok { throw Failure(message: response.error ?? "本次操作未完成。") }
         return data
+    }
+
+    /// Fetch a read-only context copy only after an explicit user choice.
+    static func historyDraft(_ id: String) throws -> String {
+        struct Preview: Decodable { let draft: String }
+        let data = try call("historyDraft", ["id": id])
+        let snippet = try JSONDecoder().decode(Preview.self, from: data).draft
+        guard !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw Failure(message: "没有可带入的对话内容。")
+        }
+        return snippet
     }
 
     static func snapshot() throws -> Snapshot {

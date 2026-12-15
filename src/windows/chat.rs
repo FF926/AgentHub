@@ -1,0 +1,411 @@
+//! A single native, selectable transcript. Only the expanded card owns text.
+//! SetWindowTextW receives plain UTF-16. Formatting is applied by ranges, never
+//! by interpreting user/model output as RTF, HTML or commands.
+use super::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use windows_sys::Win32::{
+    Storage::FileSystem::FileTimeToLocalFileTime,
+    System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX},
+};
+
+// The rich-edit messages and CHARFORMATW layout are defined in richedit.h.
+const EM_EXGETSEL: u32 = WM_USER + 52;
+const EM_EXLINEFROMCHAR: u32 = WM_USER + 54;
+const EM_EXSETSEL: u32 = WM_USER + 55;
+const EM_EXLIMITTEXT: u32 = WM_USER + 53;
+const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
+const EM_SETCHARFORMAT: u32 = WM_USER + 68;
+const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
+const SCF_SELECTION: usize = 1;
+const SCF_ALL: usize = 4;
+// 256 records of 8192 scalars can require over 4 Mi UTF-16 units with headers.
+const TRANSCRIPT_LIMIT: usize = 5 * 1024 * 1024;
+#[repr(C)]
+#[derive(Default)]
+struct CharFormat {
+    size: u32,
+    mask: u32,
+    effects: u32,
+    height: i32,
+    offset: i32,
+    color: u32,
+    charset: u8,
+    pitch: u8,
+    face: [u16; 32],
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: i32,
+    name_end: i32,
+    time_end: i32,
+    mine: bool,
+    key: u64,
+}
+
+pub(super) struct Chat {
+    pub(super) hwnd: HWND,
+    rich: bool,
+    id: String,
+    signature: u64,
+    spans: Vec<Span>,
+    last_top: i32,
+    text_len: i32,
+    // Include DPI and viewport size. Rewrapping should keep the same text visible.
+    bounds: (i32, i32, i32),
+}
+
+fn fingerprint(row: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    s(row, "role").hash(&mut h);
+    n(row, "at").hash(&mut h);
+    s(row, "text").hash(&mut h);
+    h.finish()
+}
+
+fn time_of_day(seconds: u64) -> String {
+    if seconds == 0 || seconds > 253_402_300_799 {
+        return String::new();
+    }
+    let ticks = (seconds + 11_644_473_600) * 10_000_000;
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME::default();
+    // SAFETY: both FILETIMEs are live and distinct.
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
+        return String::new();
+    }
+    let local =
+        ((u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime)) / 10_000_000;
+    format!("     {:02}:{:02}", local / 3600 % 24, local / 60 % 60)
+}
+
+/// Rich Edit 4.1 stores a hard break as one CR. EDIT stores CRLF. Selection
+/// positions are code-unit offsets, not UTF-8 indices or Unicode characters.
+fn transcript(rows: &[Value], agent: &str, rich: bool) -> (Vec<u16>, Vec<Span>) {
+    let br: &[u16] = if rich { &[13] } else { &[13, 10] };
+    let mut text = Vec::new();
+    let mut spans = Vec::new();
+    for row in rows {
+        let mine = match s(row, "role") {
+            "user" => true,
+            "assistant" => false,
+            _ => continue,
+        };
+        let body = s(row, "text").trim();
+        if body.is_empty() {
+            continue;
+        }
+        if !spans.is_empty() {
+            text.extend(br);
+            text.extend(br);
+        }
+        let start = text.len() as i32;
+        let author = if mine {
+            "你"
+        } else if agent.is_empty() {
+            "助手"
+        } else {
+            agent
+        };
+        text.extend(author.replace(['\0', '\n', '\r'], " ").encode_utf16());
+        let name_end = text.len() as i32;
+        text.extend(time_of_day(n(row, "at")).encode_utf16());
+        spans.push(Span {
+            start,
+            name_end,
+            time_end: text.len() as i32,
+            mine,
+            key: fingerprint(row),
+        });
+        text.extend(br);
+        let mut was_cr = false;
+        for unit in body.encode_utf16() {
+            match unit {
+                0 => text.push(0x2400),
+                10 if was_cr => (),
+                10 | 13 => text.extend(br),
+                _ => text.push(unit),
+            }
+            was_cr = unit == 13;
+        }
+    }
+    text.push(0);
+    (text, spans)
+}
+
+// Preserve offsets within a message when earlier history has been prepended.
+// Resolve repeated identical messages from the end on prepend, otherwise from
+// the beginning. Never carry text selection across different threads.
+fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
+    let index = old.partition_point(|p| p.start <= at).checked_sub(1)?;
+    let span = &old[index];
+    let prefix = old.len() <= next.len() && old.iter().zip(next).all(|(a, b)| a.key == b.key);
+    let estimate = if prefix {
+        index
+    } else {
+        (index + next.len()).saturating_sub(old.len())
+    };
+    next.iter()
+        .enumerate()
+        .filter(|(_, p)| p.key == span.key)
+        .min_by_key(|(i, _)| i.abs_diff(estimate))
+        .map(|(_, p)| p.start + (at - span.start))
+}
+
+impl Chat {
+    pub(super) unsafe fn create(parent: HWND) -> Self {
+        // Restrict the search to Windows' own installation, not the project.
+        // The class stays loaded for the lifetime of the application's one HUD.
+        let library = LoadLibraryExW(
+            wide("msftedit.dll").as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        let create = |class: &str| {
+            CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                null(),
+                WS_CHILD | WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+                0,
+                0,
+                1,
+                1,
+                parent,
+                13 as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        let mut hwnd = if library.is_null() {
+            null_mut()
+        } else {
+            create("RICHEDIT50W")
+        };
+        let rich = !hwnd.is_null();
+        if rich {
+            SendMessageW(hwnd, EM_SETUNDOLIMIT, 0, 0);
+            SendMessageW(hwnd, EM_EXLIMITTEXT, 0, TRANSCRIPT_LIMIT as isize);
+            SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(TILE) as _);
+        } else {
+            hwnd = create("EDIT");
+            if !hwnd.is_null() {
+                SendMessageW(hwnd, EM_SETLIMITTEXT, TRANSCRIPT_LIMIT, 0);
+            }
+        }
+        Self {
+            hwnd,
+            rich,
+            id: String::new(),
+            signature: 0,
+            spans: Vec::new(),
+            last_top: 0,
+            text_len: 0,
+            bounds: (0, 0, 0),
+        }
+    }
+
+    unsafe fn format(&self, scope: usize, color: u32, twips: i32, bold: bool) {
+        let fmt = CharFormat {
+            size: size_of::<CharFormat>() as u32,
+            mask: 0xc0000001, // CFM_SIZE | CFM_COLOR | CFM_BOLD
+            effects: u32::from(bold),
+            height: twips,
+            color: rgb(color),
+            ..CharFormat::default()
+        };
+        SendMessageW(
+            self.hwnd,
+            EM_SETCHARFORMAT,
+            scope,
+            &fmt as *const _ as isize,
+        );
+    }
+
+    unsafe fn select(&self, from: i32, to: i32) {
+        if self.rich {
+            let range = [from, to];
+            SendMessageW(self.hwnd, EM_EXSETSEL, 0, range.as_ptr() as isize);
+        } else {
+            SendMessageW(self.hwnd, EM_SETSEL, from as _, to as _);
+        }
+    }
+    unsafe fn line(&self, at: i32) -> i32 {
+        if self.rich {
+            SendMessageW(self.hwnd, EM_EXLINEFROMCHAR, 0, at as isize).max(0) as i32
+        } else {
+            SendMessageW(self.hwnd, EM_LINEFROMCHAR, at as _, 0).max(0) as i32
+        }
+    }
+    pub(super) unsafe fn first(&self) -> i32 {
+        SendMessageW(self.hwnd, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32
+    }
+    pub(super) unsafe fn scroll(&mut self, lines: i32) {
+        SendMessageW(self.hwnd, EM_LINESCROLL, 0, lines as isize);
+    }
+    pub(super) unsafe fn bottom(&mut self) {
+        // An enormous EM_LINESCROLL can place the last line at the very top
+        // in an EDIT. Scrolling the final caret keeps the viewport filled.
+        self.select(self.text_len, self.text_len);
+        SendMessageW(self.hwnd, EM_SCROLLCARET, 0, 0);
+        SendMessageW(self.hwnd, WM_VSCROLL, SB_BOTTOM as usize, 0);
+        self.last_top = self.first();
+    }
+    pub(super) unsafe fn hide(&mut self) {
+        if self.id.is_empty() {
+            return;
+        }
+        ShowWindow(self.hwnd, SW_HIDE);
+        SetWindowTextW(self.hwnd, wide("").as_ptr());
+        self.id.clear();
+        self.spans.clear();
+        self.last_top = 0;
+        self.text_len = 0;
+    }
+
+    pub(super) unsafe fn show(
+        &mut self,
+        area: Area,
+        dpi: i32,
+        font: HFONT,
+        id: &str,
+        rows: &[Value],
+        agent: &str,
+    ) -> bool {
+        let mut h = DefaultHasher::new();
+        agent.hash(&mut h);
+        for row in rows {
+            fingerprint(row).hash(&mut h);
+        }
+        let signature = h.finish();
+        let same = self.id == id && !id.is_empty();
+        let bounds = (area.2, area.3, dpi);
+        if same && self.signature == signature && self.bounds == bounds {
+            place_child(self.hwnd, area, dpi);
+            return true;
+        }
+        let first = self.first();
+        let anchor = SendMessageW(self.hwnd, EM_LINEINDEX, first as _, 0) as i32;
+        let mut range = [0i32; 2];
+        if self.rich {
+            SendMessageW(self.hwnd, EM_EXGETSEL, 0, range.as_mut_ptr() as isize);
+        } else {
+            SendMessageW(
+                self.hwnd,
+                EM_GETSEL,
+                range.as_mut_ptr() as usize,
+                range.as_mut_ptr().add(1) as isize,
+            );
+        }
+        let [a, b] = range;
+        let selected = same && a != b;
+        let follow = !same || (first >= self.last_top && !selected);
+        let (content, spans) = transcript(rows, agent, self.rich);
+        // Defer the native paint until ranges, selection and viewport agree.
+        place_child(self.hwnd, area, dpi);
+        SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
+        SendMessageW(self.hwnd, WM_SETFONT, font as usize, 0);
+        if SetWindowTextW(self.hwnd, content.as_ptr()) == 0 {
+            // Never show text from the previous session under a new title.
+            SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+            ShowWindow(self.hwnd, SW_HIDE);
+            self.hide();
+            return false;
+        }
+        if self.rich {
+            self.format(SCF_ALL, WHITE, 210, false);
+            for p in &spans {
+                self.select(p.start, p.name_end);
+                self.format(SCF_SELECTION, if p.mine { MINT } else { SKY }, 185, true);
+                if p.name_end < p.time_end {
+                    self.select(p.name_end, p.time_end);
+                    self.format(SCF_SELECTION, FAINT, 170, false);
+                }
+            }
+        }
+        self.text_len = (content.len() - 1) as i32;
+        SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
+        self.bottom();
+        let shift = |at| relocate(&self.spans, &spans, at);
+        if selected {
+            if let (Some(x), Some(y)) = (shift(a), shift(b)) {
+                self.select(x, y);
+            }
+        }
+        if !follow {
+            let target = shift(anchor).map_or(first, |at| self.line(at));
+            self.scroll(target - self.first());
+        }
+        self.id = id.to_owned();
+        self.signature = signature;
+        self.bounds = bounds;
+        self.spans = spans;
+        invalidate(self.hwnd);
+        true
+    }
+}
+
+/// Some msftedit versions ignore WM_PRINTCLIENT. Prefer a native paint into
+/// the provided off-screen DC. As a last resort ask the control to lay out its
+/// visible text there, using its own styles. No desktop pixels are read.
+pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32) {
+    const EM_FORMATRANGE: u32 = WM_USER + 57;
+    #[repr(C, packed(4))]
+    struct Range {
+        dest: HDC,
+        target: HDC,
+        area: RECT,
+        page: RECT,
+        start: i32,
+        end: i32,
+    }
+    let first = SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+    let index = SendMessageW(hwnd, EM_LINEINDEX, first as usize, 0) as i32;
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: width * 1440 / GetDeviceCaps(dc, LOGPIXELSX as i32).max(1),
+        bottom: height * 1440 / GetDeviceCaps(dc, LOGPIXELSY as i32).max(1),
+    };
+    let range = Range {
+        dest: dc,
+        target: dc,
+        area: rect,
+        page: rect,
+        start: index.max(0),
+        end: -1,
+    };
+    SetBkColor(dc, rgb(TILE));
+    SetTextColor(dc, rgb(WHITE));
+    SendMessageW(hwnd, EM_FORMATRANGE, 1, &range as *const _ as isize);
+    SendMessageW(hwnd, EM_FORMATRANGE, 0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn anchors_follow_utf16_and_prepended_messages() {
+        assert_eq!(size_of::<CharFormat>(), 92);
+        let rows = [
+            json!({"role":"user","text":"旧记录"}),
+            json!({"role":"assistant","text":"比例尺 🌏\r\n已确认"}),
+            json!({"role":"user","text":"下一轮"}),
+            json!({"role":"tool","text":"hidden"}),
+        ];
+        for rich in [true, false] {
+            let (text, next) = transcript(&rows, "Antigravity", rich);
+            let (_, before) = transcript(&rows[1..], "Antigravity", rich);
+            assert_eq!(next.len(), 3);
+            let body = String::from_utf16(&text).unwrap();
+            assert!(!body.contains("hidden"));
+            assert_eq!(text[next[2].start as usize], '你' as u16);
+            let at = before[0].time_end + 4;
+            assert_eq!(relocate(&before, &next, at), Some(next[1].time_end + 4));
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# AgentHub 0.3.0 Alpha 构建、下载与校验
+# AgentHub 0.4.0 Alpha 构建、下载与校验
 
 仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
 
@@ -58,7 +58,7 @@ bash scripts/build-macos.sh
 dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
 ```
 
-## 0.3.0 Alpha 手工验收
+## 0.4.0 Alpha 手工验收
 
 打包自检无法证明真实账号接入成功。请用可信测试目录在目标设备上逐项核对。以下为验收步骤，实际执行结果以对应提交的记录为准。
 
@@ -69,14 +69,19 @@ dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
 | 分段日志与目标变化 | 在 Codex 编辑重发后，检查同一线程的分段日志能正确识别。核对期间进入新回合时，不应向已经变化的目标自动发送。连接失败时可手动重新核对，「同项目新会话」应在确认后创建独立对话 |
 | 本机续聊和排队 | 选已释放的 Codex 或 Claude Code 会话，追问后核实仍为同一线程。对提供本机排队的任务，先排队再取消，确认没有发送。另测正常结束后发送、中断和超时取消 |
 | 托管会话 | 新建 Codex，运行中追加指令。新建 Claude Code 检查受限对话。ZCode 与 Antigravity 需按[接入指南](signals.md)另装对应 ACP 客户端，分别验证新建、首轮回复和追问 |
+| 会话回看 | 打开多轮聊天，向上翻阅并加载更早的记录。切换会话、折叠和重新打开，核对消息归属、滚动位置及未发出的草稿 |
+| Antigravity | 已结束的 CLI 会话连接后续聊。App 或 IDE 只回看，复制或另起对话。引用草稿须预览、手动确认，不能自动发送 |
 | 悬浮条和详情 | 在 Windows 常用缩放比例下检查消息气泡、用量图标和输入框。切换页面再返回，核对草稿仍属于原会话。检查中文输入法选词、回车换行和快捷键发送 |
 | 套餐与费用 | 点「刷新用量」，对照客户端的剩余比例、周期及重置时间。仅有周读数时悬浮条应标注「周」。Antigravity 仅核对 Gemini。缺少读数时不用 Token 推算比例或费用 |
 
-在 Unix 环境可运行与 Linux 工作流对应的两项离线模拟测试。
+在 Unix 环境可运行与 Linux 工作流对应的离线模拟测试。
 
 ```bash
 cargo build --locked
 python3 scripts/verify-observed.py --hub target/debug/agenthub
+python3 scripts/verify-log-history.py --hub target/debug/agenthub
+python3 scripts/verify-extra-history.py --hub target/debug/agenthub
+python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
 python3 scripts/verify-usage.py --hub target/debug/agenthub
 python3 scripts/verify-acp.py --hub target/debug/agenthub
 ```
@@ -92,7 +97,7 @@ python3 scripts/verify-claude-cli.py --hub target/debug/agenthub --claude /path/
 
 普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
 
-示例标签 `v0.3.0-alpha.1` 生成预发布，`v0.3.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+示例标签 `v0.4.0-alpha.1` 生成预发布，`v0.4.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
 
 若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
 

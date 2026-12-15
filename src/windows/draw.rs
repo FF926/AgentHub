@@ -51,6 +51,7 @@ pub(super) struct Frame {
     pub panel: Option<Area>,
     pub input: Option<Area>,
     pub detail: Option<(Area, String)>,
+    pub chat: Option<Area>,
     pub hits: Vec<(Area, Cmd)>,
     ops: Vec<Op>,
     pub hover: Option<usize>,
@@ -301,6 +302,26 @@ impl Frame {
                 SetViewportOrgEx(dc, pt.x, pt.y, null_mut());
                 IntersectClipRect(dc, 0, 0, rect.right, rect.bottom);
                 SendMessageW(child, WM_PRINTCLIENT, dc as _, PRF_CLIENT as _);
+                if GetDlgCtrlID(child) == 13 {
+                    // Probe just the transcript's own DIB, never the screen.
+                    let blank = |dst: &mut Dib| {
+                        dst.pending = true;
+                        let surf = dst.surface();
+                        let (left, right) = (pt.x.clamp(0, w), (pt.x + rect.right).clamp(0, w));
+                        !(pt.y.clamp(0, h)..(pt.y + rect.bottom).clamp(0, h)).any(|line| {
+                            let offset = line * w;
+                            surf.data[(offset + left) as usize..(offset + right) as usize]
+                                .iter()
+                                .any(|pixel| (pixel >> 8) & 255 > 160)
+                        })
+                    };
+                    if blank(&mut dst) {
+                        SendMessageW(child, WM_PAINT, dc as usize, 0);
+                    }
+                    if blank(&mut dst) {
+                        chat::render_visible(child, dc, rect.right, rect.bottom);
+                    }
+                }
                 RestoreDC(dc, saved);
             }
             child = GetWindow(child, GW_HWNDNEXT);

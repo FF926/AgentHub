@@ -1,5 +1,9 @@
-//! Local, read-only session discovery. Project paths and counters only. No API keys,
-//! transcripts in snapshots, account probes, process inspection or shell commands.
+//! Local session discovery projects metadata only. A separate, opt-in history
+//! reader retrieves the selected thread's visible text on demand.
+mod antigravity;
+mod dialogue;
+pub(crate) use antigravity::agy_cli_idle;
+pub(crate) use dialogue::history;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -121,6 +125,13 @@ unsafe extern "C" {
         stmt: *mut *mut c_void,
         tail: *mut *const c_char,
     ) -> c_int;
+    fn sqlite3_bind_text(
+        s: *mut c_void,
+        index: c_int,
+        value: *const c_char,
+        len: c_int,
+        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
     fn sqlite3_step(s: *mut c_void) -> c_int;
     fn sqlite3_column_text(s: *mut c_void, i: c_int) -> *const c_char;
     fn sqlite3_finalize(s: *mut c_void) -> c_int;
@@ -177,7 +188,18 @@ impl Db {
         db.query("PRAGMA temp_store=MEMORY", |_| {})?;
         Some(db)
     }
-    fn query(&self, sql: &str, mut visit: impl FnMut(&Statement)) -> Option<()> {
+    fn query(&self, sql: &str, visit: impl FnMut(&Statement)) -> Option<()> {
+        self.bound_query(sql, None, visit)
+    }
+    fn for_session(&self, sql: &str, id: &str, visit: impl FnMut(&Statement)) -> Option<()> {
+        self.bound_query(sql, Some(CString::new(id).ok()?), visit)
+    }
+    fn bound_query(
+        &self,
+        sql: &str,
+        id: Option<CString>,
+        mut visit: impl FnMut(&Statement),
+    ) -> Option<()> {
         let c = CString::new(sql).ok()?;
         let mut s = ptr::null_mut();
         // SAFETY: statement lifetime is bounded by this call and our DB borrow.
@@ -187,6 +209,13 @@ impl Db {
             return None;
         }
         let s = Statement(s);
+        if let Some(value) = id.as_ref() {
+            // SAFETY: the owned CString parameter outlives the local Statement
+            // and is unchanged until sqlite3_finalize; null destructor means STATIC.
+            if unsafe { sqlite3_bind_text(s.0, 1, value.as_ptr(), -1, None) } != 0 {
+                return None;
+            }
+        }
         loop {
             match unsafe { sqlite3_step(s.0) } {
                 100 => visit(&s),
@@ -438,8 +467,8 @@ fn database(db: &Db, zcode: bool) -> Sessions {
     sessions
 }
 
-fn transcript(path: &Path, time: u64) -> Option<Session> {
-    let mut file = File::open(path).ok()?;
+fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
+    let mut file = antigravity::read_log(path)?;
     let len = file.metadata().ok()?.len();
     let offset = len.saturating_sub(TRANSCRIPT_BYTES);
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -454,9 +483,20 @@ fn transcript(path: &Path, time: u64) -> Option<Session> {
         if i == 0 && offset != 0 {
             continue;
         }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            // A last, half-written step must not leave a previous DONE actionable.
+            row.status = "stale";
             continue;
         };
+        if !antigravity::matches_session(&v, id) {
+            return None;
+        }
+        if let Some(cwd) = antigravity::project(&v) {
+            row.cwd = cwd.to_owned();
+        }
         match v["type"].as_str() {
             Some("USER_INPUT") if v["source"] != "SYSTEM" => row.status = "running",
             Some("TOOL_RESPONSE" | "GENERIC") => row.status = "running",
@@ -486,12 +526,6 @@ fn transcript(path: &Path, time: u64) -> Option<Session> {
             }
             _ => continue,
         }
-        if let Some(cwd) = v["cwd"]
-            .as_str()
-            .filter(|s| s.len() <= 2048 && Path::new(s).is_absolute())
-        {
-            row.cwd = cwd.to_owned();
-        }
     }
     row.add(
         counters.values().copied().fold(0u64, u64::saturating_add),
@@ -520,7 +554,8 @@ pub fn scan() -> Vec<(String, Value)> {
     let now = timestamp(SystemTime::now());
     let mut targets = Vec::new();
     let mut logs = Vec::new();
-    for (agent, root) in locations() {
+    let roots = locations();
+    for (agent, root) in roots.iter().cloned() {
         if agent != "Antigravity" {
             if let Some(st) = stamp(&root) {
                 let mut name = root.as_os_str().to_os_string();
@@ -541,13 +576,8 @@ pub fn scan() -> Vec<(String, Value)> {
             else {
                 continue;
             };
-            if let Some(dir) = child(&item.path(), &[".system_generated", "logs"]) {
-                let file = dir.join("transcript.jsonl");
-                if let Some(st) =
-                    stamp(&file).filter(|s| now.saturating_sub(timestamp(s.1)) <= WEEK)
-                {
-                    logs.push((agent, file, st, None, Some(id)));
-                }
+            if let Some((file, st)) = antigravity::recent(&root, &id, now) {
+                logs.push((agent, file, st, None, Some(id)));
             }
         }
     }
@@ -562,7 +592,7 @@ pub fn scan() -> Vec<(String, Value)> {
                 .is_some_and(|v| v.stamp == stamp && v.wal == wal)
             {
                 let data = if let Some(id) = id {
-                    let Some(session) = transcript(&path, timestamp(stamp.1)) else {
+                    let Some(session) = transcript(&path, timestamp(stamp.1), &id) else {
                         continue;
                     };
                     HashMap::from([(id, session)])
@@ -592,6 +622,19 @@ pub fn scan() -> Vec<(String, Value)> {
         }
         let mut seen = HashSet::new();
         rows.retain(|(id, _)| seen.insert(id.clone()));
+        for (key, row) in &mut rows {
+            if let Some(id) = key.strip_prefix("antigravity:") {
+                let origin = antigravity::unique(&roots, id).map_or("conflict", |v| v.0);
+                row["agyOrigin"] = json!(origin);
+                row["detail"] = json!("");
+                if origin == "conflict" {
+                    row["cwd"] = json!("");
+                    row["project"] = json!("Antigravity");
+                    row["status"] = json!("stale");
+                    row["summary"] = json!("多个客户端使用同一会话编号，请在原客户端查看。");
+                }
+            }
+        }
         rows
     })
 }
@@ -664,7 +707,7 @@ mod tests {
         let p = env::temp_dir().join(format!("agenthub-transcript-{}.jsonl", std::process::id()));
         let line = json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":9,"thinking_tokens":1,"input_tokens":12,"cache_read_tokens":8,"output_tokens":5,"content":"secret"});
         fs::write(&p, format!("{line}\n{line}\n")).unwrap();
-        let s = transcript(&p, 100).unwrap();
+        let s = transcript(&p, 100, "session-id").unwrap();
         fs::remove_file(&p).unwrap();
         let v = s.row("Antigravity", "session-id", 100).unwrap().1;
         assert_eq!(v["tokens"], 25);

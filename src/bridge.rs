@@ -1,5 +1,7 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
+mod antigravity;
 mod original;
+mod timeline;
 use crate::codex::is_thread_id as is_uuid;
 use serde_json::{json, Value};
 use std::{
@@ -9,6 +11,7 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use timeline::{chat, chat_ephemeral};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -43,6 +46,7 @@ struct Hub {
     testing: bool,
     watch: Option<Watch>,
     inventory: crate::providers::Inventory,
+    timeline: timeline::State,
     queued: HashMap<String, PendingReply>,
     refreshing: bool,
     initialized: bool,
@@ -72,12 +76,15 @@ fn guard() -> std::sync::MutexGuard<'static, Hub> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 fn mutate<T>(f: impl FnOnce(&mut Hub) -> T) -> T {
-    let (r, changed) = {
+    let (r, changed, reader) = {
         let mut h = guard();
         let before = h.revision;
         let r = f(&mut h);
-        (r, before != h.revision)
+        (r, before != h.revision, h.timeline.activate())
     };
+    if reader {
+        timeline::launch();
+    }
     if changed {
         wake()
     }
@@ -131,6 +138,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     }
     for (k, n) in [
         ("agent", 64),
+        ("agyOrigin", 16),
         ("project", 150),
         ("cwd", 4096),
         ("summary", 350),
@@ -257,6 +265,7 @@ impl Hub {
         keys.sort_unstable();
         let remove = keys.len().saturating_sub(limit);
         for (_, k) in keys.into_iter().take(remove) {
+            self.timeline.forget(&k);
             self.items.remove(&k);
         }
     }
@@ -287,7 +296,9 @@ impl Hub {
         let providers = self
             .inventory
             .render(&visible, self.testing, self.watch.is_some(), now());
-        json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()})
+        let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()});
+        self.timeline.decorate(&mut result);
+        result
     }
     fn select_demo(&mut self, on: bool) -> Result<(), String> {
         if on == self.testing {
@@ -304,6 +315,7 @@ impl Hub {
         {
             return Err("请先处理正在运行的真实请求，再进入演示。".into());
         }
+        self.timeline.close(None);
         self.testing = on;
         self.demo.clear();
         self.notice.clear();
@@ -313,15 +325,18 @@ impl Hub {
      json!({"agent":"Codex","project":"MindGIS","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
      json!({"agent":"Claude Code","project":"MindGIS","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
      json!({"agent":"ZCode","project":"标准地图","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"readonly":true}),
-     json!({"agent":"Antigravity","project":"海洋预警","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"只读示例，请回原客户端继续。","tokens":9500,"readonly":true})
+     json!({"agent":"Antigravity","project":"海洋预警","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"readonly":true})
     ].into_iter().enumerate(){
-      let id=format!("demo-{}",i+1);let mut row=empty(&id);merge(&mut row,&patch,self.token(),false);row["updated"]=json!(now().saturating_sub([120,300,720,1560][i]));self.demo.insert(id,Entry{row,sender:None,key:None});
+      let id=format!("demo-{}",i+1);let mut row=empty(&id);merge(&mut row,&patch,self.token(),false);row["updated"]=json!(now().saturating_sub([120,300,720,1560][i]));
+      if i==3{set_route(&mut row,"agyUnsupported",self.token());}
+      self.demo.insert(id,Entry{row,sender:None,key:None});
     }
         }
         self.changed();
         Ok(())
     }
     fn stop_watch(&mut self) {
+        self.timeline.close(None);
         self.epoch += 1;
         if let Some(w) = self.watch.take() {
             let _ = w.stop.send(());
@@ -385,6 +400,7 @@ impl Hub {
             if updatable(&e.row) || original::busy(&e.row) {
                 return Err("请先完成或拒绝当前请求".into());
             }
+            self.timeline.forget(id);
             self.visible_mut().remove(id);
             self.changed();
             return Ok(());
@@ -484,7 +500,13 @@ pub fn update(id: &str, delta: Value) -> String {
         if e.sender.is_none() {
             return String::new();
         }
+        let history_changed = delta
+            .get("sourceId")
+            .is_some_and(|v| v != &e.row["sourceId"]);
         merge(&mut e.row, &delta, token, false);
+        if history_changed {
+            h.timeline.invalidate(id);
+        }
         let req = e.row["request"].as_str().unwrap_or("").to_string();
         h.changed();
         req
@@ -503,6 +525,7 @@ struct Continuation {
 fn route(row: &Value) -> &'static str {
     let sid = row["sessionId"].as_str().unwrap_or_default();
     match row["agent"].as_str() {
+        Some("Antigravity") => return antigravity::channel(row),
         Some("Codex") if original::target(row).is_some() => {
             if !is_uuid(sid) || status(row) == "stale" {
                 return "verify";
@@ -529,7 +552,7 @@ fn active_turn(r: &Value) -> Option<String> {
         .find_map(|k| r[k].as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 fn set_route(row: &mut Value, relay: &str, request: String) {
-    let editable = matches!(relay, "queue" | "resume" | "enqueue");
+    let editable = matches!(relay, "queue" | "resume" | "enqueue" | "agyResume");
     row["readonly"] = json!(!editable);
     row["canReply"] = json!(editable);
     row["canText"] = json!(editable);
@@ -540,6 +563,10 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         json!(request)
     };
     let hint = match relay {
+        "agyCheck" => "连接后可在原 Antigravity CLI 会话继续。",
+        "agyChecking" => "正在核对原会话和工作目录…",
+        "agyResume" => "已核对原 CLI 会话，发送后沿用该会话的上下文。",
+        "agyUnsupported" => antigravity::reason(row),
         "verify" => "先连接原会话，核对后再发送。",
         "verifying" => "正在核对 Codex 会话和工作目录…",
         "enqueue" => "交给原 Codex，在当前任务后执行，沿用原会话权限。",
@@ -551,9 +578,7 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
         "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
-        _ if row["agent"] == "ZCode" || row["agent"] == "Antigravity" => {
-            "外部窗口没有回复通道，可从 AgentHub 新建托管会话。"
-        }
+        _ if row["agent"] == "ZCode" => "外部窗口没有回复通道，可从 AgentHub 新建托管会话。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
@@ -567,6 +592,7 @@ fn launch(c: Continuation) -> Result<(), String> {
         }
         "Codex" => crate::codex::resume(c.cwd, c.session, c.text),
         "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
+        "Antigravity" => crate::acp::resume_agy(c.cwd, c.session, c.text),
         _ => Err("客户端不支持续聊".into()),
     };
     if let Err(ref msg) = res {
@@ -634,7 +660,10 @@ impl Hub {
                 return Err("会话目标不一致".into());
             }
             let agent = r["agent"].as_str().unwrap_or_default();
-            if self.inventory.scanned && !self.inventory.ready.contains(agent) {
+            if self.inventory.scanned
+                && !self.inventory.ready.contains(agent)
+                && r["relay"] != "agyResume"
+            {
                 return Err(format!(
                     "未找到 {agent} CLI。请安装并登录后刷新用量，再重试。消息未发送。"
                 ));
@@ -658,7 +687,7 @@ impl Hub {
                     set_route(r, "queued", token);
                     r["summary"] = json!("已排队 · 本轮结束后发送");
                 }
-                Some("resume") => continuation = Some(claim(r, id, text.to_owned())),
+                Some("resume" | "agyResume") => continuation = Some(claim(r, id, text.to_owned())),
                 _ => return Err("请回到原会话处理".into()),
             }
         }
@@ -689,6 +718,23 @@ pub fn observed(key: &str, delta: Value) {
         });
         let before = e.row.clone();
         let row = &mut e.row;
+        if [
+            "sourceId",
+            "lastUser",
+            "lastAssistant",
+            "agyOrigin",
+            "status",
+            "turnId",
+        ]
+        .iter()
+        .any(|k| delta.get(k).is_some_and(|v| v != &before[*k]))
+            || ((key.starts_with("antigravity:")
+                || key.starts_with("zcode:")
+                || key.starts_with("opencode:"))
+                && delta["updated"] != before["updated"])
+        {
+            h.timeline.invalidate(&id);
+        }
         for k in [
             "sessionId",
             "identityHint",
@@ -696,6 +742,7 @@ pub fn observed(key: &str, delta: Value) {
             "lastAssistant",
             "turnId",
             "identityProbe",
+            "agyOrigin",
         ] {
             if let Some(obj) = row.as_object_mut() {
                 obj.remove(k);
@@ -704,6 +751,14 @@ pub fn observed(key: &str, delta: Value) {
         merge(row, &delta, String::new(), true);
         if delta.get("sessionId").is_none() {
             row["sessionId"] = json!("");
+        }
+        if row["agent"] == "Antigravity" {
+            antigravity::refresh(row, &before, token);
+            if *row != before {
+                h.prune(true, 84);
+                h.changed()
+            }
+            return None;
         }
         if original::reconcile(row, &before) {
             if *row != before {
@@ -801,7 +856,12 @@ impl Hub {
                     .find(|o| o.key.as_ref() == Some(&key))
                 {
                     let row = &mut original.row;
-                    if row["relay"] == ""
+                    if row["agent"] == "Antigravity" {
+                        row["verified"] = json!(false);
+                        row["sessionId"] = json!("");
+                        set_route(row, antigravity::channel(row), token);
+                        row["summary"] = json!("连接已结束，可重新连接原会话。");
+                    } else if row["relay"] == ""
                         && row["summary"] == "正在核对原始会话…"
                         && route(row) == "resume"
                     {
@@ -887,7 +947,12 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "snapshot" {
         return Ok(guard().snapshot());
     }
-    if op == "init" {
+    if op == "historyDraft" {
+        return timeline::draft(&j);
+    }
+    if op == "history" || op == "historyClose" {
+        timeline::handle(&j)?;
+    } else if op == "init" {
         if !guard().initialized {
             let on = crate::providers::saved();
             mutate(|h| {
@@ -919,6 +984,8 @@ pub fn execute(j: Value) -> Result<Value, String> {
             return Err("请先退出演示".into());
         }
         refresh(true)?;
+    } else if op == "checkAgy" {
+        antigravity::begin(&j)?;
     } else if op == "verifyThread" {
         original::begin(&j, false)?;
     } else if op == "send" && original::is_enqueue(&j) {
@@ -954,6 +1021,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
             "shutdown" => {
                 h.stopping = true;
                 h.stop_watch();
+                h.timeline = timeline::State::default();
                 h.items.clear();
                 h.demo.clear();
                 h.changed();

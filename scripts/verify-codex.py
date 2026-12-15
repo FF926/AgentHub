@@ -168,6 +168,18 @@ class Peer:
         check(msg.get("ok") is ok, f"Unexpected result for {op}: {msg.get('error', 'missing rejection')}")
         return msg
 
+    def timeline(self, record):
+        key = record["id"]
+        self.hub("history", id=key, limit=32)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            for row in self.hub("snapshot")["sessions"]:
+                if row["id"] == key and "history" in row and not row["historyLoading"]:
+                    self.hub("historyClose", id=key)
+                    return [(m["role"], m["text"]) for m in row["history"]]
+            time.sleep(.04)
+        raise TimeoutError("Codex transcript did not load")
+
     def rpc(self, key, method, params):
         self.write(dict(id=key, method=method, params=params))
         end = time.monotonic() + 25
@@ -243,6 +255,18 @@ enabled = false
         check({r["id"]: r["sourceId"] for r in latest} == {r["id"]: r["sourceId"] for r in pending},
               "Thread changed while sending the next turn")
 
+        # The CLI persists the question and reply as tool records. Keep them
+        # in this process without duplicating the turns also read from disk.
+        expected_chat = [("user", "probe-M-821"), ("assistant", "choose probe-M-821"),
+                         ("user", "replyB"), ("assistant", "answered probe-M-821"),
+                         ("user", FOLLOW), ("assistant", "follow probe-M-821")]
+        check(hub.timeline(first) == expected_chat, "Wrong live conversation or cross-thread reply")
+        revision = hub.hub("snapshot")["revision"]
+        hub.hub("watch", enabled=True)
+        # Watching changes the revision once. Wait for a subsequent observer publication.
+        wait_for(lambda _: hub.hub("snapshot")["revision"] > revision + 1)
+        check(hub.timeline(first) == expected_chat, "Lost a question or duplicated persisted Codex turns")
+
         # Read back from a separate official CLI instance, do not inspect private DB files.
         with Peer([codex, "app-server"], env, workspace) as reader:
             reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_verify", version="0.1.0")))
@@ -263,7 +287,7 @@ enabled = false
         check(sorted(actual) == sorted(expected), "Duplicate or missing model responses")
         hub.hub("shutdown")
     print("PASS: real Codex CLI, local synthetic provider, 2 concurrent threads, 2 questions, "
-          "cross-thread and duplicate replies rejected, token counts, 2/1 turns read back.")
+          "cross-thread and duplicate replies rejected, merged chat, token counts, 2/1 turns read back.")
 
     # Start with no managed sessions. Select a completed rollout by the thread UUID,
     # resume via the card, steer its new turn, then start a second turn on that card.
@@ -288,6 +312,8 @@ enabled = false
             raise TimeoutError("Resume state missing: " + str([(r["status"],r["summary"]) for r in rows]))
 
         row = find(lambda r: r["status"] == "done" and r["request"])
+        check(hub.timeline(row) == [("user", "probe-N-394"), ("assistant", "answered probe-N-394")],
+              "Restarted Codex transcript includes tool data or another thread")
         request = dict(id=row["id"], request=row["request"], text=RESUME)
         hub.hub("send", **request)
         hub.hub("send", ok=False, **request)
@@ -402,6 +428,12 @@ enabled = false
             verify_and_send(idle, TO_IDLE)
             history = completed(3)
             check(history.count(TO_ACTIVE) == history.count(TO_IDLE) == 1, "Duplicate or missing native turn")
+            latest = find(lambda r: r["status"] == "done" and r.get("lastAssistant") == "native-idle " + NATIVE)
+            check(hub.timeline(latest) == [
+                ("user", NATIVE), ("assistant", "original " + NATIVE),
+                ("user", TO_ACTIVE), ("assistant", "native-active " + NATIVE),
+                ("user", TO_IDLE), ("assistant", "native-idle " + NATIVE)
+            ], "The original Codex window and the observed timeline differ")
             check(not original.rpc(5, "thread/queue/list", dict(threadId=tid))["data"],
                   "Leftover submission after original client processed both messages")
             check(fixture.failures.empty(), "Unexpected native fixture error")

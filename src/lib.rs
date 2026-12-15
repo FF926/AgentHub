@@ -5,6 +5,7 @@ mod claude;
 mod claude_cli;
 mod codex;
 mod extra;
+mod history;
 mod ipc;
 mod observe;
 mod providers;

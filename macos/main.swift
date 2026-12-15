@@ -171,6 +171,33 @@ private func signalChange() { changes.add(data: 1) }
             guard host.bounds.width > 0 else { throw fail }
             hub.previewQuota(provider.agent, inside: false)
         }
+        // Open and close the in-memory transcript through the same Rust bridge
+        // as a real conversation. No live CLI, clipboard or user folder is used.
+        guard let agy = hub.snapshot.sessions.first(where: { $0.agent == "Antigravity" }) else { throw fail }
+        hub.open(.detail(agy.key))
+        for _ in 0..<150 {
+            hub.refresh(alert: false)
+            if hub.snapshot.find(agy.key)?.historyLoading == false { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard let loaded = hub.snapshot.find(agy.key), let rows = loaded.history,
+              rows.count == 6, rows.first?.role == "user", rows.last?.role == "assistant",
+              loaded.historyLimit == 32, loaded.readonly, !loaded.editable else { throw fail }
+        let conversation = NSHostingView(rootView: HUD(hub: hub))
+        conversation.sizingOptions = []
+        panel.contentView = conversation
+        panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
+        conversation.layoutSubtreeIfNeeded()
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 420, height: 160)
+        let renderer = ConversationText.Coordinator()
+        renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
+        guard let document = scroll.documentView as? NSTextView,
+              document.string.contains(rows[0].text), document.string.contains(rows[5].text) else { throw fail }
+        hub.collapse()
+        let cleared = try HubClient.snapshot()
+        guard cleared.find(agy.key)?.history == nil else { throw fail }
+        print("AgentHub macOS history open, render and close passed")
         for page in [Page.list, .detail(question.key), .detail(approval.key), .usage, .settings, .start] {
             hub.open(page)
             let host = NSHostingView(rootView: HUD(hub: hub))

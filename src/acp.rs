@@ -1,6 +1,9 @@
-//! Explicitly launched ACP 1 clients. The only writable session is created by
-//! this child. We neither join an IDE process nor emulate its keyboard.
+//! ACP 1 sessions created by this client, plus explicitly selected, idle
+//! Antigravity CLI sessions that the same provider confirms it can restore.
+//! We neither join an IDE process nor emulate its keyboard.
+mod restore;
 use crate::bridge::{self, Action, Connection};
+pub use restore::{resolve_agy, resume_agy};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -267,6 +270,7 @@ fn question(c: &Connection, p: &Value) -> Value {
         .as_str()
         .or_else(|| schema["title"].as_str())
         .unwrap_or(field);
+    bridge::chat_ephemeral(&c.id, "assistant", message);
     let req = bridge::update(
         &c.id,
         json!({"status":"question","summary":message,"detail":label,"canText":choices.is_empty(),"options":choices}),
@@ -275,6 +279,7 @@ fn question(c: &Connection, p: &Value) -> Value {
         Ok(Action::Send { request, text })
             if request == req && (choices.is_empty() || choices.contains(&text.as_str())) =>
         {
+            bridge::chat_ephemeral(&c.id, "user", &text);
             json!({"action":"accept","content":{(field):text}})
         }
         _ => decline,
@@ -282,8 +287,8 @@ fn question(c: &Connection, p: &Value) -> Value {
 }
 fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> {
     let mut buffer = String::new();
-    let mut deadline =
-        Instant::now() + Duration::from_secs(if session.is_empty() { 45 } else { 1200 });
+    let mut remaining_chars = 16384usize;
+    let mut deadline = Instant::now() + Duration::from_secs(1200);
     let mut draw = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -297,13 +302,10 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
                 continue;
             }
             if let Some(error) = msg.get("error") {
-                return Err(if error["code"] == -32000 {
-                    "请先在对应的 CLI 登录，再新建会话。"
-                } else {
-                    "客户端拒绝了本次 ACP 请求，请检查版本、权限或登录状态。"
-                });
+                return Err(restore::rpc_error(error));
             }
             if !buffer.is_empty() {
+                bridge::chat(&c.id, "assistant", &buffer);
                 bridge::update(&c.id, json!({"detail":buffer}));
             }
             return Ok(msg["result"].clone());
@@ -320,7 +322,14 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
             }
             let result = match method {
                 "session/request_permission" => permit(c, p),
-                "elicitation/create" => question(c, p),
+                "elicitation/create" => {
+                    if !buffer.is_empty() {
+                        bridge::chat(&c.id, "assistant", &buffer);
+                        buffer.clear();
+                        remaining_chars = 16384;
+                    }
+                    question(c, p)
+                }
                 _ => {
                     w.send(json!({"id":msg["id"],"error":{"code":-32601,"message":"unsupported capability"}}))?;
                     continue;
@@ -341,11 +350,11 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
         match u["sessionUpdate"].as_str() {
             Some("agent_message_chunk") if u["content"]["type"] == "text" => {
                 if let Some(t) = u["content"]["text"].as_str() {
-                    if buffer.len() < 15000 {
-                        buffer.extend(
-                            t.chars()
-                                .take(4096usize.saturating_sub(buffer.chars().count())),
-                        );
+                    if remaining_chars > 0 {
+                        for ch in t.chars().take(remaining_chars) {
+                            buffer.push(ch);
+                            remaining_chars -= 1;
+                        }
                     }
                     if draw.elapsed() >= Duration::from_millis(140) {
                         bridge::update(&c.id, json!({"summary":"正在回复…","detail":buffer}));
@@ -371,16 +380,39 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
         }
     }
 }
-fn run(agent: &str, path: &Path, cwd: &str, c: &Connection, mut message: String) -> ResultA<()> {
-    let w = Wire::spawn(agent, path, Path::new(cwd))?;
-    w.send(json!({"id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"elicitation":{"form":{}}}}}))?;
-    if received(&w, c, "", 1)?["protocolVersion"] != 1 {
-        return Err("当前客户端未确认 ACP 1 协议。");
+fn run(
+    agent: &str,
+    path: &Path,
+    cwd: &str,
+    c: &Connection,
+    mut message: String,
+    target: Option<(String, restore::Lease)>,
+) -> ResultA<()> {
+    let (w, sid, mut id, _owner) = if let Some((sid, guard)) = target {
+        let (w, id) = restore::reopen(&sid, path, cwd)?;
+        (w, sid, id, Some(guard))
+    } else {
+        let w = Wire::spawn(agent, path, Path::new(cwd))?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        restore::initialize(&w, deadline)?;
+        let created = restore::setup(
+            &w,
+            2,
+            "session/new",
+            json!({"cwd":cwd,"mcpServers":[]}),
+            deadline,
+        )?;
+        let sid = text(&created["sessionId"], 180).ok_or(FAIL)?.to_owned();
+        let lease = if agent == "Antigravity" {
+            Some(restore::Lease::claim(&sid)?)
+        } else {
+            None
+        };
+        (w, sid, 2u64, lease)
+    };
+    if !bridge::can_receive() {
+        return Err("连接已结束，消息未发送。");
     }
-    w.send(json!({"id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}))?;
-    let created = received(&w, c, "", 2)?;
-    let sid = text(&created["sessionId"], 180).ok_or(FAIL)?;
-    let mut id = 2u64;
     loop {
         id += 1;
         bridge::update(
@@ -388,7 +420,8 @@ fn run(agent: &str, path: &Path, cwd: &str, c: &Connection, mut message: String)
             json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()),"status":"running","summary":"已连接，正在等待回复…","detail":""}),
         );
         w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
-        let end = received(&w, c, sid, id)?;
+        bridge::chat(&c.id, "user", &message);
+        let end = received(&w, c, &sid, id)?;
         if end["stopReason"] != "end_turn" {
             return Err("本轮未正常完成，请在对应客户端核对。");
         }
@@ -404,6 +437,15 @@ fn run(agent: &str, path: &Path, cwd: &str, c: &Connection, mut message: String)
 }
 pub fn start(agent: &str, cwd: String, message: String) -> Result<(), String> {
     let path = executable(agent).ok_or("找不到对应的本机 ACP 客户端，请检查接入说明")?;
+    launch(agent, path, cwd, message, None)
+}
+fn launch(
+    agent: &str,
+    path: PathBuf,
+    cwd: String,
+    message: String,
+    target: Option<(String, restore::Lease)>,
+) -> Result<(), String> {
     let c = bridge::connect(
         agent,
         &cwd,
@@ -412,14 +454,22 @@ pub fn start(agent: &str, cwd: String, message: String) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .unwrap_or(&cwd),
     );
+    if let Some((sid, _)) = &target {
+        bridge::update(
+            &c.id,
+            json!({"sourceId":format!("antigravity:{sid}"), "status":"running","summary":"正在重新核对 Antigravity 原会话…"}),
+        );
+    }
     let id = c.id.clone();
     let agent = agent.to_owned();
     thread::Builder::new()
         .name("agenthub-acp".into())
-        .spawn(move || match run(&agent, &path, &cwd, &c, message) {
-            Ok(()) => bridge::closed(&c.id),
-            Err(e) => bridge::report(&c.id, e),
-        })
+        .spawn(
+            move || match run(&agent, &path, &cwd, &c, message, target) {
+                Ok(()) => bridge::closed(&c.id),
+                Err(e) => bridge::report(&c.id, e),
+            },
+        )
         .map_err(|_| {
             bridge::closed(&id);
             "无法启动 ACP 工作线程".to_owned()

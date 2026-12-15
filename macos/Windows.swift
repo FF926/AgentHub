@@ -143,7 +143,9 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         case .detail(let key):
             if let item = hub.snapshot.find(key) {
                 let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
-                if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
+                if item.externalAgy || item.history?.isEmpty == false || item.historyLoading == true {
+                    desired = 536
+                } else if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
                     desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
                 } else { desired = 512 }
             }

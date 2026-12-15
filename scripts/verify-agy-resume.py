@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Offline Linux fixture. Emulates an ACP peer, not a real agy account.
+
+Run python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
+"""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SID = "60e9d6a1-9261-441d-96fe-fc68291e5cad"
+OTHER = "86866a18-28a2-426e-ad89-2900291e5cad"
+BEFORE = ["上一轮检查了哪些图层？", "已核对底图和标注。"]
+MESSAGES = ["沿用原上下文，补查道路。", "道路已核对。", "继续检查水系。", "水系已核对。"]
+
+
+def check(ok, why):
+    if not ok:
+        raise AssertionError(why)
+
+
+def serve(root):
+    check(sys.argv[1:] == ["acp"], "Unexpected agy invocation")
+    mode = (root / "mode").read_text()
+    project = root / "测试项目"
+    directory = root / "其他目录" if mode == "changed" else project
+
+    def emit(**frame):
+        print(json.dumps(dict(jsonrpc="2.0", **frame), ensure_ascii=False), flush=True)
+
+    def receive():
+        line = sys.stdin.readline()
+        if not line:
+            raise SystemExit
+        frame = json.loads(line)
+        with (root / "trace").open("a") as f:
+            f.write(frame.get("method", "unsolicited reply") + "\n")
+        check(frame["jsonrpc"] == "2.0", "Protocol version")
+        return frame
+
+    def request(method):
+        frame = receive()
+        check(frame.get("method") == method, f"Expected {method}, got {frame.get('method')}")
+        return frame["id"], frame["params"]
+
+    def say(session, body, kind="agent_message_chunk"):
+        emit(method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": kind, "content": {"type": "text", "text": body}}})
+
+    init, args = request("initialize")
+    check(args["protocolVersion"] == 1, "Expected ACP 1")
+    caps = {"list": {}}
+    if mode != "load":
+        caps["resume"] = {}
+    emit(id=init, result={"protocolVersion": 1, "agentCapabilities": {
+        "loadSession": True, "sessionCapabilities": caps}})
+    first, _ = request("session/list")
+    emit(id=first, result={"sessions": [{"sessionId": OTHER, "cwd": str(project)}],
+                           "nextCursor": "opaque-cursor-1"})
+    second, params = request("session/list")
+    check(params.get("cursor") == "opaque-cursor-1", "Lost list pagination")
+    item = {"sessionId": SID, "cwd": str(directory), "title": "FORBIDDEN_SESSION_TITLE"}
+    if mode == "busy":
+        item["locked"] = True
+    emit(id=second, result={"sessions": [] if mode == "absent" else [item]})
+
+    # A probe must disconnect after listing. Only a confirmed send reaches here.
+    restore, selected = request("session/load" if mode == "load" else "session/resume")
+    check(selected == {"cwd": str(project), "sessionId": SID, "mcpServers": []},
+          "Wrong thread, cwd or MCP servers")
+    if mode == "missing":
+        emit(id=restore, error={"code": -32002, "message": "Session not found"})
+    elif mode == "mismatch":
+        emit(id=restore, result={"sessionId": OTHER})
+    elif mode == "permission":
+        emit(id="restoring", method="session/request_permission", params={
+            "sessionId": SID, "toolCall": {"title": "FORBIDDEN_TOOL", "rawInput": {}},
+            "options": [{"kind": "allow_once", "optionId": "yes"},
+                        {"kind": "reject_once", "optionId": "no"}]})
+    else:
+        if mode == "load":
+            say(SID, "FORBIDDEN_REPLAY_USER", "user_message_chunk")
+            say(SID, "FORBIDDEN_REPLAY_REPLY")
+        emit(id=restore, result={})
+    for i in range(2):
+        prompt_id, body = request("session/prompt")
+        check(body["sessionId"] == SID and body["prompt"] == [
+            {"type": "text", "text": MESSAGES[2*i]}], "Wrong conversation or prompt")
+        say(OTHER, "FORBIDDEN_FOREIGN")
+        say(SID, "FORBIDDEN_THOUGHT", "agent_thought_chunk")
+        answer = MESSAGES[2*i+1]
+        say(SID, answer[:2])
+        say(SID, answer[2:])
+        emit(id=prompt_id, result={"stopReason": "end_turn"})
+    receive()
+    raise AssertionError("Extra request")
+
+
+def run(hub, root, mode):
+    project = root / "测试项目"
+    project.mkdir()
+    (root / "其他目录").mkdir()
+    home = root / "home"
+    origin = {"app": "antigravity", "ide": "antigravity-ide"}.get(mode, "antigravity-cli")
+    folder = home / ".gemini" / origin / "brain" / SID / ".system_generated" / "logs"
+    folder.mkdir(parents=True)
+    # No local cwd. Resolve the original project's exact path through session/list.
+    entries = [dict(type="USER_INPUT", source="USER_EXPLICIT", content=BEFORE[0]),
+               dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", content=BEFORE[1])]
+    log = folder / "transcript.jsonl"
+    log.write_text("".join(json.dumps(r) + "\n" for r in entries))
+    peer = root / "agy"
+    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text().split("\n", 1)[1])
+    peer.chmod(0o700)
+    state = root / "mode"
+    state.write_text("resume" if mode == "changed" else mode)
+    trace = root / "trace"
+    trace.touch()
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", LANG="C.UTF-8", PYTHONUTF8="1",
+               PYTHONDONTWRITEBYTECODE="1", AGENTHUB_AGY=str(peer))
+    with subprocess.Popen([str(hub), "--stdio"], env=env, text=True, encoding="utf8",
+                          cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        watchdog = threading.Timer(22, proc.kill)
+        watchdog.start()
+
+        def op(kind, success=True, **params):
+            proc.stdin.write(json.dumps(dict(op=kind, **params)) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            check(line and "FORBIDDEN_" not in line, f"{mode}: timeout or leaked metadata")
+            result = json.loads(line)
+            check(result["ok"] == success, f"{mode} {kind}: unexpected result {result.get('error')}")
+            return result
+
+        def act(kind, row, **kw):
+            op(kind, id=row["id"], request=row["request"], **kw)
+
+        def wait(condition):
+            end = time.monotonic() + 8
+            while time.monotonic() < end:
+                rows = op("snapshot")["sessions"]
+                for row in rows:
+                    if condition(row):
+                        return row
+                time.sleep(0.015)
+            brief = [(r["status"], r.get("relay"), r.get("summary")) for r in rows]
+            raise TimeoutError(f"{mode}: {brief} {trace.read_text()}")
+
+        def history(row):
+            op("history", id=row["id"], limit=32)
+            data = wait(lambda r: r["id"] == row["id"] and r.get("historyLoading") is False)
+            return [(v["role"], v["text"]) for v in data["history"]]
+
+        try:
+            op("watch", enabled=True)
+            card = wait(lambda r: r.get("sourceId") == "antigravity:" + SID)
+            if mode in {"app", "ide"}:
+                check(card.get("relay") not in ("agyCheck", "agyResume"), f"{mode} exposed CLI restore")
+                act("checkAgy", card, success=False)
+                check(not trace.stat().st_size, f"{mode} triggered CLI")
+                return
+            check(card.get("relay") == "agyCheck", "CLI restore missing")
+            act("send", card, success=False, text="unexpected")
+            act("checkAgy", card)
+            resolved = wait(lambda r: r.get("relay") == "agyResume" or r.get("verifyError"))
+            check(trace.read_text().splitlines() == ["initialize", "session/list", "session/list"],
+                  "Probe did anything besides exact listing")
+            if mode in {"busy", "absent"}:
+                check(resolved.get("relay") != "agyResume", "Busy/missing session accepted")
+                return
+            check(resolved["cwd"] == str(project) and resolved["relay"] == "agyResume",
+                  "Did not confirm correct working folder")
+            if mode == "changed":
+                state.write_text("changed")
+            act("send", resolved, text=MESSAGES[0])
+            act("send", resolved, text=MESSAGES[0], success=False)
+            if mode in {"changed", "missing", "mismatch", "permission"}:
+                error = wait(lambda r: r["status"] == "error" or r.get("verifyError"))
+                if mode == "missing":
+                    check("找不到" in str(error), "Did not identify -32002")
+                methods = trace.read_text()
+                check("session/prompt" not in methods and "unsolicited reply" not in methods,
+                      "Prompt or tool approval escaped a failed restore")
+                if mode == "changed":
+                    check("session/resume" not in methods, "Restored after cwd changed")
+                return
+            active = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[1])
+            check(active["sourceId"] == card["sourceId"], "Wrong restored identity")
+            act("send", active, text=MESSAGES[2])
+            completed = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[3])
+            check(completed["id"] == active["id"], "Second prompt changed session")
+            expected = [("user" if i % 2 == 0 else "assistant", msg)
+                        for i, msg in enumerate(BEFORE + MESSAGES)]
+            actual = history(completed)
+            check(actual == expected, f"{mode}: wrong history {actual}")
+            check(trace.read_text().count("session/prompt") == 2, "Duplicate submission")
+        finally:
+            if proc.poll() is None:
+                proc.stdin.close()
+                proc.wait(timeout=4)
+            watchdog.cancel()
+            check("session/new" not in trace.read_text(), "Unexpected fallback to new session")
+            if (root / "failure").exists():
+                raise AssertionError((root / "failure").read_text())
+
+
+if __name__ == "__main__":
+    if Path(__file__).name == "agy":
+        directory = Path(__file__).parent
+        try:
+            serve(directory)
+        except Exception as exc:
+            (directory / "failure").write_text(str(exc))
+            raise
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
+        options = parser.parse_args()
+        check(sys.platform.startswith("linux"), "Run this isolated fixture on Linux.")
+        for case in ("resume", "load", "missing", "mismatch", "changed", "busy", "absent",
+                     "permission", "app", "ide"):
+            with tempfile.TemporaryDirectory(prefix="agenthub-agy-") as test:
+                run(options.hub.resolve(strict=True), Path(test).resolve(), case)
+        print("PASS offline Antigravity ACP fixture: exact paginated ID, restore, 2 turns, "
+              "merged history, no replay leaks, busy/changed/missing/App/IDE sessions rejected.")

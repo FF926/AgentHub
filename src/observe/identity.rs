@@ -14,7 +14,7 @@ pub(super) fn uuid(id: &str) -> bool {
         })
 }
 
-fn log_id(source: Source, path: &Path) -> Option<&str> {
+pub(super) fn log_id(source: Source, path: &Path) -> Option<&str> {
     let stem = path.file_stem()?.to_str()?;
     if source == Source::Claude {
         return uuid(stem).then_some(stem);
