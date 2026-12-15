@@ -1,0 +1,371 @@
+//! The snapshot deliberately contains no prompts, answers, tool arguments, command lines,
+//! internal reasoning or exception strings. Only the identity and counters survive parsing.
+use super::{hash, Source};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+pub(super) const IDLE: u64 = 300;
+const MAX_MESSAGES: usize = 256;
+
+#[derive(Default)]
+pub(super) struct Record {
+    id: String,
+    cwd: String,
+    status: &'static str,
+    summary: &'static str,
+    plan: (usize, usize),
+    updated: u64,
+    tokens: u64,
+    quota: Option<(i64, u64)>,
+    messages: HashMap<u64, [u64; 4]>,
+    order: VecDeque<u64>,
+    pub partial: bool,
+}
+
+fn identifier(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+// The standard rollout / transcript formats use UTC. Unknown or local formats fall back
+// to the file modification time instead of being interpreted as the local clock.
+fn event_time(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || !s.is_ascii()
+        || !(s.ends_with('Z') || s.ends_with("+00:00"))
+        || (b[4], b[7], b[10], b[13], b[16]) != (b'-', b'-', b'T', b':', b':')
+    {
+        return None;
+    }
+    let number = |i: usize, j: usize| s[i..j].parse::<u64>().ok();
+    let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hr, min, sec) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || hr > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let months = [
+        31,
+        28 + leaps(y) - leaps(y - 1),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if d == 0 || d > months[(m - 1) as usize] {
+        return None;
+    }
+    let days = (y - 1970) * 365 + leaps(y - 1) - leaps(1969)
+        + months[..(m - 1) as usize].iter().sum::<u64>()
+        + d
+        - 1;
+    Some(days * 86400 + hr * 3600 + min * 60 + sec)
+}
+
+impl Record {
+    pub fn line(&mut self, source: Source, line: &[u8], mtime: u64, header_only: bool) {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            self.partial = true;
+            return;
+        };
+        let ty = v["type"].as_str().unwrap_or("");
+        let meta = match source {
+            Source::Codex if ty == "session_meta" => {
+                Some((&v["payload"]["id"], &v["payload"]["cwd"]))
+            }
+            Source::Claude if v["isSidechain"] == true || ty.starts_with("api-request") => return,
+            Source::Claude => Some((&v["sessionId"], &v["cwd"])),
+            _ => None,
+        };
+        if let Some((id, cwd)) = meta {
+            if let Some(id) = id.as_str().filter(|id| identifier(id)) {
+                if !self.id.is_empty() && self.id != id {
+                    return;
+                }
+                if self.id.is_empty() {
+                    self.id = id.to_owned();
+                }
+            }
+            if let Some(cwd) = cwd
+                .as_str()
+                .filter(|cwd| cwd.len() <= 2048 && !cwd.chars().any(char::is_control))
+            {
+                if self.cwd != cwd {
+                    self.cwd = cwd.to_owned();
+                }
+            }
+        }
+        if header_only {
+            return;
+        }
+        let at = v["timestamp"]
+            .as_str()
+            .and_then(event_time)
+            .unwrap_or(mtime)
+            .min(mtime);
+        let activity = match source {
+            Source::Codex => self.codex(ty, &v["payload"], at),
+            Source::Claude => self.claude(ty, &v),
+        };
+        if let Some((status, summary)) = activity {
+            self.status = status;
+            self.summary = summary;
+            self.updated = at;
+        }
+    }
+
+    fn plan(&mut self, list: &Value) {
+        self.plan = (0, 0);
+        let Some(rows) = list.as_array().filter(|rows| rows.len() <= 512) else {
+            return;
+        };
+        let mut done = 0;
+        for row in rows {
+            match row["status"].as_str() {
+                Some("completed") => done += 1,
+                Some("pending" | "in_progress") => {}
+                _ => return,
+            }
+        }
+        self.plan = (done, rows.len());
+    }
+
+    fn codex(&mut self, ty: &str, p: &Value, at: u64) -> Option<(&'static str, &'static str)> {
+        let kind = p["type"].as_str()?;
+        match (ty, kind) {
+            ("event_msg", "task_started" | "turn_started") => {
+                self.plan = (0, 0);
+                Some(("running", "已开始新一轮任务"))
+            }
+            ("event_msg", "user_message") => Some(("running", "已收到新消息")),
+            ("event_msg", "task_complete" | "turn_complete" | "turn_completed") => {
+                Some(("done", "本轮任务已完成"))
+            }
+            ("event_msg", "turn_aborted" | "task_cancelled") => Some(("stale", "本轮任务已中止")),
+            ("event_msg", "error" | "task_failed") => {
+                Some(("error", "任务出现错误，详情请查看原窗口"))
+            }
+            ("event_msg", "token_count") => {
+                let usage = &p["info"]["total_token_usage"];
+                // The total already includes cached input and reasoning. Repeated snapshots
+                // must not be summed, and the official counter can reset after compaction.
+                if let Some(n) = usage["total_tokens"].as_u64().or_else(|| {
+                    Some(
+                        usage["input_tokens"]
+                            .as_u64()?
+                            .saturating_add(usage["output_tokens"].as_u64()?),
+                    )
+                }) {
+                    self.tokens = n;
+                }
+                let limits = &p["rate_limits"];
+                if limits.is_object() && limits["limit_id"].as_str().is_none_or(|id| id == "codex")
+                {
+                    self.quota = (|| {
+                        let q = [&limits["primary"], &limits["secondary"]]
+                            .into_iter()
+                            .find(|q| q["window_minutes"].as_u64() == Some(300))?;
+                        let used = q["used_percent"].as_f64()?;
+                        if !(0.0..=100.0).contains(&used) {
+                            return None;
+                        }
+                        let expiry = at
+                            .saturating_add(300)
+                            .min(q["resets_at"].as_u64().unwrap_or(u64::MAX));
+                        Some(((100.0 - used).floor() as i64, expiry))
+                    })();
+                }
+                if self.status.is_empty() && (self.tokens > 0 || self.quota.is_some()) {
+                    return Some(("stale", "仅有用量记录，活动状态待确认"));
+                }
+                None
+            }
+            ("response_item", "function_call" | "custom_tool_call") => {
+                let text = match p["name"].as_str() {
+                    Some("update_plan") => {
+                        if let Some(s) = p["arguments"].as_str() {
+                            if let Ok(args) = serde_json::from_str::<Value>(s) {
+                                self.plan(&args["plan"]);
+                            }
+                        } else {
+                            self.plan(&p["arguments"]["plan"]);
+                        }
+                        "正在更新计划"
+                    }
+                    Some("exec_command" | "shell" | "shell_command") => "已请求运行命令",
+                    Some("apply_patch") => "已请求修改文件",
+                    Some("request_user_input") => {
+                        return Some(("stale", "发现提问记录，请在原窗口确认"))
+                    }
+                    _ => "正在调用工具",
+                };
+                Some(("running", text))
+            }
+            ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                Some(("running", "已收到工具结果"))
+            }
+            ("response_item", "web_search_call") => Some(("running", "正在检索资料")),
+            ("event_msg", "agent_message") => Some(("running", "已收到助手消息")),
+            _ => None,
+        }
+    }
+
+    fn claude(&mut self, ty: &str, v: &Value) -> Option<(&'static str, &'static str)> {
+        let m = &v["message"];
+        let parts = m["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        match ty {
+            "system"
+                if matches!(
+                    v["subtype"].as_str(),
+                    Some("turn_duration" | "stop_hook_summary")
+                ) =>
+            {
+                if matches!(self.status, "error" | "stale") {
+                    return None;
+                }
+                Some(("done", "本轮任务已结束"))
+            }
+            "user" if parts.iter().any(|p| p["type"] == "tool_result") => {
+                Some(("running", "已收到工具结果"))
+            }
+            "user" if v["isMeta"] != true => {
+                self.plan = (0, 0);
+                if m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("[Request interrupted"))
+                {
+                    return Some(("stale", "本轮任务已中止"));
+                }
+                Some(("running", "已收到新消息"))
+            }
+            "assistant" if v["isApiErrorMessage"] == true => {
+                Some(("error", "请求失败，详情请查看原窗口"))
+            }
+            "assistant" if m["model"] != "<synthetic>" => {
+                self.claude_tokens(m, v);
+                if matches!(
+                    m["stop_reason"].as_str(),
+                    Some("end_turn" | "stop_sequence")
+                ) {
+                    return Some(("done", "本轮任务已完成"));
+                }
+                if let Some(call) = parts.iter().rev().find(|p| p["type"] == "tool_use") {
+                    let line = match call["name"].as_str() {
+                        Some("TodoWrite") => {
+                            self.plan(&call["input"]["todos"]);
+                            "正在更新计划"
+                        }
+                        Some("AskUserQuestion") => {
+                            return Some(("stale", "发现提问记录，请在原窗口确认"))
+                        }
+                        Some("Bash") => "已请求运行命令",
+                        Some("Read" | "Grep" | "Glob") => "正在查阅项目文件",
+                        Some("Edit" | "Write") => "已请求修改文件",
+                        _ => "正在调用工具",
+                    };
+                    return Some(("running", line));
+                }
+                Some(("running", "已收到助手消息"))
+            }
+            _ => None,
+        }
+    }
+
+    fn claude_tokens(&mut self, m: &Value, v: &Value) {
+        let usage = &m["usage"];
+        if !usage.is_object() {
+            return;
+        }
+        let Some(id) = m["id"]
+            .as_str()
+            .or_else(|| v["requestId"].as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            self.partial = true;
+            return;
+        };
+        let key = hash(&id);
+        // A message can be written once per content block, sometimes with increasing
+        // counters. Keep only the most recent 256 messages, dropping their counts too.
+        if !self.messages.contains_key(&key) {
+            if self.order.len() >= MAX_MESSAGES {
+                self.partial = true;
+                if let Some(old) = self.order.pop_front() {
+                    for n in self.messages.remove(&old).unwrap_or_default() {
+                        self.tokens = self.tokens.saturating_sub(n);
+                    }
+                }
+            }
+            self.order.push_back(key);
+        }
+        let previous = self.messages.entry(key).or_default();
+        for (counter, key) in previous.iter_mut().zip([
+            "input_tokens",
+            "output_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]) {
+            let value = usage[key].as_u64().unwrap_or_default();
+            self.tokens = self.tokens.saturating_add(value.saturating_sub(*counter));
+            *counter = (*counter).max(value);
+        }
+    }
+
+    pub fn snapshot(&self, source: Source, now: u64) -> Option<(String, Value)> {
+        if self.status.is_empty() || self.id.is_empty() {
+            return None;
+        }
+        let (prefix, agent) = match source {
+            Source::Codex => ("codex", "Codex"),
+            Source::Claude => ("claude", "Claude Code"),
+        };
+        let key = format!("{}:{}", prefix, self.id);
+        let project = self
+            .cwd
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("外部会话")
+            .chars()
+            .take(96)
+            .collect::<String>();
+        let mut status = self.status;
+        let mut summary = self.summary;
+        if status == "running" && now.saturating_sub(self.updated) >= IDLE {
+            status = "stale";
+            summary = "超过 5 分钟无新活动，状态待确认";
+        }
+        let quota = self
+            .quota
+            .filter(|(_, expiry)| *expiry > now)
+            .map(|(q, _)| q)
+            .unwrap_or(-1);
+        let coverage = if self.partial {
+            " · 近期日志节选"
+        } else {
+            ""
+        };
+        let detail = format!(
+            "日志只读 · #{}{} · 请回到原窗口操作",
+            &self.id[self.id.len().saturating_sub(8)..],
+            coverage
+        );
+        Some((
+            key.clone(),
+            json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"quota":quota,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]}),
+        ))
+    }
+}

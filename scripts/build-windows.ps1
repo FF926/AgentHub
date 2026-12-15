@@ -1,0 +1,61 @@
+#requires -Version 7.0
+[CmdletBinding()]
+param([ValidateRange(1, 180)][int]$SmokeTimeoutSeconds = 30)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Invoke-AgentHubSmoke {
+    param([string]$Executable, [string]$Flag, [string]$Screenshot)
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($Executable)
+    $start.ArgumentList.Add($Flag)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    if ($Screenshot) { $start.Environment['AGENTHUB_SCREENSHOT'] = $Screenshot }
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        if (-not $process.WaitForExit(1000 * $SmokeTimeoutSeconds)) {
+            $process.Kill($true)
+            throw "$Flag timed out after $SmokeTimeoutSeconds s."
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "$Flag failed with exit code $($process.ExitCode)."
+        }
+        Write-Host "$Flag passed."
+    } finally {
+        $process.Dispose()
+    }
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+$dist = Join-Path $root 'dist'
+$staging = Join-Path ([IO.Path]::GetTempPath()) ('AgentHub-' + [guid]::NewGuid().ToString('N'))
+Push-Location -LiteralPath $root
+try {
+    cargo build --release --locked --bin agenthub --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+    $null = [IO.Directory]::CreateDirectory($dist)
+    $null = [IO.Directory]::CreateDirectory($staging)
+    $exe = Join-Path $staging 'AgentHub.exe'
+    Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
+    $screenshot = Join-Path $dist 'agenthub-windows.bmp'
+    if (Test-Path -LiteralPath $screenshot) { Remove-Item -LiteralPath $screenshot -Force }
+    Invoke-AgentHubSmoke -Executable $exe -Flag '--smoke-test'
+    Invoke-AgentHubSmoke -Executable $exe -Flag '--ui-smoke' -Screenshot $screenshot
+    $bitmap = [IO.File]::ReadAllBytes($screenshot)
+    if ($bitmap.Length -le 54 -or $bitmap[0] -ne 0x42 -or $bitmap[1] -ne 0x4d) {
+        throw 'The UI smoke test did not produce a BMP screenshot.'
+    }
+
+    $name = 'AgentHub-Windows-x64.zip'
+    $zip = Join-Path $dist $name
+    Compress-Archive -LiteralPath @($exe, (Join-Path $root 'THIRD_PARTY_NOTICES.txt')) -DestinationPath $zip -CompressionLevel Optimal -Force
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$zip.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
+    Write-Host "$hash  $zip"
+} finally {
+    Pop-Location
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+}

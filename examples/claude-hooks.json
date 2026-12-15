@@ -1,0 +1,67 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Tools/AgentHub/AgentHub.exe",
+            "args": ["hook", "claude"],
+            "timeout": 95
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "^(Read|Edit|Write|Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Tools/AgentHub/AgentHub.exe",
+            "args": ["hook", "claude"],
+            "timeout": 95
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "^(idle_prompt|elicitation_dialog)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Tools/AgentHub/AgentHub.exe",
+            "args": ["hook", "claude"],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Tools/AgentHub/AgentHub.exe",
+            "args": ["hook", "claude"],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Tools/AgentHub/AgentHub.exe",
+            "args": ["hook", "claude"],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

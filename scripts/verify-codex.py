@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Exercise AgentHub and a real Codex CLI, using isolated homes + a local synthetic Responses API.
+
+    python scripts/verify-codex.py --hub target/release/agenthub [--codex /path/to/codex]
+
+The only model is a loopback fixture. It never emits commands or requests file changes.
+No third-party Python packages, API key or existing chat data required.
+"""
+import argparse
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+TRIALS = {"probe-M-821": "replyB", "probe-N-394": "replyA"}
+FOLLOW = "follow-up-749"
+
+
+def check(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            check(0 < size <= 8 * 1024 * 1024, "Invalid local request length")
+            items = json.loads(self.rfile.read(size))["input"]
+            body = json.dumps(items)
+            hits = [marker for marker in TRIALS if marker in body]
+            check(len(hits) == 1, "Model saw mixed or missing conversation markers")
+            marker = hits[0]
+            follow = FOLLOW in body
+            check(not follow or marker == "probe-M-821", "New turn targeted the wrong thread")
+            answers = [i["output"] for i in items if i.get("type") == "function_call_output"]
+            if not answers:
+                check(not follow, "Lost tool output on continuation")
+                question = dict(header="选项", id=marker, question="choose " + marker,
+                                options=[dict(label="replyA", description="first"),
+                                         dict(label="replyB", description="second")])
+                item = dict(type="function_call", name="request_user_input",
+                            arguments=json.dumps({"questions": [question]}), call_id="call_" + marker)
+                stage = "ask"
+            else:
+                expected = {"answers": {marker: {"answers": [TRIALS[marker]]}}}
+                check(len(answers) == 1 and json.loads(answers[0]) == expected, "Answer mismatch")
+                stage = "follow" if follow else "answered"
+                item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
+                            status="completed", content=[dict(type="output_text", text=stage + " " + marker)])
+            self.server.observed.put((marker, stage))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            response_id = "resp_" + uuid.uuid4().hex
+            for event in [
+                dict(type="response.created", response=dict(id=response_id)),
+                dict(type="response.output_item.done", item=item),
+                dict(type="response.completed", response=dict(id=response_id, status="completed",
+                     output=[item], usage=dict(input_tokens=8, output_tokens=4, total_tokens=12))),
+            ]:
+                data = "event: " + event["type"] + "\ndata: " + json.dumps(event) + "\n\n"
+                self.wfile.write(data.encode("utf-8"))
+            self.wfile.flush()
+        except Exception as exc:
+            self.server.failures.put(str(exc))
+            self.send_error(400, "Unexpected test traffic")
+
+
+class Peer:
+    """One JSON record per line with bounded waits on every platform."""
+    def __init__(self, argv, env, cwd):
+        self.p = subprocess.Popen(argv, env=env, cwd=cwd, text=True, encoding="utf-8",
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.messages = queue.Queue()
+
+        def drain():
+            try:
+                for line in self.p.stdout:
+                    self.messages.put(json.loads(line))
+            finally:
+                self.messages.put(None)
+        self.reader = threading.Thread(target=drain, daemon=True)
+        self.reader.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            self.p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait(timeout=5)
+        self.reader.join(1)
+        self.p.stdout.close()
+
+    def write(self, data):
+        self.p.stdin.write(json.dumps(data) + "\n")
+        self.p.stdin.flush()
+
+    def read(self):
+        msg = self.messages.get(timeout=20)
+        check(msg is not None, "Child closed stdout before replying")
+        return msg
+
+    def hub(self, op, ok=True, **data):
+        self.write(dict(op=op, **data))
+        msg = self.read()
+        check(msg.get("ok") is ok, f"Unexpected result for {op}: {msg.get('error', 'missing rejection')}")
+        return msg
+
+    def rpc(self, key, method, params):
+        self.write(dict(id=key, method=method, params=params))
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            msg = self.read()
+            if msg.get("id") == key and "method" not in msg:
+                check("result" in msg, "Codex RPC failed: " + method)
+                return msg["result"]
+        raise TimeoutError(method)
+
+
+def run(hub_path, codex, root, fixture):
+    workspace = root / "same project"
+    workspace.mkdir()
+    cfg = root / "cli"
+    cfg.mkdir()
+    # Never inherit a developer's CODEX_HOME, API keys, login or model provider.
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+                                       "SystemDrive", "PROGRAMFILES") if k in os.environ}
+    env.update(HOME=str(root), USERPROFILE=str(root), CODEX_HOME=str(cfg),
+               AGENTHUB_CODEX=codex, LANG="C.UTF-8", TEMP=str(root), TMP=str(root),
+               APPDATA=str(root), LOCALAPPDATA=str(root))
+    (cfg / "config.toml").write_text(f'''model = "sample"
+model_provider = "localtest"
+[model_providers.localtest]
+name = "Synthetic model"
+base_url = "http://127.0.0.1:{fixture.server_port}/v1"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+[analytics]
+enabled = false
+''', encoding="utf-8")
+
+    with Peer([hub_path, "--stdio"], env, workspace) as hub:
+        def wait_for(predicate):
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                if not fixture.failures.empty():
+                    raise RuntimeError(fixture.failures.get())
+                rows = hub.hub("snapshot")["sessions"]
+                for row in rows:
+                    check(row["status"] not in ("error", "stale"), "Adapter stopped: " + row["summary"])
+                if len(rows) == 2 and predicate(rows):
+                    return rows
+                time.sleep(0.05)
+            raise TimeoutError("Did not observe expected paired state")
+
+        for marker in TRIALS:
+            hub.hub("start", cwd=str(workspace), text=marker)
+        pending = wait_for(lambda rs: all(r["status"] == "question" for r in rs))
+        check(all(r["options"] == ["replyA", "replyB"] for r in pending), "Unexpected choices")
+        by_marker = {r["summary"].split()[-1]: r for r in pending}
+        check(set(by_marker) == set(TRIALS), "Missing question")
+        first = by_marker["probe-M-821"]
+        second = by_marker["probe-N-394"]
+        check(first["id"] != second["id"] and first["sourceId"] != second["sourceId"],
+              "Overlapping sessions share an identity")
+        hub.hub("send", ok=False, id=first["id"], request=second["request"], text="replyA")
+        for marker, answer in TRIALS.items():
+            r = by_marker[marker]
+            check(r["sourceId"].startswith("codex:"), "Missing source thread ID")
+            submit = dict(id=r["id"], request=r["request"], text=answer)
+            hub.hub("send", **submit)
+            hub.hub("send", ok=False, **submit)
+        completed = wait_for(lambda rs: all(r["status"] == "done" and r["canReply"] for r in rs))
+        check(all(r["tokens"] > 0 for r in completed), "Missing token usage")
+        done = next(row for row in completed if row["id"] == first["id"])
+        hub.hub("send", id=done["id"], request=done["request"], text=FOLLOW)
+        latest = wait_for(lambda rs: any(r["status"] == "done" and r["summary"] == "follow probe-M-821" for r in rs))
+        check({r["id"]: r["sourceId"] for r in latest} == {r["id"]: r["sourceId"] for r in pending},
+              "Thread changed while sending the next turn")
+
+        # Read back from a separate official CLI instance, do not inspect private DB files.
+        with Peer([codex, "app-server"], env, workspace) as reader:
+            reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_verify", version="0.1.0")))
+            reader.write({"method": "initialized"})
+            for i, (marker, row) in enumerate(by_marker.items(), 2):
+                thread_id = row["sourceId"].split(":", 1)[1]
+                history = reader.rpc(i, "thread/read", dict(threadId=thread_id, includeTurns=True))["thread"]
+                turns = history["turns"]
+                follows = marker == "probe-M-821"
+                check(history["id"] == thread_id, "Readback returned another thread")
+                check(len(turns) == (2 if follows else 1) and all(t["status"] == "completed" for t in turns),
+                      "Wrong turn count or incomplete history")
+                serialized = json.dumps(turns)
+                check(marker in serialized and (FOLLOW in serialized) == follows, "Wrong history content")
+                check(not any(m in serialized for m in TRIALS if m != marker), "Mixed thread history")
+        expected = [(m, stage) for m in TRIALS for stage in ("ask", "answered")] + [("probe-M-821", "follow")]
+        actual = [fixture.observed.get_nowait() for _ in range(fixture.observed.qsize())]
+        check(sorted(actual) == sorted(expected), "Duplicate or missing model responses")
+        hub.hub("shutdown")
+    print("PASS: real Codex CLI, local synthetic provider, 2 concurrent threads, 2 questions, "
+          "cross-thread and duplicate replies rejected, token counts, 2/1 turns read back.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hub", required=True, type=Path)
+    parser.add_argument("--codex", default=os.environ.get("AGENTHUB_CODEX") or shutil.which("codex"))
+    args = parser.parse_args()
+    check(args.codex is not None, "Provide --codex with the real CLI executable")
+    codex = Path(args.codex).resolve(strict=True)
+    if os.name == "nt":
+        check(codex.suffix.lower() == ".exe", "Use the codex.exe binary, not an npm shell launcher")
+    hub = args.hub.resolve(strict=True)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        server.observed = queue.Queue()
+        server.failures = queue.Queue()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="agenthub-test-") as tmp:
+                run(str(hub), str(codex), Path(tmp), server)
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,167 @@
+import AppKit
+import SwiftUI
+
+// Finder launches GUI apps with a limited PATH. Do not source shell profiles.
+func extendSearchPath() {
+    let env = ProcessInfo.processInfo.environment
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    var bins = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":")
+        .map(String.init).filter { $0.hasPrefix("/") }
+    bins += ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
+             home + "/.local/bin", home + "/.npm-global/bin", home + "/.volta/bin",
+             home + "/.nvm/current/bin", home + "/.bun/bin"]
+    let nvm = home + "/.nvm/versions/node"
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: nvm) {
+        for name in names.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
+            let directory = nvm + "/" + name + "/bin"
+            if FileManager.default.isExecutableFile(atPath: directory + "/codex") {
+                bins.append(directory)
+                break
+            }
+        }
+    }
+    setenv("PATH", bins.joined(separator: ":"), 1)
+}
+
+// Merge adapter signals on the main queue, never touch AppKit from Rust threads.
+private let changes = DispatchSource.makeUserDataAddSource(queue: .main)
+private func signalChange() { changes.add(data: 1) }
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let hub = HubState()
+    private var windows: Windows?
+    private var statusItem: NSStatusItem?
+    private var scheduled = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--smoke-test") {
+            do {
+                try smokeTest()
+                try HubClient.call("shutdown")
+                print("AgentHub macOS smoke test passed")
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("AgentHub smoke test failed: \(error)\n".utf8))
+                exit(1)
+            }
+        }
+        hub.hooksReady = hub_listen() == 1
+        if CommandLine.arguments.contains("--demo") {
+            _ = hub.perform("demo", ["enabled": true])
+        }
+        installMenu()
+        windows = Windows(hub)
+        windows?.onChange = { [weak self] in self?.updateStatus() }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOff(_:)),
+                                                          name: NSWorkspace.screensDidSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOn(_:)),
+                                                          name: NSWorkspace.screensDidWakeNotification, object: nil)
+        changes.setEventHandler { [weak self] in
+            guard let self, !self.scheduled else { return }
+            self.scheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55)) { [weak self] in
+                self?.scheduled = false
+                self?.hub.refresh()
+            }
+        }
+        changes.resume()
+        hub_wake(signalChange)
+        hub.refresh(alert: false)
+        windows?.place()
+        if hub.snapshot.demo || !hub.message.isEmpty { hub.open(.list) }
+    }
+
+    private func installMenu() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        let menu = NSMenu()
+        let entries: [(String, Selector)] = [
+            ("显示会话", #selector(showList)), ("新建 Codex 任务…", #selector(start)),
+            ("查看用量", #selector(usage)), ("显示或隐藏桌宠", #selector(togglePet)),
+            ("悬浮窗设置", #selector(settings))
+        ]
+        for (title, handler) in entries {
+            menu.addItem(withTitle: title, action: handler, keyEquivalent: "").target = self
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 AgentHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+
+        let main = NSMenu()
+        let edit = NSMenu(title: "编辑")
+        let actions: [(String, Selector, String)] = [
+            ("撤销", NSSelectorFromString("undo:"), "z"),
+            ("剪切", #selector(NSText.cut(_:)), "x"),
+            ("复制", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste(_:)), "v"),
+            ("全选", #selector(NSText.selectAll(_:)), "a")
+        ]
+        for (title, action, key) in actions {
+            edit.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        main.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = main
+    }
+
+    private func updateStatus() {
+        let pending = hub.snapshot.pending
+        let title = pending > 0 ? "AgentHub · \(pending)" : "AgentHub"
+        if statusItem?.button?.title != title { statusItem?.button?.title = title }
+    }
+
+    @objc private func showList() { hub.filter = 0; hub.open(.list) }
+    @objc private func start() { hub.open(hub.snapshot.demo ? .settings : .start) }
+    @objc private func settings() { hub.open(.settings) }
+    @objc private func togglePet() { hub.pet.toggle() }
+    @objc private func usage() { hub.open(.usage) }
+    @objc private func displayOff(_ note: Notification) { windows?.sleep(true) }
+    @objc private func displayOn(_ note: Notification) { windows?.sleep(false) }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) { windows?.screensChanged() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showList()
+        return true
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        changes.cancel()
+        _ = try? HubClient.call("shutdown")
+    }
+
+    /// Uses only the in-memory demo. No hooks, model network, user logs or server.
+    private func smokeTest() throws {
+        let fail = HubClient.Failure(message: "演示会话、悬浮面板或回执异常。")
+        try HubClient.call("demo", ["enabled": true])
+        hub.refresh(alert: false)
+        guard hub.snapshot.demo, hub.snapshot.pending >= 2,
+              let question = hub.snapshot.sessions.first(where: { $0.status == "question" && $0.canText }),
+              let approval = hub.snapshot.sessions.first(where: { $0.status == "approval" }),
+              !approval.detail.isEmpty, !hub.snapshot.latestQuota.isEmpty,
+              hub.icon.isValid, !hub.icon.representations.isEmpty else { throw fail }
+        let panel = FloatingPanel(name: "AgentHub Smoke")
+        defer { panel.close() }
+        for page in [Page.list, .detail(question.key), .detail(approval.key), .usage, .settings] {
+            hub.open(page)
+            let host = NSHostingView(rootView: HUD(hub: hub))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setContentSize(NSSize(width: 720, height: 600))
+            host.layoutSubtreeIfNeeded()
+            guard host.bounds.width > 0 && host.bounds.height > 0 else { throw fail }
+        }
+        hub.drafts[question.key] = "仅供本地验证"
+        hub.submit(question.key)
+        guard hub.snapshot.find(question.key) == nil, hub.snapshot.find(approval.key) != nil else { throw fail }
+        hub.submit(approval.key, allow: false)
+        guard hub.snapshot.pending == 0 && hub.message.isEmpty else { throw fail }
+        try HubClient.call("demo", ["enabled": false])
+    }
+}
+
+extendSearchPath()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.setActivationPolicy(.accessory)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}

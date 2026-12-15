@@ -1,0 +1,67 @@
+# AgentHub 构建、下载与校验
+
+仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
+
+## 从 GitHub 下载
+
+在仓库选择 **Actions → AgentHub desktop**，打开对应提交的运行记录。四个系统任务各自运行 `cargo test --locked`。确认 **Verify distribution** 通过后，在 **Artifacts** 下载目标 ZIP 和 `SHA256SUMS`。日常构建的包与校验清单保留 14 天，仓库上限更短时以仓库设置为准。
+
+| 运行环境 | 可下载文件 | 自动检查 |
+|---|---|---|
+| Windows Server 2025 x64 | `AgentHub-Windows-x64.zip` | 构建、核心自检、窗口自检、演示界面 BMP、PE 架构与 ZIP 完整性 |
+| macOS 15 Apple Silicon | `AgentHub-macOS-arm64.zip` | 原生构建、程序与助手架构、签名结构、启动自检和压缩包内的可执行权限 |
+| macOS 15 Intel | `AgentHub-macOS-x86_64.zip` | 与 Apple Silicon 相同，在 Intel 机器上执行 |
+| Ubuntu 24.04 x64 | 无桌面包 | Rust 测试及汇总校验 |
+
+Windows 的界面自检额外保存 `agenthub-windows.bmp`，保留 7 天。截图只用于检查演示界面，不放入发布包。工作流会检查基本文件格式。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
+
+构建结束后，可在运行记录的 **Summary** 查看任务结果与 SHA-256。希望收到构建完成提醒时，先关注仓库，再到 [GitHub 通知设置](https://github.com/settings/notifications) 的 **System → Actions** 中选择 **On GitHub** 或 **Email**，并关闭 **Only notify for failed workflows**。工作流本身不发送邮件，不接入第三方消息服务。
+
+## 核对完整性
+
+把 ZIP 与同一次构建的 `SHA256SUMS` 放到同一目录。Windows 用 PowerShell 核对校验值。
+
+```powershell
+$name = 'AgentHub-Windows-x64.zip'
+$hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+if ((Get-Content -LiteralPath .\SHA256SUMS) -cnotcontains "$hash  $name") {
+    throw '校验未通过，请重新下载与该提交对应的文件'
+}
+Write-Host '校验通过'
+```
+
+Mac 上按当前终端架构选择一行校验值。使用 Rosetta 的 Apple Silicon 用户可以手动指定 `name=AgentHub-macOS-arm64.zip`。
+
+```bash
+name="AgentHub-macOS-$(uname -m).zip"
+grep -F "  $name" SHA256SUMS | shasum -a 256 -c -
+```
+
+## 在本机复现
+
+在仓库根目录使用稳定版 Rust 和已提交的 `Cargo.lock`。Windows 需要 PowerShell 7 及带 C++ 桌面工具和 Windows SDK 的 x64 MSVC 工具链。
+
+```powershell
+cargo test --locked
+pwsh -NoProfile -File scripts/build-windows.ps1
+```
+
+脚本在临时目录分别运行 `--smoke-test` 与 `--ui-smoke`，默认每项限时 30 秒。任意一项失败则本次不生成新包。成功时输出 `dist/AgentHub-Windows-x64.zip`、同名的 `.sha256` 文件和界面截图。ZIP 内含 `AgentHub.exe` 和第三方许可。
+
+Mac 需要 Xcode 命令行工具、Swift 和原生架构 Rust。
+
+```bash
+cargo test --locked
+bash scripts/build-macos.sh
+dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
+```
+
+## 版本发布与权限
+
+普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
+
+示例标签 `v0.1.0` 生成正式发布，`v0.1.0-beta.1` 生成预发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+
+若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
+
+官方参考包括 [GitHub 托管运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)、[工作流权限](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions)、[Actions 通知](https://docs.github.com/en/subscriptions-and-notifications/how-tos/managing-github-actions-notifications) 和 [GitHub CLI 发布选项](https://cli.github.com/manual/gh_release_create)。

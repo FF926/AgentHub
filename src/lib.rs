@@ -1,0 +1,90 @@
+//! AgentHub shared core. Native surfaces and the scripted test console call the same state machine.
+mod bridge;
+mod claude;
+mod codex;
+mod ipc;
+mod observe;
+mod signals;
+pub use bridge::set_waker;
+pub use ipc::listen;
+use serde_json::{json, Value};
+use std::ffi::{c_char, CStr, CString};
+pub fn request(input: Value) -> Value {
+    bridge::execute(input).unwrap_or_else(|e| json!({"ok":false,"error":e}))
+}
+/// In-process entry point for supervised hooks (no implicit authorizations).
+pub fn process_hook(input: Value) -> Value {
+    if bridge::can_receive() {
+        claude::handle(input)
+    } else {
+        json!({})
+    }
+}
+fn dispatch(mut data: Value) -> Value {
+    if !bridge::can_receive() {
+        return json!({});
+    }
+    let event = data["event"].take();
+    match data["provider"].as_str() {
+        Some("claude") => process_hook(event),
+        Some(p @ ("zcode" | "antigravity")) => signals::handle(p, event),
+        _ => json!({}),
+    }
+}
+pub fn forward_hook(provider: &str, event: Value) -> Value {
+    let (event, seconds) = match provider {
+        "claude" => (event, 86),
+        "zcode" | "antigravity" => match signals::sanitize(provider, &event) {
+            Some(value) => (value, 3),
+            None => return json!({}),
+        },
+        _ => return json!({}),
+    };
+    let input = json!({"provider":provider,"event":event});
+    // A broken/missing desktop listener must not hold the CLI open indefinitely.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("hook-client".into())
+        .spawn(move || {
+            let _ = tx.send(ipc::call(input).unwrap_or_else(|_| json!({})));
+        });
+    rx.recv_timeout(std::time::Duration::from_secs(seconds))
+        .unwrap_or_else(|_| json!({}))
+}
+/// # Safety
+/// input must be a valid live, NUL-terminated string or null. Release the result once with hub_free.
+#[no_mangle]
+pub unsafe extern "C" fn hub_request(input: *const c_char) -> *mut c_char {
+    let out = std::panic::catch_unwind(|| {
+        if !input.is_null() {
+            // SAFETY: Swift passes a temporary, immutable withCString buffer for this call.
+            let s = unsafe { CStr::from_ptr(input) }.to_bytes();
+            if s.len() <= 512 * 1024 {
+                if let Ok(j) = serde_json::from_slice(s) {
+                    return request(j);
+                }
+            }
+        }
+        json!({"ok":false,"error":"无效请求"})
+    })
+    .unwrap_or_else(|_| json!({"ok":false,"error":"内部请求失败"}));
+    CString::new(out.to_string())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+/// # Safety
+/// Only null or a not-yet-freed pointer returned by hub_request is valid.
+#[no_mangle]
+pub unsafe extern "C" fn hub_free(p: *mut c_char) {
+    if !p.is_null() {
+        drop(unsafe { CString::from_raw(p) })
+    }
+}
+#[no_mangle]
+pub extern "C" fn hub_wake(callback: extern "C" fn()) {
+    set_waker(move || callback())
+}
+#[no_mangle]
+pub extern "C" fn hub_listen() -> i32 {
+    i32::from(listen().is_ok())
+}

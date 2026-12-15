@@ -1,0 +1,1290 @@
+//! Event-driven Win32 shell. Callbacks draw the last display list and defer
+//! actions to the main loop. Only the latter owns the mutable view model.
+mod draw;
+mod layout;
+mod model;
+use draw::*;
+use model::*;
+use serde_json::{json, Value};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    mem::size_of,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{
+        Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
+        LibraryLoader::GetModuleHandleW,
+        Threading::CreateMutexW,
+    },
+    UI::{
+        Controls::{EM_SETLIMITTEXT, WM_MOUSEHOVER, WM_MOUSELEAVE},
+        HiDpi::*,
+        Input::KeyboardAndMouse::*,
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+const CHANGE: u32 = WM_APP + 61;
+const TRAY: u32 = CHANGE + 1;
+const REFLOW: u32 = CHANGE + 2;
+const HIDE: u32 = CHANGE + 3;
+const POPUP: u32 = CHANGE + 4;
+const REOPEN: u32 = CHANGE + 5;
+const TRAY_LOST: u32 = CHANGE + 6;
+const AUTO_CLOSE: usize = 41;
+const PET_ANIM: usize = 42;
+static PENDING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+ static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
+ static PET_VIEW:RefCell<Frame>=RefCell::new(Frame::default());
+ static TASKBAR:Cell<u32>=const{Cell::new(0)};
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dock {
+    Free,
+    Top,
+    Left,
+    Right,
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Page {
+    Tasks,
+    Settings,
+    Usage,
+    Start,
+    Detail(Target),
+}
+#[derive(Clone, PartialEq, Eq)]
+enum Cmd {
+    Toggle,
+    Fold,
+    New,
+    Browse,
+    Back,
+    Usage,
+    Settings,
+    Tab(u8),
+    Open(Target),
+    Choose(Target, usize),
+    Approve(Target, bool),
+    Send(Page),
+    More,
+    Scroll(bool),
+    Notice(String),
+    Quit,
+    Hide,
+    Dock(Dock),
+    Pin,
+    Pet,
+    Quiet,
+    Watch,
+    Demo,
+    Dismiss(Target),
+}
+struct Press {
+    point: POINT,
+    origin: RECT,
+    cmd: Cmd,
+    drag: bool,
+    hwnd: HWND,
+}
+struct App {
+    hwnd: HWND,
+    pet: HWND,
+    input: HWND,
+    detail: HWND,
+    font: HFONT,
+    dpi: i32,
+    icon: HICON,
+    tray_ok: bool,
+    demo_launch: bool,
+    snapshot: Value,
+    error: String,
+    cwd: String,
+    page: Page,
+    drafts: HashMap<Page, String>,
+    bound: Option<Page>,
+    rendered: Option<(Target, String)>,
+    detail_value: String,
+    choice: Option<usize>,
+    choice_base: usize,
+    dock: Dock,
+    tab: u8,
+    expanded: bool,
+    pinned: bool,
+    offset: usize,
+    quiet: bool,
+    pet_on: bool,
+    hidden: bool,
+    press: Option<Press>,
+    position: POINT,
+    pet_pos: POINT,
+    balloon: Option<Target>,
+    focused: Option<usize>,
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+unsafe fn read_text(hwnd: HWND) -> String {
+    let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+unsafe fn work(pt: POINT) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+unsafe fn bounds(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    GetWindowRect(h, &mut r);
+    r
+}
+unsafe fn cursor() -> POINT {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p);
+    p
+}
+fn clamp(x: i32, low: i32, high: i32) -> i32 {
+    x.clamp(low, high.max(low))
+}
+unsafe fn invalidate(h: HWND) {
+    InvalidateRect(h, null(), 0);
+}
+fn caption(dst: &mut [u16], text: &str) {
+    for (slot, c) in dst.iter_mut().zip(text.encode_utf16()) {
+        *slot = c
+    }
+    if let Some(last) = dst.last_mut() {
+        *last = 0
+    }
+}
+fn is_pet(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 }
+}
+
+// No borrowed App in a Win32 callback. Modal folder pickers, tray menus and
+// standard EDIT controls can dispatch nested synchronous messages.
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let pet = is_pet(hwnd);
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let view = if pet { &PET_VIEW } else { &VIEW };
+            view.with(|v| v.borrow().paint(hwnd, pet));
+            0
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let dc = w as HDC;
+            SetTextColor(dc, rgb(WHITE));
+            let bg = rgb(if msg == WM_CTLCOLOREDIT { INPUT } else { TILE });
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            GetStockObject(DC_BRUSH) as _
+        }
+        WM_CLOSE => {
+            if !pet {
+                PostMessageW(hwnd, HIDE, 0, 0);
+            }
+            0
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            PostMessageW(hwnd, REFLOW, 0, 0);
+            0
+        }
+        WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
+            let hot = pet || VIEW.with(|v| v.borrow().hover.is_some());
+            SetCursor(LoadCursorW(
+                null_mut(),
+                if hot { IDC_HAND } else { IDC_ARROW },
+            ));
+            1
+        }
+        WM_CONTEXTMENU => {
+            PostMessageW(hwnd, POPUP, 0, 0);
+            0
+        }
+        WM_DESTROY => {
+            if !pet {
+                PostQuitMessage(0)
+            }
+            0
+        }
+        // A nested modal loop may consume CHANGE. Clear the latch so an update
+        // after the modal closes is never suppressed.
+        CHANGE => {
+            PENDING.store(false, Ordering::Release);
+            0
+        }
+        x if x != 0 && !pet && TASKBAR.get() == x => {
+            PostMessageW(hwnd, TRAY_LOST, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+impl App {
+    fn demo(&self) -> bool {
+        self.snapshot["demo"] == true
+    }
+    fn watching(&self) -> bool {
+        self.snapshot["watching"] == true
+    }
+    unsafe fn tray(&mut self, op: u32, info: Option<&str>) {
+        let mut n = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        caption(&mut n.szTip, "AgentHub · 单击展开，右键查看菜单");
+        if let Some(text) = info {
+            n.uFlags |= NIF_INFO;
+            n.dwInfoFlags = NIIF_INFO;
+            caption(&mut n.szInfoTitle, "AgentHub");
+            caption(&mut n.szInfo, text);
+        }
+        let ok = Shell_NotifyIconW(op, &n) != 0;
+        if op == NIM_ADD {
+            self.tray_ok = ok;
+            if !ok {
+                self.hidden = false;
+            }
+        }
+    }
+    fn snapshot(&mut self) {
+        self.snapshot = agenthub::request(json!({"op":"snapshot"}));
+        let count = if self.page == Page::Usage {
+            sessions(&self.snapshot).len()
+        } else {
+            filtered(&self.snapshot, self.tab).len()
+        };
+        self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4)
+    }
+    unsafe fn update(&mut self) {
+        PENDING.store(false, Ordering::Release);
+        let before = self.snapshot.take();
+        self.snapshot();
+        let mut bounce = false;
+        if !self.quiet && self.demo() == (before["demo"] == true) {
+            let event = sessions(&self.snapshot).iter().find(|t| {
+                let status = s(t, "status");
+                let incoming = t["liveHook"] == true && status != "running";
+                if !incoming && !pending(t) && !matches!(status, "done" | "error") {
+                    return false;
+                }
+                let last = sessions(&before).iter().find(|v| v["id"] == t["id"]);
+                last.map_or(incoming || pending(t), |v| {
+                    v["status"] != t["status"] || v["request"] != t["request"]
+                })
+            });
+            if let Some(t) = event {
+                self.balloon = Some(target(t));
+                let description = match s(t, "status") {
+                    "question" => "有问题等待回答",
+                    "approval" => "有操作等待审批",
+                    "done" => "本轮已结束",
+                    "stale" => "有新通知",
+                    _ => "任务遇到问题",
+                };
+                let text = format!("{} · {description}。点击查看。", s(t, "agent"));
+                self.tray(NIM_MODIFY, Some(&text));
+                if self.pet_on {
+                    SetTimer(self.hwnd, PET_ANIM, 260, None);
+                    bounce = true;
+                }
+            }
+        }
+        self.refresh();
+        if bounce {
+            self.draw_pet(true);
+        }
+    }
+    unsafe fn save_draft(&mut self) {
+        if let Some(page) = self.bound.as_ref() {
+            let text = read_text(self.input);
+            if text.is_empty() {
+                self.drafts.remove(page);
+            } else {
+                self.drafts.insert(page.clone(), text);
+            }
+        }
+    }
+    unsafe fn page(&mut self, p: Page) {
+        self.save_draft();
+        self.page = p;
+        self.choice = None;
+        self.choice_base = 0;
+        self.pinned = true;
+        self.expanded = true;
+        self.hidden = false;
+        self.focused = None;
+        SetFocus(self.hwnd);
+        KillTimer(self.hwnd, AUTO_CLOSE);
+    }
+    unsafe fn draw_pet(&self, bounce: bool) {
+        if !self.pet_on {
+            ShowWindow(self.pet, SW_HIDE);
+            return;
+        }
+        let d = GetDpiForWindow(self.pet).clamp(72, 480) as i32;
+        let mut pet = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
+        pet.otter(Area(6, if bounce { 2 } else { 12 }, 94, 94));
+        let count = sessions(&self.snapshot)
+            .iter()
+            .filter(|t| pending(t))
+            .count();
+        if count != 0 {
+            pet.fill(Area(79, 6, 25, 25), 12, AMBER);
+            pet.center(Area(79, 6, 25, 25), count.to_string(), -13, BASE);
+        }
+        PET_VIEW.with(|view| view.replace(pet));
+        let r = work(self.pet_pos);
+        let (w, h) = (px(d, 108), px(d, 112));
+        SetWindowPos(
+            self.pet,
+            HWND_TOPMOST,
+            clamp(self.pet_pos.x, r.left, r.right - w),
+            clamp(self.pet_pos.y, r.top, r.bottom - h),
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        invalidate(self.pet);
+    }
+    unsafe fn refresh(&mut self) {
+        let r = work(self.position);
+        let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
+            .min(96 * (r.right - r.left) / 628)
+            .min(96 * (r.bottom - r.top) / 566)
+            .max(48);
+        let mut f = self.layout(d);
+        let (w, h) = (px(d, f.width), px(d, f.height));
+        let (x, y) = match self.dock {
+            Dock::Free => (self.position.x - w / 2, self.position.y),
+            Dock::Top => ((r.left + r.right - w) / 2, r.top),
+            Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
+            Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
+        };
+        let (x, y) = (clamp(x, r.left, r.right - w), clamp(y, r.top, r.bottom - h));
+        let reflow = VIEW.with(|v| {
+            let last = v.borrow();
+            last.dpi != f.dpi
+                || last.width != f.width
+                || last.height != f.height
+                || last.strip.0 != f.strip.0
+        });
+        if reflow {
+            f.region(self.hwnd);
+        }
+        if self.dpi != d {
+            let new = font(d, 14);
+            for ctrl in [self.input, self.detail] {
+                SendMessageW(ctrl, WM_SETFONT, new as usize, 1);
+            }
+            DeleteObject(self.font);
+            self.font = new;
+            self.dpi = d;
+        }
+        if self.hidden {
+            ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        if let Some(area) = f.input {
+            if self.bound.as_ref() != Some(&self.page) {
+                self.save_draft();
+                let v = self.drafts.get(&self.page).map_or("", String::as_str);
+                SetWindowTextW(self.input, wide(v).as_ptr());
+                self.bound = Some(self.page.clone());
+            }
+            place_child(self.input, area, d);
+        } else {
+            self.save_draft();
+            self.bound = None;
+            ShowWindow(self.input, SW_HIDE);
+        }
+        if let Some((area, text)) = &f.detail {
+            if text != &self.detail_value || read_text(self.detail) != *text {
+                if SetWindowTextW(self.detail, wide(text).as_ptr()) == 0
+                    || read_text(self.detail) != *text
+                {
+                    self.error = "详情显示不完整，已禁用提交。请到原客户端处理。".into();
+                    self.rendered = None;
+                    self.detail_value.clear();
+                } else {
+                    self.detail_value = text.clone();
+                }
+            }
+            if *text == self.detail_value {
+                self.rendered = if let Page::Detail(key) = &self.page {
+                    Some((key.clone(), text.clone()))
+                } else {
+                    None
+                };
+            } else {
+                f.hits
+                    .retain(|(_, c)| !matches!(c, Cmd::Approve(..) | Cmd::Send(..)));
+            }
+            place_child(self.detail, *area, d);
+        } else {
+            self.rendered = None;
+            ShowWindow(self.detail, SW_HIDE);
+        }
+        // Reordering cannot move keyboard focus onto a different action.
+        self.focused = self.focused.filter(|&i| {
+            VIEW.with(|old| {
+                old.borrow().hits.get(i).map(|h| &h.1) == f.hits.get(i).map(|h| &h.1)
+                    && i < f.hits.len()
+            })
+        });
+        f.focus = self.focused;
+        VIEW.with(|v| v.replace(f));
+        invalidate(self.hwnd);
+        self.draw_pet(false);
+    }
+    fn operation(&mut self, j: Value) -> bool {
+        let r = agenthub::request(j);
+        if r["ok"] != true {
+            self.error = s(&r, "error").into();
+            return false;
+        }
+        true
+    }
+    unsafe fn send(&mut self, p: Page) {
+        if self.page != p {
+            return;
+        }
+        let typed = if self.bound.as_ref() == Some(&p) {
+            read_text(self.input)
+        } else {
+            String::new()
+        };
+        let cmd = match &p {
+            Page::Start => {
+                if self.cwd.is_empty() || typed.trim().is_empty() {
+                    self.error = "请先选择项目目录并输入任务。".into();
+                    return;
+                }
+                json!({"op":"start","cwd":self.cwd,"text":typed})
+            }
+            Page::Detail(key) => {
+                let Some(t) = resolve(&self.snapshot, key) else {
+                    return;
+                };
+                if self.rendered.as_ref() != Some(&(key.clone(), disclosure(t))) {
+                    self.error = "请重新核对完整请求。".into();
+                    return;
+                }
+                let choice = self.choice.and_then(|i| choices(t).get(i).copied());
+                let text = if typed.trim().is_empty() {
+                    choice.unwrap_or("")
+                } else {
+                    &typed
+                };
+                let Some(req) = submitted(t, text) else {
+                    self.error = "请填写回复或选择有效选项。".into();
+                    return;
+                };
+                req
+            }
+            _ => return,
+        };
+        if self.operation(cmd) {
+            self.bound = None;
+            self.drafts.remove(&p);
+            SetWindowTextW(self.input, wide("").as_ptr());
+            self.tab = 0;
+            self.offset = 0;
+            self.page(Page::Tasks);
+        }
+    }
+    unsafe fn act(&mut self, c: Cmd) {
+        self.error.clear();
+        self.focused = None;
+        match c {
+            Cmd::Toggle | Cmd::Fold => {
+                if self.hidden || !self.expanded || (c == Cmd::Toggle && !self.pinned) {
+                    self.hidden = false;
+                    self.pinned = true;
+                    self.expanded = true
+                } else {
+                    self.save_draft();
+                    self.expanded = false;
+                    self.pinned = false;
+                }
+            }
+            Cmd::Tab(t) => {
+                self.tab = t;
+                self.offset = 0;
+                self.page(Page::Tasks);
+            }
+            Cmd::Open(key) => self.page(Page::Detail(key)),
+            Cmd::Usage => {
+                self.offset = 0;
+                self.page(Page::Usage)
+            }
+            Cmd::Settings => self.page(Page::Settings),
+            Cmd::New => self.page(Page::Start),
+            Cmd::Browse => {
+                if let Some(path) = folder(self.hwnd) {
+                    self.cwd = path;
+                }
+            }
+            Cmd::Back => self.page(Page::Tasks),
+            Cmd::Choose(k, j) => {
+                if self.page == Page::Detail(k) {
+                    self.choice = if self.choice == Some(j) {
+                        None
+                    } else {
+                        Some(j)
+                    };
+                }
+            }
+            Cmd::More => {
+                if let Page::Detail(key) = &self.page {
+                    if let Some(t) = resolve(&self.snapshot, key) {
+                        self.choice_base += 3;
+                        if self.choice_base >= choices(t).len() {
+                            self.choice_base = 0;
+                        }
+                    }
+                }
+            }
+            Cmd::Approve(k, allow) => {
+                if let Some(t) = resolve(&self.snapshot, &k) {
+                    let valid = self.page == Page::Detail(k.clone())
+                        && can_write(t)
+                        && s(t, "status") == "approval"
+                        && self.rendered.as_ref() == Some(&(k.clone(), disclosure(t)))
+                        && read_text(self.detail) == disclosure(t);
+                    if valid {
+                        if self.operation(
+                            json!({"op":"approve","id":k.id,"request":k.request,"allow":allow}),
+                        ) {
+                            self.page(Page::Tasks);
+                        }
+                    } else {
+                        self.error = "请求已变更，请重新核对。".into();
+                    }
+                }
+            }
+            Cmd::Send(page) => self.send(page),
+            Cmd::Dismiss(k) => {
+                if resolve(&self.snapshot, &k).is_some()
+                    && self.operation(json!({"op":"dismiss","id":k.id}))
+                {
+                    self.page(Page::Tasks);
+                }
+            }
+            Cmd::Scroll(next) => {
+                if next {
+                    self.offset += 4
+                } else {
+                    self.offset = self.offset.saturating_sub(4)
+                }
+            }
+            Cmd::Dock(mode) => {
+                self.hidden = false;
+                self.dock = mode;
+            }
+            Cmd::Pin => {
+                self.pinned = !self.pinned;
+                if self.pinned {
+                    KillTimer(self.hwnd, AUTO_CLOSE);
+                }
+            }
+            Cmd::Pet => self.pet_on = !self.pet_on,
+            Cmd::Quiet => self.quiet = !self.quiet,
+            Cmd::Watch => {
+                let on = !self.watching();
+                if !on||confirm(self.hwnd,"将只读监控本机受支持的智能体日志，解析项目路径、活动摘要和用量。不会向会话发送内容。继续启用？"){
+     self.operation(json!({"op":"watch","enabled":on}));
+    }
+            }
+            Cmd::Demo => {
+                if self.operation(json!({"op":"demo","enabled":!self.demo()})) {
+                    self.tab = 0;
+                    self.offset = 0;
+                    self.page(Page::Tasks);
+                    if self.demo_launch && self.snapshot["demo"] == true {
+                        self.demo_launch = false;
+                        if let Err(e) = agenthub::listen() {
+                            self.error = e.to_string();
+                        }
+                    }
+                }
+            }
+            Cmd::Hide => {
+                self.save_draft();
+                if self.tray_ok {
+                    self.hidden = true
+                } else {
+                    self.expanded = false;
+                    self.error = "托盘不可用，可右键退出。".into();
+                }
+            }
+            Cmd::Notice(text) => {
+                MessageBoxW(
+                    self.hwnd,
+                    wide(&text).as_ptr(),
+                    wide("AgentHub").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Cmd::Quit => {
+                let busy = sessions(&self.snapshot)
+                    .iter()
+                    .any(|t| t["readonly"] == false && (pending(t) || t["status"] == "running"));
+                if !busy || self.demo() || confirm(self.hwnd, "退出会断开受管会话。仍要退出吗？")
+                {
+                    DestroyWindow(self.hwnd);
+                    return;
+                }
+            }
+        }
+        self.snapshot();
+        self.refresh();
+    }
+
+    // CI exercises the actual native controls against isolated data, including
+    // two equal project names, a hidden draft, readback, and a single approval.
+    unsafe fn smoke_actions(&mut self) -> bool {
+        if !self.demo() {
+            return false;
+        }
+        let find = |status: &str| {
+            sessions(&self.snapshot)
+                .iter()
+                .find(|t| s(t, "status") == status)
+                .map(target)
+        };
+        let (Some(q), Some(a)) = (find("question"), find("approval")) else {
+            return false;
+        };
+        self.act(Cmd::Open(q.clone()));
+        if self.rendered.is_none() || self.bound.is_none() {
+            return false;
+        }
+        let draft = "测试草稿";
+        SetWindowTextW(self.input, wide(draft).as_ptr());
+        self.act(Cmd::Usage);
+        self.act(Cmd::Open(q.clone()));
+        if read_text(self.input) != draft {
+            return false;
+        }
+        self.act(Cmd::Send(Page::Detail(q.clone())));
+        if !self.error.is_empty() || resolve(&self.snapshot, &q).is_some() {
+            return false;
+        }
+        self.act(Cmd::Open(a.clone()));
+        let changed = "注入的过期请求";
+        SetWindowTextW(self.detail, wide(changed).as_ptr());
+        self.act(Cmd::Approve(a.clone(), true));
+        if self.error.is_empty() || resolve(&self.snapshot, &a).is_none() {
+            return false;
+        }
+        self.detail_value.clear();
+        self.refresh();
+        self.act(Cmd::Approve(a.clone(), false));
+        self.error.is_empty() && resolve(&self.snapshot, &a).is_none()
+    }
+    unsafe fn popup(&mut self) {
+        let menu = CreatePopupMenu();
+        let p = cursor();
+        let commands = [
+            ("显示会话", Cmd::Tab(0)),
+            ("查看用量", Cmd::Usage),
+            ("悬浮窗设置", Cmd::Settings),
+            (
+                if self.pet_on {
+                    "隐藏桌宠"
+                } else {
+                    "显示桌宠"
+                },
+                Cmd::Pet,
+            ),
+            (
+                if self.quiet {
+                    "启用通知"
+                } else {
+                    "静音通知"
+                },
+                Cmd::Quiet,
+            ),
+            ("自由悬浮", Cmd::Dock(Dock::Free)),
+            ("顶部吸附", Cmd::Dock(Dock::Top)),
+            ("左侧停靠", Cmd::Dock(Dock::Left)),
+            ("右侧停靠", Cmd::Dock(Dock::Right)),
+            ("最小化到托盘", Cmd::Hide),
+            ("退出 AgentHub", Cmd::Quit),
+        ];
+        for (i, (text, _)) in commands.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, i + 1, wide(text).as_ptr());
+        }
+        SetForegroundWindow(self.hwnd);
+        let i = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            p.x,
+            p.y,
+            0,
+            self.hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+        if i > 0 {
+            if let Some((_, cmd)) = commands.get(i as usize - 1) {
+                self.act(cmd.clone());
+            }
+        }
+    }
+    unsafe fn alert_open(&mut self, notify: bool) {
+        // Never switch the target underneath a draft or an approval.
+        if matches!(self.page, Page::Detail(_) | Page::Start)
+            && (self.expanded || self.drafts.contains_key(&self.page))
+        {
+            self.hidden = false;
+            self.pinned = true;
+            self.expanded = true;
+            self.refresh();
+        } else {
+            let key = if notify {
+                self.balloon.clone()
+            } else {
+                sessions(&self.snapshot)
+                    .iter()
+                    .find(|t| pending(t))
+                    .map(target)
+            };
+            let cmd = key
+                .filter(|k| resolve(&self.snapshot, k).is_some())
+                .map_or(Cmd::Tab(0), Cmd::Open);
+            self.act(cmd);
+        }
+        SetForegroundWindow(self.hwnd);
+    }
+    unsafe fn mouse(&mut self, m: &MSG) -> bool {
+        let (x, y) = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
+        let pet = m.hwnd == self.pet;
+        let hit = || {
+            VIEW.with(|v| {
+                let frame = v.borrow();
+                frame.at(x, y).map(|i| frame.hits[i].1.clone())
+            })
+        };
+        match m.message {
+            WM_LBUTTONDOWN => {
+                let c = if pet {
+                    Cmd::Toggle
+                } else if let Some(c) = hit() {
+                    c
+                } else {
+                    return true;
+                };
+                self.focused = None;
+                self.press = Some(Press {
+                    point: cursor(),
+                    origin: bounds(m.hwnd),
+                    cmd: c,
+                    drag: false,
+                    hwnd: m.hwnd,
+                });
+                SetCapture(m.hwnd);
+            }
+            WM_MOUSEMOVE => {
+                if let Some(p) = self.press.as_mut() {
+                    if GetCapture() != p.hwnd {
+                        self.press = None;
+                        return true;
+                    }
+                    let at = cursor();
+                    let dx = at.x - p.point.x;
+                    let dy = at.y - p.point.y;
+                    if p.cmd == Cmd::Toggle && (dx.abs() + dy.abs() >= 5 || p.drag) {
+                        p.drag = true;
+                        SetWindowPos(
+                            m.hwnd,
+                            HWND_TOPMOST,
+                            p.origin.left + dx,
+                            p.origin.top + dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                } else if !pet {
+                    KillTimer(self.hwnd, AUTO_CLOSE);
+                    let mut tm = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | if !self.expanded { TME_HOVER } else { 0 },
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 250,
+                    };
+                    TrackMouseEvent(&mut tm);
+                    VIEW.with(|v| {
+                        let mut frame = v.borrow_mut();
+                        let h = frame.at(x, y);
+                        if h != frame.hover {
+                            frame.hover = h;
+                            invalidate(self.hwnd);
+                        }
+                    });
+                }
+            }
+            WM_LBUTTONUP => {
+                let Some(p) = self.press.take() else {
+                    return true;
+                };
+                ReleaseCapture();
+                if p.drag {
+                    let pos = bounds(p.hwnd);
+                    let at = cursor();
+                    let r = work(at);
+                    if pet {
+                        self.pet_pos = POINT {
+                            x: pos.left,
+                            y: pos.top,
+                        };
+                    } else {
+                        self.position = POINT {
+                            x: (pos.left + pos.right) / 2,
+                            y: pos.top,
+                        };
+                        self.dock = if at.y <= r.top + 24 {
+                            Dock::Top
+                        } else if at.x <= r.left + 24 {
+                            Dock::Left
+                        } else if at.x >= r.right - 24 {
+                            Dock::Right
+                        } else {
+                            Dock::Free
+                        };
+                    }
+                    self.refresh();
+                } else if pet {
+                    self.alert_open(false)
+                } else if hit() == Some(p.cmd.clone()) {
+                    self.act(p.cmd);
+                }
+            }
+            WM_MOUSEHOVER if !self.expanded && !pet && self.press.is_none() => {
+                self.expanded = true;
+                self.pinned = false;
+                self.refresh();
+            }
+            WM_MOUSELEAVE if !pet => {
+                VIEW.with(|v| v.borrow_mut().hover = None);
+                invalidate(self.hwnd);
+                if self.expanded
+                    && !self.pinned
+                    && self.press.is_none()
+                    && matches!(self.page, Page::Tasks | Page::Usage)
+                {
+                    SetTimer(self.hwnd, AUTO_CLOSE, 380, None);
+                }
+            }
+            WM_MOUSEWHEEL if !pet && matches!(self.page, Page::Tasks | Page::Usage) => {
+                self.act(Cmd::Scroll(((m.wParam >> 16) as i16) < 0));
+            }
+            _ => return false,
+        }
+        true
+    }
+    unsafe fn key(&mut self, m: &MSG) -> bool {
+        let key = m.wParam as u16;
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if key == VK_ESCAPE {
+            if self.page != Page::Tasks {
+                self.act(Cmd::Back)
+            } else {
+                self.pinned = true;
+                self.act(Cmd::Toggle);
+            }
+            return true;
+        }
+        if m.hwnd == self.input && key == VK_RETURN && ctrl {
+            if m.lParam & (1 << 30) == 0 {
+                self.act(Cmd::Send(self.page.clone()))
+            }
+            return true;
+        }
+        if key == VK_TAB {
+            let backwards = GetKeyState(VK_SHIFT as i32) < 0;
+            let (count, input, detail) = VIEW.with(|v| {
+                let f = v.borrow();
+                (f.hits.len(), f.input.is_some(), f.detail.is_some())
+            });
+            let len = count + usize::from(detail) + usize::from(input);
+            if len == 0 {
+                return true;
+            }
+            let idx = if m.hwnd == self.input {
+                Some(len - 1)
+            } else if m.hwnd == self.detail {
+                Some(count)
+            } else {
+                self.focused
+            };
+            let next = if backwards {
+                (idx.unwrap_or(0) + len - 1) % len
+            } else {
+                idx.map_or(0, |i| (i + 1) % len)
+            };
+            self.focused = (next < count).then_some(next);
+            SetFocus(if next < count {
+                self.hwnd
+            } else if next == count && detail {
+                self.detail
+            } else {
+                self.input
+            });
+            VIEW.with(|v| v.borrow_mut().focus = self.focused);
+            invalidate(self.hwnd);
+            return true;
+        }
+        if m.hwnd == self.hwnd && (key == VK_SPACE || key == VK_RETURN) {
+            if let Some(i) = self.focused {
+                let cmd = VIEW.with(|v| v.borrow().hits.get(i).map(|(_, c)| c.clone()));
+                if let Some(c) = cmd {
+                    if m.lParam & (1 << 30) == 0 {
+                        self.act(c);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+    unsafe fn handle(&mut self, m: &MSG) -> bool {
+        match m.message {
+            CHANGE => self.update(),
+            TRAY => match m.lParam as u32 {
+                WM_LBUTTONUP | NIN_SELECT => self.alert_open(false),
+                NIN_BALLOONUSERCLICK => self.alert_open(true),
+                WM_RBUTTONUP | WM_CONTEXTMENU => self.popup(),
+                _ => {}
+            },
+            REOPEN => self.alert_open(false),
+            TRAY_LOST => {
+                self.tray(NIM_ADD, None);
+                self.refresh();
+            }
+            REFLOW => {
+                if self.press.is_none() {
+                    self.refresh()
+                }
+            }
+            HIDE => self.act(Cmd::Hide),
+            POPUP => self.popup(),
+            WM_KEYDOWN => return self.key(m),
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == AUTO_CLOSE => {
+                KillTimer(self.hwnd, AUTO_CLOSE);
+                let mut at = cursor();
+                ScreenToClient(self.hwnd, &mut at);
+                let r = VIEW.with(|v| {
+                    let f = v.borrow();
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: px(f.dpi, f.width),
+                        bottom: px(f.dpi, f.height),
+                    }
+                });
+                if !self.pinned
+                    && self.press.is_none()
+                    && PtInRect(&r, at) == 0
+                    && matches!(self.page, Page::Tasks | Page::Usage)
+                {
+                    self.expanded = false;
+                    self.refresh();
+                }
+            }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
+                KillTimer(self.hwnd, PET_ANIM);
+                self.draw_pet(false);
+            }
+            _ if m.hwnd == self.hwnd || m.hwnd == self.pet => return self.mouse(m),
+            _ => return false,
+        }
+        true
+    }
+}
+
+unsafe fn confirm(hwnd: HWND, text: &str) -> bool {
+    MessageBoxW(
+        hwnd,
+        wide(text).as_ptr(),
+        wide("AgentHub").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES
+}
+unsafe fn place_child(h: HWND, a: Area, d: i32) {
+    let r = a.scaled(d);
+    SetWindowPos(
+        h,
+        null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+unsafe fn folder(hwnd: HWND) -> Option<String> {
+    let mut name = [0u16; 260];
+    let title = wide("选择受管 Codex 会话的项目目录");
+    let bi = BROWSEINFOW {
+        hwndOwner: hwnd,
+        pszDisplayName: name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        ..Default::default()
+    };
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let ok = SHGetPathFromIDListW(pidl, name.as_mut_ptr());
+    CoTaskMemFree(pidl.cast());
+    if ok == 0 {
+        return None;
+    }
+    let end = name.iter().position(|&x| x == 0)?;
+    String::from_utf16(&name[..end]).ok()
+}
+unsafe fn icon() -> HICON {
+    let ico = include_bytes!("../assets/agenthub.ico");
+    let u32_at = |i: usize| u32::from_le_bytes(ico[i..i + 4].try_into().unwrap()) as usize;
+    let offset = u32_at(18);
+    let size = u32_at(14);
+    let h = CreateIconFromResourceEx(
+        ico[offset..offset + size].as_ptr(),
+        size as u32,
+        1,
+        0x30000,
+        32,
+        32,
+        0,
+    );
+    if h.is_null() {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    } else {
+        h
+    }
+}
+unsafe fn create(smoke: bool) -> Option<App> {
+    let class = wide("AgentHub.HUD.1");
+    let instance = GetModuleHandleW(null());
+    let icon = icon();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        lpszClassName: class.as_ptr(),
+        hIcon: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return None;
+    }
+    let pos = cursor();
+    let wa = work(pos);
+    let popup = |title: &str, extra: u32| {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | extra,
+            class.as_ptr(),
+            wide(title).as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            pos.x,
+            pos.y,
+            16,
+            16,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        )
+    };
+    let hwnd = popup("AgentHub", 0);
+    let pet = popup("AgentHub 桌面宠物", WS_EX_LAYERED | WS_EX_NOACTIVATE);
+    if hwnd.is_null() || pet.is_null() {
+        return None;
+    }
+    SetWindowLongPtrW(pet, GWLP_USERDATA, 1);
+    SetLayeredWindowAttributes(pet, rgb(KEY), 0, LWA_COLORKEY);
+    let edit = |extra: i32, id: usize| {
+        CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            null(),
+            WS_CHILD | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | extra) as u32,
+            0,
+            0,
+            1,
+            1,
+            hwnd,
+            id as HMENU,
+            instance,
+            null(),
+        )
+    };
+    let input = edit(ES_WANTRETURN, 11);
+    let detail = edit(ES_READONLY, 12);
+    if input.is_null() || detail.is_null() {
+        return None;
+    }
+    SendMessageW(input, EM_SETLIMITTEXT, 16384, 0);
+    SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
+    let snapshot = agenthub::request(json!({"op":"snapshot"}));
+    let demo_launch = snapshot["demo"] == true;
+    let mut app = App {
+        hwnd,
+        pet,
+        input,
+        detail,
+        font: null_mut(),
+        dpi: 0,
+        icon,
+        tray_ok: false,
+        demo_launch,
+        snapshot,
+        error: String::new(),
+        cwd: String::new(),
+        page: Page::Tasks,
+        drafts: HashMap::new(),
+        bound: None,
+        rendered: None,
+        detail_value: String::new(),
+        choice: None,
+        choice_base: 0,
+        dock: Dock::Free,
+        tab: 0,
+        expanded: true,
+        pinned: true,
+        offset: 0,
+        quiet: false,
+        pet_on: demo_launch && !smoke,
+        hidden: false,
+        press: None,
+        position: POINT {
+            x: (wa.left + wa.right) / 2,
+            y: wa.top + 36,
+        },
+        pet_pos: POINT {
+            x: wa.right - 180,
+            y: wa.bottom - 198,
+        },
+        balloon: None,
+        focused: None,
+    };
+    let handle = hwnd as usize;
+    agenthub::set_waker(move || {
+        if !PENDING.swap(true, Ordering::AcqRel) {
+            PostMessageW(handle as HWND, CHANGE, 0, 0);
+        }
+    });
+    TASKBAR.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+    if !smoke {
+        if !demo_launch {
+            if let Err(error) = agenthub::listen() {
+                app.error = format!("未开启钩子服务 · {error}");
+            }
+        }
+        app.tray(NIM_ADD, None);
+    }
+    app.snapshot();
+    app.refresh();
+    Some(app)
+}
+
+pub fn run() {
+    unsafe {
+        let smoke = std::env::args().any(|a| a == "--ui-smoke");
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let singleton = if smoke {
+            null_mut()
+        } else {
+            let h = CreateMutexW(null(), 0, wide(r"Local\AgentHub.HUD.1").as_ptr());
+            if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                let existing =
+                    FindWindowW(wide("AgentHub.HUD.1").as_ptr(), wide("AgentHub").as_ptr());
+                if !existing.is_null() {
+                    PostMessageW(existing, REOPEN, 0, 0);
+                }
+                CloseHandle(h);
+                return;
+            }
+            h
+        };
+        let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let Some(mut app) = create(smoke) else {
+            if !smoke {
+                MessageBoxW(
+                    null_mut(),
+                    wide("无法创建桌面窗口。").as_ptr(),
+                    wide("AgentHub").as_ptr(),
+                    MB_ICONERROR,
+                );
+            }
+            std::process::exit(2)
+        };
+        if smoke {
+            UpdateWindow(app.hwnd);
+            let ok = VIEW.with(|v| v.borrow().smoke(app.hwnd));
+            if !ok {
+                std::process::exit(3)
+            }
+            if !app.smoke_actions() {
+                std::process::exit(4)
+            }
+            DestroyWindow(app.hwnd);
+        } else {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if !app.handle(&msg) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            app.tray(NIM_DELETE, None);
+        }
+        DestroyWindow(app.pet);
+        DeleteObject(app.font);
+        DestroyIcon(app.icon);
+        if !singleton.is_null() {
+            CloseHandle(singleton);
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}

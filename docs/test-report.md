@@ -1,0 +1,35 @@
+# 0.1.0 Alpha 本地测试记录
+
+以下记录来自 Linux x86_64 构建环境。它们与 GitHub Actions 和真实桌面验收分开记录。
+
+| 检查 | 本地结果 |
+| --- | --- |
+| Rust 核心、并发和 Windows 面板状态 | 30 项单元测试、1 项并发测试和 3 项界面逻辑测试通过，0 项失败 |
+| 跨进程钩子 | 当前环境禁止创建 Unix 域套接字。此项本地跳过，工作流在各系统显式执行 |
+| Codex CLI 0.172.0-alpha.2 | 同一项目并行两个会话，分别作答，拒绝错投及重复回复，检查 Token 计数，独立客户端读回两轮与一轮会话 |
+| Claude Code 2.1.347 | 单选、自填中文、允许一次临时写入、拒绝临时写入均通过，四次均收到 Stop |
+| Windows | 已完成 GNU x64 发布模式交叉编译。未在 Windows 上启动 GUI，尚未验证 MSVC 安装环境 |
+| macOS | arm64、x86_64 两种 Rust 静态库已编译。Swift 源码完成语法检查，Linux 下调用过 Swift 与 Rust 之间的接口。AppKit 编译、应用签名与启动仍需 Mac |
+| 仓库检查 | Rust 格式、Linux 与 Windows 目标 Clippy、工作流 actionlint 已通过 |
+
+两组 CLI 测试使用真实客户端、临时主目录、本地模拟模型和标准输入输出驱动。没有请求真实云端模型。不会据此判定端到端原生通知、模型服务、账号套餐或第三方客户端所有版本都已兼容。
+
+## 复现命令
+
+在安装对应 CLI 的 Linux 环境中，先阅读测试脚本的要求，再运行下列命令。最后一行要求支持本机进程间通信。
+
+```sh
+cargo test --locked
+cargo build --release --locked
+target/release/agenthub --smoke-test
+python3 scripts/verify-codex.py --hub target/release/agenthub
+python3 scripts/verify-claude.py --hub target/release/agenthub --claude "$(command -v claude)"
+cargo test --locked --test native_ipc -- --ignored
+```
+
+## 目标设备验收
+
+1. 进入和退出演示，验证双屏、缩放、托盘或菜单栏、宠物开关、系统通知与中文输入法。
+2. 在两个同名项目中发起提问，确认排序变化时草稿保留给原请求。审批只作用于展示的那一次调用。
+3. 确认只读任务无回复入口，关闭观察后不再推送新日志。禁用钩子或退出应用时请求应回到客户端。
+4. 分别记录空闲 10 分钟、观察日志、显示宠物、双会话工作时的 CPU、常驻内存与唤醒次数。将宿主和各 CLI 子进程分开统计。

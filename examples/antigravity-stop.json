@@ -1,0 +1,12 @@
+{
+  "agenthub-stop": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "C:/Tools/AgentHub/AgentHub.exe hook antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}
