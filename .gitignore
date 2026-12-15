@@ -1,0 +1,9 @@
+/target/
+/dist/
+.DS_Store
+*.log
+*.tmp
+*.pfx
+*.pem
+.env*
+*.local
