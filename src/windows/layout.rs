@@ -34,8 +34,13 @@ fn quota_color(v: Option<i32>) -> u32 {
         None => FAINT,
     }
 }
-fn quota_label(v: Option<i32>) -> String {
-    v.map_or_else(|| "—".into(), |q| format!("{q}%"))
+fn reading_color(value: Option<Reading>) -> u32 {
+    match value {
+        Some(Reading::Amount(0)) => RED,
+        Some(Reading::Amount(_)) => SKY,
+        Some(Reading::Percent(q)) => quota_color(Some(q)),
+        None => FAINT,
+    }
 }
 fn until(reset: u64, now: u64) -> String {
     if reset == 0 {
@@ -55,7 +60,7 @@ fn provider_hint(v: &Value, watch: bool) -> &str {
     if !s(v, "hint").is_empty() {
         s(v, "hint")
     } else if !watch {
-        "开启本机观察以发现已有会话，选择刷新可检查本地接入。"
+        "开启本机观察以发现已有会话，点击「刷新全部」检查本地接入。"
     } else if v["canStart"] == true {
         "可新建会话并在这里接收回复。"
     } else {
@@ -176,9 +181,11 @@ impl App {
             .map(|a| {
                 let v = provider(&self.snapshot, a);
                 let label = pill_value(v, now);
-                let p = remaining(v, false, now).or_else(|| remaining(v, true, now));
+                let p = reading(v, false, now).or_else(|| reading(v, true, now));
                 let value_span = if label.is_empty() {
                     0
+                } else if matches!(p, Some(Reading::Amount(_))) {
+                    63
                 } else if label.contains('$') {
                     (label.len() as i32 * 8 + 5).clamp(42, 62)
                 } else if label.contains(' ') {
@@ -286,19 +293,34 @@ impl App {
             let color = if p.is_none() && !label.is_empty() {
                 AMBER
             } else {
-                quota_color(p)
+                reading_color(p)
             };
             let (x, y) = if side {
                 (strip.0 + 14, pos + 4)
             } else {
                 (pos + 5, 8)
             };
-            f.ring(Area(x, y, 28, 28), p.unwrap_or(0), color);
-            f.logo(Area(x + 5, y + 5, 18, 18), name, true);
+            if matches!(p, Some(Reading::Amount(_))) {
+                f.logo(Area(x + 2, y + 2, 24, 24), name, false);
+            } else {
+                let percent = if let Some(Reading::Percent(p)) = p {
+                    p
+                } else {
+                    0
+                };
+                f.ring(Area(x, y, 28, 28), percent, color);
+                f.logo(Area(x + 5, y + 5, 18, 18), name, true);
+            }
             if side {
                 let dy = if label.is_empty() { 38 } else { 55 };
                 if !label.is_empty() {
-                    f.center(Area(strip.0 + 2, pos + 34, SIDE - 4, 17), label, -12, color);
+                    let size = if label.len() > 9 { -10 } else { -12 };
+                    f.center(
+                        Area(strip.0 + 2, pos + 34, SIDE - 4, 17),
+                        label,
+                        size,
+                        color,
+                    );
                 }
                 f.hit(Area(strip.0 + 5, pos, 46, dy), Cmd::Meter(name));
                 pos += dy;
@@ -372,10 +394,19 @@ impl App {
 
     fn preview_quota(&self, f: &mut Frame, x: i32, y: i32, name: &str, now: u64) {
         let v = provider(&self.snapshot, name);
-        let short = remaining(v, false, now);
-        let weekly = remaining(v, true, now);
+        let short = reading(v, false, now);
+        let weekly = reading(v, true, now);
         let price = cost(v);
         f.logo(Area(x + 14, y + 12, 20, 20), name, true);
+        if short.is_none() && weekly.is_none() && !usage_detail(v, now).is_empty() {
+            f.text(
+                Area(x + 43, y + 6, 285, 32),
+                usage_detail(v, now).lines().next().unwrap_or(""),
+                12,
+                SKY,
+            );
+            return;
+        }
         if short.is_none() && weekly.is_none() && price.is_none() {
             f.text(
                 Area(x + 43, y + 6, 279, 32),
@@ -392,14 +423,25 @@ impl App {
             let caption = match caption {
                 "5 小时" => "5h",
                 "本周" | "每周" => "周",
+                "剩余额度" => "额度",
                 other => other,
             };
             f.text(Area(x + dx, y + 5, 41, 34), caption, 12, FAINT);
+            let amount = matches!(q, Some(Reading::Amount(_)));
             f.text(
-                Area(x + dx + 42, y + 5, 45, 34),
-                quota_label(q),
-                -14,
-                quota_color(q),
+                Area(x + dx + 39, y + 5, 48, 34),
+                q.map_or_else(
+                    || "—".into(),
+                    |r| {
+                        if amount {
+                            format!("余{}", r.compact())
+                        } else {
+                            r.label()
+                        }
+                    },
+                ),
+                if amount { -11 } else { -14 },
+                reading_color(q),
             );
         }
         f.text(Area(x + 218, y + 5, 31, 34), "费用", 12, FAINT);
@@ -456,17 +498,17 @@ impl App {
         }
         if !self.demo() {
             if matches!(self.page, Page::Usage | Page::Start(_) | Page::Project(..)) {
-                let busy = self.snapshot["refreshing"] == true;
+                let busy = refresh_busy(&self.snapshot, None);
                 if !busy {
                     f.glyph(Area(x + 324, top + 7, 18, 18), "refresh", MINT);
+                    f.hit(Area(x + 317, top, 87, 32), Cmd::Refresh(None));
                 }
                 f.center(
                     Area(x + 341, top, 62, 32),
-                    if busy { "刷新中…" } else { "刷新用量" },
+                    if busy { "刷新中…" } else { "刷新全部" },
                     12,
                     MINT,
                 );
-                f.hit(Area(x + 317, top, 87, 32), Cmd::Refresh);
             } else if self.page == Page::Tasks {
                 f.glyph(Area(x + 341, top + 6, 20, 20), "plus", MINT);
                 f.text(Area(x + 364, top, 38, 32), "新建", -13, MINT);
@@ -657,9 +699,10 @@ impl App {
             if i > 0 {
                 rule(f, x, top);
             }
-            let short = remaining(v, false, now);
-            let weekly = remaining(v, true, now);
+            let short = reading(v, false, now);
+            let weekly = reading(v, true, now);
             let p = short.or(weekly);
+            let detail = usage_detail(v, now);
             let cost = cost(v);
             let (state, ink) = if self.demo() {
                 ("演示", AMBER)
@@ -667,17 +710,24 @@ impl App {
                 ("已接入", MINT)
             } else if p.is_some() {
                 ("已读额度", MINT)
+            } else if !detail.is_empty() {
+                ("部分读数", SKY)
             } else if v["detected"] == true {
                 ("已发现", SKY)
             } else {
                 ("未检测", FAINT)
             };
-            f.ring(
-                Area(x + 19, top + 14, 26, 26),
-                p.unwrap_or(0),
-                quota_color(p),
-            );
-            f.logo(Area(x + 24, top + 19, 16, 16), agent, true);
+            if matches!(p, Some(Reading::Amount(_))) {
+                f.logo(Area(x + 20, top + 15, 24, 24), agent, false);
+            } else {
+                let value = remaining(v, short.is_none(), now);
+                f.ring(
+                    Area(x + 19, top + 14, 26, 26),
+                    value.unwrap_or(0),
+                    quota_color(value),
+                );
+                f.logo(Area(x + 24, top + 19, 16, 16), agent, true);
+            }
             f.text(Area(x + 55, top + 7, 103, 22), agent, -14, WHITE);
             f.text(Area(x + 55, top + 29, 88, 20), state, 12, ink);
             let amount = cost.as_deref().unwrap_or("—");
@@ -685,14 +735,36 @@ impl App {
             if short.is_some() || weekly.is_some() {
                 for (j, label, q) in [(0, period(v, false), short), (1, period(v, true), weekly)] {
                     let dy = top + 9 + j * 23;
-                    let fill = quota_color(q);
+                    let fill = reading_color(q);
                     f.text(Area(x + 164, dy, 50, 20), label, 12, FAINT);
-                    f.fill(Area(x + 218, dy + 8, 93, 4), 2, BTN);
-                    if let Some(n) = q.filter(|v| *v > 0) {
-                        f.fill(Area(x + 218, dy + 8, (93 * n / 100).max(2), 4), 2, fill);
+                    if let Some(Reading::Amount(amount)) = q {
+                        f.text(
+                            Area(x + 218, dy, 147, 20),
+                            format!("剩余 {amount}"),
+                            if amount > 999_999_999_999 { -10 } else { -13 },
+                            fill,
+                        );
+                    } else {
+                        f.fill(Area(x + 218, dy + 8, 93, 4), 2, BTN);
+                        if let Some(Reading::Percent(n @ 1..)) = q {
+                            f.fill(Area(x + 218, dy + 8, (93 * n / 100).max(2), 4), 2, fill);
+                        }
+                        f.center(
+                            Area(x + 315, dy, 51, 20),
+                            q.map_or_else(|| "—".into(), Reading::label),
+                            -13,
+                            fill,
+                        );
                     }
-                    f.center(Area(x + 315, dy, 51, 20), quota_label(q), -13, fill);
                 }
+            } else if !detail.is_empty() {
+                f.text(Area(x + 164, top + 8, 196, 22), "模型额度未知", 12, FAINT);
+                f.text(
+                    Area(x + 164, top + 31, 196, 21),
+                    detail.lines().next().unwrap_or(""),
+                    -13,
+                    SKY,
+                );
             } else {
                 f.text(
                     Area(x + 164, top + 8, 196, 22),
@@ -717,7 +789,15 @@ impl App {
                     if cost.is_some() { AMBER } else { WHITE },
                 );
             }
-            let last = n(v, "quotaAt").max(n(v, "weeklyAt"));
+            let last = [
+                short.map(|_| n(v, "quotaAt")),
+                weekly.map(|_| n(v, "weeklyAt")),
+                (!detail.is_empty()).then(|| n(v, "detailAt")),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or_default();
             let freshness = if last > 0 {
                 let minutes = now.saturating_sub(last) / 60;
                 match minutes {
@@ -733,7 +813,7 @@ impl App {
             let source = s(v, "source");
             let note = if !err.is_empty() {
                 err.into()
-            } else if p.is_some() {
+            } else if p.is_some() || !detail.is_empty() {
                 [source, &freshness, &numbers]
                     .into_iter()
                     .filter(|s| !s.is_empty())
@@ -745,7 +825,7 @@ impl App {
                 hint.into()
             };
             f.text(
-                Area(x + 19, top + 58, W - 45, 23),
+                Area(x + 19, top + 58, 348, 23),
                 &note,
                 12,
                 if err.is_empty() { FAINT } else { AMBER },
@@ -755,16 +835,24 @@ impl App {
                 (period(v, false), short, "resetAt"),
                 (period(v, true), weekly, "weeklyResetAt"),
             ] {
-                if value.is_some() {
+                if let Some(value) = value {
+                    let label = if label == "剩余额度" {
+                        "额度"
+                    } else {
+                        label
+                    };
                     desc.push_str(&format!(
                         "{label}剩余 {}   ·   {}\r\n",
-                        quota_label(value),
+                        value.label(),
                         until(n(v, at), now)
                     ));
                 }
             }
-            if p.is_some() && !s(v, "usageDetail").is_empty() {
-                desc.push_str(s(v, "usageDetail"));
+            if p.is_none() {
+                desc.push_str("模型额度未知\r\n");
+            }
+            if !detail.is_empty() {
+                desc.push_str(detail);
                 desc.push_str("\r\n");
             }
             desc.push_str(&format!(
@@ -772,18 +860,32 @@ impl App {
                 token_text(n(v, "tokens"))
             ));
             f.hit(
-                Area(x + 10, top + 3, W - 20, USAGE_ROW - 6),
+                Area(
+                    x + 10,
+                    top + 3,
+                    if self.demo() { W - 20 } else { 360 },
+                    USAGE_ROW - 6,
+                ),
                 Cmd::Notice(desc),
             );
             if !self.demo() {
                 let can = v["canStart"] == true;
                 f.button(
-                    Area(x + 379, top + 16, 87, 30),
+                    Area(x + 379, top + 11, 87, 30),
                     if can { "新建会话" } else { "接入说明" },
                     if can { MINT } else { WHITE },
                     TILE,
                     Cmd::StartWith(agent),
                 );
+                let busy = refresh_busy(&self.snapshot, Some(agent));
+                let row = Area(x + 379, top + 48, 87, 30);
+                if busy {
+                    f.center(row, "刷新中…", 12, SKY);
+                } else {
+                    f.glyph(Area(x + 397, top + 56, 15, 15), "refresh", SKY);
+                    f.text(Area(x + 418, top + 48, 42, 30), "刷新", 12, SKY);
+                    f.hit(row, Cmd::Refresh(Some(agent)));
+                }
             } else {
                 f.center(Area(x + 373, top + 16, 98, 30), "详情  ›", 12, FAINT);
             }
@@ -1057,7 +1159,7 @@ impl App {
             ));
             f.text(
                 Area(x + 21, y + 266, W - 44, 22),
-                "安装并登录客户端后，请点击上方「刷新用量」。",
+                "安装并登录客户端后，请点击上方「刷新全部」。",
                 13,
                 FAINT,
             );

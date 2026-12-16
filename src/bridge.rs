@@ -3,6 +3,7 @@ mod antigravity;
 mod cards;
 pub(crate) mod desktop;
 mod original;
+mod refresh;
 mod timeline;
 use crate::codex::is_thread_id as is_uuid;
 pub(crate) use cards::notify;
@@ -54,7 +55,7 @@ struct Hub {
     desktop: desktop::State,
     queued: HashMap<String, PendingReply>,
     hidden_children: HashMap<String, u64>,
-    refreshing: bool,
+    refresh: refresh::Queue,
     initialized: bool,
 
     refresh_id: u64,
@@ -310,6 +311,17 @@ impl Hub {
             self.items.remove(&k);
         }
     }
+    // Account objects contain only small, normalized provider fields.
+    // Repeated status-line samples must not wake every visible window.
+    fn store_account(&mut self, agent: &str, data: Value) -> bool {
+        let previous = self.inventory.accounts.get(agent).cloned();
+        self.inventory.account(agent, data);
+        previous.as_ref() != self.inventory.accounts.get(agent)
+    }
+    fn cancel_refresh(&mut self) {
+        self.refresh_id += 1;
+        self.refresh = refresh::Queue::default();
+    }
     fn snapshot(&self) -> Value {
         let mut visible = self.cards();
         visible.sort_by_key(|r| {
@@ -330,7 +342,7 @@ impl Hub {
             self.watch.is_some(),
             now(),
         );
-        let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"demo":self.testing,"watching":self.watch.is_some()});
+        let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refresh.busy(),"refreshingAgent":self.refresh.target(),"refreshingAll":self.refresh.all(),"revision":self.revision,"notice":self.notice,"demo":self.testing,"watching":self.watch.is_some()});
         result["sessions"] = Value::Array(visible);
         desktop::decorate(self, &mut result);
         self.timeline.decorate(&mut result);
@@ -354,6 +366,7 @@ impl Hub {
         self.timeline.close(None);
         self.desktop.disconnect();
         crate::codex::external::observe(!on && self.watch.is_some());
+        self.cancel_refresh();
         self.testing = on;
         self.demo.clear();
         self.notice.clear();
@@ -386,8 +399,7 @@ impl Hub {
             .retain(|_, v| v.key.is_none() && v.row["watchBound"] != true);
         self.hidden_children.clear();
         self.queued.clear();
-        self.refresh_id += 1;
-        self.refreshing = false;
+        self.cancel_refresh();
         self.inventory.accounts.clear();
     }
     fn monitor(&mut self, on: bool) -> Result<(), String> {
@@ -425,7 +437,7 @@ impl Hub {
                             if guard().epoch != epoch {
                                 break;
                             }
-                            let _ = refresh(false);
+                            let _ = refresh::start(refresh::Request::Background);
                         }
                     });
             }
@@ -993,8 +1005,9 @@ pub fn account(agent: &str, data: Value) {
         if h.stopping || h.testing || (q != 0 && q != h.refresh_id) {
             return;
         }
-        h.inventory.account(agent, data);
-        h.changed();
+        if h.store_account(agent, data) {
+            h.changed();
+        }
     });
 }
 
@@ -1002,8 +1015,7 @@ pub fn account(agent: &str, data: Value) {
 // used as account data. Stop observation before accepting any further samples.
 pub(crate) fn agy_status(data: Value) {
     mutate(|h| {
-        if h.watch.is_some() && !h.stopping && !h.testing {
-            h.inventory.account("Antigravity", data);
+        if h.watch.is_some() && !h.stopping && !h.testing && h.store_account("Antigravity", data) {
             h.changed();
         }
     });
@@ -1012,55 +1024,32 @@ pub(crate) fn agy_status(data: Value) {
 fn inspect() {
     let mut next = crate::providers::detect();
     mutate(|h| {
+        let id = QUERY.get();
+        if h.stopping || h.testing || (id != 0 && id != h.refresh_id) {
+            return;
+        }
+        if h.inventory.scanned == next.scanned
+            && h.inventory.ready == next.ready
+            && h.inventory.detected == next.detected
+        {
+            return;
+        }
         next.accounts = std::mem::take(&mut h.inventory.accounts);
         h.inventory = next;
         h.changed();
     });
 }
-fn refresh(manual: bool) -> Result<(), String> {
-    let which = mutate(|h| {
-        if h.refreshing || h.testing || h.stopping || (!manual && h.watch.is_none()) {
-            return None;
-        }
-        h.refresh_id += 1;
-        h.refreshing = true;
-        h.changed();
-        Some(h.refresh_id)
-    });
-    let Some(id) = which else { return Ok(()) };
-    let end = move || {
-        mutate(|h| {
-            if h.refresh_id == id {
-                h.refreshing = false;
-                h.changed()
-            }
-        })
-    };
-    if thread::Builder::new()
-        .name("agenthub-usage".into())
-        .spawn(move || {
-            QUERY.set(id);
-            let _ = std::panic::catch_unwind(|| {
-                inspect();
-                if guard().refresh_id != id {
-                    return;
-                }
-                crate::usage::refresh(manual);
-            });
-            end();
-        })
-        .is_err()
-    {
-        end();
-        return Err("用量查询无法启动".into());
-    }
-    Ok(())
-}
 
 pub fn execute(j: Value) -> Result<Value, String> {
     let op = j["op"].as_str().ok_or("缺少操作")?;
     if op == "snapshot" {
-        return Ok(guard().snapshot());
+        // Only coalesced UI wakeups opt in. Explicit reads and time-based
+        // expiry use a full snapshot even if the revision has not changed.
+        let h = guard();
+        if j["ifRevision"].as_u64() == Some(h.revision) {
+            return Ok(json!({"ok":true,"unchanged":true}));
+        }
+        return Ok(h.snapshot());
     }
     if op == "desktopSetup" {
         return desktop::setup(&j);
@@ -1086,7 +1075,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
                 h.monitor(on)
             })?;
             if on {
-                refresh(false)?;
+                refresh::start(refresh::Request::Background)?;
             } else {
                 let _ = thread::Builder::new()
                     .name("agenthub-detect".into())
@@ -1101,7 +1090,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
         })?;
         if desktop {
             if on {
-                refresh(false)?;
+                refresh::start(refresh::Request::Background)?;
             }
             crate::providers::remember(on)?;
         }
@@ -1109,7 +1098,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
         if !can_receive() {
             return Err("请先退出演示".into());
         }
-        refresh(true)?;
+        refresh::start(refresh::Request::manual(&j)?)?;
     } else if op == "checkAgy" {
         antigravity::begin(&j)?;
     } else if op == "verifyThread" {

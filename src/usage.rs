@@ -317,24 +317,16 @@ fn claude() -> Reading {
     }
 }
 
-// Cache reads are local. A user's explicit refresh may also ask the
-// installed clients to update their account snapshots. No prompt is sent.
-pub(crate) fn refresh(manual: bool) {
-    for agent in ["ZCode", "Antigravity", "Codex", "Claude Code"] {
-        if !bridge::can_receive() {
-            return;
-        }
-        let reading = match agent {
-            "Antigravity" => antigravity::query(manual),
-            "ZCode" => zcode::query(manual),
-            "Codex" => codex(),
-            _ => claude(),
-        };
-        let value = reading.unwrap_or_else(|reason| json!({"usageError":reason, "manual":manual}));
-        if bridge::can_receive() {
-            bridge::account(agent, value);
-        }
-    }
+// Called on the quota worker. A background read never launches agy or Magpie.
+pub(crate) fn read_account(agent: &str, manual: bool) -> Value {
+    let reading = match agent {
+        "Antigravity" => antigravity::query(manual),
+        "ZCode" => zcode::query(manual),
+        "Codex" => codex(),
+        "Claude Code" => claude(),
+        _ => Err("未知用量来源"),
+    };
+    reading.unwrap_or_else(|reason| json!({"usageError":reason, "manual":manual}))
 }
 
 // The standard rollout / transcript formats use UTC. Unknown or local formats fall back

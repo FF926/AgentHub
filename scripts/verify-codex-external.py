@@ -61,10 +61,22 @@ def mock_control(listener, call, wait, root):
         assert reply("thread/read", dict(thread=meta))["threadId"] == SID
         child = dict(meta, id=CHILD, parentThreadId=SID)
         assert reply("thread/read", dict(thread=child))["threadId"] == CHILD
-        assert reply("thread/resume", dict(thread=meta)) == dict(threadId=SID, excludeTurns=True)
         field = dict(header="范围", id="q", question="选择任务？", isOther=True,
                      options=[dict(label="当前", description="只处理这个项目")])
         event = dict(threadId=SID, turnId="turn", itemId="call", questions=[field])
+        # While resume is in flight, its turn ends and the next turn asks a
+        # question. The old per-thread subscription must be gone before rejoin.
+        old = read_rpc(file)
+        assert old["method"] == "thread/resume" and old["params"]["threadId"] == SID
+        emit(dict(method="turn/completed", params=dict(threadId=SID, turnId="old")))
+        emit(dict(method="thread/status/changed", params=dict(threadId=SID, status=meta["status"])))
+        emit(dict(id=old["id"], result=dict(thread=meta)))
+        emit(dict(id=93, method="item/tool/requestUserInput", params=dict(event, turnId="old")))
+        assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=SID)
+        assert reply("thread/read", dict(thread=meta))["threadId"] == SID
+        wait(None)
+        assert reply("thread/resume", dict(thread=meta)) == dict(threadId=SID, excludeTurns=True)
+        emit(dict(id=old["id"], result=dict(thread=meta)))
         emit(dict(id=94, method="item/tool/requestUserInput", params=dict(event, threadId=CHILD)))
         emit(dict(id=95, method="item/tool/requestUserInput", params=event))
         row = wait("question")
@@ -81,8 +93,8 @@ def mock_control(listener, call, wait, root):
         wait(None)
         call("send", ok=False, id=row["id"], request=row["request"], text="失效")
         emit(dict(method="thread/status/changed", params=dict(threadId=SID, status=dict(type="idle"))))
-        assert read_rpc(file)["method"] == "thread/unsubscribe"
-        print("PASS Codex pending replay, exact request reply, duplicate, child and stale suppression.")
+        assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=SID)
+        print("PASS Codex late subscription cleanup, pending replay, exact reply, duplicate/child/stale suppression.")
 
 
 def check(hub, root):

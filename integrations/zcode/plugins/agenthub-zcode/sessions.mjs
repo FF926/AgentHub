@@ -281,6 +281,7 @@ export function adapter(ctx, owner, wake = () => {}) {
             }
 
             if (kind === 'answer') {
+                checked(['running', 'needs_attention'].includes(result.summary.status));
                 response.status = await reviews.answer(job);
                 return response;
             }

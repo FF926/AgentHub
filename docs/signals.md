@@ -1,18 +1,18 @@
-# AgentHub 0.6.0 Alpha 接入指南
+# AgentHub 0.7.0 Alpha 接入指南
 
 ## 套餐额度
 
-在智能体图标打开「用量与接入」，点「刷新用量」。百分比表示对应时段或套餐剩余量。0% 表示已用完，横线表示未取得读数。Windows 点击用量行查看详情，Mac 点击信息图标。短周期、周额度、单次会话费用各自独立。客户端数据缺失、过期或当前账号不明确时，不根据对话内容、Token 或金额推测百分比。
+点智能体图标打开「用量与接入」。用各行的刷新按钮单独查询，或点「刷新全部」。后台读取期间可继续手动刷新。百分比表示对应时段或套餐剩余量。0% 表示已用完，横线表示未取得读数。Windows 点击用量行查看详情，Mac 点击信息图标。短周期、周额度、单次会话费用各自独立。客户端数据缺失、过期或当前账号不明确时，不根据对话内容、Token 或金额推测百分比。
 
 ### ZCode
 
-1. 在 ZCode 打开「使用统计 → 个人套餐」并等待套餐数据加载。回到 AgentHub 点「刷新用量」。无需给聊天插件任何新增权限。
-2. 本机优先从 ZCode 桌面应用最新的 Local Storage 写入日志中读取有效的[套餐缓存](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/usageEntitlementCache.ts)。缓存期限为 10 分钟。如果原应用已压缩该日志或缓存过期，请重新打开套餐页。多份有效套餐无法区分时，AgentHub 暂停展示。Coding Plan 使用[官方额度定义](https://github.com/zai-org/ZCode/blob/main/docs/coding-plan-quota-remaining-api.md)。Start Plan 按客户端提供的模型额度分开显示。
+1. 在 ZCode 打开「使用统计 → 个人套餐」并等待套餐数据加载。回到 AgentHub 刷新 ZCode 这一项。无需给聊天插件任何新增权限。
+2. 本机优先从 ZCode 桌面应用最新的 Local Storage 写入日志中读取有效的[套餐缓存](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/usageEntitlementCache.ts)。缓存期限为 10 分钟。如果原应用已压缩该日志或缓存过期，请重新打开套餐页。多份有效套餐无法区分时，AgentHub 暂停展示。Coding Plan 使用[官方额度定义](https://github.com/zai-org/ZCode/blob/main/docs/coding-plan-quota-remaining-api.md)。Start Plan 按客户端提供的模型额度分开显示。可识别的团队额度支持 `CREDIT_LIMIT`。遇到同一周期的冲突读数不拼接。MCP 月度或服务端次数单独展示，即使只有这一项也可以查看。
 3. 若没有可用的 ZCode 快照，自动检查使用 Magpie 近期的 ZCode 用量卡。手动刷新时也可调用已安装、已授权的本机 `magpie quota refresh zcode --json`。如找不到程序，可将 `AGENTHUB_MAGPIE` 指向原生 magpie 可执行文件的绝对路径。请核对用量详情标出的来源，两个客户端可能登录不同账号。
 
 ### Antigravity
 
-手动刷新时，登录过的 [agy CLI](https://antigravity.google/docs/cli/commands/usage/) 1.5.22 及以上使用 `agy usage --json`，旧版使用 `agy -p /usage --output-format json`。API 密钥模式可能没有套餐额度。客户端可能返回多个模型组，主条只显示同一组的余量，其余读数在详情中。手动读数最多使用 30 分钟，过了重置时间即失效。App 的 Sidecar 只负责发送，授权回复不代表能读取套餐。
+手动刷新时，登录过的 [agy CLI](https://antigravity.google/docs/cli/commands/usage/) 1.5.22 及以上使用 `agy usage --json`，旧版使用 `agy -p /usage --output-format json`。API 密钥模式可能没有套餐额度。客户端可能返回多个模型组，主条只显示同一组的余量，其余读数在详情中。只有数量时显示实际剩余数。剩余 0 和 0% 都会保留，缺少总量时不估算百分比。手动读数最多使用 30 分钟，过了重置时间即失效。App 的 Sidecar 只负责发送，授权回复不代表能读取套餐。
 
 自动刷新仅读取最近 15 分钟内的本机状态行、Magpie 或 Agent HUD 快照。若要从交互式 agy 更新，在 `~/.gemini/antigravity-cli/settings.json` 中按[官方说明](https://antigravity.google/docs/cli/statusline/)合并以下设置。已有自定义状态行时请保留原设置，使用手动刷新即可。
 
@@ -44,7 +44,7 @@
 ### ZCode 桌面
 
 1. 在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
-2. 安装或更新 `agenthub-zcode` 到 0.6.0。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
+2. 安装或更新 `agenthub-zcode` 到 0.7.0。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
 3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件每批报告最多 32 条可写任务，优先核对当前打开的完整会话编号。若近期列表未收录它，插件会向宿主查询该编号的摘要。点击「重新核对」只会刷新身份和权限，草稿不会自动发送。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
 4. 通过插件发送普通消息后，排队不意味着已经执行。原生交互要求 ZCode 支持实时问题协议且项目在授权范围内。普通项目优先开启[ZCode 本机问答](zcode-interactions.md)。停用时请在 ZCode 的插件管理关闭或卸载此扩展。
 
@@ -108,8 +108,8 @@ Claude Code 的本机 CLI、`AGENTHUB_CLAUDE` 和可选实时问答钩子见[Cla
 从 AgentHub 新建的 ZCode 和 Antigravity 托管会话使用 ACP 1 协议，属于**实验功能**。协议验证使用模拟客户端，未完成真实账号端到端验证。只需按使用的客户端完成以下设置。仅查看历史记录时可跳过本节。
 
 1. **ZCode** 需要额外安装可信的第三方 `zcode-acp-server`。确认它支持 `zcode-acp server`，并按该工具要求完成账号配置。若自动检测失败，让 `AGENTHUB_ZCODE_ACP` 指向 `zcode-acp` 可执行文件，或 npm 包中 `node_modules/zcode-acp-server/dist/cli.js` 的绝对路径。使用 JS 入口时还需确保应用能找到 `node`。Windows 请用原生 `.exe` 或 JS 入口，`.cmd` 启动脚本不可用。
-2. **Antigravity** 需要完成登录且支持 `agy acp` 的原生 `agy` 命令行程序。若存在同名 IDE 启动器，将 `AGENTHUB_AGY` 指向实际 CLI 的绝对路径，Windows 选择 `agy.exe`。在用量页手动点「刷新用量」时，AgentHub 还会调用 `agy -p /usage --output-format json`，仅显示 Gemini 的有效短周期和周额度。
-3. 设置对应的环境变量时只填文件路径，应用自行添加 `server` 或 `acp` 参数。请确保启动 AgentHub 的进程能继承这些变量。重启后点「刷新用量」检查接入状态，点「新建」，选择智能体、可信项目目录，发送一条简短任务。第一轮正常结束后，在同一张卡片中发送下一条消息。空闲 15 分钟后连接会关闭。
+2. **Antigravity** 需要完成登录且支持 `agy acp` 的原生 `agy` 命令行程序。若存在同名 IDE 启动器，将 `AGENTHUB_AGY` 指向实际 CLI 的绝对路径，Windows 选择 `agy.exe`。在用量页手动点「刷新全部」时，AgentHub 还会调用 `agy -p /usage --output-format json`，仅显示 Gemini 的有效短周期和周额度。
+3. 设置对应的环境变量时只填文件路径，应用自行添加 `server` 或 `acp` 参数。请确保启动 AgentHub 的进程能继承这些变量。重启后点「刷新全部」检查接入状态，点「新建」，选择智能体、可信项目目录，发送一条简短任务。第一轮正常结束后，在同一张卡片中发送下一条消息。空闲 15 分钟后连接会关闭。
 
 AgentHub 可在自己创建的 ACP 会话和经核实、明确恢复的 Antigravity CLI 会话中处理回复。兼容客户端发出单字段文本或单选题时可直接回答，部分权限请求可选择单次允许或拒绝。请先核对工具和参数。客户端和第三方适配器能接触你提供的任务与项目内容，可能按其配置联网、操作文件或产生费用。AgentHub 不要求粘贴凭据，也不会代为登录。
 

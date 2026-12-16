@@ -44,6 +44,7 @@ const TRAY_LOST: u32 = CHANGE + 6;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
 const COPY_ACK: usize = 43;
+const QUOTA_EXPIRY: usize = 44;
 static PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
  static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
@@ -73,7 +74,7 @@ enum Cmd {
     Fold,
     New,
     StartWith(&'static str),
-    Refresh,
+    Refresh(Option<&'static str>),
     CancelQueue(Target),
     Verify(Target),
     Recheck(Target),
@@ -134,6 +135,16 @@ struct Press {
     draggable: bool,
     hwnd: HWND,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PetFrame {
+    dpi: i32,
+    x: i32,
+    y: i32,
+    count: usize,
+    bounce: bool,
+}
+
 struct App {
     hwnd: HWND,
     pet: HWND,
@@ -169,6 +180,8 @@ struct App {
     offset: usize,
     quiet: bool,
     pet_on: bool,
+    pet_frame: Option<PetFrame>,
+    pet_bouncing: bool,
     hidden: bool,
     press: Option<Press>,
     position: POINT,
@@ -257,6 +270,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostMessageW(hwnd, REFLOW, 0, 0);
             0
         }
+        WM_TIMECHANGE if !pet => {
+            PostMessageW(hwnd, CHANGE, 1, 0);
+            0
+        }
         WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
             let hot = pet || VIEW.with(|v| v.borrow().hover.is_some());
             SetCursor(LoadCursorW(
@@ -333,8 +350,30 @@ impl App {
         }
     }
     unsafe fn snapshot(&mut self) -> Value {
-        let before = self.snapshot.take();
-        self.snapshot = agenthub::request(json!({"op":"snapshot"}));
+        self.apply_snapshot(agenthub::request(json!({"op":"snapshot"})))
+    }
+
+    // Quotas can expire with no new agent event. A one-shot timer reads the
+    // current projection, without scheduling any provider probes.
+    unsafe fn arm_expiry(&self) {
+        KillTimer(self.hwnd, QUOTA_EXPIRY);
+        let time = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        if let Some(end) = next_expiry(&self.snapshot, time.as_secs()) {
+            let ms = end
+                .saturating_mul(1000)
+                .saturating_sub(time.as_millis() as u64);
+            SetTimer(
+                self.hwnd,
+                QUOTA_EXPIRY,
+                ms.clamp(10, i32::MAX as u64) as u32,
+                None,
+            );
+        }
+    }
+
+    unsafe fn apply_snapshot(&mut self, next: Value) -> Value {
+        let before = std::mem::replace(&mut self.snapshot, next);
+        self.arm_expiry();
         let count = filtered(&self.snapshot, self.tab).len();
         self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4);
         // Verification and dispatch are asynchronous. Follow only an exact
@@ -418,25 +457,40 @@ impl App {
         self.error.clear();
         self.navigate(Page::Detail(key), false);
     }
-    unsafe fn update(&mut self) {
+    unsafe fn update(&mut self, conditional: bool) {
         PENDING.store(false, Ordering::Release);
-        let before = self.snapshot();
-        self.reveal_prompt(&before);
-        let mut bounce = false;
-        if !self.quiet && self.demo() == (before["demo"] == true) {
-            let event = sessions(&self.snapshot).iter().find(|t| {
-                let status = s(t, "status");
-                let incoming = t["liveHook"] == true && status != "running";
-                if !incoming && !pending(t) && !matches!(status, "done" | "error") {
-                    return false;
+        let before =
+            if let Some(revision) = self.snapshot["revision"].as_u64().filter(|_| conditional) {
+                let response = agenthub::request(json!({"op":"snapshot","ifRevision":revision}));
+                if response["ok"] == true && response["unchanged"] == true {
+                    return;
                 }
-                let last = sessions(&before).iter().find(|v| v["id"] == t["id"]);
-                last.map_or(incoming || pending(t), |v| {
-                    v["status"] != t["status"]
-                        || (pending(t) && v["request"] != t["request"])
-                        || (incoming && n(t, "hookAt") > n(v, "hookAt"))
+                if response["ok"] == true {
+                    self.apply_snapshot(response)
+                } else {
+                    self.snapshot()
+                }
+            } else {
+                self.snapshot()
+            };
+        self.reveal_prompt(&before);
+        if !self.quiet && self.demo() == (before["demo"] == true) {
+            let event = sessions(&self.snapshot)
+                .iter()
+                .filter(|t| {
+                    let status = s(t, "status");
+                    let incoming = t["liveHook"] == true && status != "running";
+                    if !incoming && !pending(t) && !matches!(status, "done" | "error") {
+                        return false;
+                    }
+                    let last = sessions(&before).iter().find(|v| v["id"] == t["id"]);
+                    last.map_or(incoming || pending(t), |v| {
+                        v["status"] != t["status"]
+                            || (pending(t) && v["request"] != t["request"])
+                            || (incoming && n(t, "hookAt") > n(v, "hookAt"))
+                    })
                 })
-            });
+                .min_by_key(|row| priority(row));
             if let Some(t) = event {
                 self.balloon = Some(target(t));
                 let description = match s(t, "status") {
@@ -453,15 +507,11 @@ impl App {
                 );
                 self.tray(NIM_MODIFY, Some(&text));
                 if self.pet_on {
-                    SetTimer(self.hwnd, PET_ANIM, 260, None);
-                    bounce = true;
+                    self.pet_bouncing = SetTimer(self.hwnd, PET_ANIM, 260, None) != 0;
                 }
             }
         }
         self.refresh();
-        if bounce {
-            self.draw_pet(true);
-        }
     }
     unsafe fn save_draft(&mut self) {
         if let Some(page) = self.bound.as_ref() {
@@ -495,35 +545,66 @@ impl App {
         }
         KillTimer(self.hwnd, AUTO_CLOSE);
     }
-    unsafe fn draw_pet(&self, bounce: bool) {
+    /// Return true only when a new visible pet frame was submitted. WM_PAINT
+    /// can always recover the last frame when Windows uncovers the window.
+    unsafe fn draw_pet(&mut self) -> bool {
         if !self.pet_on {
-            ShowWindow(self.pet, SW_HIDE);
-            return;
+            if self.pet_frame.take().is_some() {
+                ShowWindow(self.pet, SW_HIDE);
+            }
+            if self.pet_bouncing {
+                KillTimer(self.hwnd, PET_ANIM);
+                self.pet_bouncing = false;
+            }
+            return false;
+        }
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|p| p.hwnd == self.pet && p.drag)
+        {
+            return false;
         }
         let d = GetDpiForWindow(self.pet).clamp(72, 480) as i32;
-        let mut pet = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
-        pet.otter(Area(6, if bounce { 2 } else { 12 }, 94, 94));
         let count = sessions(&self.snapshot)
             .iter()
             .filter(|t| pending(t))
             .count();
+        let r = work(self.pet_pos);
+        let (w, h) = (px(d, 108), px(d, 112));
+        let key = PetFrame {
+            dpi: d,
+            x: clamp(self.pet_pos.x, r.left, r.right - w),
+            y: clamp(self.pet_pos.y, r.top, r.bottom - h),
+            count,
+            bounce: self.pet_bouncing,
+        };
+        if self.pet_frame == Some(key) {
+            return false;
+        }
+        let mut pet = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
+        pet.otter(Area(6, if key.bounce { 2 } else { 12 }, 94, 94));
         if count != 0 {
             pet.fill(Area(79, 6, 25, 25), 12, AMBER);
             pet.center(Area(79, 6, 25, 25), count.to_string(), -13, BASE);
         }
         PET_VIEW.with(|view| view.replace(pet));
-        let r = work(self.pet_pos);
-        let (w, h) = (px(d, 108), px(d, 112));
-        SetWindowPos(
+        if SetWindowPos(
             self.pet,
             HWND_TOPMOST,
-            clamp(self.pet_pos.x, r.left, r.right - w),
-            clamp(self.pet_pos.y, r.top, r.bottom - h),
+            key.x,
+            key.y,
             w,
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        ) != 0
+        {
+            self.pet_frame = Some(key);
+        } else {
+            self.pet_frame = None;
+        }
         invalidate(self.pet);
+        true
     }
     // The core keeps only one history window alive. Changes in the rest of
     // the HUD must not cause file reads or reset an in-progress scroll.
@@ -676,7 +757,7 @@ impl App {
         f.focus = self.focused;
         VIEW.with(|v| v.replace(f));
         invalidate(self.hwnd);
-        self.draw_pet(false);
+        self.draw_pet();
     }
     fn operation(&mut self, j: Value) -> bool {
         let r = agenthub::request(j);
@@ -1120,9 +1201,9 @@ impl App {
                     self.page(Page::Start(agent));
                 }
             }
-            Cmd::Refresh => {
-                if !self.demo() && self.snapshot["refreshing"] != true {
-                    self.operation(json!({"op":"refresh"}));
+            Cmd::Refresh(agent) => {
+                if let Some(req) = refresh_command(&self.snapshot, agent) {
+                    self.operation(req);
                 }
             }
             Cmd::CancelQueue(key) => {
@@ -1340,10 +1421,100 @@ impl App {
         }
     }
 
+    unsafe fn smoke_pet(&mut self) -> bool {
+        self.pet_on = true;
+        if !self.draw_pet() || self.pet_frame.is_none() {
+            return false;
+        }
+        // A monitor change can update DPI as a result of the initial placement.
+        self.draw_pet();
+        let redraws = (0..100).filter(|_| self.draw_pet()).count();
+        if redraws != 0 {
+            return false;
+        }
+        self.pet_bouncing = true;
+        if !self.draw_pet() || self.draw_pet() {
+            return false;
+        }
+        self.pet_bouncing = false;
+        if !self.draw_pet() {
+            return false;
+        }
+        self.pet_frame.as_mut().unwrap().dpi += 1;
+        if !self.draw_pet() {
+            return false;
+        }
+        self.snapshot["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"status":"approval"}));
+        let badge_changed = self.draw_pet();
+        self.snapshot["sessions"].as_array_mut().unwrap().pop();
+        if !badge_changed || !self.draw_pet() {
+            return false;
+        }
+        self.pet_on = false;
+        self.draw_pet();
+        self.pet_frame.is_none()
+    }
+
+    unsafe fn smoke_usage(&mut self) -> bool {
+        // These readings are confined to this demo frame. Never probe a
+        // real provider in the UI smoke test.
+        let original = self.snapshot.clone();
+        let Some(rows) = self.snapshot["providers"].as_array_mut() else {
+            return false;
+        };
+        for row in rows {
+            match s(row, "agent") {
+                "Antigravity" => {
+                    *row = json!({"agent":"Antigravity","source":"演示","quotaAmount":0,"weeklyAmount":451});
+                }
+                "ZCode" => {
+                    *row = json!({"agent":"ZCode","source":"演示","usageDetail":"MCP 剩余 0 / 100 次"});
+                }
+                _ => {}
+            }
+        }
+        self.refresh();
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-usage.bmp")) {
+            return false;
+        }
+        let usage = self.layout(96);
+        if usage.hits.iter().filter(|(_,c)| matches!(c,Cmd::Meter(_))).count() < AGENTS.len()
+            || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("MCP 剩余 0 / 100 次") && text.contains("模型额度未知")))
+            || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("剩余 0") && text.contains("剩余 451"))) {
+            return false;
+        }
+        // Check hit testing at different scale factors without executing a click.
+        self.snapshot["demo"] = json!(false);
+        for dpi in [96, 144, 192] {
+            let frame = self.layout(dpi);
+            for target in std::iter::once(None).chain(AGENTS.into_iter().map(Some)) {
+                let Some((area, _)) = frame
+                    .hits
+                    .iter()
+                    .find(|(_, cmd)| *cmd == Cmd::Refresh(target))
+                else {
+                    return false;
+                };
+                let hit = frame.at(px(dpi, area.0 + area.2 / 2), px(dpi, area.1 + area.3 / 2));
+                if hit
+                    .and_then(|i| frame.hits.get(i))
+                    .is_none_or(|(_, cmd)| *cmd != Cmd::Refresh(target))
+                {
+                    return false;
+                }
+            }
+        }
+        self.snapshot = original;
+        true
+    }
+
     // CI exercises the actual native controls against isolated data, including
     // two equal project names, a hidden draft, readback, and a single approval.
     unsafe fn smoke_actions(&mut self) -> bool {
-        if !self.demo() {
+        if !self.demo() || !self.smoke_pet() {
             return false;
         }
         let find = |status: &str| {
@@ -1579,18 +1750,12 @@ impl App {
         self.act(Cmd::Open(q.clone()));
         let draft = "先重试 3 次，仍然失败就记录图幅编号。";
         SetWindowTextW(self.input, wide(draft).as_ptr());
-        self.act(Cmd::Usage);
-        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-usage.bmp")) {
+        self.update(true);
+        if read_text(self.input) != draft {
             return false;
         }
-        let usage = self.layout(96);
-        if usage
-            .hits
-            .iter()
-            .filter(|(_, c)| matches!(c, Cmd::Meter(_)))
-            .count()
-            < AGENTS.len()
-        {
+        self.act(Cmd::Usage);
+        if !self.smoke_usage() {
             return false;
         }
         self.act(Cmd::Open(q.clone()));
@@ -1680,10 +1845,7 @@ impl App {
             let key = if notify {
                 self.balloon.clone()
             } else {
-                sessions(&self.snapshot)
-                    .iter()
-                    .find(|t| pending(t))
-                    .map(target)
+                first_pending(&self.snapshot)
             };
             let cmd = key
                 .filter(|k| resolve(&self.snapshot, k).is_some())
@@ -1789,6 +1951,7 @@ impl App {
                     let at = cursor();
                     let r = work(at);
                     if pet {
+                        self.pet_frame = None;
                         self.pet_pos = POINT {
                             x: pos.left,
                             y: pos.top,
@@ -1948,7 +2111,7 @@ impl App {
             return true;
         }
         if ctrl && key == VK_R && self.page == Page::Usage {
-            self.act(Cmd::Refresh);
+            self.act(Cmd::Refresh(None));
             return true;
         }
         if m.hwnd == self.input && key == VK_RETURN && ctrl {
@@ -2027,7 +2190,7 @@ impl App {
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
         match m.message {
-            CHANGE => self.update(),
+            CHANGE => self.update(m.wParam == 0),
             TRAY => match m.lParam as u32 {
                 WM_LBUTTONUP | NIN_SELECT => self.alert_open(false),
                 NIN_BALLOONUSERCLICK => self.alert_open(true),
@@ -2100,8 +2263,10 @@ impl App {
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
                 KillTimer(self.hwnd, PET_ANIM);
-                self.draw_pet(false);
+                self.pet_bouncing = false;
+                self.draw_pet();
             }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == QUOTA_EXPIRY => self.update(false),
             _ if m.hwnd == self.hwnd || m.hwnd == self.pet => return self.mouse(m),
             _ => return false,
         }
@@ -2272,6 +2437,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         offset: 0,
         quiet: false,
         pet_on: demo_launch && !smoke,
+        pet_frame: None,
+        pet_bouncing: false,
         hidden: false,
         press: None,
         position: POINT {

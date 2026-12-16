@@ -32,9 +32,10 @@ def verify(hub, live):
                 assert r['ok'], r
                 return r
 
-            def emit(fraction):
+            def emit(fraction=None):
                 data = dict(email='private@example.invalid', transcript_path='/hidden/dialogue',
-                            quota={'gemini-5h': dict(remaining_fraction=fraction),
+                            quota={'gemini-5h': (dict(remaining_fraction=fraction) if fraction is not None else
+                                                dict(remaining_amount=0, title='/hidden/dialogue')),
                                    'gemini-weekly': dict(remaining_fraction=.76)})
                 result = subprocess.run([binary, '--antigravity-statusline'], env=env, cwd=root,
                                         input=json.dumps(data), text=True, encoding='utf-8',
@@ -42,29 +43,45 @@ def verify(hub, live):
                 output = result.stdout + report.read_text(encoding='utf-8')
                 assert 'private@' not in output and '/hidden/' not in output
                 assert '76%' in result.stdout
+                if fraction is None:
+                    assert '剩余 0' in result.stdout and '0%' not in result.stdout
+                    assert json.loads(report.read_text(encoding='utf-8'))['pools']['Gemini']['5 小时'][0] == {'amount': 0}
 
-            def values():
+            def provider():
                 s = call('snapshot')
                 assert not s['sessions']
                 a = next(row for row in s['providers'] if row['agent'] == 'Antigravity')
-                return a['quota'], a['weekly']
+                assert 'private@' not in str(a) and '/hidden/' not in str(a)
+                return a
+
+            def values():
+                a = provider()
+                return a['quota'], a['weekly'], a.get('quotaAmount')
+
+            def wait_write():
+                # The status-line process debounces multiple writes in one second.
+                at = json.loads(report.read_text(encoding='utf-8'))['at']
+                while time.time() < at + 1.05:
+                    time.sleep(.05)
 
             try:
                 call('watch', enabled=True)
-                assert values() == (-1, -1)
-                emit(0)
-                if not live:
-                    call('refresh')
-                for _ in range(125):
-                    if values() == (0, 76):
-                        break
-                    time.sleep(.04)
-                assert values() == (0, 76), values()
+                assert values() == (-1, -1, None)
+                for fraction, expected in [(0, (0, 76, None)), (None, (-1, 76, 0))]:
+                    if report.exists():
+                        wait_write()
+                    emit(fraction)
+                    if not live:
+                        call('refresh')
+                    for _ in range(125):
+                        if values() == expected:
+                            break
+                        time.sleep(.04)
+                    assert values() == expected, values()
+                    assert provider()['source'] == 'Gemini · agy 状态行'
                 call('watch', enabled=False)
                 before = values()
-                # The status-line process debounces multiple writes in one second.
-                while time.time() < json.loads(report.read_text())['at'] + 1.05:
-                    time.sleep(.05)
+                wait_write()
                 emit(.97)
                 assert values() == before
                 call('shutdown')
@@ -74,7 +91,7 @@ def verify(hub, live):
                 if child.poll() is None:
                     child.kill()
                     child.wait()
-    print('PASS Antigravity status line, redaction, 0% and weekly, observation off, ' +
+    print('PASS Antigravity status line, redaction, zero percent vs zero units, weekly, observation off, ' +
           ('authenticated IPC' if live else 'cached fallback'))
 
 

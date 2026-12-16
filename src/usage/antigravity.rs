@@ -17,7 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FAILURE: &str = "agy 未返回套餐百分比。请检查登录，API 密钥模式无套餐额度";
+const FAILURE: &str = "agy 查询失败，请检查登录。API 密钥模式无套餐额度";
+const TIMEOUT_ERROR: &str = "agy 额度查询超时，请稍后刷新";
 const SETUP: &str = "请安装并登录 Antigravity CLI，再点刷新用量";
 const MAX: u64 = 512 * 1024;
 const FRESH: u64 = 900;
@@ -57,11 +58,15 @@ fn run(path: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, &'stati
             })
             .map_err(|_| FAILURE)?;
         let until = Instant::now() + timeout;
-        let data = rx.recv_timeout(timeout).map_err(|_| FAILURE)?;
+        let data = rx.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => TIMEOUT_ERROR,
+            mpsc::RecvTimeoutError::Disconnected => FAILURE,
+        })?;
         loop {
             match child.try_wait() {
                 Ok(Some(s)) if s.success() => return Ok(data),
                 Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
+                Ok(None) => return Err(TIMEOUT_ERROR),
                 _ => return Err(FAILURE),
             }
         }
@@ -186,7 +191,7 @@ pub(super) fn query(manual: bool) -> Reading {
         .or_else(|| cached(true, now))
         .ok_or(failure)?;
     if manual {
-        data["usageError"] = json!("实时查询失败，显示近期本机缓存");
+        data["usageError"] = json!(format!("{failure}。显示近期本机缓存"));
     }
     Ok(data)
 }
@@ -239,13 +244,20 @@ pub fn status_line() {
     let Ok(out) = sample.render(now, now, FRESH, "agy") else {
         return;
     };
-    let labels = [("quotaLabel", "quota"), ("weeklyLabel", "weekly")]
-        .iter()
-        .filter_map(|(name, key)| {
-            Some(format!("{} {}%", out[*name].as_str()?, out[*key].as_u64()?))
+    let labels = [
+        ("quotaLabel", "quota", "quotaAmount"),
+        ("weeklyLabel", "weekly", "weeklyAmount"),
+    ]
+    .iter()
+    .filter_map(|&(name, key, amount)| {
+        let label = out[name].as_str()?;
+        Some(match out[key].as_u64() {
+            Some(percent) => format!("{label} {percent}%"),
+            None => format!("{label} 剩余 {}", out[amount].as_u64()?),
         })
-        .collect::<Vec<_>>()
-        .join(" · ");
+    })
+    .collect::<Vec<_>>()
+    .join(" · ");
     println!("{} · {labels}", out["source"].as_str().unwrap_or("agy"));
     if !ipc::location()
         .and_then(|p| store(p, &sample.encode(now)))

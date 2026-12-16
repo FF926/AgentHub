@@ -40,6 +40,106 @@ fn priorities_are_stable() {
 }
 
 #[test]
+fn active_actions_before_readonly_events_even_on_the_waiting_tab() {
+    let mut view = json!({"sessions":[
+        {"id":"log","request":"x","status":"question","readonly":true},
+        {"id":"stale","request":"","status":"approval","readonly":false,"detail":"old"},
+        {"id":"q","request":"q1","status":"question","readonly":false,"canText":true},
+        {"id":"a","request":"a1","status":"approval","readonly":false,"detail":"test"},
+        {"id":"job","status":"running"}
+    ]});
+    for tab in [0, 1] {
+        let rows = filtered(&view, tab);
+        assert_eq!(
+            rows.iter().take(4).map(|r| s(r, "id")).collect::<Vec<_>>(),
+            ["q", "a", "log", "stale"]
+        );
+    }
+    assert_eq!(first_pending(&view).unwrap().id, "q");
+    view["sessions"][2]["delivery"] = json!("pending");
+    assert_eq!(first_pending(&view).unwrap().id, "a");
+    view["sessions"][3]["readonly"] = json!(true);
+    assert_eq!(first_pending(&view).unwrap().id, "log");
+    assert!(first_pending(&json!({})).is_none());
+}
+
+#[test]
+fn usage_actions_remain_scoped_when_a_background_refresh_is_busy() {
+    let mut view = json!({"refreshing":true,"refreshingAgent":"","refreshingAll":false});
+    for name in AGENTS {
+        assert_eq!(
+            refresh_command(&view, Some(name)),
+            Some(json!({"op":"refresh","agent":name}))
+        );
+    }
+    assert_eq!(refresh_command(&view, None), Some(json!({"op":"refresh"})));
+    assert_eq!(refresh_command(&view, Some("unknown")), None);
+    view["refreshingAgent"] = json!("ZCode");
+    assert!(refresh_command(&view, Some("ZCode")).is_none());
+    assert!(refresh_command(&view, Some("Codex")).is_some());
+    assert!(refresh_command(&view, None).is_some());
+    view["refreshingAll"] = json!(true);
+    assert!(refresh_command(&view, None).is_none());
+    for name in AGENTS {
+        assert!(refresh_command(&view, Some(name)).is_none());
+    }
+    view["refreshingAll"] = json!(false);
+    view["demo"] = json!(true);
+    assert!(refresh_command(&view, None).is_none());
+    assert!(refresh_command(&view, Some("Antigravity")).is_none());
+}
+
+#[test]
+fn amounts_are_not_percentages_and_expire_per_window() {
+    let data = json!({"agent":"Antigravity","quotaAmount":0,"resetAt":600,
+        "weeklyAmount":450,"weeklyResetAt":720,"expiresAt":850});
+    assert_eq!(remaining(&data, false, 599), None);
+    assert_eq!(reading(&data, false, 599), Some(Reading::Amount(0)));
+    assert_eq!(reading(&data, true, 599), Some(Reading::Amount(450)));
+    assert_eq!(pill_value(&data, 599), "余0");
+    assert_eq!(pill_value(&data, 600), "周余450");
+    assert_eq!(pill_value(&data, 720), "");
+    let large = json!({"quotaAmount":3456789,"expiresAt":900});
+    assert_eq!(reading(&large, false, 899).unwrap().label(), "3456789");
+    assert_eq!(pill_value(&large, 899), "余9999+");
+    assert_eq!(pill_value(&large, 900), "");
+    for bad in [
+        json!({"quotaAmount":1.5}),
+        json!({"quotaAmount":-1}),
+        json!({"quotaAmount":451,"quota":15}),
+    ] {
+        assert_eq!(reading(&bad, false, 0), None);
+    }
+}
+
+#[test]
+fn independent_tool_reading_and_one_shot_expiry_ignore_old_deadlines() {
+    let snapshot = json!({"providers":[
+        {"agent":"ZCode","usageDetail":"MCP 剩余 0 次","detailAt":100,"detailExpiresAt":120,"expiresAt":250},
+        {"agent":"Antigravity","quotaAmount":11,"resetAt":140,"weekly":72,"weeklyResetAt":200}
+    ]});
+    let z = provider(&snapshot, "ZCode");
+    assert!(pill_value(z, 119).is_empty());
+    assert_eq!(usage_detail(z, 119), "MCP 剩余 0 次");
+    assert_eq!(strip_agents(&snapshot, 119), ["ZCode", "Antigravity"]);
+    assert_eq!(usage_detail(z, 120), "");
+    let newer_detail =
+        json!({"usageDetail":"MCP","detailAt":100,"expiresAt":110,"detailExpiresAt":120});
+    assert_eq!(usage_detail(&newer_detail, 119), "MCP");
+    assert_eq!(usage_detail(&newer_detail, 120), "");
+    assert_eq!(strip_agents(&snapshot, 120), ["Antigravity"]);
+    for (now, next) in [
+        (119, Some(120)),
+        (120, Some(140)),
+        (140, Some(200)),
+        (200, Some(250)),
+        (250, None),
+    ] {
+        assert_eq!(next_expiry(&snapshot, now), next);
+    }
+}
+
+#[test]
 fn providers_never_substitute_aggregate_tokens_for_quota() {
     let view = json!({"providers":[
         {"agent":"ZCode", "costUsd":3.73, "tokens":15, "quota":-1},

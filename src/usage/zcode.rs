@@ -16,7 +16,10 @@ use std::{
 
 const TTL: u64 = 600; // ZCode's USAGE_ENTITLEMENT_CACHE_TTL_MS
 const MISSING: &str = "请打开 ZCode 套餐用量页后刷新，或在 Magpie 登录 ZCode";
-const MULTI: &str = "有多个有效 ZCode 账户，请在 ZCode 打开当前套餐并稍后刷新";
+const MULTI: &str = "检测到多份有效 ZCode 套餐，请在原客户端核对当前账号后稍后刷新";
+const CONFLICT: &str = "同一 ZCode 周期有冲突读数，请在原客户端重新加载套餐";
+const STALE: &str = "ZCode 套餐缓存已过期，请重新打开用量页再刷新";
+const UNAVAILABLE: &str = "ZCode 暂未返回有效额度，请在用量页核对套餐";
 
 fn user_dir() -> Option<PathBuf> {
     work_dir().ok()
@@ -46,26 +49,85 @@ fn fresh(at: u64, now: u64) -> bool {
     at != 0 && now.checked_sub(at).is_some_and(|age| age < TTL)
 }
 
+// Never forward raw client messages, account names or provider identifiers.
+fn snapshot_error(snapshot: &Value) -> &'static str {
+    match snapshot["unavailableReason"].as_str() {
+        Some("not_authenticated") => "请先在 ZCode 登录账号，再刷新用量",
+        Some("not_configured") => "请在 ZCode 中配置套餐连接，再刷新用量",
+        Some("no_plan") => match snapshot["teamPlanUnavailableReason"].as_str() {
+            Some("unassigned") => "ZCode 当前团队未分配额度，请核对所选项目",
+            Some("expired") => "ZCode 团队套餐已过期，请核对所选项目",
+            _ if snapshot["startPlanExpired"] == true => "ZCode 体验套餐已过期",
+            _ => "ZCode 当前连接没有有效套餐",
+        },
+        None if snapshot["authenticated"] == false => "请先在 ZCode 登录账号，再刷新用量",
+        _ => UNAVAILABLE,
+    }
+}
+
+// ZCode has two different tool meters. A server aggregate is scoped to
+// a personal or team connection. Its usage is the USED count, not the cap.
+fn server_mcp(snapshot: &Value, now: u64) -> Option<(u64, Option<u64>)> {
+    let context = &snapshot["context"];
+    let mcp = &snapshot["mcpQuota"];
+    let scope = &mcp["scope"];
+    match (context["scope"].as_str()?, scope["targetType"].as_str()?) {
+        ("personal", "PERSONAL") => {}
+        ("team", "TEAM") => {
+            for key in ["organizationId", "projectId"] {
+                if context[key].as_str()?.trim().is_empty() || context[key] != scope[key] {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    let limit = &mcp["aggregate"];
+    if limit["type"] != "MCP_USAGE_LIMIT" {
+        return None;
+    }
+    let end = if limit["nextResetTime"].is_null() {
+        None
+    } else {
+        Some(seconds(&limit["nextResetTime"]).filter(|t| *t > now)?)
+    };
+    Some((limit["remaining"].as_u64()?, end))
+}
+
 fn desktop(records: &[Value], now: u64) -> Reading {
+    let mut failure = MISSING;
     let mut active = records.iter().filter_map(|row| {
         let cached = seconds(&row["cachedAt"])?;
         let snapshot = &row["snapshot"];
-        let at = seconds(&snapshot["generatedAt"])?.min(cached);
-        (fresh(cached, now)
-            && fresh(at, now)
-            && snapshot["authenticated"] == true
-            && snapshot["unavailableReason"].is_null())
-        .then_some((snapshot, at))
+        let at = seconds(&snapshot["generatedAt"])?;
+        if !fresh(cached, now) || !fresh(at, now) {
+            if records.len() == 1 && at <= now && cached <= now {
+                failure = STALE;
+            }
+            return None;
+        }
+        if snapshot["authenticated"] != true || !snapshot["unavailableReason"].is_null() {
+            if records.len() == 1 {
+                failure = snapshot_error(snapshot);
+            }
+            return None;
+        }
+        Some((snapshot, at.min(cached)))
     });
-    let (snapshot, at) = active.next().ok_or(MISSING)?;
+    let Some((snapshot, at)) = active.next() else {
+        return Err(failure);
+    };
     if active.next().is_some() {
         return Err(MULTI);
     }
     let plan = &snapshot["quota"];
     let start = plan["level"] == "Start";
     let mut result = Sample::new(at, now, "ZCode 本机缓存");
-    for limit in plan["limits"].as_array().ok_or(MISSING)? {
+    for limit in plan["limits"].as_array().into_iter().flatten() {
         let reset = seconds(&limit["nextResetTime"]);
+        if reset.is_none() && !limit["nextResetTime"].is_null() {
+            continue;
+        }
         if start {
             if limit["meter"].as_str().is_some_and(|m| m != "model_usage")
                 || seconds(&limit["periodStart"]).is_some_and(|s| s > now)
@@ -82,16 +144,32 @@ fn desktop(records: &[Value], now: u64) -> Reading {
                 limit["number"].as_f64(),
                 end,
             );
-        } else if limit["type"] == "TOKENS_LIMIT" {
+        } else if matches!(
+            limit["type"].as_str(),
+            Some("TOKENS_LIMIT" | "CREDIT_LIMIT")
+        ) {
+            // Z.ai team plans can omit the five-hour count. Do not infer
+            // a period from array order or from a nonstandard duration.
             let index = match (limit["unit"].as_u64(), limit["number"].as_u64()) {
                 (Some(3), Some(5)) => 0,
-                (Some(6), None | Some(1)) => 1,
+                (Some(3), None)
+                    if limit["number"].is_null() && snapshot["context"]["scope"] == "team" =>
+                {
+                    0
+                }
+                (Some(6), Some(1)) => 1,
+                (Some(6), None) if limit["number"].is_null() => 1,
                 _ => continue,
             };
             result.coding(index, limit["percentage"].as_f64(), reset)?;
+        } else if limit["type"] == "TIME_LIMIT" && limit["unit"] == 5 && limit["number"] == 1 {
+            result.monthly(limit["remaining"].as_u64(), reset)?;
         }
     }
-    result.finish()
+    if !start {
+        result.server = server_mcp(snapshot, now);
+    }
+    result.finish().map_err(|_| UNAVAILABLE)
 }
 
 fn cards(cards: &Value, now: u64, cached: bool) -> Reading {
@@ -141,6 +219,17 @@ fn cards(cards: &Value, now: u64, cached: bool) -> Reading {
         }
         let used = w["used"].as_f64();
         match name.to_ascii_lowercase().as_str() {
+            "mcp · month" => {
+                // Magpie reports amount USED and limit TOTAL. A percentage
+                // alone cannot tell us how many tool calls are left.
+                let remaining = w["limit"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .zip(w["amount"].as_u64())
+                    .and_then(|(total, used)| total.checked_sub(used));
+                result.monthly(remaining, reset)?;
+            }
+            _ if w["aside"] == true => continue,
             "5 hours" | "5h" | "5 小时" => result.coding(0, used, reset)?,
             "weekly" | "7 days" | "7d" | "每周" => result.coding(1, used, reset)?,
             _ if name.to_ascii_lowercase().contains("glm") => {
@@ -160,6 +249,9 @@ struct Sample {
     out: Value,
     gifts: Vec<(f64, u64)>,
     details: Vec<String>,
+    windows: [Option<(f64, Option<u64>)>; 2],
+    monthly: Option<(u64, Option<u64>)>,
+    server: Option<(u64, Option<u64>)>,
 }
 impl Sample {
     fn new(at: u64, now: u64, source: &str) -> Self {
@@ -169,6 +261,9 @@ impl Sample {
             out: json!({"source":source,"expiresAt":at.saturating_add(TTL)}),
             gifts: Vec::new(),
             details: Vec::new(),
+            windows: [None; 2],
+            monthly: None,
+            server: None,
         }
     }
     fn coding(
@@ -180,10 +275,26 @@ impl Sample {
         if reset.is_some_and(|end| end <= self.now) {
             return Ok(());
         }
-        if self.out[super::WINDOWS[index].0].is_number() {
-            return Err(MULTI);
+        let Some(used) = used.filter(|u| (0.0..=100.0).contains(u)) else {
+            return Ok(());
+        };
+        // Compare the raw reading and reset, before rounding to a percent.
+        let reading = (used, reset);
+        if self.windows[index].is_some_and(|w| w != reading) {
+            return Err(CONFLICT);
         }
-        window(&mut self.out, index, self.at, used, &json!(reset));
+        self.windows[index] = Some(reading);
+        window(&mut self.out, index, self.at, Some(used), &json!(reset));
+        Ok(())
+    }
+    fn monthly(&mut self, remaining: Option<u64>, end: Option<u64>) -> Result<(), &'static str> {
+        if let Some(left) = remaining.filter(|_| end.is_none_or(|t| t > self.now)) {
+            let reading = (left, end);
+            if self.monthly.is_some_and(|w| w != reading) {
+                return Err(CONFLICT);
+            }
+            self.monthly = Some(reading);
+        }
         Ok(())
     }
     fn gift(
@@ -218,7 +329,7 @@ impl Sample {
     }
     fn finish(mut self) -> Reading {
         if !self.out["quota"].is_number() && !self.out["weekly"].is_number() {
-            if self.gifts.is_empty() {
+            if self.gifts.is_empty() && self.monthly.is_none() && self.server.is_none() {
                 return Err(MISSING);
             }
             for (index, (used, end)) in self.gifts.iter().take(2).enumerate() {
@@ -233,11 +344,21 @@ impl Sample {
                 self.out[["quotaLabel", "weeklyLabel"][index]] = json!(label);
             }
         }
+        let mut expires = self.at.saturating_add(TTL);
+        for (label, reading) in [("MCP 月度", self.monthly), ("MCP 服务端", self.server)] {
+            if let Some((remaining, reset)) = reading {
+                self.details.push(format!("{label}剩余 {remaining} 次"));
+                expires = expires.min(reset.unwrap_or(expires));
+            }
+        }
         if !self.details.is_empty() {
-            self.out["usageDetail"] = json!(self.details.join("\n"));
             if let Some(end) = self.gifts.iter().map(|e| e.1).filter(|s| *s != 0).min() {
                 self.out["expiresAt"] = json!(end.min(self.at.saturating_add(TTL)));
+                expires = expires.min(end);
             }
+            self.out["usageDetail"] = json!(self.details.join("\n"));
+            self.out["detailAt"] = json!(self.at);
+            self.out["detailExpiresAt"] = json!(expires);
         }
         Ok(self.out)
     }
@@ -245,18 +366,18 @@ impl Sample {
 
 pub(super) fn query(manual: bool) -> Reading {
     let now = bridge::now();
-    match desktop(&cache::read().unwrap_or_default(), now) {
-        Err(MISSING) => {}
+    let reason = match desktop(&cache::read().unwrap_or_default(), now) {
+        Err(msg) if !matches!(msg, MULTI | CONFLICT) => msg,
         result => return result,
-    }
-    if manual {
-        if let Some(data) = magpie::ask() {
-            return cards(&data, bridge::now(), false);
+    };
+    // Each fallback is a complete reading. Do not combine a cached user's
+    // second window with another account or discard a specific diagnosis.
+    let sample = match manual.then(magpie::ask).flatten() {
+        Some(data) => cards(&data, bridge::now(), false),
+        None => {
+            let data = magpie_cache(&["zcode", "zcode-plugin"]).ok_or(reason)?;
+            cards(&data, bridge::now(), true)
         }
-    }
-    cards(
-        &magpie_cache(&["zcode", "zcode-plugin"]).ok_or(MISSING)?,
-        bridge::now(),
-        true,
-    )
+    };
+    sample.map_err(|msg| if msg == MISSING { reason } else { msg })
 }

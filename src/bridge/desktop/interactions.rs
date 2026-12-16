@@ -2,21 +2,95 @@
 //! Only the current authenticated offer can open a question or grant an approval.
 use super::*;
 
+// Match the extension's key and opaque-token checks before building any
+// human-readable text. Pretty-printing JSON would hide quoted field names.
+pub(super) fn sensitive(v: &Value, depth: usize) -> bool {
+    match v {
+        Value::Array(a) => depth > 16 || a.iter().any(|x| sensitive(x, depth + 1)),
+        Value::Object(obj) => {
+            depth > 16
+                || obj
+                    .iter()
+                    .any(|(key, child)| match key.to_ascii_lowercase().as_str() {
+                        "sensitive" | "issecret" => !child.is_null() && child != false,
+                        "authorization" | "cookie" | "token" | "secret" | "api_key" | "api-key"
+                        | "apikey" | "password" | "passwd" | "access_token" | "refresh_token"
+                        | "client_secret" => true,
+                        _ => sensitive(child, depth + 1),
+                    })
+        }
+        _ => false,
+    }
+}
+fn token_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
 pub(super) fn plain(s: &str, max: usize) -> bool {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n')
+            || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+    };
+    if s.trim().is_empty() || s.encode_utf16().count() > max || s.chars().any(hidden) {
+        return false;
+    }
     let low = s.to_ascii_lowercase();
-    !s.trim().is_empty() && s.chars().count()<=max && !s.chars().any(|c|
-        (c.is_control() && c!='\n') || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')) &&
-    !["bearer ","authorization:","cookie:","password","passwd","api_key","api-key","apikey","access_token","refresh_token","client_secret","token=","token:","private key-----","ghp_","github_pat_","sk-proj-","sk-ant-","xoxb-","密码","验证码","密钥","私钥"].iter().any(|v|low.contains(v))
+    let bytes = low.as_bytes();
+    if bytes
+        .split(|c| !token_byte(*c))
+        .any(|part| part.len() >= 49)
+    {
+        return false;
+    }
+    if low.match_indices("sk-").any(|(i, _)| {
+        (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes
+                .get(i + 3..i + 13)
+                .is_some_and(|s| s.iter().copied().all(token_byte))
+    }) {
+        return false;
+    }
+    ![
+        "bearer ",
+        "authorization:",
+        "cookie:",
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "token=",
+        "token:",
+        "private key-----",
+        "ghp_",
+        "github_pat_",
+        "sk-proj-",
+        "sk-ant-",
+        "xoxb-",
+        "密码",
+        "验证码",
+        "密钥",
+        "私钥",
+    ]
+    .iter()
+    .any(|v| low.contains(v))
 }
 pub(super) fn card(v: &Value) -> Option<Value> {
     let id = string(v, "id");
+    let offer = v.get("offerId");
     let kind = string(v, "kind");
     let header = string(v, "questionHeader");
     let summary = string(v, "summary");
     let detail = string(v, "detail");
     let index = v["questionIndex"].as_u64().unwrap_or(1);
     let count = v["questionCount"].as_u64().unwrap_or(1);
-    if id.len() != 32
+    if offer.is_some_and(|v| {
+        !v.as_str()
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) || sensitive(v, 0)
+        || id.len() != 32
         || !id.bytes().all(|b| b.is_ascii_hexdigit())
         || !matches!(kind, "approval" | "question")
         || (!header.is_empty() && !plain(header, 96))
@@ -51,7 +125,7 @@ pub(super) fn card(v: &Value) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"interactionId":id,"status":kind,"summary":summary,"detail":detail,
+        json!({"interactionId":id,"offerId":offer,"status":kind,"summary":summary,"detail":detail,
         "questionHeader":header,"questionIndex":index,"questionCount":count,
         "options":labels,"optionDescriptions":descriptions,"canText":kind=="question"&&v["canText"]==true,
         "canSkip":kind=="question"&&v["canSkip"]==true,"readonly":false,"canReply":false}),
@@ -118,6 +192,9 @@ pub(super) fn answer(h: &Hub, id: &str, j: &Value) -> Result<Option<Value>, Stri
         return Err("此问题已处理或需回原窗口确认。".into());
     }
     let mut response = json!({"interactionId":key});
+    if let Some(offer) = c["offerId"].as_str() {
+        response["offerId"] = json!(offer);
+    }
     match (status(c), string(j, "op")) {
         ("approval", "approve") if j["allow"].is_boolean() => {
             response["allow"] = j["allow"].clone()
@@ -150,6 +227,7 @@ pub(super) fn still_current(p: &Peer, j: &Job) -> bool {
     };
     if let Some(a) = &j.answer {
         s["interaction"]["interactionId"] == a["interactionId"]
+            && s["interaction"]["offerId"] == a["offerId"]
     } else {
         s["needsAttention"] != true
     }

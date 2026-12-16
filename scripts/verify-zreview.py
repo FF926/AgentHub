@@ -83,6 +83,9 @@ def check(bin_path, root, offline):
         assert response(event('AskUserQuestion', 0, dict(questions=[q]), isSubagent=True)) == {}
         if not offline:
             request('watch', enabled=True)
+            for index, extra in enumerate([dict(isSecret=True), dict(sensitive=True), dict(nested=[dict(token='abc')])]):
+                assert response(event('Bash', 100 + index, dict(command='echo demo', **extra))) == {}
+                wait()
             # Simulate an early answer by the host. Its child exits immediately.
             lost = event('AskUserQuestion', 1, dict(questions=[q]))
             expired = wait('question')

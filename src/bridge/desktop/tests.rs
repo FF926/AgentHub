@@ -310,6 +310,44 @@ fn original_zcode_question_never_becomes_a_plain_message() {
 }
 
 #[test]
+fn zcode_sensitive_offer_is_never_actionable() {
+    let mut card = json!({"id":"e".repeat(32),"kind":"approval","detail":"Read README.md","summary":"允许读取？"});
+    assert!(interactions::card(&card).is_some());
+    card["isSecret"] = json!(true);
+    assert!(interactions::card(&card).is_none());
+}
+
+#[test]
+fn zcode_resubscription_rotates_the_offer_even_for_the_same_request() {
+    let mut h = fixture();
+    let old = send(&h);
+    let id = string(&old, "id");
+    let show = |h: &mut Hub, offer: &str| {
+        let rows = ztargets(&json!([{
+            "sessionId":ID, "targetKey":"a".repeat(32), "status":"running",
+            "cwd":std::env::current_dir().unwrap(), "updated":1,
+            "interaction":{"id":"e".repeat(32),"offerId":offer,
+                "kind":"approval","detail":"Read README.md","summary":"允许读取？"}
+        }]))
+        .unwrap();
+        register(h, ZC, CLIENT, rows).unwrap();
+        let row = &h.snapshot()["sessions"][0];
+        json!({"op":"approve","id":id,"request":row["request"],"allow":true})
+    };
+    let first = show(&mut h, &"b".repeat(32));
+    let second = show(&mut h, &"c".repeat(32));
+    assert_ne!(first["request"], second["request"]);
+    assert!(h.submit(&first).is_err());
+    h.submit(&second).unwrap();
+    let job = take(&mut h, ZC, CLIENT);
+    assert_eq!(job["job"]["offerId"], "c".repeat(32));
+    assert_eq!(job["job"]["interactionId"], "e".repeat(32));
+    show(&mut h, &"d".repeat(32));
+    assert!(!matches_target(&h, &h.desktop.jobs[0]));
+    assert!(take(&mut h, ZC, CLIENT)["job"].is_null());
+}
+
+#[test]
 fn zcode_attention_without_an_offer_preserves_native_confirmation() {
     let mut h = fixture();
     let ordinary = send(&h);

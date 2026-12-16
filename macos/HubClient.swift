@@ -232,6 +232,27 @@ struct Session: Decodable, Identifiable {
     }
 }
 
+/// An amount has no denominator. It must never fill a percentage meter, even
+/// when the number happens to be between zero and one hundred.
+enum QuotaReading: Equatable {
+    case percent(Int), amount(UInt64)
+
+    var percent: Int? {
+        if case .percent(let value) = self { return value }
+        return nil
+    }
+    var text: String {
+        switch self {
+        case .percent(let value): return "\(value)%"
+        case .amount(let value): return String(value)
+        }
+    }
+    var compact: String {
+        if case .amount(let value) = self { return value >= 10_000 ? "余 9999+" : "余 \(value)" }
+        return text
+    }
+}
+
 /// Values in the account strip are independent of the open task list. Missing
 /// readings are distinct from a measured 0% or $0.00.
 struct AgentInfo: Decodable, Identifiable {
@@ -241,30 +262,47 @@ struct AgentInfo: Decodable, Identifiable {
     var canStart: Bool?
     var detected: Bool?
     var quota, weekly, costUsd: Double?
+    var quotaAmount, weeklyAmount: UInt64?
     var quotaAt, weeklyAt, resetAt, weeklyResetAt: Double?
     var tokens: UInt64?
     var usageError, hint, source: String?
     var quotaLabel, weeklyLabel, usageDetail: String?
-    var expiresAt: Double?
+    var expiresAt, detailAt, detailExpiresAt: Double?
     var shortPeriod: String { quotaLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "5 小时" }
     var longPeriod: String { weeklyLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "每周" }
     var shortCaption: String { shortPeriod == "5 小时" ? "5h" : shortPeriod }
     var longCaption: String { ["每周", "本周"].contains(longPeriod) ? "周" : longPeriod }
-    private func current(_ value: Double?, _ reset: Double?) -> Int? {
+    private func current(_ value: Double?, _ amount: UInt64?, _ reset: Double?) -> QuotaReading? {
         let now = Date().timeIntervalSince1970
         if let end = expiresAt, end > 0, end <= now { return nil }
         if let end = reset, end > 0, end <= now { return nil }
-        return Self.percent(value)
+        if let amount {
+            guard agent == "Antigravity", Self.percent(value) == nil else { return nil }
+            return .amount(amount)
+        }
+        return Self.percent(value).map(QuotaReading.percent)
+    }
+    var detail: String? {
+        let now = Date().timeIntervalSince1970
+        if let end = expiresAt, end > 0, end <= now { return nil }
+        if let end = detailExpiresAt, end > 0, end <= now { return nil }
+        guard let detail = usageDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !detail.isEmpty else { return nil }
+        return detail
+    }
+    var updatedAt: Double? {
+        [primary != nil ? quotaAt : nil, secondary != nil ? weeklyAt : nil,
+         detail != nil ? detailAt : nil].compactMap { $0 }.max()
     }
 
     var id: String { agent }
     var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
-    var primary: Int? { current(quota, resetAt) }
-    var secondary: Int? { current(weekly, weeklyResetAt) }
-    var leadingPercent: Int? { primary ?? secondary }
+    var primary: QuotaReading? { current(quota, quotaAmount, resetAt) }
+    var secondary: QuotaReading? { current(weekly, weeklyAmount, weeklyResetAt) }
+    var leading: QuotaReading? { primary ?? secondary }
     var stripValue: String? {
-        if let primary { return "\(primary)%" }
-        if let secondary { return "\(longCaption) \(secondary)%" }
+        if let primary { return primary.compact }
+        if let secondary { return "\(longCaption) \(secondary.compact)" }
         return price
     }
     var stripWidth: CGFloat {
@@ -277,13 +315,15 @@ struct AgentInfo: Decodable, Identifiable {
     }
     var subtitle: String {
         if available == true { return canStart == true ? "可新建" : "已检测到 CLI" }
-        if leadingPercent != nil { return "已读额度" }
+        if leading != nil { return "已读额度" }
+        if detail != nil { return "已读明细" }
         return detected == true ? "已发现记录" : "未检测到"
     }
     var summary: String {
         var labels = [agent]
-        if let primary { labels.append("\(shortPeriod)剩余 \(primary)%") }
-        if let secondary { labels.append("\(longPeriod)剩余 \(secondary)%") }
+        if let primary { labels.append("\(shortPeriod)剩余 \(primary.text)") }
+        if let secondary { labels.append("\(longPeriod)剩余 \(secondary.text)") }
+        if leading == nil, let detail { labels.append(detail) }
         if let price { labels.append("费用 \(price)") }
         if labels.count == 1 { labels.append("暂无额度或费用") }
         return labels.joined(separator: " · ")
@@ -314,6 +354,8 @@ struct Snapshot: Decodable {
     let demo, watching: Bool
     var providers: [AgentInfo]?
     var refreshing: Bool?
+    var refreshingAgent: String?
+    var refreshingAll: Bool?
     var desktop: Desktop?
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
@@ -327,12 +369,34 @@ struct Snapshot: Decodable {
     }
     var running: Int { sessions.filter { $0.status == "running" }.count }
     var sorted: [Session] {
-        func rank(_ s: Session) -> Int { s.pending ? 0 : s.status == "running" ? 1 : 2 }
+        func rank(_ s: Session) -> Int {
+            if s.pending { return s.interactive ? 0 : 1 }
+            return s.status == "running" ? 2 : 3
+        }
         return sessions.sorted { a, b in
-            if rank(a) != rank(b) { return rank(a) < rank(b) }
+            let left = rank(a), right = rank(b)
+            if left != right { return left < right }
+            if left == 0 && a.updated != b.updated { return a.updated < b.updated }
             if a.updated != b.updated { return a.updated > b.updated }
             return a.id < b.id
         }
+    }
+    func nextExpiry(after now: TimeInterval) -> TimeInterval? {
+        (providers ?? []).flatMap { [$0.expiresAt, $0.resetAt, $0.weeklyResetAt, $0.detailExpiresAt] }
+            .compactMap { $0 }.filter { $0 > now }.min()
+    }
+    struct Badge: Equatable {
+        let count: Int
+        let waiting: Bool
+    }
+    var companionBadge: Badge {
+        let due = pending
+        return Badge(count: due > 0 ? due : running, waiting: due > 0)
+    }
+    var refreshTitle: String? {
+        guard refreshing == true else { return nil }
+        if let name = refreshingAgent, AgentInfo.names.contains(name) { return "正在刷新 \(name)…" }
+        return "正在刷新用量…"
     }
     var agents: [AgentInfo] {
         AgentInfo.names.map { name in
@@ -347,7 +411,7 @@ struct Snapshot: Decodable {
     }
     var stripAgents: [AgentInfo] {
         let active = agents.filter { agent in
-            agent.stripValue != nil || agent.detected == true || agent.canStart == true ||
+            agent.stripValue != nil || agent.detail != nil || agent.detected == true || agent.canStart == true ||
             sessions.contains { $0.agent == agent.agent }
         }
         return active.isEmpty ? agents : active
@@ -362,7 +426,11 @@ enum HubClient {
         let message: String
         var errorDescription: String? { message }
     }
-    private struct Response: Decodable { let ok: Bool; let error: String? }
+    private struct Response: Decodable {
+        let ok: Bool
+        let error: String?
+        let unchanged: Bool?
+    }
     struct SetupResponse: Decodable {
         let message: String
         let path: String?
@@ -375,6 +443,10 @@ enum HubClient {
 
     @discardableResult
     static func call(_ op: String, _ fields: [String: Any] = [:]) throws -> Data {
+        try exchange(op, fields).data
+    }
+
+    private static func exchange(_ op: String, _ fields: [String: Any]) throws -> (data: Data, response: Response) {
         var object = fields
         object["op"] = op
         let bytes = try JSONSerialization.data(withJSONObject: object)
@@ -386,7 +458,7 @@ enum HubClient {
         let data = Data(String(cString: out).utf8)
         let response = try JSONDecoder().decode(Response.self, from: data)
         if !response.ok { throw Failure(message: response.error ?? "本次操作未完成。") }
-        return data
+        return (data, response)
     }
 
     /// Fetch a read-only context copy only after an explicit user choice.
@@ -402,5 +474,11 @@ enum HubClient {
 
     static func snapshot() throws -> Snapshot {
         try JSONDecoder().decode(Snapshot.self, from: call("snapshot"))
+    }
+
+    static func snapshot(ifRevision revision: UInt64) throws -> Snapshot? {
+        let reply = try exchange("snapshot", ["ifRevision": revision])
+        guard reply.response.unchanged != true else { return nil }
+        return try JSONDecoder().decode(Snapshot.self, from: reply.data)
     }
 }

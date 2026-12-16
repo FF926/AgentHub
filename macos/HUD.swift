@@ -90,16 +90,24 @@ private func levelTint(_ value: Int?) -> Color {
     return value < 20 ? .coral : value < 40 ? .honey : .running
 }
 
+private func readingTint(_ reading: QuotaReading?) -> Color {
+    guard let reading else { return .dim }
+    if case .amount(let value) = reading { return value == 0 ? .coral : .sky }
+    return levelTint(reading.percent)
+}
+
 private struct Ring: View {
     let item: AgentInfo
     var body: some View {
-        let value = item.leadingPercent
+        let value = item.leading?.percent
         return ZStack {
-            Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.75)
-            if let value, value > 0 {
-                Circle().trim(from: 0, to: CGFloat(value) / 100)
-                    .stroke(levelTint(value), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+            if let value {
+                Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.75)
+                if value > 0 {
+                    Circle().trim(from: 0, to: CGFloat(value) / 100)
+                        .stroke(levelTint(value), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
             }
             Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
                 .frame(width: 16, height: 16)
@@ -123,7 +131,7 @@ private struct Quota: View {
                 Ring(item: item)
                 if let value = item.stripValue {
                     Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
-                        .foregroundColor(item.leadingPercent == nil ? .honey : levelTint(item.leadingPercent))
+                        .foregroundColor(item.leading == nil ? .honey : readingTint(item.leading))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
@@ -144,17 +152,21 @@ private struct Quota: View {
 
 private struct Peek: View {
     let item: AgentInfo
-    private func amount(_ name: String, _ value: Int?) -> some View {
+    private func amount(_ name: String, _ value: QuotaReading?) -> some View {
         HStack(spacing: 4) {
             Text(name).foregroundColor(.dim)
-            Text(value.map { "\($0)%" } ?? "—").foregroundColor(levelTint(value))
+            Text(value?.compact ?? "—").foregroundColor(readingTint(value))
         }
     }
     var body: some View {
         HStack(spacing: 11) {
             Text(item.agent).fontWeight(.semibold)
-            amount(item.shortCaption, item.primary)
-            amount(item.longCaption, item.secondary)
+            if item.leading == nil, let detail = item.detail {
+                Text(detail).foregroundColor(.sky).truncationMode(.tail)
+            } else {
+                amount(item.shortCaption, item.primary)
+                amount(item.longCaption, item.secondary)
+            }
             if let price = item.price { Text(price).foregroundColor(.honey) }
         }
         .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
@@ -970,25 +982,31 @@ private struct Detail: View {
 
 private struct PeriodMeter: View {
     let title: String
-    let value: Int?
+    let value: QuotaReading?
     let reset: Double?
 
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(levelTint(value)).frame(width: 6, height: 6)
+            Circle().fill(readingTint(value)).frame(width: 6, height: 6)
             Text(title).fontWeight(.medium)
             Spacer(minLength: 3)
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.12))
-                    if let value, value > 0 {
-                        Capsule().fill(levelTint(value)).frame(width: g.size.width * CGFloat(value) / 100)
+            if let percent = value?.percent {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.12))
+                        if percent > 0 {
+                            Capsule().fill(levelTint(percent)).frame(width: g.size.width * CGFloat(percent) / 100)
+                        }
                     }
-                }
-            }.frame(width: 102, height: 4)
-            Text(value.map { "\($0)%" } ?? "—").monospacedDigit().fontWeight(.medium)
-                .foregroundColor(levelTint(value)).frame(width: 49, alignment: .trailing)
-            Text(AgentInfo.time(reset).map { "\($0) 重置" } ?? "暂无重置时间")
+                }.frame(width: 102, height: 4)
+                Text("\(percent)%").monospacedDigit().fontWeight(.medium)
+                    .foregroundColor(levelTint(percent)).frame(width: 49, alignment: .trailing)
+            } else {
+                Text(value.map { "剩余 " + $0.text } ?? "—")
+                    .monospacedDigit().fontWeight(.medium).foregroundColor(readingTint(value))
+                    .lineLimit(1).minimumScaleFactor(0.78)
+            }
+            Text(AgentInfo.time(value == nil ? nil : reset).map { "\($0) 重置" } ?? "暂无重置时间")
                 .foregroundColor(.dim).font(.system(size: 11))
                 .frame(width: 120, alignment: .trailing).lineLimit(1).minimumScaleFactor(0.84)
         }.font(.system(size: 13)).frame(minHeight: 22)
@@ -1002,13 +1020,15 @@ private struct AgentUsage: View {
     @State private var more = false
 
     private var heading: some View {
-        HStack(spacing: 8) {
+        let active = hub.snapshot.refreshingAll == true || hub.snapshot.refreshingAgent == item.agent
+        return HStack(spacing: 6) {
             Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
                 .frame(width: 18, height: 18)
             Text(item.agent).font(.system(size: 14, weight: .semibold))
-            Text(hub.snapshot.demo ? "演示" : item.subtitle)
+            Text(hub.snapshot.demo ? "演示" : (active ? "刷新中…" : item.subtitle))
                 .font(.system(size: 11)).foregroundColor(item.available == true ? .running : .dim)
-            Spacer()
+                .lineLimit(1).minimumScaleFactor(0.85)
+            Spacer(minLength: 2)
             if let price = item.price {
                 Text(price).foregroundColor(.honey).monospacedDigit()
             }
@@ -1017,6 +1037,11 @@ private struct AgentUsage: View {
                     hub.selectedAgent = item.agent
                     hub.open(.start)
                 }
+            }
+            if !hub.snapshot.demo {
+                Tool(system: "arrow.clockwise", text: "仅刷新 \(item.agent) 用量", active: active) {
+                    hub.refreshUsage(item.agent)
+                }.disabled(active)
             }
             Tool(system: "info.circle", text: "查看 \(item.agent) 读数来源和接入提示", active: more) {
                 more.toggle()
@@ -1033,7 +1058,7 @@ private struct AgentUsage: View {
             }
             HStack(spacing: 7) {
                 if let source = item.source, !source.isEmpty { Text(source) }
-                if let at = AgentInfo.time(max(item.quotaAt ?? 0, item.weeklyAt ?? 0)) {
+                if let at = AgentInfo.time(item.updatedAt) {
                     Text("\(at) 更新")
                 }
                 Spacer(minLength: 0)
@@ -1041,8 +1066,8 @@ private struct AgentUsage: View {
                     Text("\(tokens.formatted()) tokens").monospacedDigit()
                 }
             }.font(.system(size: 11)).foregroundColor(.dim)
-            if more, item.leadingPercent != nil, let detail = item.usageDetail, !detail.isEmpty {
-                Text(detail).foregroundColor(.white).font(.system(size: 12)).monospacedDigit()
+            if let detail = item.detail, more || item.leading == nil {
+                Text(detail).foregroundColor(.sky).font(.system(size: 12)).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let error = item.usageError, !error.isEmpty {
@@ -1114,7 +1139,7 @@ private struct UsageView: View {
                         Divider().padding(.horizontal, 8)
                     }
                     if !hub.snapshot.sessions.isEmpty { TokenBreakdown(hub: hub) }
-                    Text("百分比表示剩余额度，横线表示暂无数据。Token 仅包含本机记录。")
+                    Text("百分比和数量均为剩余值，横线表示暂无数据。Token 仅包含本机记录。")
                         .font(.system(size: 11)).foregroundColor(.dim).padding(9)
                         .fixedSize(horizontal: false, vertical: true)
                 }.padding(.bottom, 10)
@@ -1128,8 +1153,7 @@ private struct UsageView: View {
         }
     }
     var body: some View {
-        let busy = hub.snapshot.refreshing == true
-        return VStack(spacing: 4) {
+        VStack(spacing: 4) {
             if !hub.snapshot.demo {
                 HStack {
                     Text("剩余额度与费用").font(.system(size: 12)).foregroundColor(.dim)
@@ -1138,8 +1162,9 @@ private struct UsageView: View {
                         Button("开启本机观察") { _ = hub.perform("watch", ["enabled": true]) }
                             .buttonStyle(Chip(fg: .sky))
                     }
-                    Button(busy ? "刷新中…" : "刷新用量") { _ = hub.perform("refresh") }
-                        .buttonStyle(Chip(fg: .black, bg: .sky)).disabled(busy)
+                    Button("刷新全部") { hub.refreshUsage() }
+                        .disabled(hub.snapshot.refreshingAll == true)
+                        .buttonStyle(Chip(fg: .black, bg: .sky))
                         .keyboardShortcut("r", modifiers: .command)
                 }.padding(.horizontal, 9).padding(.top, 7)
             }
@@ -1495,7 +1520,7 @@ private struct Cards: View {
                 .keyboardShortcut(",", modifiers: .command)
             Spacer(minLength: 0)
             if hub.snapshot.demo { Text("演示数据").foregroundColor(.honey) }
-            else if hub.snapshot.refreshing == true { Text("正在刷新用量…") }
+            else if let title = hub.snapshot.refreshTitle { Text(title) }
             else if hub.snapshot.running > 0 {
                 Text("\(hub.snapshot.running) 项运行中").monospacedDigit()
             }
@@ -1595,7 +1620,10 @@ struct HUD: View {
 
 @MainActor
 struct Companion: View {
-    @ObservedObject var hub: HubState
+    // Only badge changes invalidate this hosting view. History pages, quota
+    // snapshots and draft edits belong to the main panel.
+    let hub: HubState
+    let badge: Snapshot.Badge
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @State private var lifted = false
 
@@ -1605,14 +1633,16 @@ struct Companion: View {
                 .frame(width: 89, height: 89)
                 .offset(y: lifted && !reducedMotion ? -5 : 0)
                 .animation(.easeOut(duration: 0.15), value: lifted)
-            if hub.snapshot.pending > 0 {
-                Text("\(hub.snapshot.pending)").font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.black).padding(6).background(Color.honey, in: Circle())
+            if badge.count > 0 {
+                Text(badge.count > 99 ? "99+" : String(badge.count))
+                    .font(.system(size: 12, weight: .bold)).monospacedDigit()
+                    .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
+                    .background(badge.waiting ? Color.honey : Color.running, in: Capsule())
             }
         }
         .frame(width: 102, height: 102)
         .overlay(DragSurface(click: { hub.focusPending() }, moved: { hub.moveHUD(true) }))
         .onHover { lifted = $0 }
-        .help("拖动小水獭，或点击查看待办")
+        .help(badge.waiting ? "点击查看待处理请求，拖动可移动桌宠" : "点击查看会话，拖动可移动桌宠")
     }
 }

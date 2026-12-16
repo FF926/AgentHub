@@ -6,9 +6,22 @@ use serde_json::json;
 
 struct Field<'a> {
     name: &'a str,
+    other: Option<&'a str>,
     required: bool,
     card: Value,
     choices: Vec<(&'a str, Value)>,
+}
+
+impl Field<'_> {
+    fn value(&self, text: &str) -> Option<(&str, Value)> {
+        if self.choices.is_empty() {
+            return Some((self.name, json!(text)));
+        }
+        if let Some((_, value)) = self.choices.iter().find(|(label, _)| *label == text) {
+            return Some((self.name, value.clone()));
+        }
+        self.other.map(|key| (key, json!(text)))
+    }
 }
 
 fn plain(s: &str) -> bool {
@@ -16,14 +29,7 @@ fn plain(s: &str) -> bool {
         matches!(c,'\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
 }
 
-fn field<'a>(
-    name: &'a str,
-    schema: &'a Value,
-    message: &str,
-    required: bool,
-    index: usize,
-    count: usize,
-) -> Option<Field<'a>> {
+fn field<'a>(name: &'a str, schema: &'a Value, message: &str, required: bool) -> Option<Field<'a>> {
     if name.len() > 128
         || !plain(name)
         || !schema["format"].is_null()
@@ -107,17 +113,82 @@ fn field<'a>(
     }
     let card = json!({"status":"question","summary":summary,"detail":detail,"canText":choices.is_empty(),
         "options":choices.iter().map(|x|x.0).collect::<Vec<_>>(),"optionDescriptions":descriptions,
-        "questionHeader":header, "questionIndex":index+1,"questionCount":count,
-        "canSkip":!required || count==1});
+        "questionHeader":header});
     Some(Field {
         name,
+        other: None,
         required,
         card,
         choices,
     })
 }
 
-fn parse(p: &Value) -> Option<Vec<Field<'_>>> {
+// AGY may add a sibling "key_other" property for a single-choice question.
+// Match only ordinary, optional strings on both sides. A required choice
+// cannot be inferred from free text. Never skip validation of the sibling.
+fn pair_other(fields: &mut Vec<Field<'_>>, schema: &Value) {
+    if !schema.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "$schema"
+                    | "type"
+                    | "title"
+                    | "description"
+                    | "properties"
+                    | "required"
+                    | "additionalProperties"
+            )
+        })
+    }) {
+        return;
+    }
+    let props = &schema["properties"];
+    for i in (0..fields.len()).rev() {
+        let other = &fields[i];
+        let Some(base) = other.name.strip_suffix("_other") else {
+            continue;
+        };
+        if base.ends_with("_other")
+            || other.required
+            || !other.choices.is_empty()
+            || props.get(format!("{}_other", other.name)).is_some()
+            || !props[other.name].as_object().is_some_and(|obj| {
+                obj.iter().all(|(k, v)| match k.as_str() {
+                    "type" => v == "string",
+                    "title" | "description" => v.as_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("other") || matches!(s, "其他" | "其它" | "自定义")
+                    }),
+                    _ => false,
+                })
+            })
+        {
+            continue;
+        }
+        let Some(main) = fields.iter().position(|q| {
+            q.name == base
+                && !q.required
+                && !q.choices.is_empty()
+                && props[q.name]["type"] == "string"
+                && props[q.name].as_object().is_some_and(|obj| {
+                    obj.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "type" | "enum" | "oneOf" | "title" | "description"
+                        )
+                    })
+                })
+        }) else {
+            continue;
+        };
+        let name = other.name;
+        fields[main].other = Some(name);
+        fields[main].card["canText"] = json!(true);
+        fields.remove(i);
+    }
+}
+
+fn parse<'a>(p: &'a Value, agent: &str) -> Option<Vec<Field<'a>>> {
     let message = text(&p["message"], 1024)?;
     let schema = &p["requestedSchema"];
     if !(p["mode"].is_null() || p["mode"] == "form")
@@ -140,34 +211,34 @@ fn parse(p: &Value) -> Option<Vec<Field<'_>>> {
             }
         }
     }
-    props
+    let mut fields = props
         .iter()
-        .enumerate()
-        .map(|(i, (key, value))| {
-            field(
-                key,
-                value,
-                message,
-                required.contains(key.as_str()),
-                i,
-                props.len(),
-            )
-        })
-        .collect()
+        .map(|(key, value)| field(key, value, message, required.contains(key.as_str())))
+        .collect::<Option<Vec<_>>>()?;
+    if agent == "Antigravity" && p["mode"] == "form" {
+        pair_other(&mut fields, schema);
+    }
+    let count = fields.len();
+    for (index, field) in fields.iter_mut().enumerate() {
+        field.card["questionIndex"] = json!(index + 1);
+        field.card["questionCount"] = json!(count);
+        field.card["canSkip"] = json!(!field.required || count == 1);
+    }
+    Some(fields)
 }
 
-pub(super) fn answer(c: &Connection, p: &Value) -> Value {
-    let Some(fields) = parse(p) else {
+pub(super) fn answer(c: &Connection, p: &Value, agent: &str) -> Value {
+    let Some(fields) = parse(p, agent) else {
         return json!({"action":"decline"});
     };
     let cancel = json!({"action":"cancel"});
     let mut content = serde_json::Map::new();
     let deadline = Instant::now() + Duration::from_secs(180);
-    for item in fields {
+    for mut item in fields {
         if let Some(title) = item.card["summary"].as_str() {
             bridge::chat_ephemeral(&c.id, "assistant", title);
         }
-        let req = bridge::update(&c.id, item.card);
+        let req = bridge::update(&c.id, item.card.take());
         if req.is_empty() || Instant::now() >= deadline {
             return cancel;
         }
@@ -176,15 +247,11 @@ pub(super) fn answer(c: &Connection, p: &Value) -> Value {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(Action::Send { request, text }) if request == req && !text.trim().is_empty() => {
-                let value = if item.choices.is_empty() {
-                    json!(text)
-                } else if let Some((_, v)) = item.choices.into_iter().find(|v| v.0 == text) {
-                    v
-                } else {
+                let Some((key, value)) = item.value(&text) else {
                     return cancel;
                 };
                 bridge::chat_ephemeral(&c.id, "user", &text);
-                content.insert(item.name.to_owned(), value);
+                content.insert(key.to_owned(), value);
             }
             Ok(Action::Skip { request }) if request == req && !item.required => {}
             _ => return cancel,
@@ -200,11 +267,63 @@ pub(super) fn answer(c: &Connection, p: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agy_pair() -> Value {
+        json!({"mode":"form", "message":"选择底图", "requestedSchema":{"type":"object","properties":{
+            "kind":{"type":"string","oneOf":[{"title":"影像","const":"satellite"}]},
+            "kind_other":{"type":"string","title":"其他"},
+            "show":{"type":"boolean"}
+        }}})
+    }
+
+    #[test]
+    fn optional_own_choice_binds_to_just_one_original_key() {
+        let p = agy_pair();
+        let fields = parse(&p, "Antigravity").unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].card["questionCount"], 2);
+        assert_eq!(fields[1].card["questionIndex"], 2);
+        assert_eq!(fields[0].card["canText"], true);
+        assert_eq!(fields[0].value("影像"), Some(("kind", json!("satellite"))));
+        assert_eq!(
+            fields[0].value("用户图层"),
+            Some(("kind_other", json!("用户图层")))
+        );
+        let other_agent = parse(&p, "ZCode").unwrap();
+        assert_eq!(other_agent.len(), 3);
+        assert_eq!(other_agent[0].value("用户图层"), None);
+    }
+
+    #[test]
+    fn no_guessing_for_required_unrelated_or_nested_fields() {
+        for name in ["kind", "kind_other"] {
+            let mut p = agy_pair();
+            p["requestedSchema"]["required"] = json!([name]);
+            assert_eq!(parse(&p, "Antigravity").unwrap().len(), 3);
+        }
+        for field in [
+            json!({"type":"boolean"}),
+            json!({"type":"string","enum":["a","b"]}),
+            json!({"type":"string","title":"另一个独立问题"}),
+            json!({"type":"string","default":"文字"}),
+        ] {
+            let mut p = agy_pair();
+            p["requestedSchema"]["properties"]["kind_other"] = field;
+            assert_eq!(parse(&p, "Antigravity").unwrap().len(), 3);
+        }
+        let mut p = agy_pair();
+        p["requestedSchema"]["properties"]["kind_other_other"] = json!({"type":"string"});
+        assert_eq!(parse(&p, "Antigravity").unwrap().len(), 4);
+        let mut p = agy_pair();
+        p["requestedSchema"]["properties"]["kind_other"]["sensitive"] = json!(true);
+        assert!(parse(&p, "Antigravity").is_none());
+    }
+
     #[test]
     fn form_refuses_sensitive_incomplete_or_ambiguous_prompts() {
         let mut p = json!({"message":"选择","requestedSchema":{"type":"object","properties":{
             "layer":{"type":"string","enum":["A","B"]},"enabled":{"type":"boolean"}},"required":["layer"]}});
-        let form = parse(&p).unwrap();
+        let form = parse(&p, "Antigravity").unwrap();
         assert_eq!(form[0].choices[1].1, false);
         assert_eq!(form[1].card["canSkip"], false);
         assert_eq!(form[0].card["canSkip"], true);
@@ -218,10 +337,10 @@ mod tests {
             json!({"type":"string","oneOf":[{"title":"选项","const":"A"},{"title":"选项二","const":"A"}]}),
         ] {
             p["requestedSchema"]["properties"]["layer"] = bad;
-            assert!(parse(&p).is_none());
+            assert!(parse(&p, "Antigravity").is_none());
         }
         p["requestedSchema"]["properties"]["layer"] = json!({"type":"string"});
         p["requestedSchema"]["required"] = json!(["missing"]);
-        assert!(parse(&p).is_none());
+        assert!(parse(&p, "Antigravity").is_none());
     }
 }

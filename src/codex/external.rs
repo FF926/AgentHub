@@ -71,7 +71,7 @@ fn serve(io: &local::Socket, epoch: u64) -> Option<()> {
         return None;
     };
     let mut connection = Connection::default();
-    connection.call(Call::Hello)?;
+    connection.call(Call::Hello);
     while enabled(epoch) {
         while let Some(msg) = connection.out.pop_front() {
             if !enabled(epoch) {
@@ -102,7 +102,17 @@ enum Call {
     Hello,
     Loaded(Option<String>),
     Read(String),
-    Join(String, String, resume::Lease),
+    Join {
+        sid: String,
+        cwd: String,
+        lease: resume::Lease,
+        ended: bool,
+    },
+    // Keep the lease until the daemon has actually detached this connection.
+    Leave {
+        sid: String,
+        _lease: resume::Lease,
+    },
 }
 
 struct Bound {
@@ -162,7 +172,7 @@ fn eligible(thread: &Value, sid: &str) -> bool {
 }
 
 impl Connection {
-    fn call(&mut self, call: Call) -> Option<()> {
+    fn call(&mut self, call: Call) {
         let (name, params) = match &call {
             Call::Hello => (
                 "initialize",
@@ -172,13 +182,15 @@ impl Connection {
             ),
             Call::Loaded(cursor) => ("thread/loaded/list", json!({"limit":64,"cursor":cursor})),
             Call::Read(sid) => ("thread/read", json!({"threadId":sid,"includeTurns":false})),
-            Call::Join(sid, _, _) => ("thread/resume", json!({"threadId":sid,"excludeTurns":true})),
+            Call::Join { sid, .. } => {
+                ("thread/resume", json!({"threadId":sid,"excludeTurns":true}))
+            }
+            Call::Leave { sid, .. } => ("thread/unsubscribe", json!({"threadId":sid})),
         };
         self.serial += 1;
         self.out
             .push_back(json!({"id":self.serial,"method":name,"params":params}));
         self.calls.insert(self.serial, (Instant::now(), call));
-        Some(())
     }
     fn schedule(&mut self, sid: &str) {
         if is_thread_id(sid)
@@ -188,7 +200,7 @@ impl Connection {
             && !self
                 .calls
                 .values()
-                .any(|(_, c)| matches!(c,Call::Read(id)|Call::Join(id,..) if id==sid))
+                .any(|(_, c)| matches!(c,Call::Read(id)|Call::Join { sid: id, ended: false, .. } if id==sid))
         {
             self.inspect.push_back(sid.into());
         }
@@ -196,13 +208,21 @@ impl Connection {
     fn forget(&mut self, sid: &str) {
         self.requests.retain(|r| r.thread != sid);
         self.inspect.retain(|k| k != sid);
-        self.calls
-            .retain(|_, (_, c)| !matches!(c,Call::Read(id)|Call::Join(id,..) if id==sid));
-        if self.bound.remove(sid).is_some() {
-            self.serial += 1;
-            self.out.push_back(
-                json!({"id":self.serial,"method":"thread/unsubscribe","params":{"threadId":sid}}),
-            );
+        // A late read is harmless, but a late resume may have subscribed us.
+        // Preserve that RPC id for cleanup without ever admitting its requests.
+        self.calls.retain(|_, (_, call)| match call {
+            Call::Read(id) => id != sid,
+            Call::Join { sid: id, ended, .. } if id == sid => {
+                *ended = true;
+                true
+            }
+            _ => true,
+        });
+        if let Some(bound) = self.bound.remove(sid) {
+            self.call(Call::Leave {
+                sid: sid.into(),
+                _lease: bound._lease,
+            });
         }
     }
     fn advance(&mut self) -> Option<()> {
@@ -214,10 +234,18 @@ impl Connection {
             return None;
         }
         while self.calls.len() < 6 {
-            let Some(id) = self.inspect.pop_front() else {
+            // Unsubscribe is keyed only by thread. Never let the previous
+            // turn's cleanup tear down a fresh subscription on that thread.
+            // Other threads can still make progress in the meantime.
+            let Some(pos) = self.inspect.iter().position(|id| {
+                !self.calls.values().any(|(_, call)| {
+                    matches!(call, Call::Join { sid, .. } | Call::Leave { sid, .. } if id == sid)
+                })
+            }) else {
                 break;
             };
-            self.call(Call::Read(id))?;
+            let id = self.inspect.remove(pos)?;
+            self.call(Call::Read(id));
         }
         for r in &mut self.requests {
             if let Some(at) = r.sent {
@@ -258,7 +286,7 @@ impl Connection {
                 self.ready = true;
                 self.out
                     .push_back(json!({"method":"initialized","params":{}}));
-                self.call(Call::Loaded(None))?;
+                self.call(Call::Loaded(None));
             }
             Call::Loaded(_) => {
                 for sid in result["data"]
@@ -274,25 +302,39 @@ impl Connection {
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() < 2048 && self.pages < 4)
                 {
-                    self.call(Call::Loaded(Some(cursor.into())))?;
+                    self.call(Call::Loaded(Some(cursor.into())));
                 }
             }
             Call::Read(sid) => {
                 let t = &result["thread"];
                 if eligible(t, &sid) && self.bound.len() < BOUND {
                     if let Ok(lease) = resume::Lease::claim(&sid) {
-                        self.call(Call::Join(sid, t["cwd"].as_str()?.into(), lease))?;
+                        self.call(Call::Join {
+                            sid,
+                            cwd: t["cwd"].as_str()?.into(),
+                            lease,
+                            ended: false,
+                        });
                     }
                 }
             }
-            Call::Join(sid, cwd, lease) => {
+            Call::Join {
+                sid,
+                cwd,
+                lease,
+                ended,
+            } => {
+                if result.is_null() {
+                    // RPC error. No subscription was established.
+                    return Some(());
+                }
                 let thread = &result["thread"];
-                if !eligible(thread, &sid)
+                if ended
+                    || !eligible(thread, &sid)
                     || thread["cwd"] != cwd
                     || (!result["cwd"].is_null() && result["cwd"] != cwd)
                 {
-                    self.serial += 1;
-                    self.out.push_back(json!({"id":self.serial,"method":"thread/unsubscribe","params":{"threadId":sid}}));
+                    self.call(Call::Leave { sid, _lease: lease });
                     return Some(());
                 }
                 self.bound.insert(
@@ -304,6 +346,10 @@ impl Connection {
                     },
                 );
             }
+            // On an RPC error, close this connection instead of guessing
+            // whether it is safe to admit requests for the next turn.
+            Call::Leave { .. } if !result.is_object() => return None,
+            Call::Leave { .. } => {}
         }
         Some(())
     }
@@ -417,5 +463,77 @@ impl Connection {
             conn,
             sent: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active(id: &str) -> Value {
+        json!({"thread":{
+            "id":id,"cwd":std::env::current_dir().unwrap(),"source":"appServer",
+            "status":{"type":"active","activeFlags":["waitingOnUserInput"]}
+        }})
+    }
+
+    fn take(c: &mut Connection, method: &str, id: &str) -> u64 {
+        let request = c.out.pop_front().unwrap();
+        assert_eq!(request["method"], method);
+        assert_eq!(request["params"]["threadId"], id);
+        request["id"].as_u64().unwrap()
+    }
+
+    fn join(c: &mut Connection, id: &str) -> u64 {
+        c.schedule(id);
+        c.advance().unwrap();
+        let read = take(c, "thread/read", id);
+        c.response(read, &active(id)).unwrap();
+        take(c, "thread/resume", id)
+    }
+
+    #[test]
+    fn late_join_cleans_up_once_before_a_new_turn_on_the_same_thread() {
+        let id = "019ba001-0101-7011-8888-afaafbfcfdfe";
+        let other = "019ba001-0101-7011-8888-afaafbfcfdfa";
+        let mut c = Connection {
+            ready: true,
+            ..Default::default()
+        };
+        let stale = join(&mut c, id);
+        c.receive(&json!({"method":"turn/completed","params":{"threadId":id}}))
+            .unwrap();
+        c.forget(id);
+        c.schedule(id);
+        c.schedule(id);
+        c.schedule(other);
+        c.advance().unwrap();
+        take(&mut c, "thread/read", other);
+        assert!(c.out.is_empty());
+        c.response(stale, &active(id)).unwrap();
+        let leave = take(&mut c, "thread/unsubscribe", id);
+        c.advance().unwrap();
+        assert!(c.out.is_empty() && c.bound.is_empty());
+        assert!(resume::Lease::claim(id).is_err());
+        c.response(leave, &json!({"status":"unsubscribed"}))
+            .unwrap();
+        let fresh = join(&mut c, id);
+        c.response(fresh, &active(id)).unwrap();
+        c.response(stale, &active(id)).unwrap();
+        assert!(c.bound.contains_key(id) && c.out.is_empty());
+    }
+
+    #[test]
+    fn failed_late_join_releases_lease_and_cleared_retry_stays_cleared() {
+        let id = "019ba001-0101-7011-8888-afaafbfcfdff";
+        let mut c = Connection::default();
+        let stale = join(&mut c, id);
+        c.forget(id);
+        c.schedule(id);
+        c.forget(id);
+        c.receive(&json!({"id":stale,"error":{"code":-1}})).unwrap();
+        c.advance().unwrap();
+        assert!(c.out.is_empty() && c.bound.is_empty() && c.calls.is_empty());
+        assert!(resume::Lease::claim(id).is_ok());
     }
 }

@@ -1,7 +1,7 @@
 // ZCode's process hook is a separate, one-shot responder. No stdin data goes
 // on the command line; the host kills this process if its UI responds first.
 import { isAbsolute } from 'node:path';
-import { cardsFor, contentFor, answerFor } from './interactions.mjs';
+import { cardsFor, contentFor, answerFor, sensitive } from './interactions.mjs';
 import { connect } from './transport.mjs';
 
 const object = x => x && typeof x === 'object' && !Array.isArray(x);
@@ -31,7 +31,7 @@ export async function review(data, attach = connect) {
         if (!object(data) || fields(data, 'hookEventName','hook_event_name') !== 'PermissionRequest' ||
             data.origin || data.parentSessionId || data.parent_session_id || data.parentId ||
             data.isSubagent || data.isSubAgent ||
-            data.is_subagent || data.mcp_server || data.sensitive || data.approvalMode === 'user-once' ||
+            data.is_subagent || data.mcp_server || data.sensitive || data.isSecret || data.approvalMode === 'user-once' ||
             data.agent_type || data.agentName || !isAbsolute(data.cwd)) return {};
         const sessionId = fields(data, 'sessionId', 'session_id');
         const requestId = fields(data, 'requestId', 'request_id');
@@ -39,7 +39,7 @@ export async function review(data, attach = connect) {
         const toolName = fields(data, 'toolName', 'tool_name');
         const input = fields(data, 'toolInput', 'tool_input');
         if (typeof sessionId !== 'string' || sessionId.length > 128 || sessionId.includes('..') ||
-            !/^(?:sess|session)_[A-Za-z0-9._-]+$/.test(sessionId) || !object(input) || input.sensitive || input.isSecret) return {};
+            !/^(?:sess|session)_[A-Za-z0-9._-]+$/.test(sessionId) || !object(input) || sensitive(input)) return {};
         const ask = toolName === 'AskUserQuestion';
         // No MCP forms, plan-mode transitions, full-access grants, edits of
         // existing answers, or approval of an operation we cannot render.

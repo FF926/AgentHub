@@ -103,3 +103,130 @@ fn gift_window_counts_are_not_dollars_and_unread_is_not_hundred_percent() {
     assert_eq!(v["usageDetail"], "GLM-5.3  剩余 700 / 1000");
     assert!(v["balanceUsd"].is_null() && v["weekly"].is_null());
 }
+
+#[test]
+fn credit_limit_is_equivalent_only_for_the_same_period_and_raw_reading() {
+    let limit =
+        json!({"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":18.1,"nextResetTime":NOW+50});
+    let mut other = limit.clone();
+    other["type"] = json!("TOKENS_LIMIT");
+    let mut e = entry(json!({"limits":[limit,other,
+        {"type":"CREDIT_LIMIT","unit":6,"percentage":100}]}));
+    let result = desktop(std::slice::from_ref(&e), NOW).unwrap();
+    assert_eq!(result["quota"], 81);
+    assert_eq!(result["weekly"], 0);
+    e["snapshot"]["quota"]["limits"][1]["percentage"] = json!(18.2);
+    assert_eq!(desktop(std::slice::from_ref(&e), NOW), Err(CONFLICT));
+    e["snapshot"]["quota"]["limits"][1]["percentage"] = json!(18.1);
+    e["snapshot"]["quota"]["limits"][1]["nextResetTime"] = json!(NOW + 55);
+    assert_eq!(desktop(&[e], NOW), Err(CONFLICT));
+}
+
+#[test]
+fn only_team_plans_may_omit_the_five_hour_count() {
+    let mut e = entry(json!({"limits":[
+        {"type":"CREDIT_LIMIT","unit":3,"percentage":18},
+        {"type":"CREDIT_LIMIT","unit":3,"number":3,"percentage":50},
+        {"type":"CREDIT_LIMIT","unit":6,"number":2,"percentage":36},
+        {"type":"CREDIT_LIMIT","unit":6,"number":"1","percentage":58},
+        {"type":"CREDIT_LIMIT","unit":6,"percentage":81,"nextResetTime":"bad"},
+        {"type":"CREDIT_LIMIT","unit":6,"percentage":81,"nextResetTime":NOW}]}));
+    assert!(desktop(std::slice::from_ref(&e), NOW).is_err());
+    e["snapshot"]["context"] = json!({"scope":"team"});
+    let row = desktop(&[e], NOW).unwrap();
+    assert_eq!(row["quota"], 82);
+    assert!(row["weekly"].is_null());
+}
+
+fn mcp_only() -> Value {
+    let mut e = entry(Value::Null);
+    e["snapshot"]["context"] =
+        json!({"scope":"team","organizationId":"secret-team","projectId":"secret-project"});
+    e["snapshot"]["mcpQuota"] = json!({
+        "scope":{"targetType":"TEAM","organizationId":"secret-team","projectId":"secret-project"},
+        "aggregate":{"type":"MCP_USAGE_LIMIT","usage":3,"currentValue":3,"remaining":17,
+        "percentage":15,"nextResetTime":(NOW+30)*1000}
+    });
+    e
+}
+
+#[test]
+fn mcp_remaining_is_an_independent_count_and_never_a_model_limit() {
+    let mut e = mcp_only();
+    let got = desktop(std::slice::from_ref(&e), NOW).unwrap();
+    assert!(got["quota"].is_null() && got["weekly"].is_null());
+    assert_eq!(got["detailAt"], NOW);
+    assert_eq!(got["detailExpiresAt"], NOW + 30);
+    assert_eq!(got["usageDetail"], "MCP 服务端剩余 17 次");
+    assert!(!got.to_string().contains("secret"));
+    assert!(desktop(std::slice::from_ref(&e), NOW + 30).is_err());
+    e["snapshot"]["quota"] = json!({"limits":[
+        {"type":"TIME_LIMIT","unit":5,"number":1,"remaining":0},
+        {"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":18} ]});
+    let got = desktop(std::slice::from_ref(&e), NOW).unwrap();
+    assert_eq!(
+        got["usageDetail"],
+        "MCP 月度剩余 0 次\nMCP 服务端剩余 17 次"
+    );
+    assert_eq!(got["expiresAt"], NOW + TTL);
+    assert_eq!(got["quota"], 82);
+    let after_reset = desktop(&[e], NOW + 31).unwrap();
+    assert_eq!(after_reset["usageDetail"], "MCP 月度剩余 0 次");
+    assert_eq!(after_reset["quota"], 82);
+}
+
+#[test]
+fn mcp_ignores_foreign_or_incomplete_buckets() {
+    for path in [
+        "/context/projectId",
+        "/context/organizationId",
+        "/context/scope",
+        "/mcpQuota/scope/targetType",
+        "/mcpQuota/aggregate/type",
+        "/mcpQuota/aggregate/remaining",
+        "/mcpQuota/aggregate/nextResetTime",
+    ] {
+        let mut e = mcp_only();
+        *e["snapshot"].pointer_mut(path).unwrap() = json!("invalid");
+        assert!(desktop(&[e], NOW).is_err(), "{path}");
+    }
+    let mut e = mcp_only();
+    e["snapshot"]["context"] = json!({"scope":"personal"});
+    e["snapshot"]["mcpQuota"]["scope"] = json!({"targetType":"PERSONAL"});
+    e["snapshot"]["mcpQuota"]["aggregate"]["remaining"] = json!(0);
+    assert_eq!(
+        desktop(&[e], NOW).unwrap()["usageDetail"],
+        "MCP 服务端剩余 0 次"
+    );
+}
+
+#[test]
+fn unavailable_errors_are_specific_safe_and_do_not_mask_valid_snapshots() {
+    let mut bad = mcp_only();
+    for (reason, hint) in [
+        ("not_authenticated", "登录"),
+        ("no_plan", "没有有效套餐"),
+        ("not_configured", "配置套餐"),
+        ("private-error", "暂未返回"),
+    ] {
+        bad["snapshot"]["unavailableReason"] = json!(reason);
+        let msg = desktop(std::slice::from_ref(&bad), NOW).unwrap_err();
+        assert!(msg.contains(hint) && !msg.contains("private"));
+    }
+    assert_eq!(desktop(std::slice::from_ref(&bad), NOW + TTL), Err(STALE));
+    assert_eq!(desktop(&[], NOW), Err(MISSING));
+    assert!(desktop(&[bad, mcp_only()], NOW).is_ok());
+}
+
+#[test]
+fn magpie_tool_counts_are_exact_and_uncapped_asides_never_fill_the_ring() {
+    let mut card = json!({"provider":"zcode","windows":[
+        {"name":"MCP · Month","used":25,"amount":4,"limit":16,"aside":true},
+        {"name":"5 hours","used":0,"aside":true},
+        {"name":"Weekly","used":0,"aside":true}]});
+    let got = cards(&json!([card]), NOW, false).unwrap();
+    assert_eq!(got["usageDetail"], "MCP 月度剩余 12 次");
+    assert!(got["quota"].is_null() && got["weekly"].is_null());
+    card["windows"][0]["amount"] = json!(17);
+    assert!(cards(&json!([card]), NOW, false).is_err());
+}

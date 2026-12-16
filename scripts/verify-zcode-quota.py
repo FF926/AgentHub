@@ -33,10 +33,11 @@ def field(data):
     return bytes(result) + bytes([length]) + data
 
 
-def journal(plan, when, *, delete=False):
-    name = b'_file://\0\x01zcode:usage-entitlement:subscription-v2:account:zai-individual-coding-plan:fixture'
+def journal(plan, when, *, delete=False, **metadata):
+    provider = 'team' if metadata.get('context', {}).get('scope') == 'team' else 'individual'
+    name = f'_file://\0\x01zcode:usage-entitlement:subscription-v2:account:zai-{provider}-coding-plan:fixture'.encode()
     snapshot = dict(authenticated=True, generatedAt=when, quota=plan,
-                    subscription=dict(identityMasked='private-identity'))
+                    subscription=dict(identityMasked='private-identity'), **metadata)
     value = json.dumps(dict(cachedAt=when, snapshot=snapshot)).encode('utf-16-le')
     # A batch spanning two physical blocks, including a similarly named
     # unrelated key. No non-quota values may leak into the UI snapshot.
@@ -88,7 +89,7 @@ def verify(hub):
                         break
                     time.sleep(0.025)
                 assert not snap['refreshing'] and not snap['sessions']
-                assert 'private-identity' not in json.dumps(snap)
+                assert 'private-' not in json.dumps(snap)
                 row = next(v for v in snap['providers'] if v['agent'] == 'ZCode')
                 assert (row['quota'], row['weekly']) == expected, row
                 assert log.read_bytes() == data
@@ -101,13 +102,35 @@ def verify(hub):
                     dict(type='TIME_LIMIT', unit=5, number=1, percentage=57),
                     dict(type='TOKENS_LIMIT', unit=3, number=5, percentage=7.1)])
                 assert 'ZCode' in sample(journal(plan, now), (92, 86))['source']
+                context = dict(scope="team", organizationId="private-organization", projectId="private-project")
+                mcp = dict(scope=dict(targetType='TEAM', organizationId="private-organization",
+                                      projectId="private-project", providerFamily='zai'),
+                           aggregate=dict(type='MCP_USAGE_LIMIT', currentValue=9, usage=9,
+                                          remaining=0, nextResetTime=now+90000))
+                team = dict(level='pro', limits=[
+                    dict(type='CREDIT_LIMIT', unit=3, number=5, percentage=18),
+                    dict(type='TOKENS_LIMIT', unit=3, number=5, percentage=18),
+                    dict(type='CREDIT_LIMIT', unit=6, number=1, percentage=100)])
+                row = sample(journal(team, now, context=context, mcpQuota=mcp), (82, 0))
+                assert 'MCP 服务端剩余 0 次' in row['usageDetail']
+                assert row['detailExpiresAt'] == now//1000+90
+                row = sample(journal(None, now, context=context, mcpQuota=mcp), (-1, -1))
+                assert 'MCP 服务端剩余 0 次' in row['usageDetail'] and not row['usageError']
+                mcp['scope']['projectId'] = 'private-other-project'
+                row = sample(journal(team, now, context=context, mcpQuota=mcp), (82, 0))
+                assert not row.get('usageDetail')
+                team['limits'][0]['percentage'] = 70
+                row = sample(journal(team, now, context=context), (-1, -1))
+                assert '冲突' in row['usageError']
+                row = sample(journal(None, now, unavailableReason='no_plan'), (-1, -1))
+                assert '没有有效套餐' in row['usageError']
                 sample(journal(plan, now, delete=True), (-1, -1))
                 trial = dict(level='Start', limits=[dict(
                     meter='model_usage', remaining=120, number=500,
                     usageDetails=[dict(modelCode='GLM-5.3')])])
                 row = sample(journal(trial, now), (24, -1))
                 assert 'GLM-5.3' in row['usageDetail'] and row['quotaLabel'] == '体验'
-                sample(journal(plan, now - 601000), (-1, -1))
+                assert '过期' in sample(journal(plan, now - 601000), (-1, -1))['usageError']
                 sample(journal(plan, now)[:-1], (-1, -1))
                 call('shutdown')
                 assert child.wait(timeout=5) == 0
@@ -115,7 +138,7 @@ def verify(hub):
                 timer.cancel()
                 if child.poll() is None:
                     child.kill()
-    print('PASS ZCode synthetic desktop cache, Coding Plan, Start Plan, delete, expiry, torn write.')
+    print('PASS ZCode desktop fixture: personal/team, MCP only, identity, conflict, Start, delete, expiry, torn write.')
 
 
 if __name__ == '__main__':

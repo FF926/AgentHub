@@ -113,6 +113,18 @@ def serve(agent):
             answer = receive()
             check(answer["id"] == "fields" and answer["result"] ==
                   dict(action="accept", content=dict(analysis="ndwi", enabled=False)), "Incomplete form")
+            if agent == "Antigravity":
+                pair = dict(type="object", properties={
+                    "base": {"type": "string", "title": "底图", "oneOf": [
+                        {"const": "satellite", "title": "影像"}, {"const": "vector", "title": "矢量"}]},
+                    "base_other": {"type": "string", "title": "其他"}})
+                for number, expected in enumerate([dict(base="vector"), dict(base_other="**自定义图层**"), None]):
+                    emit(id=f"pair-{number}", method="elicitation/create", params=dict(
+                        sessionId=sid, mode="form", message="选择底图", requestedSchema=pair))
+                    answer = receive()
+                    result = dict(action="accept", content=expected) if expected else dict(action="cancel")
+                    check(answer == dict(jsonrpc="2.0", id=f"pair-{number}", result=result),
+                          "Paired answer lost its field, type or RPC identity")
             emit(id="skip", method="elicitation/create", params=dict(
                 sessionId=sid, mode="form", message="是否需要补充？",
                 requestedSchema=dict(type="object", properties=dict(note=field), required=["note"])))
@@ -208,6 +220,13 @@ def run(hub, root):
                 else:
                     check(act("send", row, text="否"), "Boolean failed")
                 check(not act("skip", row), "Duplicate accepted")
+        for answer in ("矢量", "**自定义图层**", None):
+            rows, _ = wait("question")
+            row = rows["Antigravity"]
+            check(row["questionHeader"] == "底图" and row["questionCount"] == 1 and row["canText"]
+                  and row["canSkip"] and row["options"] == ["影像", "矢量"], "Expected paired AGY fields")
+            check(act("skip", row) if answer is None else act("send", row, text=answer), "AGY reply failed")
+            check(not act("send", row, text="late"), "Answered the same question twice")
         rows, _ = wait("question")
         for row in rows.values():
             check(row["canSkip"] and act("skip", row), "Standalone skip failed")
@@ -223,7 +242,8 @@ def run(hub, root):
                     check(not act("send", row, text="duplicate"), "Duplicate follow-up accepted")
         check(not (project / "unexpected").exists(), "Prompt was interpreted by a shell")
         print("PASS offline ACP fixtures: agy acp + zcode-acp server, concurrent sessions, "
-              "permission denial, typed questionnaires, skip, follow-up, USD usage, stale and foreign session rejection.")
+              "permission denial, typed questionnaires, paired AGY choices, skip, follow-up, USD usage, "
+              "stale and foreign session rejection.")
     finally:
         proc.stdin.close()
         proc.wait(timeout=6)

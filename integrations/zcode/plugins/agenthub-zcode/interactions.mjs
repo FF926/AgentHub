@@ -1,7 +1,7 @@
 // ZCode sessions API 1.4, rows protocol 4. The host only exposes interactions
 // in this extension's own projects. Ordinary ZCode projects may instead offer
 // their *own* PermissionRequest hook (review.mjs). Never answer with a prompt.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 const hidden = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
 const privateText = /bearer |authorization:|cookie:|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|token[=:]|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|\bsk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
@@ -11,11 +11,22 @@ const identifier = s => typeof s === 'string' && s.length > 0 && s.length <= 200
 const record = x => x && typeof x === 'object' && !Array.isArray(x);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
 
+// Never forward a nested secret, including fields serialized as JSON where
+// the quotes would otherwise mask key names from the plain-text detector.
+export function sensitive(value, depth = 0) {
+    if (!value || typeof value !== 'object') return false;
+    if (depth > 16) return true;
+    return Object.entries(value).some(([key, child]) =>
+        /^(?:sensitive|isSecret)$/i.test(key) && child != null && child !== false ||
+        /^(?:authorization|cookie|token|secret|api[_-]?key|password|passwd|access_token|refresh_token|client_secret)$/i.test(key) ||
+        sensitive(child, depth + 1));
+}
+
 // Use the host request identity, never the title or text, so both ways of
 // observing the very same question yield a single actionable notification.
 export function cardsFor(sessionId, requestId, toolCallId, payload) {
     if (!identifier(requestId) || !identifier(toolCallId) || !record(payload) ||
-        payload.sensitive || payload.isSecret || payload.origin) return;
+        sensitive(payload) || payload.origin) return;
     const id = index => hash([sessionId, requestId, toolCallId, index]);
     if (payload.kind === 'permission') {
         if (!plain(payload.toolName, 96) || !plain(payload.summary, 400) ||
@@ -92,9 +103,13 @@ export function answerFor(card, reply) {
 
 function nativeReview(sessionId, item) {
     const p = item?.payload;
-    if (!p || p.kind !== item.kind) return;
+    if (!p || p.kind !== item.kind || item.sensitive || item.isSecret) return;
     const cards = cardsFor(sessionId, item.interactionId, p.toolCallId, p);
     if (!cards) return;
+    // Keep the stable card id for cross-channel deduplication. A separate
+    // offer id binds a click to this exact subscription and form revision.
+    const offerId = randomBytes(16).toString('hex');
+    for (const card of cards) card.offerId = offerId;
     const review = { cards, interactionId: item.interactionId, question: 0, answers: [] };
     if (p.kind === 'permission') {
         const choices = p.options;
@@ -112,71 +127,130 @@ function nativeReview(sessionId, item) {
 
 // This is an event subscription, never a poll of all the chat histories.
 // Stay within ZCode's limit of eight live session mirrors per plugin.
-export function subscriptions(api, wake) {
+export function subscriptions(api, wake, timers = globalThis) {
     const active = new Map(), answered = new Set(), attention = new Set();
-    let list, closed = false;
+    const list = {};
+    let closed = false;
     const dispose = sub => { try { sub?.dispose(); } catch { /* already disposed */ } };
-    function changed(event) {
-        if (closed) return;
+    function stop(state) {
+        const current = state.current;
+        state.current = undefined;
+        state.review = undefined;
+        if (state.timer !== undefined) timers.clearTimeout(state.timer);
+        dispose(current?.subscription);
+    }
+    // Only retry a subscription. Wake the existing authenticated poll so a
+    // fresh catalog confirms workspace, rights and liveness before reattaching.
+    function subscribe(state, attach, update) {
+        if (closed || state.current || state.ended || state.timer !== undefined) return;
+        const lease = {};
+        state.current = lease;
+        const valid = () => !closed && state.current === lease;
+        const fail = reason => {
+            if (!valid()) return;
+            stop(state);
+            if (state === list) attention.clear();
+            // Permission failures and bad protocol events need user or host
+            // action. In particular, normal projects can return 'forbidden'.
+            const attempt = state.attempt ?? 0;
+            const permanent = ['forbidden', 'not-granted', 'not-declared', 'incompatible',
+                'invalid-input', 'permission-denied', 'unauthorized'].includes(reason?.code);
+            if (permanent && state === list) close(); // no catalog authorization
+            if (permanent || attempt >= 4) {
+                state.ended = true;
+            } else {
+                state.attempt = attempt + 1;
+                state.timer = timers.setTimeout(() => {
+                    state.timer = undefined;
+                    if (!closed) wake();
+                }, 1000 * 2 ** attempt);
+                state.timer.unref?.();
+            }
+            wake();
+        };
+        const receive = event => {
+            if (!valid()) return;
+            if (!update(event, lease)) return fail({ code: 'invalid-input' });
+            // A snapshot immediately followed by a disconnect must not
+            // create an infinite loop of first-attempt retries.
+            if (lease.received) state.attempt = 0;
+            lease.received = true;
+        };
+        try {
+            lease.subscription = attach(receive, fail);
+            if (!valid()) dispose(lease.subscription); // synchronous failure
+        } catch (err) { fail(err); }
+    }
+    function remove(id) {
+        const state = active.get(id);
+        if (state) {
+            active.delete(id);
+            stop(state);
+            wake();
+        }
+        attention.delete(id);
+    }
+    function changed(event, lease) {
+        if (!event || !['snapshot', 'delta'].includes(event.kind)) return false;
+        if (Number.isSafeInteger(event.rev)) {
+            if (event.rev <= lease.revision) return true;
+            lease.revision = event.rev;
+        }
         const previous = new Set(attention);
-        if (event?.kind === 'snapshot') attention.clear();
-        for (const ref of event?.removed ?? []) attention.delete(ref.sessionId);
-        for (const row of (event?.sessions ?? event?.upserted ?? [])) {
+        if (event.kind === 'snapshot') attention.clear();
+        for (const ref of event.removed ?? []) remove(ref.sessionId);
+        for (const row of (event.sessions ?? event.upserted ?? [])) {
             const id = row?.session?.sessionId;
             if (!id) continue;
-            if (row.status === 'needs_attention' && !row.archived) attention.add(id);
+            if (row.archived || !['running', 'needs_attention'].includes(row.status)) remove(id);
+            else if (row.status === 'needs_attention') attention.add(id);
             else attention.delete(id);
         }
         if (attention.size !== previous.size || [...attention].some(id => !previous.has(id))) wake();
+        return true;
     }
-    function begin(id, key) {
-        const state = { key, revision: -1 };
-        active.set(id, state);
-        const error = () => {
-            if (closed || active.get(id) !== state) return;
-            if (state.review) wake();
-            state.review = undefined;
-            // e.g. forbidden for normal user projects. Don't keep asking
-            // while this host reports the same live task.
-            state.ended = true;
-        };
-        const update = event => {
-            if (closed || state.ended || active.get(id) !== state) return;
-            if (event?.sessionId !== id || typeof event.logEpoch !== 'string' ||
-                !Number.isSafeInteger(event.revision) || !Array.isArray(event.interactions)) return error();
-            if (event.logEpoch === state.epoch && event.revision <= state.revision) return;
-            const old = state.review;
-            const incoming = event.interactions[0];
-            const fingerprint = incoming && hash([event.logEpoch, incoming.interactionId, incoming.payload]);
-            state.epoch = event.logEpoch;
-            state.revision = event.revision;
-            if (fingerprint === state.fingerprint) return;
-            state.fingerprint = fingerprint;
-            state.review = incoming && nativeReview(id, incoming);
-            if (state.review && answered.has(state.review.cards[0].id)) state.review = undefined;
-            if (old || state.review) wake();
-        };
-        try { state.subscription = api.onDidChangeInteractions({ sessionId: id }, update, error); }
-        catch { error(); }
+    function observe(id, state) {
+        subscribe(state, (update, fail) => api.onDidChangeInteractions({ sessionId: id }, update, fail),
+            (event, lease) => {
+                if (event?.sessionId !== id || typeof event.logEpoch !== 'string' ||
+                    !Number.isSafeInteger(event.revision) || !Array.isArray(event.interactions)) return false;
+                if (event.logEpoch === lease.epoch && event.revision <= lease.revision) return true;
+                const old = state.review;
+                const incoming = event.interactions[0];
+                const fingerprint = incoming && hash([event.logEpoch, incoming.interactionId, incoming.kind,
+                    incoming.sensitive, incoming.isSecret, incoming.payload]);
+                lease.epoch = event.logEpoch;
+                lease.revision = event.revision;
+                if (fingerprint === lease.fingerprint) return true;
+                lease.fingerprint = fingerprint;
+                state.review = incoming && nativeReview(id, incoming);
+                if (state.review && answered.has(state.review.cards[0].id)) state.review = undefined;
+                if (old || state.review) wake();
+                return true;
+            });
     }
     function sync(candidates, targetKey) {
         if (closed || typeof api.onDidChangeInteractions !== 'function' ||
             typeof api.resolveInteraction !== 'function') return;
-        if (!list && typeof api.onDidChangeList === 'function') {
-            try { list = api.onDidChangeList(changed, () => { attention.clear(); }); }
-            catch { list = {}; }
+        if (typeof api.onDidChangeList === 'function') {
+            subscribe(list, (update, fail) => api.onDidChangeList(update, fail), changed);
+            if (closed) return;
         }
         const priority = row => row.status === 'needs_attention' || attention.has(row.session.sessionId);
-        const desired = new Map(candidates.filter(row => priority(row) || row.status === 'running')
+        const desired = new Map(candidates.filter(row => ['running', 'needs_attention'].includes(row.status))
             .sort((a,b) => Number(priority(b)) - Number(priority(a))).slice(0, 8)
             .map(row => [row.session.sessionId, targetKey(row.session)]));
         for (const [id, state] of active) {
             if (state.key !== desired.get(id)) {
                 active.delete(id);
-                dispose(state.subscription);
+                stop(state);
+                if (!desired.has(id)) attention.delete(id);
             }
         }
-        for (const [id,key] of desired) if (!active.has(id)) begin(id,key);
+        for (const [id,key] of desired) {
+            if (!active.has(id)) active.set(id, { key });
+            observe(id, active.get(id));
+        }
     }
     const card = id => {
         const current = active.get(id)?.review;
@@ -185,8 +259,9 @@ export function subscriptions(api, wake) {
     async function answer(job) {
         const id = job.sessionId;
         const review = active.get(id)?.review;
-        if (!review || card(id)?.id !== job.interactionId) return 'rejected';
-        const choice = answerFor(card(id), job);
+        const question = card(id);
+        if (!question || question.id !== job.interactionId || question.offerId !== job.offerId) return 'rejected';
+        const choice = answerFor(question, job);
         if (choice === undefined) return 'rejected';
         let answer;
         if (review.options) {
@@ -217,8 +292,8 @@ export function subscriptions(api, wake) {
     }
     function close() {
         closed = true;
-        dispose(list);
-        for (const state of active.values()) dispose(state.subscription);
+        stop(list);
+        for (const state of active.values()) stop(state);
         active.clear();
         attention.clear();
     }

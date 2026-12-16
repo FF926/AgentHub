@@ -187,9 +187,65 @@ private func signalChange() { changes.add(data: 1) }
         let multi = try JSONSerialization.data(withJSONObject: fields)
         if try JSONDecoder().decode(Session.self, from: multi).interactionNote != "可多选" { throw fail }
         fields["readonly"] = true
-        let passive = try JSONSerialization.data(withJSONObject: fields)
-        if try JSONDecoder().decode(Session.self, from: passive).interactive { throw fail }
+        fields["id"] = "read-only-reminder"
+        fields["updated"] = interactive.updated + 1
+        let passive = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
+        let mixed = Snapshot(sessions: [passive, interactive], notice: "", revision: 1, demo: true, watching: false)
+        guard !passive.interactive, mixed.sorted.first?.key == interactive.key,
+              mixed.companionBadge == Snapshot.Badge(count: 2, waiting: true) else { throw fail }
+        let probe = HubState(muted: true)
+        probe.receive(mixed, alert: false)
+        probe.focusPending()
+        guard probe.page == .interaction(interactive.key) else { throw fail }
+        probe.drafts[interactive.key] = "仅用于上一题"
+        fields["readonly"] = false
+        fields["id"] = interactive.id
+        fields["request"] = interactive.request + "-next"
+        let next = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
+        probe.receive(Snapshot(sessions: [next], notice: "", revision: 2, demo: true, watching: false), alert: false)
+        probe.focusPending()
+        guard probe.page == .interaction(next.key), probe.answer(for: next) == nil else { throw fail }
         print("AgentHub macOS desktop reply target and receipt states passed")
+    }
+
+    private func checkUsage() throws -> HubState {
+        let fail = HubClient.Failure(message: "额度单位、明细过期或条件快照不符合预期。")
+        let live = try HubClient.snapshot()
+        guard try HubClient.snapshot(ifRevision: live.revision) == nil,
+              try HubClient.snapshot(ifRevision: live.revision &+ 1)?.revision == live.revision else { throw fail }
+        let now = floor(Date().timeIntervalSince1970)
+        let payload: [String: Any] = [
+            "sessions": [], "notice": "", "demo": false, "watching": true, "revision": 1,
+            "refreshing": true, "refreshingAgent": "Antigravity",
+            "providers": [
+                ["agent": "Antigravity", "quota": -1, "quotaAmount": 0, "quotaAt": now,
+                 "resetAt": now + 180, "weeklyAmount": 123456, "weeklyAt": now, "weeklyResetAt": now + 600],
+                ["agent": "ZCode", "usageDetail": "MCP 剩余 0 次", "detailAt": now,
+                 "expiresAt": now + 300, "detailExpiresAt": now + 60]
+            ] as [[String: Any]]
+        ]
+        let sample = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: payload))
+        guard var agy = sample.agents.first(where: { $0.agent == "Antigravity" }),
+              var zcode = sample.agents.first(where: { $0.agent == "ZCode" }),
+              sample.refreshTitle?.contains("Antigravity") == true,
+              sample.nextExpiry(after: now) == now + 60, sample.nextExpiry(after: now + 60) == now + 180,
+              sample.nextExpiry(after: now + 600) == nil,
+              agy.leading == .amount(0), agy.leading?.percent == nil, agy.stripValue == "余 0",
+              agy.secondary?.text == "123456", agy.secondary?.compact == "余 9999+",
+              zcode.leading == nil, zcode.detail == "MCP 剩余 0 次", zcode.updatedAt == now else { throw fail }
+        agy.resetAt = now - 1
+        agy.weeklyAmount = nil
+        agy.weekly = 0
+        zcode.detailExpiresAt = now - 1
+        guard agy.primary == nil, agy.leading == .percent(0), agy.stripValue?.contains("0%") == true,
+              zcode.detail == nil, zcode.updatedAt == nil else { throw fail }
+        agy.expiresAt = now
+        guard agy.leading == nil else { throw fail }
+        let probe = HubState(muted: true)
+        probe.receive(sample, alert: false)
+        probe.open(.usage)
+        print("AgentHub macOS conditional snapshot, expiry, quota counts and independent MCP detail passed")
+        return probe
     }
 
     private func checkInteractions(panel: NSPanel, question: Session, approval: Session) throws {
@@ -282,6 +338,13 @@ private func signalChange() { changes.add(data: 1) }
         hub.prompts.removeAll()
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
+        let quotaProbe = try checkUsage()
+        let quotaView = NSHostingView(rootView: HUD(hub: quotaProbe))
+        quotaView.sizingOptions = []
+        panel.contentView = quotaView
+        panel.setContentSize(NSSize(width: quotaProbe.panelWidth, height: quotaProbe.cardHeight + 56))
+        quotaView.layoutSubtreeIfNeeded()
+        guard quotaView.bounds.width > 0 else { throw fail }
         if let provider = hub.snapshot.stripAgents.first {
             hub.previewQuota(provider.agent, inside: true)
             guard hub.preview?.id == provider.id else { throw fail }

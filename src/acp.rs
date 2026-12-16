@@ -281,7 +281,7 @@ fn permit(c: &Connection, p: &Value) -> Value {
         _ => cancel,
     }
 }
-fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> {
+fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> ResultA<Value> {
     let mut buffer = String::new();
     let mut remaining_chars = 16384usize;
     let mut deadline = Instant::now() + Duration::from_secs(1200);
@@ -324,7 +324,7 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
                         buffer.clear();
                         remaining_chars = 16384;
                     }
-                    form::answer(c, p)
+                    form::answer(c, p, agent)
                 }
                 _ => {
                     w.send(json!({"id":msg["id"],"error":{"code":-32601,"message":"unsupported capability"}}))?;
@@ -417,7 +417,7 @@ fn run(
         );
         w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
         bridge::chat(&c.id, "user", &message);
-        let end = received(&w, c, &sid, id)?;
+        let end = received(&w, c, &sid, id, agent)?;
         if end["stopReason"] != "end_turn" {
             return Err("本轮未正常完成，请在对应客户端核对。");
         }

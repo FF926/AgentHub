@@ -225,12 +225,27 @@ pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
             _ => true,
         })
         .collect();
-    rows.sort_by_key(|t| match s(t, "status") {
-        "approval" | "question" => 0,
-        "running" => 1,
-        _ => 2,
-    });
+    rows.sort_by_key(|t| priority(t));
     rows
+}
+
+// Keep provider ordering within each group. A log hint may need attention
+// but can never answer a live request, so the two are separate priorities.
+pub fn priority(t: &Value) -> u8 {
+    match s(t, "status") {
+        "approval" | "question" if actionable(t) => 0,
+        "approval" | "question" => 1,
+        "running" => 2,
+        _ => 3,
+    }
+}
+
+pub fn first_pending(snapshot: &Value) -> Option<Target> {
+    sessions(snapshot)
+        .iter()
+        .filter(|row| pending(row))
+        .min_by_key(|row| priority(row))
+        .map(target)
 }
 pub fn submitted(t: &Value, text: &str) -> Option<Value> {
     if !can_write(t)
@@ -389,6 +404,33 @@ pub fn disclosure(t: &Value) -> String {
 
 pub const AGENTS: [&str; 4] = ["Codex", "Claude Code", "ZCode", "Antigravity"];
 
+pub fn refresh_busy(snapshot: &Value, agent: Option<&str>) -> bool {
+    snapshot["refreshingAll"] == true
+        || agent.is_some_and(|name| snapshot["refreshingAgent"] == name)
+}
+
+pub fn refresh_command(snapshot: &Value, agent: Option<&str>) -> Option<Value> {
+    if snapshot["demo"] == true || refresh_busy(snapshot, agent) {
+        return None;
+    }
+    // The core coalesces overlapping refreshes. In particular a manual
+    // refresh must still reach it while a background check is running.
+    match agent {
+        None => Some(json!({"op":"refresh"})),
+        Some(name) if AGENTS.contains(&name) => Some(json!({"op":"refresh","agent":name})),
+        _ => None,
+    }
+}
+
+pub fn next_expiry(snapshot: &Value, now: u64) -> Option<u64> {
+    snapshot["providers"]
+        .as_array()?
+        .iter()
+        .flat_map(|v| ["expiresAt", "resetAt", "weeklyResetAt", "detailExpiresAt"].map(|k| n(v, k)))
+        .filter(|&at| at > now)
+        .min()
+}
+
 /// Lookup is by provider identity, even if backend discovery order changes.
 pub fn provider<'a>(snapshot: &'a Value, agent: &str) -> &'a Value {
     snapshot["providers"]
@@ -429,24 +471,68 @@ pub fn period(v: &Value, weekly: bool) -> &str {
     }
 }
 
-pub fn remaining(v: &Value, weekly: bool, now: u64) -> Option<i32> {
-    let expires = n(v, "expiresAt");
-    if expires != 0 && now >= expires {
-        return None;
-    }
-    let (key, deadline) = if weekly {
-        ("weekly", "weeklyResetAt")
+fn valid_at(v: &Value, deadline: &str, now: u64) -> bool {
+    let end = n(v, deadline);
+    end == 0 || now < end
+}
+
+/// The MCP/tool allowance can exist on its own without a model percentage.
+pub fn usage_detail(v: &Value, now: u64) -> &str {
+    let deadline = if n(v, "detailExpiresAt") > 0 {
+        "detailExpiresAt"
     } else {
-        ("quota", "resetAt")
+        "expiresAt"
     };
-    let until = n(v, deadline);
-    if until != 0 && until <= now {
+    if valid_at(v, deadline, now) && n(v, "detailAt") <= now {
+        s(v, "usageDetail").trim()
+    } else {
+        ""
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Percent(i32),
+    Amount(u64),
+}
+
+impl Reading {
+    pub fn label(self) -> String {
+        match self {
+            Self::Percent(percent) => format!("{percent}%"),
+            Self::Amount(count) => count.to_string(),
+        }
+    }
+    pub fn compact(self) -> String {
+        match self {
+            Self::Amount(count) if count >= 10000 => "9999+".into(),
+            _ => self.label(),
+        }
+    }
+}
+
+pub fn reading(v: &Value, weekly: bool, now: u64) -> Option<Reading> {
+    let (key, amount, deadline) = if weekly {
+        ("weekly", "weeklyAmount", "weeklyResetAt")
+    } else {
+        ("quota", "quotaAmount", "resetAt")
+    };
+    if !valid_at(v, "expiresAt", now) || !valid_at(v, deadline, now) {
         return None;
     }
-    v[key]
-        .as_f64()
-        .filter(|q| (0.0..=100.0).contains(q))
-        .map(|v| v.floor() as i32)
+    let percent = v[key].as_f64().filter(|q| (0.0..=100.0).contains(q));
+    match (percent, v[amount].as_u64()) {
+        (Some(p), None) => Some(Reading::Percent(p.floor() as i32)),
+        (None, Some(amount)) => Some(Reading::Amount(amount)),
+        _ => None,
+    }
+}
+
+pub fn remaining(v: &Value, weekly: bool, now: u64) -> Option<i32> {
+    match reading(v, weekly, now)? {
+        Reading::Percent(p) => Some(p),
+        Reading::Amount(_) => None,
+    }
 }
 
 pub fn cost(v: &Value) -> Option<String> {
@@ -512,15 +598,21 @@ pub fn panel_height(count: usize, offset: usize) -> i32 {
 
 /// Show the most useful valid window instead of an empty short-window label.
 pub fn pill_value(v: &Value, now: u64) -> String {
-    if let Some(q) = remaining(v, false, now) {
-        return format!("{q}%");
+    if let Some(q) = reading(v, false, now) {
+        return match q {
+            Reading::Percent(_) => q.label(),
+            Reading::Amount(_) => format!("余{}", q.compact()),
+        };
     }
-    if let Some(q) = remaining(v, true, now) {
+    if let Some(q) = reading(v, true, now) {
         let label = match period(v, true) {
             "本周" | "每周" => "周",
             alt => alt,
         };
-        return format!("{label} {q}%");
+        return match q {
+            Reading::Percent(_) => format!("{label} {}", q.label()),
+            Reading::Amount(_) => format!("{label}余{}", q.compact()),
+        };
     }
     if let Some(c) = cost(v) {
         return c;
@@ -536,6 +628,7 @@ pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
             v["detected"] == true
                 || v["canStart"] == true
                 || n(v, "sessions") > 0
+                || !usage_detail(v, now).is_empty()
                 || !pill_value(v, now).is_empty()
         })
         .collect();

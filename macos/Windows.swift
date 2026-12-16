@@ -214,12 +214,16 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
             companion = nil
             return
         }
+        let badge = hub.snapshot.companionBadge
         if companion == nil {
             let pet = FloatingPanel(name: "AgentHub 桌宠")
-            let view = NSHostingView(rootView: Companion(hub: hub))
+            let view = NSHostingView(rootView: Companion(hub: hub, badge: badge))
             view.sizingOptions = []
             pet.contentView = view
             companion = pet
+        } else if let view = companion?.contentView as? NSHostingView<Companion>,
+                  view.rootView.badge != badge {
+            view.rootView = Companion(hub: hub, badge: badge)
         }
         guard let pet = companion else { return }
         let chosen = petPosition.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }

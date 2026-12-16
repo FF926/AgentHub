@@ -13,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { adapter } from '../integrations/zcode/plugins/agenthub-zcode/sessions.mjs';
 import { run } from '../integrations/zcode/plugins/agenthub-zcode/extension.mjs';
+import { subscriptions } from '../integrations/zcode/plugins/agenthub-zcode/interactions.mjs';
 import { review } from '../integrations/zcode/plugins/agenthub-zcode/review.mjs';
 import { exchange } from '../integrations/zcode/plugins/agenthub-zcode/transport.mjs';
 
@@ -349,7 +350,7 @@ const hookInput = (cwd, item = barrier) => ({
     toolInput: item.kind === 'userInput' ? { questions: item.payload.questions } : item.payload.detail,
 });
 function subscriptionHost(ctx, control) {
-    let list, watch, event, revision = 0;
+    let list, watch, errorHandler, event, revision = 0;
     const accepted = [], api = ctx.sessions;
     function update(pending) {
         control.summary.status = pending ? 'needs_attention' : 'idle';
@@ -366,6 +367,7 @@ function subscriptionHost(ctx, control) {
     api.onDidChangeInteractions = (target, callback, error) => {
         assert.deepEqual(target, { sessionId });
         watch = callback;
+        errorHandler = error;
         if (control.deny) error({ code: 'forbidden' });
         else if (event) callback(event);
         return { dispose() { watch = undefined; } };
@@ -377,7 +379,7 @@ function subscriptionHost(ctx, control) {
         update(null);
         return { status: 'accepted' };
     };
-    return { accepted, update, stopped: () => !watch && !list };
+    return { accepted, update, disconnect: () => errorHandler({ code: 'unavailable' }), stopped: () => !watch && !list };
 }
 
 async function mockQuestions() {
@@ -393,12 +395,15 @@ async function mockQuestions() {
     };
     let seq = 0;
     const answer = (card, fields) => bridge.handle({ sessionId, targetKey,
-        kind: 'answer', interactionId: card.id, requestId: 'test-' + ++seq, ...fields });
+        kind: 'answer', interactionId: card.id, offerId: card.offerId, requestId: 'test-' + ++seq, ...fields });
     const first = await prompt(barrier);
     assert.equal(first.questionHeader, decisionQ.header);
     assert.equal(first.optionDescriptions[0], decisionQ.options[0].description);
     assert.equal((await bridge.handle(message('as-text'))).status, 'rejected');
     assert.equal((await answer(first, { allow: true })).status, 'rejected');
+    // The summary changed before its list and interaction events arrived.
+    control.summary.status = 'idle';
+    assert.equal((await answer(first, { text: '过期' })).status, 'rejected');
     host.update(null);
     assert.equal((await answer(first, { text: '保持现状' })).status, 'rejected');
     const next = await prompt(approve);
@@ -437,6 +442,9 @@ async function mockQuestions() {
     assert.equal((await answer(uncertain, { text: '其他' })).status, 'rejected');
     for (const payload of [{ ...barrier.payload, sensitive: true },
         { ...barrier.payload, toolName:'ExitPlanMode' },
+        { ...barrier.payload, questions: [{ ...decisionQ, options: [{ label: 'A', isSecret: true }] }] },
+        { ...approve.payload, detail: { file_path: 'private', isSecret: true } },
+        { ...approve.payload, detail: { nested: [{ token: 'abc' }] } },
         { ...approve.payload, options: [approve.payload.options[0], approve.payload.options[2]] },
         { ...approve.payload, detail: { file_path: 'private', token: 'Bearer secret' } }]) {
         assert.equal(await prompt({ kind: payload.kind, payload, interactionId:'perm_blocked' }), undefined);
@@ -475,6 +483,12 @@ async function mockQuestions() {
     const empty = [ { ...input, requestId: null }, { ...input, agent_type: 'child' },
         { ...input, hookEventName: 'Stop' }, { ...input, session_id: 'sess_other' },
         { ...input, toolName: 'ExitPlanMode' }, { ...input, toolInput: { ...input.toolInput, answers: {} } } ];
+    const bash = { ...input, toolName: 'Bash', toolInput: { command: 'echo demo' } };
+    empty.push({ ...bash, isSecret: true });
+    for (const part of [{ isSecret: true }, { sensitive: true }, { nested: [{ token: 'abc' }] },
+        { command: 'sk-abcdefghij' }, { longId: 'a'.repeat(49) }]) {
+        empty.push({ ...bash, toolInput: { ...bash.toolInput, ...part } });
+    }
     const before = frame.length;
     for (const event of empty) assert.deepEqual(await run(event, { text: 'one' }), {});
     assert.equal(frame.length, before);
@@ -485,7 +499,133 @@ async function mockQuestions() {
     console.log('PASS ZCode 1.4 questions, pages, approval/denial, stale responses, one-shot permission hook and fallthrough.');
 }
 
+// No wall-clock sleeps: each timer only requests a new authenticated scan.
+async function mockReconnect() {
+    const { control } = fixture();
+    const pending = new Map(), watches = [], lists = [], submitted = [];
+    const timers = {
+        setTimeout(fn, delay) { pending.set(fn, delay); return fn; },
+        clearTimeout(fn) { pending.delete(fn); },
+    };
+    let wakes = 0;
+    function tick(ms) {
+        assert.deepEqual([...pending.values()], [ms]);
+        const [fn] = pending.keys();
+        pending.delete(fn);
+        const before = wakes;
+        fn();
+        assert.ok(wakes > before);
+    }
+    const observe = (collection, update, fail) => {
+        const watch = { update, fail, closed: false, dispose() { this.closed = true; } };
+        collection.push(watch);
+        return watch;
+    };
+    const api = {
+        onDidChangeInteractions: (_, update, fail) => observe(watches, update, fail),
+        onDidChangeList: (update, fail) => observe(lists, update, fail),
+        resolveInteraction: async job => { submitted.push(job); return { status: 'accepted' }; },
+    };
+    const bridge = subscriptions(api, () => wakes++, timers);
+    const sync = () => bridge.sync([control.summary], row => row.workspacePath);
+    const event = (item, revision = 1) => ({ sessionId, logEpoch: 'first', revision, interactions: [item] });
+    const answer = c => bridge.answer({ sessionId, interactionId: c.id, offerId: c.offerId,
+        requestId: 'job', text: '新选项' });
+    control.summary.status = 'needs_attention';
+    sync();
+    watches[0].update(event(barrier));
+    const old = bridge.card(sessionId);
+    watches[0].fail({ code: 'unavailable' });
+    assert.ok(watches[0].closed);
+    assert.equal(bridge.card(sessionId), undefined);
+    sync();
+    assert.equal(watches.length, 1);
+    tick(1000);
+    assert.equal(watches.length, 1);
+    sync();
+    watches[1].update(event(barrier));
+    const fresh = bridge.card(sessionId);
+    assert.equal(old.id, fresh.id);
+    assert.notEqual(old.offerId, fresh.offerId);
+    watches[0].update(event(approve, 50));
+    watches[0].fail({ code: 'forbidden' });
+    assert.equal(bridge.card(sessionId), fresh);
+    assert.equal(await answer(old), 'rejected');
+    assert.equal(await answer(fresh), 'accepted');
+    assert.equal(await answer(fresh), 'rejected');
+    watches[1].update(event(approve, 2));
+    watches[1].fail({ code: 'unavailable' });
+    tick(1000);
+    sync();
+    watches[2].update(event(barrier));
+    assert.equal(bridge.card(sessionId), undefined); // already answered
+    watches[2].update(event(approve, 2));
+    const permission = bridge.card(sessionId);
+    control.ref.workspacePath = join(control.ref.workspacePath, 'other');
+    sync();
+    assert.ok(watches[2].closed);
+    watches[2].update(event(approve, 3));
+    assert.equal(bridge.card(sessionId), undefined);
+    watches[3].update(event(approve));
+    assert.notEqual(bridge.card(sessionId).offerId, permission.offerId);
+    // A host may classify the exact same payload as sensitive on a later revision.
+    watches[3].update(event({ ...approve, isSecret: true }, 2));
+    assert.equal(bridge.card(sessionId), undefined);
+    watches[3].update(event(approve, 3));
+    assert.equal(bridge.card(sessionId).kind, 'approval');
+    lists[0].update({ kind: 'delta', rev: 2, upserted: [{ ...control.summary, status: 'idle' }] });
+    assert.equal(bridge.card(sessionId), undefined);
+    assert.ok(watches[3].closed);
+    lists[0].fail({ code: 'unavailable' });
+    tick(1000);
+    control.summary.status = 'idle';
+    sync();
+    assert.equal(lists.length, 2);
+    lists[0].update({ kind: 'delta', rev: 3, upserted: [{ ...control.summary, status: 'needs_attention' }] });
+    assert.equal(bridge.waiting(sessionId), false);
+    assert.equal(watches.length, 4);
+    control.summary.status = 'running';
+    sync();
+    for (const delay of [1000, 2000, 4000, 8000]) {
+        watches.at(-1).fail({ code: 'unavailable' });
+        tick(delay);
+        sync();
+    }
+    watches.at(-1).fail({ code: 'unavailable' });
+    sync();
+    assert.equal(watches.length, 9);
+    assert.equal(pending.size, 0);
+    control.summary.status = 'idle';
+    sync();
+    control.summary.status = 'needs_attention';
+    sync();
+    watches.at(-1).update(event(approve));
+    watches.at(-1).fail({ code: 'not-granted' });
+    sync();
+    assert.equal(watches.length, 10);
+    assert.equal(bridge.card(sessionId), undefined);
+    assert.equal(pending.size, 0);
+    assert.equal(submitted.length, 1);
+    control.summary.status = 'idle';
+    sync();
+    control.summary.status = 'running';
+    sync();
+    watches.at(-1).update(event(approve));
+    assert.equal(bridge.card(sessionId).kind, 'approval');
+    lists[1].fail({ code: 'not-granted' });
+    assert.equal(bridge.card(sessionId), undefined);
+    sync();
+    assert.equal(lists.length, 2);
+    assert.equal(watches.length, 11);
+    assert.equal(pending.size, 0);
+    bridge.close();
+    assert.equal(pending.size, 0);
+    assert.ok([...watches, ...lists].every(w => w.closed));
+    console.log('PASS ZCode subscription backoff, stale callbacks, workspace change, idle, denied and no answer replay.');
+}
+
 await mockApi();
+await mockReconnect();
 await mockQuestions();
 await focusedCatalog();
 await slowPreviews();
@@ -515,17 +655,18 @@ async function integrated(hub) {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
     const { ctx, control } = fixture(home);
     const host = subscriptionHost(ctx, control);
-    const call = async (op, args = {}) => {
+    const call = async (op, args = {}, expected = true) => {
         child.stdin.write(JSON.stringify({ op, ...args }) + '\n');
         const line = (await lines.next()).value;
         assert.ok(line, 'Hub did not return a response');
         assert.doesNotMatch(line, /TOOL_OUTPUT|SYSTEM_PROMPT/);
         const data = JSON.parse(line);
-        assert.equal(data.ok, true, data.error);
+        assert.equal(data.ok, expected, data.error);
         return data;
     };
     const wait = async (condition, label) => {
-        const deadline = Date.now() + 12000;
+        // Allow a full 12 s long poll plus reconnect and process scheduling.
+        const deadline = Date.now() + 17000;
         while (Date.now() < deadline) {
             const snap = await call('snapshot');
             const row = snap.sessions.find(s => s.sourceId === 'zcode:' + sessionId);
@@ -574,7 +715,13 @@ async function integrated(hub) {
         assert.equal(q.questionHeader, decisionQ.header);
         assert.deepEqual(q.options, decisionQ.options.map(o => o.label));
         assert.deepEqual(q.optionDescriptions, decisionQ.options.map(o => o.description));
-        await call('send', { id: q.id, request: q.request, text: q.options[0] });
+        host.disconnect();
+        const recovered = await wait(row => row.status === 'question' && !row.readonly &&
+            row.request !== q.request, 'fresh ZCode offer after a dropped subscription');
+        assert.equal(recovered.id, q.id);
+        assert.equal(host.accepted.length, 0);
+        await call('send', { id: q.id, request: q.request, text: '过期' }, false);
+        await call('send', { id: recovered.id, request: recovered.request, text: recovered.options[0] });
         await wait(row => host.accepted.length && row.relay === 'desktop' && row.canReply, 'question resolved');
         assert.equal(host.accepted[0].interactionId, barrier.interactionId);
         assert.equal(host.accepted[0].answer.action, 'accept');

@@ -41,9 +41,15 @@ fn build(data: &Value) -> Option<Vec<Value>> {
         ]
         .iter()
         .any(|k| !data[*k].is_null())
-        || ["isSubagent", "isSubAgent", "is_subagent", "sensitive"]
-            .iter()
-            .any(|k| data[*k] == true)
+        || [
+            "isSubagent",
+            "isSubAgent",
+            "is_subagent",
+            "sensitive",
+            "isSecret",
+        ]
+        .iter()
+        .any(|k| data[*k] == true)
         || data["approvalMode"] == "user-once"
     {
         return None;
@@ -62,7 +68,7 @@ fn build(data: &Value) -> Option<Vec<Value>> {
                 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
         })
         || !input.is_object()
-        || input["sensitive"] == true
+        || interactions::sensitive(input, 0)
     {
         return None;
     }
@@ -264,16 +270,24 @@ fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<(Connection, String
     h.changed();
     Some((Connection { id, rx }, token))
 }
+// Bound each connection probe by the original per-page deadline. A late
+// wake-up or a busy hub lock must not extend the user's approval window.
+fn wait_slice(now: Instant, deadline: Instant) -> Option<Duration> {
+    (now < deadline).then(|| (deadline - now).min(Duration::from_millis(350)))
+}
 pub(crate) fn receive(event: Value, native: bool, connected: impl Fn() -> bool) -> Value {
     let Some((conn, token)) = mutate(|h| begin(h, &event, native)) else {
         return json!({"ok":false});
     };
     let deadline = Instant::now() + Duration::from_secs(75);
     let answer = loop {
-        if !connected() || Instant::now() >= deadline {
+        if !connected() {
             break Err(mpsc::RecvTimeoutError::Disconnected);
         }
-        match conn.rx.recv_timeout(Duration::from_millis(350)) {
+        let Some(wait) = wait_slice(Instant::now(), deadline) else {
+            break Err(mpsc::RecvTimeoutError::Timeout);
+        };
+        match conn.rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             v => break v,
         }
@@ -301,6 +315,9 @@ pub(crate) fn receive(event: Value, native: bool, connected: impl Fn() -> bool) 
             Ok(Action::Skip { request }) if request == token => out["skip"] = json!(true),
             _ => return json!({"ok":false}),
         }
+        if wait_slice(Instant::now(), deadline).is_none() {
+            return json!({"ok":false});
+        }
         interactions::remember(h, request_id);
         out
     })
@@ -315,6 +332,45 @@ mod tests {
             "toolInput":{"questions":[{"header":"更新","question":"如何处理？","options":[{"label":"保持现状","description":"不改动"}]},
             {"header":"其他","question":"还有建议吗？","options":[{"label":"稍后"}]}]}})
     }
+    #[test]
+    fn deadline_excludes_the_last_instant_and_late_wakes() {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(75);
+        let tick = Duration::from_millis(1);
+        assert_eq!(wait_slice(now, end), Some(Duration::from_millis(350)));
+        assert_eq!(wait_slice(end - tick, end), Some(tick));
+        assert_eq!(wait_slice(end, end), None);
+        assert_eq!(wait_slice(end + tick, end), None);
+    }
+
+    #[test]
+    fn never_publish_secret_approval_fields_or_private_questions() {
+        let mut bash = sample();
+        bash["toolName"] = json!("Bash");
+        bash["toolInput"] = json!({"command":"echo task-dashboard"});
+        assert!(build(&bash).is_some());
+        let mut secret = bash.clone();
+        secret["isSecret"] = json!(true);
+        assert!(build(&secret).is_none());
+        for marker in ["isSecret", "sensitive"] {
+            let mut secret = bash.clone();
+            secret["toolInput"][marker] = json!(true);
+            assert!(build(&secret).is_none());
+        }
+        for data in [
+            json!({"token":"abc"}),
+            json!([{"isSecret":true}]),
+            json!({"command":"sk-abcdefghij"}),
+            json!("a".repeat(49)),
+        ] {
+            bash["toolInput"]["additional"] = data;
+            assert!(build(&bash).is_none());
+        }
+        let mut q = sample();
+        q["toolInput"]["questions"][0]["options"][0]["sensitive"] = json!(true);
+        assert!(build(&q).is_none());
+    }
+
     #[test]
     fn original_question_keys_only_and_no_implicit_consent() {
         let e = sample();

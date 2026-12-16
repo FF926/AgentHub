@@ -57,14 +57,18 @@ fn other_periods_and_regional_offsets_are_not_five_hour_limits() {
 }
 
 #[test]
-fn disabled_amount_invalid_and_expired_windows_are_not_remaining_percentages() {
+fn counts_are_kept_separate_from_percentages_and_invalid_windows_are_ignored() {
     let data = report(json!([
         {"id":"gemini-weekly","remaining_fraction":0.09,"disabled":true},
         {"id":"gemini-5h","remaining_amount":150},
         {"id":"gemini-carbon-5h","remaining_fraction":1.1},
         {"id":"gemini-argon-5h","remaining_fraction":0.44,"reset_time":998}
     ]));
-    assert!(gemini_buckets(&data, 1000).is_err());
+    let row = gemini_buckets(&data, 1000).unwrap();
+    assert_eq!(row["quotaAmount"], 150);
+    assert_eq!(row["quotaAt"], 1000);
+    assert!(row["quota"].is_null() && row["weekly"].is_null());
+    assert_eq!(row["usageDetail"], "");
     let ambiguous = report(json!([
         {"id":"gemini-5h","remaining_fraction":0.8},
         {"id":"gemini-5h","remaining_fraction":0.7}
@@ -131,7 +135,7 @@ fn status_reports_are_throttled_and_replaced_without_partial_writes() {
 }
 
 #[test]
-fn cli_accepts_case_variants_and_nested_fraction_but_not_counts() {
+fn cli_accepts_case_variants_and_nested_values_in_their_own_units() {
     let data = report(json!([
         {"bucket_id":"gemini-5h","remaining":{"remainingFraction":0.6},"resetTime":"1970-01-02T00:00:00Z"},
         {"bucketId":"gemini-weekly","remaining":{"case":"remainingFraction","value":0.51}},
@@ -141,7 +145,7 @@ fn cli_accepts_case_variants_and_nested_fraction_but_not_counts() {
     assert_eq!(row["quota"], 60);
     assert_eq!(row["resetAt"], 86400);
     assert_eq!(row["weekly"], 51);
-    assert_eq!(row["usageDetail"], "");
+    assert_eq!(row["usageDetail"], "Claude/GPT · 本周 剩余 1");
 }
 
 #[test]
@@ -159,4 +163,82 @@ fn magpie_uses_pool_windows_only_and_rejects_ambiguous_or_stale_samples() {
     assert_eq!(row["usageDetail"], "Claude/GPT · 本周 0%");
     assert!(magpie(&json!([cards[0], cards[0]]), 1050).is_none());
     assert!(magpie(&cards, 1900).is_none());
+}
+
+#[test]
+fn counts_round_trip_without_disclosing_untrusted_status_fields() {
+    let v = json!({"email":"private", "quota":{
+        "gemini-private-5h":{"remainingAmount":"0", "reset_in_seconds":7},
+        "gemini-weekly":{"remaining":{"remaining_amount":451}, "account":"private"},
+        "secret-model":{"remaining_amount":14223}
+    }});
+    let safe = Sample::status(&v, 1000).unwrap().encode(1000);
+    assert_eq!(
+        safe,
+        json!({"at":1000, "pools":{"Gemini":{
+            "5 小时":[{"amount":0},1007], "本周":[{"amount":451},0]
+        }}})
+    );
+    let sample = Sample::decode(&safe).unwrap();
+    let row = sample.render(1000, 1006, FRESH, "agy").unwrap();
+    assert_eq!(row["quotaAmount"], 0);
+    assert_eq!(row["weeklyAmount"], 451);
+    assert!(row["quota"].is_null() && row["weekly"].is_null());
+    let row = sample.render(1000, 1007, FRESH, "agy").unwrap();
+    assert!(row["quotaAmount"].is_null());
+    assert_eq!(row["weeklyAmount"], 451);
+    assert!(sample.render(1000, 1000 + FRESH, FRESH, "agy").is_err());
+}
+
+#[test]
+fn invalid_amounts_never_produce_a_zero_or_a_percentage() {
+    for raw in [
+        json!(""),
+        json!("-5"),
+        json!("-0"),
+        json!(-1),
+        json!(1.4),
+        json!("1.8"),
+        json!("+9"),
+        json!("5%"),
+        json!("9223372036854775808"),
+        json!(true),
+    ] {
+        assert!(gemini_buckets(
+            &report(json!([{"id":"gemini-5h", "remaining_amount":raw}])),
+            1000
+        )
+        .is_err());
+    }
+    for bad in [
+        json!({"remaining_amount": 2, "remainingFraction":0.04}),
+        json!({"remaining_amount": 2, "reset_time": "invalid"}),
+        json!({"remaining_amount": 2, "reset_in_seconds":0}),
+        json!({"remaining_amount": 0, "disabled":true}),
+    ] {
+        let result = gemini_buckets(&report(json!([bad])), 1000).unwrap_err();
+        assert!(result.contains("未提供可用额度"));
+    }
+    assert_ne!(
+        gemini_buckets(&json!({"status":"ERROR","error":"private"}), 1000).unwrap_err(),
+        gemini_buckets(&report(json!([])), 1000).unwrap_err()
+    );
+}
+
+#[test]
+fn duplicate_group_never_contributes_to_another_groups_window() {
+    let data = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini X","buckets":[{"id":"gemini-5h","remaining_amount":326}]},
+        {"name":"Gemini Y","buckets":[{"id":"gemini-weekly","remaining_fraction":0.2}]},
+        {"name":"Gemini Pro","buckets":[{"id":"gemini-5h","remaining_fraction":0.71}]},
+        {"name":"Gemini Flash","buckets":[{"id":"gemini-weekly","remaining_amount":0,"reset_time":1040}]}
+    ]}}});
+    let row = gemini_buckets(&data, 1000).unwrap();
+    assert_eq!(row["quota"], 71);
+    assert!(row["weekly"].is_null() && row["quotaAmount"].is_null());
+    assert_eq!(row["source"], "Pro · agy");
+    assert!(row["usageError"].as_str().unwrap().contains("冲突"));
+    assert_eq!(row["usageDetail"], "Flash · 本周 剩余 0");
+    assert_eq!(row["detailExpiresAt"], 1040);
+    assert_eq!(row["expiresAt"], 2800);
 }

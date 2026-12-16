@@ -42,25 +42,35 @@ pub fn detect() -> Inventory {
 fn value(t: &Value, k: &str) -> u64 {
     t[k].as_u64().unwrap_or(0)
 }
-fn window(dest: &mut Value, src: &Value, now: u64, source: &str) {
+fn window(dest: &mut Value, src: &Value, now: u64, source: &str, allow_counts: bool) {
     for (key, at, reset) in usage::WINDOWS {
-        let Some(q) = src[key].as_f64().filter(|n| (0.0..=100.0).contains(n)) else {
-            continue;
-        };
-        let measured = value(src, at).max(if value(src, at) == 0 {
-            value(src, "updated")
+        let percent = src[key].as_f64().filter(|n| (0.0..=100.0).contains(n));
+        let amount_key = if key == "quota" {
+            "quotaAmount"
         } else {
-            0
-        });
+            "weeklyAmount"
+        };
+        let amount = src[amount_key].as_i64().filter(|n| allow_counts && *n >= 0);
+        // A slot has exactly one unit. Never paint a count as a percentage.
+        let (field, number) = match (percent, amount) {
+            (Some(q), None) => (key, q.round() as i64),
+            (None, Some(n)) => (amount_key, n),
+            _ => continue,
+        };
+        let measured = match value(src, at) {
+            0 => value(src, "updated"),
+            measured => measured,
+        };
         let until = value(src, reset);
-        if (until > 0 && until <= now)
+        if measured > now
+            || (until > 0 && until <= now)
             || (until == 0
                 && now.saturating_sub(measured) > if key == "quota" { 18000 } else { 604800 })
             || measured < value(dest, at)
         {
             continue;
         }
-        dest[key] = json!(q.round() as i64);
+        dest[field] = json!(number);
         dest[at] = json!(measured);
         dest[reset] = json!(until);
         let current = dest["source"].as_str().unwrap_or("");
@@ -70,7 +80,9 @@ fn window(dest: &mut Value, src: &Value, now: u64, source: &str) {
     }
 }
 fn sampled(v: &Value) -> u64 {
-    value(v, "quotaAt").max(value(v, "weeklyAt"))
+    value(v, "quotaAt")
+        .max(value(v, "weeklyAt"))
+        .max(value(v, "detailAt"))
 }
 
 fn expired(v: &Value, now: u64) -> bool {
@@ -78,20 +90,48 @@ fn expired(v: &Value, now: u64) -> bool {
     expiry != 0 && now >= expiry
 }
 
+// Window resets are independent. A supplementary MCP reading can be the
+// only available datum and can expire before the primary usage window.
+fn copy_reading(dest: &mut Value, src: &Value, agent: &str, now: u64) {
+    let source = src["source"].as_str().unwrap_or(agent);
+    window(dest, src, now, source, agent == "Antigravity");
+    for (field, stamp) in [("quotaLabel", "quotaAt"), ("weeklyLabel", "weeklyAt")] {
+        if value(dest, stamp) > 0 {
+            if let Some(label) = src[field].as_str() {
+                dest[field] = json!(label);
+            }
+        }
+    }
+    let at = src["detailAt"].as_u64().unwrap_or_else(|| sampled(dest));
+    let until = value(src, "detailExpiresAt");
+    if let Some(detail) = src["usageDetail"].as_str().filter(|s| !s.trim().is_empty()) {
+        if at > 0 && at <= now && (until == 0 || until > now) {
+            dest["usageDetail"] = json!(detail);
+            dest["source"] = json!(source);
+            if src["detailAt"].is_u64() {
+                dest["detailAt"] = json!(at);
+            }
+            if until > 0 {
+                dest["detailExpiresAt"] = json!(until);
+            }
+        }
+    }
+    if sampled(dest) > 0 {
+        if let Some(end) = src["expiresAt"].as_u64() {
+            dest["expiresAt"] = json!(end);
+        }
+    }
+}
+
 // Desktop snapshots describe a single provider, plan and model. Never keep a
 // missing weekly window from a different account, or splice two model groups.
 fn desktop_account(row: &mut Value, delta: &Value, agent: &str, now: u64) {
-    let at = sampled(delta);
     let mut fresh = json!({});
-    if at > 0 && at <= now && !expired(delta, now) {
-        window(
-            &mut fresh,
-            delta,
-            now,
-            delta["source"].as_str().unwrap_or(agent),
-        );
+    if !expired(delta, now) {
+        copy_reading(&mut fresh, delta, agent, now);
     }
-    if sampled(&fresh) == 0 {
+    let at = sampled(&fresh);
+    if at == 0 {
         // A background cache miss should not evict a still-valid on-demand
         // CLI reading. A failed explicit query can indicate an account change.
         if agent == "Antigravity"
@@ -111,11 +151,7 @@ fn desktop_account(row: &mut Value, delta: &Value, agent: &str, now: u64) {
     let end = at.saturating_add(max_age);
     let limit = value(delta, "expiresAt");
     fresh["expiresAt"] = json!(if limit > 0 { end.min(limit) } else { end });
-    for key in ["quotaLabel", "weeklyLabel", "usageDetail", "usageError"] {
-        if let Some(label) = delta[key].as_str() {
-            fresh[key] = json!(label);
-        }
-    }
+    fresh["usageError"] = json!(delta["usageError"].as_str().unwrap_or(""));
     *row = fresh;
 }
 
@@ -134,6 +170,7 @@ impl Inventory {
             &delta,
             bridge::now(),
             delta["source"].as_str().unwrap_or("CLI"),
+            false,
         );
         row["usageError"] = json!(delta["usageError"].as_str().unwrap_or(""));
     }
@@ -151,18 +188,13 @@ impl Inventory {
                 let entry=totals.entry(k).or_default();
                 entry.0=entry.0.max(value(t,"tokens"));
                 if let Some(x)=t["costUsd"].as_f64().filter(|x|x.is_finite()&&*x>=0.){entry.1=Some(entry.1.unwrap_or(0.).max(x))}
-                if demo || !matches!(agent,"Antigravity"|"ZCode") {window(&mut item,t,now,if demo {"演示"}else if t["sessionId"].as_str().is_some_and(|s|!s.is_empty()){"本机日志"}else{"会话"});}
+                if demo || !matches!(agent,"Antigravity"|"ZCode") {window(&mut item,t,now,if demo {"演示"}else if t["sessionId"].as_str().is_some_and(|s|!s.is_empty()){"本机日志"}else{"会话"},false);}
                 count+=1;
             }
             for (v,c) in totals.values(){tokens=tokens.saturating_add(*v);if let Some(x)=c{costs=Some(costs.unwrap_or(0.)+x);}}
             if !demo {
                 if let Some(account)=self.accounts.get(agent).filter(|a| !expired(a,now)){
-                    window(&mut item,account,now,account["source"].as_str().unwrap_or("CLI"));
-                    if sampled(&item) > 0 {
-                        for key in ["quotaLabel","weeklyLabel","usageDetail","expiresAt"] {
-                            if let Some(v) = account.get(key) { item[key] = v.clone() }
-                        }
-                    }
+                    copy_reading(&mut item, account, agent, now);
                     item["usageError"]=json!(account["usageError"].as_str().unwrap_or(""));
                 }
             }
@@ -190,7 +222,7 @@ impl Inventory {
             if item["source"]=="" {
                 item["source"]=json!(if demo{"演示"}else if costs.is_some(){"本机会话费用"}else if tokens>0{"本机日志"}else if !watching{"未开启观察"}else{"暂无读数"});
             }
-            if item["quota"]==-1 && item["weekly"]==-1 && item["usageError"]=="" && !demo {
+            if sampled(&item)==0 && item["quota"]==-1 && item["weekly"]==-1 && item["usageError"]=="" && !demo {
                 item["usageError"]=json!(match agent{
                     "ZCode"=>"在 ZCode 打开个人套餐，再点刷新用量",
                     "Antigravity"=>"登录 agy 后点刷新用量，或配置状态行",
@@ -305,5 +337,75 @@ mod tests {
         assert_eq!(rows[0]["quota"], 0);
         assert_eq!(rows[0]["usageError"], "offline");
         assert_eq!(inv.render(&[], true, true, now)[0]["quota"], -1);
+    }
+
+    #[test]
+    fn raw_count_and_percentage_expire_separately() {
+        let mut inv = Inventory::default();
+        let agent = "Antigravity";
+        let now = bridge::now();
+        inv.account(
+            agent,
+            json!({"quotaAmount":0, "quotaAt":now, "resetAt":now+5,
+            "weekly":76,"weeklyAt":now,"weeklyResetAt":now+20,
+            "usageDetail":"Pro · 每日 剩余 10", "detailAt":now, "detailExpiresAt":now+2,
+            "source":"Gemini · agy","expiresAt":now+60}),
+        );
+        let view = |n| inv.render(&[], false, true, now + n)[3].clone();
+        let row = view(0);
+        assert_eq!(row["quotaAmount"], 0);
+        assert_eq!(row["quota"], -1);
+        assert_eq!(row["weekly"], 76);
+        assert_eq!(row["usageError"], "");
+        assert_eq!(row["detailAt"], now);
+        let row = view(2);
+        assert!(row["usageDetail"].is_null());
+        assert_eq!(row["quotaAmount"], 0);
+        let row = view(5);
+        assert!(row["quotaAmount"].is_null());
+        assert_eq!(row["weekly"], 76);
+        assert_eq!(view(20)["weekly"], -1);
+        inv.account(
+            agent,
+            json!({"weeklyAmount":130,"weeklyAt":now,"source":"Argon · agy"}),
+        );
+        let row = inv.render(&[], false, true, now)[3].clone();
+        assert_eq!(row["weeklyAmount"], 130);
+        assert_eq!(row["quota"], -1);
+        assert_eq!(row["weekly"], -1);
+        assert_eq!(row["usageError"], "");
+        assert_eq!(row["detected"], true);
+    }
+
+    #[test]
+    fn zcode_detail_only_remains_visible_until_its_own_expiry() {
+        let mut inv = Inventory::default();
+        let agent = "ZCode";
+        let now = bridge::now();
+        let mut delta = json!({"source":"ZCode 本机缓存", "detailAt":now,
+            "usageDetail":"MCP 剩余 0 次","expiresAt":now+20,"detailExpiresAt":now+5});
+        inv.account(agent, delta.clone());
+        let row = &inv.render(&[], false, true, now)[2];
+        assert_eq!(row["quota"], -1);
+        assert_eq!(row["weekly"], -1);
+        assert_eq!(row["usageError"], "");
+        assert_eq!(row["detected"], true);
+        assert_eq!(row["source"], delta["source"]);
+        assert_eq!(row["usageDetail"], delta["usageDetail"]);
+        assert_eq!(row["detailAt"], now);
+        let stale = &inv.render(&[], false, true, now + 5)[2];
+        assert!(stale["usageDetail"].is_null() && stale["detailAt"].is_null());
+        assert_eq!(stale["detected"], false);
+        delta["quota"] = json!(54);
+        delta["quotaAt"] = json!(now);
+        inv.account(agent, delta.clone());
+        let row = &inv.render(&[], false, true, now + 5)[2];
+        assert_eq!(row["quota"], 54);
+        assert!(row["usageDetail"].is_null());
+        delta["detailAt"] = json!(now + 50);
+        inv.account(agent, delta);
+        let row = &inv.render(&[], false, true, now)[2];
+        assert!(row["usageDetail"].is_null());
+        assert_eq!(row["quota"], 54);
     }
 }

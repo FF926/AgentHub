@@ -77,20 +77,50 @@ enum Page: Equatable {
     private var dismissWork: DispatchWorkItem?
     private var hovering = false
     private var loaded = false
+    private var snapshotFailure: String?
+    private var expiryWork: DispatchWorkItem?
+    private var scheduledExpiry: TimeInterval?
     private var historyID: String?
     private var waitingReceipt: [String: RequestKey] = [:]
 
     func refresh(alert: Bool = true) {
         do {
-            let next = try HubClient.snapshot()
-            if loaded && next.revision == snapshot.revision &&
-                next.demo == snapshot.demo && next.watching == snapshot.watching &&
-                next.refreshing == snapshot.refreshing &&
-                next.notice == snapshot.notice { return }
+            // Only a passive wake can reuse a known-good revision. Manual
+            // refreshes, recovery and time-based invalidation need all fields.
+            let next: Snapshot
+            if alert && loaded && snapshotFailure == nil {
+                guard let changed = try HubClient.snapshot(ifRevision: snapshot.revision) else { return }
+                next = changed
+            } else {
+                next = try HubClient.snapshot()
+            }
+            if let failure = snapshotFailure, message == failure { message = "" }
+            snapshotFailure = nil
             receive(next, alert: alert)
         } catch {
+            snapshotFailure = error.localizedDescription
             message = error.localizedDescription
         }
+    }
+
+    // Quota windows expire even if the Rust collector has no new events.
+    // Read once at the nearest wall-clock boundary, without running any CLI.
+    private func scheduleExpiry(_ next: Snapshot) {
+        let now = Date().timeIntervalSince1970
+        let deadline = next.nextExpiry(after: now)
+        guard deadline != scheduledExpiry else { return }
+        expiryWork?.cancel()
+        expiryWork = nil
+        scheduledExpiry = deadline
+        guard let deadline else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.scheduledExpiry == deadline else { return }
+            self.scheduledExpiry = nil
+            self.expiryWork = nil
+            self.refresh(alert: false)
+        }
+        expiryWork = work
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + (deadline - now) + 0.05, execute: work)
     }
 
     func receive(_ next: Snapshot, alert: Bool) {
@@ -99,6 +129,7 @@ enum Page: Equatable {
         loaded = true
         reconcile(previous: prior, next: next)
         snapshot = next
+        scheduleExpiry(next)
         if case .detail(let key) = page, next.find(key) == nil { closeHistory() }
 
         // Showing an alert only repositions the non-activating panel. A
@@ -277,11 +308,28 @@ enum Page: Equatable {
     }
 
     func focusPending() {
+        // Clicking the companion must not swap questions during text entry.
+        if expanded, case .interaction(let key) = page, snapshot.find(key)?.interactive == true {
+            activateEditor()
+            return
+        }
         if let first = snapshot.requests.first {
             openSession(first)
         } else {
             filter = snapshot.pending > 0 ? 1 : 0
             open(.list)
+        }
+    }
+
+    func refreshUsage(_ agent: String? = nil) {
+        guard !snapshot.demo else { return }
+        // Let the core coalesce requests. A background refresh should never
+        // prevent a user from asking for a specific live reading.
+        if let agent {
+            guard AgentInfo.names.contains(agent) else { return }
+            perform("refresh", ["agent": agent])
+        } else {
+            perform("refresh")
         }
     }
 
