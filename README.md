@@ -101,3 +101,8 @@ Codex 和 Claude Code 默认扫描 `~/.codex/sessions` 和 `~/.claude/projects`�
 使用稳定版 Rust 与仓库内的锁文件。Windows 使用 PowerShell 7、MSVC 和 Windows SDK，执行 `pwsh -NoProfile -File scripts/build-windows.ps1`。macOS 安装 Xcode 命令行工具后执行 `bash scripts/build-macos.sh`。桌面包输出到 `dist`。Linux 只提供核心测试。
 
 详见[构建与验收](docs/ci.md)、[历次测试记录](docs/test-report.md)、[第三方许可](THIRD_PARTY_NOTICES.txt)。推送到 `main` 会触发多平台构建，普通推送不会创建正式发行版。
+
+## 研发参考
+
+- [源码参考与设计取舍](docs/references.md)
+- [0.7.0 优化方案与验收](docs/optimization-0.7.0.md)
