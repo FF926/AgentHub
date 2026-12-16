@@ -33,6 +33,14 @@ pub(super) fn plain(s: &str, max: usize) -> bool {
         return false
     }
     let lower = s.to_ascii_lowercase();
+    // A key prefix begins at a token boundary. Ordinary project directories
+    // like "task-board" and "ah-ask-project" must still get review requests.
+    if lower
+        .match_indices("sk-")
+        .any(|(i, _)| i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric())
+    {
+        return false;
+    }
     ![
         "bearer ",
         "authorization",
@@ -48,7 +56,6 @@ pub(super) fn plain(s: &str, max: usize) -> bool {
         "secret",
         "cookie",
         "token",
-        "sk-",
         ".env",
         "id_rsa",
         "id_ed25519",
@@ -197,6 +204,16 @@ mod tests {
            "cwd":std::env::current_dir().unwrap(),"lastUserInput":"PRIVATE PROMPT","artifactDirectoryPath":"PRIVATE",
            "toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"npm test","WaitMsBeforeAsync":5000}}})
     }
+    #[test]
+    fn ordinary_task_and_ask_paths_are_not_api_keys() {
+        let mut e = example();
+        e["cwd"] = json!(std::env::current_dir().unwrap().join("ah-ask-project"));
+        assert!(review_input(&e).is_some());
+        assert!(plain("task-board", 100));
+        assert!(!plain("key=sk-example", 100));
+        assert!(!plain("https://invalid/sk-test", 100));
+    }
+
     #[test]
     fn whitelist_and_minimize_hook_fields() {
         let safe = review_input(&example()).unwrap();

@@ -75,15 +75,17 @@ jobs:
         run: |
           python_bin=python3
           if [[ "$RUNNER_OS" == "Windows" ]]; then python_bin=python; fi
-          "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub
-          "$python_bin" scripts/verify-agy-interaction.py --hub target/debug/agenthub
-          "$python_bin" scripts/verify-codex-external.py --hub target/debug/agenthub
-          "$python_bin" scripts/verify-zreview.py --hub target/debug/agenthub
-          node scripts/verify-zhost.mjs
-          node scripts/verify-zplugin.mjs --hub target/debug/agenthub
-          "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub
-          "$python_bin" scripts/verify-zcode-quota.py --hub target/debug/agenthub
-          "$python_bin" scripts/verify-agy-quota.py --hub target/debug/agenthub --live
+          failures=0
+          "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-agy-interaction.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-codex-external.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-zreview.py --hub target/debug/agenthub || failures=$((failures+1))
+          node scripts/verify-zhost.mjs || failures=$((failures+1))
+          node scripts/verify-zplugin.mjs --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-zcode-quota.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-agy-quota.py --hub target/debug/agenthub --live || failures=$((failures+1))
+          if (( failures )); then echo "::error::$failures desktop verification scripts failed"; exit 1; fi
       - name: Test quota windows and concurrent ACP sessions with local fixtures
         if: runner.os == 'Linux'
         run: |
