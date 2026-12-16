@@ -1,6 +1,7 @@
 //! ACP 1 sessions created by this client, plus explicitly selected, idle
 //! Antigravity CLI sessions that the same provider confirms it can restore.
 //! We neither join an IDE process nor emulate its keyboard.
+mod form;
 mod restore;
 use crate::bridge::{self, Action, Connection};
 pub use restore::{resolve_agy, resume_agy};
@@ -280,55 +281,6 @@ fn permit(c: &Connection, p: &Value) -> Value {
         _ => cancel,
     }
 }
-fn question(c: &Connection, p: &Value) -> Value {
-    let decline = json!({"action":"decline"});
-    if p["mode"].as_str().is_some_and(|s| s != "form") {
-        return decline;
-    }
-    let Some(fields) = p["requestedSchema"]["properties"]
-        .as_object()
-        .filter(|m| m.len() == 1)
-    else {
-        return decline;
-    };
-    let (field, schema) = fields.iter().next().unwrap();
-    let Some(message) = text(&p["message"], 340) else {
-        return decline;
-    };
-    if schema["type"] != "string" || field.len() > 128 || !schema["format"].is_null() {
-        return decline;
-    }
-    let mut choices = Vec::new();
-    if let Some(values) = schema["enum"].as_array() {
-        if values.is_empty() || values.len() > 12 {
-            return decline;
-        }
-        for v in values {
-            let Some(s) = text(v, 240) else {
-                return decline;
-            };
-            choices.push(s);
-        }
-    }
-    let label = schema["description"]
-        .as_str()
-        .or_else(|| schema["title"].as_str())
-        .unwrap_or(field);
-    bridge::chat_ephemeral(&c.id, "assistant", message);
-    let req = bridge::update(
-        &c.id,
-        json!({"status":"question","summary":message,"detail":label,"canText":choices.is_empty(),"options":choices}),
-    );
-    match c.rx.recv_timeout(Duration::from_secs(180)) {
-        Ok(Action::Send { request, text })
-            if request == req && (choices.is_empty() || choices.contains(&text.as_str())) =>
-        {
-            bridge::chat_ephemeral(&c.id, "user", &text);
-            json!({"action":"accept","content":{(field):text}})
-        }
-        _ => decline,
-    }
-}
 fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> {
     let mut buffer = String::new();
     let mut remaining_chars = 16384usize;
@@ -372,7 +324,7 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64) -> ResultA<Value> 
                         buffer.clear();
                         remaining_chars = 16384;
                     }
-                    question(c, p)
+                    form::answer(c, p)
                 }
                 _ => {
                     w.send(json!({"id":msg["id"],"error":{"code":-32601,"message":"unsupported capability"}}))?;

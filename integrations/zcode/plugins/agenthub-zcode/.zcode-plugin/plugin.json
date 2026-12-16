@@ -1,12 +1,23 @@
 {
   "name": "agenthub-zcode",
-  "description": "将本机 ZCode 桌面会话连接到 AgentHub。开启本机观察后确认会话读写权限。如未出现弹窗，请在启动页的扩展区检查授权。",
-  "version": "0.5.2",
+  "description": "将本机 ZCode 桌面会话连接到 AgentHub。允许会话读写并开启本机观察后可回复原任务。包含 PermissionRequest 进程钩子，可在悬浮窗回答问题、确认本次操作。",
+  "version": "0.6.0",
+  "hooks": {
+    "PermissionRequest": [{
+      "matcher": "AskUserQuestion|Bash|PowerShell|Read|Write|Edit",
+      "hooks": [{
+        "type": "process",
+        "command": "node",
+        "args": ["${ZCODE_PLUGIN_ROOT}/review.mjs", "--permission-request"],
+        "timeoutMs": 315000
+      }]
+    }]
+  },
   "extension": {
     "engines": { "zcode": "^1.3.0" },
     "main": "./extension.mjs",
     "activationEvents": ["onAvailable"],
     "grants": ["sessions.write"],
-    "protocols": { "sessions": 1 }
+    "protocols": { "sessions": 1, "rows": 4 }
   }
 }

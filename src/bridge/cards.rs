@@ -202,6 +202,9 @@ impl Hub {
     }
 
     fn notice_card(&mut self, agent: &str, cwd: &str, project: &str, event: &Value) {
+        if event["watchBound"] == true && self.watch.is_none() {
+            return;
+        }
         if self.testing
             || self.stopping
             || self.hidden(event)

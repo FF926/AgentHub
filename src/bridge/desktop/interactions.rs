@@ -1,0 +1,156 @@
+//! Structured host interactions are a different capability from prompt delivery.
+//! Only the current authenticated offer can open a question or grant an approval.
+use super::*;
+
+pub(super) fn plain(s: &str, max: usize) -> bool {
+    let low = s.to_ascii_lowercase();
+    !s.trim().is_empty() && s.chars().count()<=max && !s.chars().any(|c|
+        (c.is_control() && c!='\n') || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')) &&
+    !["bearer ","authorization:","cookie:","password","passwd","api_key","api-key","apikey","access_token","refresh_token","client_secret","token=","token:","private key-----","ghp_","github_pat_","sk-proj-","sk-ant-","xoxb-","密码","验证码","密钥","私钥"].iter().any(|v|low.contains(v))
+}
+pub(super) fn card(v: &Value) -> Option<Value> {
+    let id = string(v, "id");
+    let kind = string(v, "kind");
+    let header = string(v, "questionHeader");
+    let summary = string(v, "summary");
+    let detail = string(v, "detail");
+    let index = v["questionIndex"].as_u64().unwrap_or(1);
+    let count = v["questionCount"].as_u64().unwrap_or(1);
+    if id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(kind, "approval" | "question")
+        || (!header.is_empty() && !plain(header, 96))
+        || !plain(summary, 512)
+        || !plain(detail, 4096)
+        || count > 4
+        || index == 0
+        || index > count
+    {
+        return None;
+    }
+    let mut labels = vec![];
+    let mut descriptions = vec![];
+    for (i, item) in v["options"].as_array().into_iter().flatten().enumerate() {
+        let label = item.as_str()?;
+        let description = v["optionDescriptions"][i].as_str().unwrap_or("");
+        if i >= 8
+            || !plain(label, 96)
+            || label.trim() != label
+            || label.contains('\n')
+            || labels.contains(&label)
+            || (!description.is_empty() && !plain(description, 1024))
+        {
+            return None;
+        }
+        labels.push(label);
+        descriptions.push(description);
+    }
+    if kind == "approval" && (!labels.is_empty() || v["canText"] == true || count != 1)
+        || kind == "question" && labels.is_empty() && v["canText"] != true
+    {
+        return None;
+    }
+    Some(
+        json!({"interactionId":id,"status":kind,"summary":summary,"detail":detail,
+        "questionHeader":header,"questionIndex":index,"questionCount":count,
+        "options":labels,"optionDescriptions":descriptions,"canText":kind=="question"&&v["canText"]==true,
+        "canSkip":kind=="question"&&v["canSkip"]==true,"readonly":false,"canReply":false}),
+    )
+}
+pub(super) fn read(src: &Value, dest: &mut Value) {
+    if let Some(valid) = card(&src["interaction"]) {
+        dest["interaction"] = valid;
+    }
+    if src["needsAttention"] == true || !src["interaction"].is_null() {
+        dest["needsAttention"] = json!(true);
+    }
+}
+pub(super) fn remember(h: &mut Hub, id: &str) {
+    if h.desktop.resolved.len() >= 512 {
+        h.desktop.resolved.pop_front();
+    }
+    h.desktop.resolved.push_back(id.into());
+}
+fn blocked(h: &Hub, id: &str) -> bool {
+    id.is_empty() || h.desktop.resolved.iter().any(|s| s == id)
+}
+fn offer<'a>(h: &'a Hub, id: &str) -> Option<&'a Value> {
+    let key = h.items.get(id)?.key.as_deref()?;
+    h.desktop
+        .live_zcode(key)
+        .filter(|s| s["needsAttention"] == true)
+}
+pub(super) fn decorate(h: &Hub, id: &str, row: &mut Value) -> bool {
+    if row["relay"] != "desktop" || row["agent"] != ZC {
+        return false;
+    }
+    let Some(live) = offer(h, id) else {
+        return false;
+    };
+    let card = &live["interaction"];
+    if h.desktop.pending(id) || blocked(h, string(card, "interactionId")) {
+        invalidate(row);
+        row["readonly"] = json!(true);
+        row["replyHint"] = json!(if card.is_null() {
+            "ZCode 正在等待确认。请回原窗口处理，普通消息无法回答本次问题。"
+        } else {
+            "本次交互已提交。请在 ZCode 确认进度。"
+        });
+        return false;
+    }
+    let token = string(row, "request").to_owned();
+    merge(row, card, token, false);
+    row["relay"] = json!("interaction");
+    row["replyHint"] = json!("");
+    true
+}
+pub(super) fn answer(h: &Hub, id: &str, j: &Value) -> Result<Option<Value>, String> {
+    let Some(live) = offer(h, id) else {
+        return if j["op"] == "send" {
+            Ok(None)
+        } else {
+            Err("此会话没有相应的待处理请求。".into())
+        };
+    };
+    let c = &live["interaction"];
+    let key = string(c, "interactionId");
+    if blocked(h, key) {
+        return Err("此问题已处理或需回原窗口确认。".into());
+    }
+    let mut response = json!({"interactionId":key});
+    match (status(c), string(j, "op")) {
+        ("approval", "approve") if j["allow"].is_boolean() => {
+            response["allow"] = j["allow"].clone()
+        }
+        ("question", "skip") if c["canSkip"] == true => response["skip"] = json!(true),
+        ("question", "send") => {
+            let s = string(j, "text");
+            if s.trim().is_empty()
+                || s.len() > 32768
+                || s.contains('\0')
+                || (c["canText"] != true
+                    && !c["options"]
+                        .as_array()
+                        .is_some_and(|v| v.contains(&j["text"])))
+            {
+                return Err("请选择有效选项或填写允许的回答。".into());
+            }
+            response["text"] = json!(s);
+        }
+        _ => return Err("此操作不匹配当前请求。".into()),
+    }
+    Ok(Some(response))
+}
+pub(super) fn still_current(p: &Peer, j: &Job) -> bool {
+    if j.agent != ZC || j.read.is_some() {
+        return true;
+    }
+    let Some(s) = p.sessions.get(&j.sid) else {
+        return false;
+    };
+    if let Some(a) = &j.answer {
+        s["interaction"]["interactionId"] == a["interactionId"]
+    } else {
+        s["needsAttention"] != true
+    }
+}

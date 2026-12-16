@@ -1,10 +1,14 @@
 //! A background process launched only by the user's Antigravity App.
 //! https://antigravity.google/docs/sidecars/ documents agentapi on its PATH.
 //! The authenticated AgentHub channel never exposes a general command runner.
-mod config;
+pub(crate) mod config;
 mod launcher;
-pub use config::{install, installed, uninstall};
+mod mcp;
+pub use mcp::{ask, mcp};
+mod review;
+pub use config::{install, install_review, installed, remove_review, review_installed, uninstall};
 use launcher::Launcher;
+pub use review::{review, review_input};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{

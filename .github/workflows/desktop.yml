@@ -76,6 +76,9 @@ jobs:
           python_bin=python3
           if [[ "$RUNNER_OS" == "Windows" ]]; then python_bin=python; fi
           "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub
+          "$python_bin" scripts/verify-agy-interaction.py --hub target/debug/agenthub
+          "$python_bin" scripts/verify-codex-external.py --hub target/debug/agenthub
+          "$python_bin" scripts/verify-zreview.py --hub target/debug/agenthub
           node scripts/verify-zhost.mjs
           node scripts/verify-zplugin.mjs --hub target/debug/agenthub
           "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub
@@ -115,6 +118,7 @@ jobs:
             dist/agenthub-pill.bmp
             dist/agenthub-detail.bmp
             dist/agenthub-usage.bmp
+            dist/agenthub-question.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true

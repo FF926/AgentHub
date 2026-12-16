@@ -28,7 +28,7 @@ def main(executable):
             dest=Path(result['path'])
             src=Path(__file__).resolve().parents[1]/'integrations'/'zcode'
             files=[path for path in src.rglob('*') if path.is_file()]
-            assert len(files)==5
+            assert len(files)==7
             for path in files:
                 assert path.read_bytes()==(dest/path.relative_to(src)).read_bytes(),path
             assert call('desktopSetup',action='exportZcode')==result

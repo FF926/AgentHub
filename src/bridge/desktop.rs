@@ -7,7 +7,10 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 mod diagnostics;
+mod interactions;
 mod setup;
+pub(super) mod zconfig;
+pub(crate) mod zreview;
 pub(super) use setup::setup;
 
 const AG: &str = "Antigravity";
@@ -33,6 +36,7 @@ struct Job {
     key: String,
     cwd: String,
     body: String,
+    answer: Option<Value>,
     limit: usize,
     issued: bool,
     until: Instant,
@@ -54,6 +58,9 @@ pub(super) struct State {
     receipts: HashMap<String, Receipt>,
     suppressed: HashMap<String, u64>,
     pub(super) installed: bool,
+    pub(super) agy_review: bool,
+    pub(super) z_review: bool,
+    resolved: VecDeque<String>,
     exported: String,
     timer: bool,
 }
@@ -246,6 +253,13 @@ fn token(h: &Hub, id: &str, p: &Peer, identity: &str) -> String {
         &r["cwd"],
         &r["status"],
         &r["updated"],
+        p.sessions
+            .get(
+                string(r, "sourceId")
+                    .strip_prefix("zcode:")
+                    .unwrap_or_default(),
+            )
+            .map(|s| (&s["interaction"], &s["needsAttention"])),
         h.desktop.receipts.get(id).map(|v| &v.request),
     )
         .hash(&mut hash);
@@ -260,6 +274,13 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     let d = &h.desktop;
     out["desktop"] = json!({"agyInstalled":!h.testing && d.installed,"agyConnected":permitted(h) && d.online(AG).is_some(),
         "zcodeConnected":permitted(h) && d.online(ZC).is_some(),"zcodePath":if h.testing{""}else{d.exported.as_str()}});
+    out["desktop"]["zReviewInstalled"] = json!(d.z_review);
+    out["desktop"]["agyReviewInstalled"] = json!(d.agy_review);
+    static CONFIG: OnceLock<String> = OnceLock::new();
+    out["desktop"]["codexHookConfig"] = json!(CONFIG
+        .get_or_init(
+            || serde_json::to_string_pretty(&crate::codex_hook_config()).unwrap_or_default()
+        ));
     diagnostics::decorate(h, &mut out["desktop"]);
     let Some(rows) = out["sessions"].as_array_mut() else {
         return;
@@ -286,7 +307,8 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
         } else if let Some(note) = diagnostics::unavailable(h, &id, r) {
             r["replyHint"] = json!(note);
         }
-        if let Some(rec) = d.receipts.get(&id) {
+        let prompt = interactions::decorate(h, &id, r);
+        if let Some(rec) = d.receipts.get(&id).filter(|_| !prompt) {
             r["delivery"] = json!(rec.status);
             r["deliveryHint"] = json!(rec.hint);
             if let Some(m) = &rec.sent {
@@ -308,7 +330,7 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     }
     // Preserve the original priority groups, but move a recently accepted turn
     // above older conversations as soon as the original app acknowledges it.
-    if !d.receipts.is_empty() {
+    if !d.receipts.is_empty() || rows.iter().any(waiting) {
         rows.sort_by_key(|r| {
             (
                 match status(r) {
@@ -346,18 +368,28 @@ fn make_job(
         until: Instant::now() + if read.is_some() { READ } else { SEND },
         read,
         body: body.into(),
+        answer: None,
     })
 }
 pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
     let (p, _, _, identity) = target(h, id).ok_or("原客户端已断开或目标发生变化，消息未发送。")?;
-    if j["op"] != "send" || j["request"] != token(h, id, p, identity) || h.desktop.pending(id) {
+    if j["request"] != token(h, id, p, identity) || h.desktop.pending(id) || !h.visible(id) {
         return Err("请求已处理或会话已更新，请核对后再发送。".into());
     }
-    let text = string(j, "text");
-    if text.trim().is_empty() || text.len() > 32768 || text.contains('\0') {
+    let answer = interactions::answer(h, id, j)?;
+    let text = if answer.is_some() {
+        ""
+    } else {
+        string(j, "text")
+    };
+    if answer.is_none() && (text.trim().is_empty() || text.len() > 32768 || text.contains('\0')) {
         return Err("回复为空、含无效字符或超出 32 KiB。".into());
     }
-    let job = make_job(h, id, 0, None, text).ok_or("本机通道暂时繁忙，消息未发送。")?;
+    let mut job = make_job(h, id, 0, None, text).ok_or("本机通道暂时繁忙，消息未发送。")?;
+    job.answer = answer;
+    if let Some(a) = &job.answer {
+        interactions::remember(h, string(a, "interactionId"));
+    }
     h.desktop.receipts.insert(
         id.into(),
         Receipt {
@@ -379,6 +411,7 @@ fn matches_target(h: &Hub, j: &Job) -> bool {
             && j.agent == agent
             && j.sid == sid
             && j.key == identity
+            && interactions::still_current(p, j)
             && string(&h.items[&j.id].row, "cwd") == j.cwd
     })
 }
@@ -430,7 +463,9 @@ fn finish(h: &mut Hub, job: Job, reply: &Value) {
     receipt.hint = hint;
     receipt.at = now();
     if state == "accepted" {
-        receipt.sent = message("user", &job.body, receipt.at);
+        if job.answer.is_none() {
+            receipt.sent = message("user", &job.body, receipt.at);
+        }
         h.timeline.invalidate(&job.id);
     }
     h.changed();
@@ -524,6 +559,7 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
         } else {
             json!("已连接原会话")
         };
+        interactions::read(src, &mut row);
         out.insert(sid.to_string(), row);
     }
     Some(out)
@@ -627,7 +663,15 @@ fn take(h: &mut Hub, agent: &str, client: &str) -> Value {
     }
     j.issued = true;
     let kind = if j.read.is_some() { "history" } else { "send" };
-    let payload = json!({"kind":kind,"sessionId":j.sid,"requestId":j.request,"text":j.body,"limit":j.limit,"targetKey":j.key});
+    let mut payload = json!({"kind":kind,"sessionId":j.sid,"requestId":j.request,"text":j.body,"limit":j.limit,"targetKey":j.key});
+    if let Some(a) = &j.answer {
+        payload =
+            json!({"kind":"answer","sessionId":j.sid,"requestId":j.request,"targetKey":j.key});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(a.as_object().unwrap().clone());
+    }
     json!({"ok":true,"job":payload})
 }
 fn ack(h: &mut Hub, agent: &str, client: &str, v: &Value) -> bool {
@@ -730,6 +774,22 @@ pub(crate) fn handle(data: &Value) -> Value {
             let ok = permitted(&h) && h.desktop.online(agent).is_none_or(|p| p.client == client);
             reply(&h, agent, json!({"ok":ok,"diagnostics":true}))
         }
+        "wake" if agent == ZC => mutate(|h| {
+            if !permitted(h) {
+                return json!({"ok":false});
+            }
+            if let Some(peer) = h
+                .desktop
+                .peers
+                .get_mut(agent)
+                .filter(|p| p.client == client)
+            {
+                if let Some(tx) = peer.signal.take() {
+                    let _ = tx.send(());
+                }
+            }
+            json!({"ok":true})
+        }),
         "status" => {
             json!({"ok":mutate(|h|diagnostics::problem(h,agent,client,data,string(data,"status")))})
         }

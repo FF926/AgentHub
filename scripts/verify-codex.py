@@ -82,11 +82,18 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 question = dict(header="选项", id=marker, question="choose " + marker,
                                 options=[dict(label="replyA", description="first"),
                                          dict(label="replyB", description="second")])
+                questions = [question]
+                if marker == "probe-N-394":
+                    # One RPC on an existing turn, not three assistant messages.
+                    questions.extend([dict(question, id="other", question="选项以外的意见？"),
+                                      dict(question, id="skip", question="补充说明？")])
                 item = dict(type="function_call", name="request_user_input",
-                            arguments=json.dumps({"questions": [question]}), call_id="call_" + marker)
+                            arguments=json.dumps({"questions": questions}), call_id="call_" + marker)
                 stage = "ask"
             else:
                 expected = {"answers": {marker: {"answers": [TRIALS[marker]]}}}
+                if marker == "probe-N-394":
+                    expected["answers"].update(other={"answers": ["中文自定义回答"]}, skip={"answers": []})
                 check(len(answers) == 1 and json.loads(answers[0]) == expected, "Answer mismatch")
                 stage = "follow" if follow else "answered"
                 if RESUME in body:
@@ -234,6 +241,9 @@ enabled = false
             hub.hub("start", cwd=str(workspace), text=marker)
         pending = wait_for(lambda rs: all(r["status"] == "question" for r in rs))
         check(all(r["options"] == ["replyA", "replyB"] for r in pending), "Unexpected choices")
+        check(all(r.get("questionHeader") == "选项" and r.get("optionDescriptions") == ["first", "second"]
+                  and r.get("questionIndex") == 1 and r.get("canSkip") for r in pending),
+              "Question metadata not exposed")
         by_marker = {r["summary"].split()[-1]: r for r in pending}
         check(set(by_marker) == set(TRIALS), "Missing question")
         first = by_marker["probe-M-821"]
@@ -247,6 +257,22 @@ enabled = false
             submit = dict(id=r["id"], request=r["request"], text=answer)
             hub.hub("send", **submit)
             hub.hub("send", ok=False, **submit)
+        def next_field(index):
+            def selected(row):
+                return (row["id"] == second["id"] and row["status"] == "question"
+                        and row.get("questionIndex") == index)
+            rows = wait_for(lambda rs: any(map(selected, rs)))
+            row = next(filter(selected, rows))
+            check(row["sourceId"] == second["sourceId"] and row["questionCount"] == 3
+                  and row["request"] != second["request"], "Question changed target or reused request")
+            return dict(id=row["id"], request=row["request"])
+
+        custom = next_field(2)
+        hub.hub("send", **custom, text="中文自定义回答")
+        skipped = next_field(3)
+        hub.hub("skip", ok=False, **custom)
+        hub.hub("skip", **skipped)
+        hub.hub("skip", ok=False, **skipped)
         completed = wait_for(lambda rs: all(r["status"] == "done" and r["canReply"] for r in rs))
         check(all(r["tokens"] > 0 for r in completed), "Missing token usage")
         done = next(row for row in completed if row["id"] == first["id"])
@@ -286,7 +312,7 @@ enabled = false
         actual = [fixture.observed.get_nowait() for _ in range(fixture.observed.qsize())]
         check(sorted(actual) == sorted(expected), "Duplicate or missing model responses")
         hub.hub("shutdown")
-    print("PASS: real Codex CLI, local synthetic provider, 2 concurrent threads, 2 questions, "
+    print("PASS: real Codex CLI, local synthetic provider, 2 concurrent threads, 4 questions including custom text and skip, "
           "cross-thread and duplicate replies rejected, merged chat, token counts, 2/1 turns read back.")
 
     # Start with no managed sessions. Select a completed rollout by the thread UUID,

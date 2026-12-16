@@ -57,7 +57,7 @@ export async function exchange(stream, key, payload, signal) {
     const deadline = setTimeout(() => {
         stage = 'IPC_TIMEOUT';
         stream.destroy();
-    }, 22_000);
+    }, payload.provider === 'zcode-review' ? 77_000 : 22_000);
     const stop = () => stream.destroy();
     const mac = (role, a, b) => createHmac('sha256', key).update(role).update(a).update(b).digest();
     try {

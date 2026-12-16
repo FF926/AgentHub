@@ -1,0 +1,138 @@
+"""Exercise the installed ZCode process and the actual desktop IPC in an isolated profile."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+import time
+
+
+def check(bin_path, root, offline):
+    env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT') if k in os.environ}
+    env.update({k: str(root) for k in ('HOME', 'PATH', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TEMP', 'TMP')})
+    cfg = root / '.zcode/cli/config.json'
+    cfg.parent.mkdir(parents=True)
+    original = {'theme': 'dark', 'hooks': {'enabled': True, 'events': {'Stop': [{'hooks': []}]}}}
+    cfg.write_text(json.dumps(original), encoding='utf8')
+    with ExitStack() as stack:
+        def start(args):
+            proc = stack.enter_context(subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
+                                                        stdout=subprocess.PIPE, text=True, encoding='utf8'))
+            timer = Timer(55, proc.kill)
+            timer.daemon = True
+            timer.start()
+            stack.callback(timer.cancel)
+            stack.callback(lambda: proc.kill() if proc.poll() is None else None)
+            return proc
+
+        hub = start([bin_path, '--stdio'])
+
+        def request(op, ok=True, **kwargs):
+            hub.stdin.write(json.dumps(dict(op=op, **kwargs)) + '\n')
+            hub.stdin.flush()
+            result = json.loads(hub.stdout.readline())
+            assert result['ok'] == ok, (op, result.get('error'))
+            return result
+
+        def wait(kind=None):
+            for _ in range(180):
+                rows = [r for r in request('snapshot')['sessions'] if r.get('sourceId') == 'zcode:sess_ui.19']
+                assert len(rows) <= 1
+                if kind is None and not rows:
+                    return
+                if rows and rows[0]['status'] == kind:
+                    return rows[0]
+                time.sleep(0.04)
+            raise AssertionError('ZCode state timed out for ' + str(kind))
+
+        for _ in range(2):
+            request('desktopSetup', action='installZReview')
+        assert request('snapshot')['desktop']['zReviewInstalled']
+        assert len(list(cfg.parent.glob('*.bak'))) == 1
+        entries = json.loads(cfg.read_bytes())['hooks']['events']['PermissionRequest']
+        assert len(entries) == 1
+        child = entries[0]['hooks'][0]
+        assert child['type'] == 'process' and child['args'] == ['hook', 'zcode-review']
+        assert Path(child['command']).samefile(bin_path)
+        assert child['timeoutMs'] >= 300000
+        q = dict(header='Codex 组件', question='更新后如何处理？',
+                 options=[dict(label='保持现状', description='保留当前版本'), dict(label='稍后处理', description='稍后再确认')])
+        other = dict(q, question='还有其他说明吗？')
+        last = dict(q, question='需要通知吗？')
+
+        def event(name, rid, payload, **kwargs):
+            proc = start([child['command'], *child['args']])
+            proc.stdin.write(json.dumps(dict(hookEventName='PermissionRequest', sessionId='sess_ui.19',
+                                             requestId='perm_' + str(rid), toolCallId='call_' + str(rid),
+                                             toolName=name, cwd=str(root), toolInput=payload, **kwargs)))
+            proc.stdin.close()
+            return proc
+
+        def response(proc):
+            output = json.loads(proc.stdout.readline())
+            assert proc.wait(timeout=4) == 0
+            return output
+
+        def act(row, op, ok=True, **kw):
+            request(op, ok=ok, id=row['id'], request=row['request'], **kw)
+
+        assert response(event('AskUserQuestion', 0, dict(questions=[q]), isSubagent=True)) == {}
+        if not offline:
+            request('watch', enabled=True)
+            # Simulate an early answer by the host. Its child exits immediately.
+            lost = event('AskUserQuestion', 1, dict(questions=[q]))
+            expired = wait('question')
+            lost.kill()
+            lost.wait(timeout=5)
+            wait()
+            act(expired, 'send', False, text='不可转发')
+            packet = dict(questions=[q, other, last])
+            p = event('AskUserQuestion', 2, packet)
+            row = wait('question')
+            assert row['questionCount'] == 3 and row['questionIndex'] == 1
+            assert row['optionDescriptions'][0] == '保留当前版本' and row['questionHeader'] == q['header']
+            act(row, 'approve', False, allow=True)
+            act(row, 'send', text=row['options'][0])
+            act(row, 'send', False, text='重复')
+            second = wait('question')
+            assert second['questionIndex'] == 2 and second['request'] != row['request']
+            act(second, 'send', text='**请保留中文**')
+            act(wait('question'), 'skip')
+            value = response(p)['hookSpecificOutput']
+            assert value == {'hookEventName':'PermissionRequest','decision':{'behavior':'allow',
+                            'updatedInput':dict(packet, answers={q['question']:'保持现状',other['question']:'**请保留中文**'})}}
+            assert response(event('AskUserQuestion', 2, packet)) == {}
+            for rid, allow in enumerate((False, True), 3):
+                p = event('Bash', rid, dict(command='echo demo'))
+                row = wait('approval')
+                assert 'echo demo' in row['detail']
+                act(row, 'send', False, text='yes')
+                act(row, 'approve', allow=allow)
+                d = response(p)['hookSpecificOutput']['decision']
+                assert d['behavior'] == ('allow' if allow else 'deny') and 'updatedPermissions' not in d
+            p = event('AskUserQuestion', 5, dict(questions=[q]))
+            row = wait('question')
+            request('watch', enabled=False)
+            assert response(p) == {}
+            act(row, 'send', False, text='过期回答')
+        request('desktopSetup', action='removeZReview')
+        assert json.loads(cfg.read_bytes()) == original
+        request('shutdown')
+    print('PASS ZCode native hook configuration' if offline else
+          'PASS ZCode process, original question IDs, custom MD, skip, approval, cancellation, stale and duplicate rejection.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--hub', type=Path, required=True)
+    parser.add_argument('--config-only', action='store_true')
+    args = parser.parse_args()
+    exe = args.hub.resolve()
+    if os.name == 'nt' and exe.suffix != '.exe':
+        exe = exe.with_suffix('.exe')
+    with tempfile.TemporaryDirectory(prefix='az-', dir='/tmp' if sys.platform == 'darwin' else None) as tmp:
+        check(exe, Path(tmp), args.config_only)

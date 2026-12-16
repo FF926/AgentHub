@@ -100,6 +100,24 @@ def serve(agent):
             answer = receive()
             check(answer["id"] == "layer" and answer["result"] ==
                   dict(action="accept", content=dict(layer=ANSWERS[agent])), "Incorrect form reply")
+            props = {
+                "analysis": {"type": "string", "title": "类型", "oneOf": [
+                    {"const": "ndvi", "title": "植被", "description": "计算植被指数"},
+                    {"const": "ndwi", "title": "水体", "description": "计算水体指数"}]},
+                "comment": {"type": "string", "title": "备注"},
+                "enabled": {"type": "boolean", "title": "显示"}
+            }
+            emit(id="fields", method="elicitation/create", params=dict(
+                sessionId=sid, mode="form", message="分析设置",
+                requestedSchema=dict(type="object", properties=props, required=["analysis", "enabled"])))
+            answer = receive()
+            check(answer["id"] == "fields" and answer["result"] ==
+                  dict(action="accept", content=dict(analysis="ndwi", enabled=False)), "Incomplete form")
+            emit(id="skip", method="elicitation/create", params=dict(
+                sessionId=sid, mode="form", message="是否需要补充？",
+                requestedSchema=dict(type="object", properties=dict(note=field), required=["note"])))
+            answer = receive()
+            check(answer["id"] == "skip" and answer["result"] == dict(action="cancel"), "Skip lost")
         else:
             # Leave time for snapshots to expose transient cross-session leaks.
             update("different-session", "agent_message_chunk", content=dict(type="text", text=FOREIGN))
@@ -176,6 +194,23 @@ def run(hub, root):
         check(not act("send", forms["Antigravity"], text="未列出的选项"), "Invalid form choice accepted")
         for agent, row in forms.items():
             check(act("send", row, text=ANSWERS[agent]), "Form submission failed")
+        for i, field_title in enumerate(["类型", "备注", "显示"], 1):
+            rows, _ = wait("question")
+            for agent, row in rows.items():
+                check(row["questionIndex"] == i and row["questionCount"] == 3 and row["questionHeader"] == field_title
+                      and row["sourceId"] == forms[agent]["sourceId"], "Changed form or wrong field")
+                if i == 1:
+                    check(row["optionDescriptions"] == ["计算植被指数", "计算水体指数"], "Descriptions missing")
+                    check(not act("skip", row), "Required field skipped")
+                    check(act("send", row, text="水体"), "Titled enum failed")
+                elif i == 2:
+                    check(act("skip", row), "Optional field skip failed")
+                else:
+                    check(act("send", row, text="否"), "Boolean failed")
+                check(not act("skip", row), "Duplicate accepted")
+        rows, _ = wait("question")
+        for row in rows.values():
+            check(row["canSkip"] and act("skip", row), "Standalone skip failed")
         for turn in (1, 2):
             rows, providers = wait("done")
             for agent, row in rows.items():
@@ -188,7 +223,7 @@ def run(hub, root):
                     check(not act("send", row, text="duplicate"), "Duplicate follow-up accepted")
         check(not (project / "unexpected").exists(), "Prompt was interpreted by a shell")
         print("PASS offline ACP fixtures: agy acp + zcode-acp server, concurrent sessions, "
-              "permission denial, form replies, follow-up, USD usage, stale and foreign session rejection.")
+              "permission denial, typed questionnaires, skip, follow-up, USD usage, stale and foreign session rejection.")
     finally:
         proc.stdin.close()
         proc.wait(timeout=6)

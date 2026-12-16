@@ -545,3 +545,122 @@ pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
         list
     }
 }
+
+/// A log event alone cannot authorize a response. Only a host with a live
+/// request ref may open the interactive HUD.
+pub fn actionable(row: &Value) -> bool {
+    can_write(row)
+        && row["delivery"] != "pending"
+        && match s(row, "status") {
+            "approval" => !s(row, "detail").trim().is_empty(),
+            "question" => can_edit(row) || !choices(row).is_empty() || row["canSkip"] == true,
+            _ => false,
+        }
+}
+
+pub fn new_prompt(snapshot: &Value, previous: &Value) -> Option<Target> {
+    sessions(snapshot)
+        .iter()
+        .find(|r| {
+            actionable(r)
+                && resolve(previous, &target(r))
+                    .is_none_or(|old| !actionable(old) || old["status"] != r["status"])
+        })
+        .map(target)
+}
+
+pub fn prompt_queue(snapshot: &Value) -> Vec<Target> {
+    sessions(snapshot)
+        .iter()
+        .filter(|r| actionable(r))
+        .map(target)
+        .collect()
+}
+
+pub fn next_prompt(snapshot: &Value, current: &Target) -> Option<Target> {
+    let active = prompt_queue(snapshot);
+    let i = active.iter().position(|k| k == current)?;
+    (active.len() > 1).then(|| active[(i + 1) % active.len()].clone())
+}
+
+pub fn skip_request(row: &Value) -> Option<Value> {
+    (actionable(row) && row["canSkip"] == true)
+        .then(|| json!({"op":"skip","id":row["id"],"request":row["request"]}))
+}
+
+/// Keep complete text available in the native read-only control when one
+/// of the option rows is too long to show in full at the current density.
+pub fn prompt_body(row: &Value) -> String {
+    if row["status"] != "question" {
+        return disclosure(row);
+    }
+    let summary = s(row, "summary");
+    let detail = s(row, "detail");
+    let mut body = summary.to_owned();
+    let opts = choices(row);
+    let mut expanded = String::new();
+    let mut verbose = false;
+    let mut combined = summary.to_owned();
+    let mut numbered = summary.to_owned();
+    let mut plain = String::new();
+    for (i, label) in opts.iter().enumerate() {
+        let desc = option_description(row, i);
+        combined.push_str(&format!("\n• {label}　{desc}"));
+        plain.push_str(&format!("\n{label}  {desc}"));
+        numbered.push_str(&format!("\n{}. {label}  {desc}", i + 1));
+        expanded.push_str(&format!("\n\n{}. {label}", i + 1));
+        if !desc.is_empty() {
+            expanded.push_str(&format!("\n{desc}"));
+        }
+        verbose |= label.contains(['\n', '\r', '\t'])
+            || desc.contains(['\n', '\r', '\t'])
+            || label.chars().count() > 22
+            || desc.chars().count() > 27;
+    }
+    // Codex, Claude and ZCode supply both structured options and a textual
+    // transcription. Only remove exact duplicates, preserving context.
+    let detail = detail
+        .strip_suffix(&numbered)
+        .or_else(|| detail.strip_suffix(&combined))
+        .or_else(|| detail.strip_suffix(&plain))
+        .map(str::trim_end)
+        .unwrap_or(detail);
+    if !detail.is_empty() && detail != summary {
+        if let Some(rest) = detail
+            .strip_prefix(summary)
+            .and_then(|s| s.strip_prefix('\n'))
+        {
+            if !rest.trim().is_empty() {
+                body.push('\n');
+                body.push_str(rest);
+            }
+        } else {
+            body.push('\n');
+            body.push_str(detail);
+        }
+    }
+    if verbose {
+        body.push_str(&expanded);
+    }
+    body.replace('\0', "␀")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
+pub fn option_description(row: &Value, index: usize) -> &str {
+    row["optionDescriptions"]
+        .get(index)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) -> Option<&'a str> {
+    if !actionable(row) || row["status"] != "question" {
+        return None;
+    }
+    if let Some(i) = selected {
+        return choices(row).get(i).copied();
+    }
+    (can_edit(row) && !typed.trim().is_empty()).then_some(typed)
+}

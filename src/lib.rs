@@ -14,7 +14,9 @@ mod observe;
 mod providers;
 mod signals;
 mod usage;
+pub use bridge::desktop::zreview::zcode_hook;
 pub use bridge::set_waker;
+pub use codex::external::hook_config as codex_hook_config;
 pub use ipc::listen;
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
@@ -30,7 +32,7 @@ pub fn process_hook(input: Value) -> Value {
         json!({})
     }
 }
-fn dispatch(mut data: Value) -> Value {
+fn dispatch(mut data: Value, connected: impl Fn() -> bool) -> Value {
     if data["provider"] == "desktop" {
         return bridge::desktop::handle(&data);
     }
@@ -41,13 +43,23 @@ fn dispatch(mut data: Value) -> Value {
     match data["provider"].as_str() {
         Some("antigravity-quota") => usage::antigravity::notify(),
         Some("claude") => process_hook(event),
+        Some("codex") => codex::external::hook(event),
+        Some("antigravity-review") => sidecar::review(event),
+        Some("agenthub-ask") => sidecar::ask(event),
+        Some(p @ ("zcode-review" | "zcode-native")) => {
+            bridge::desktop::zreview::receive(event, p == "zcode-native", connected)
+        }
         Some(p @ ("zcode" | "antigravity")) => signals::handle(p, event),
         _ => json!({}),
     }
 }
 pub fn forward_hook(provider: &str, event: Value) -> Value {
     let (event, seconds) = match provider {
-        "claude" => (event, 86),
+        "claude" | "codex" => (event, 86),
+        "antigravity-review" => match sidecar::review_input(&event) {
+            Some(v) => (v, 86),
+            None => return json!({}),
+        },
         "zcode" | "antigravity" => match signals::sanitize(provider, &event) {
             Some(value) => (value, 3),
             None => return json!({}),

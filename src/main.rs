@@ -60,7 +60,14 @@ fn main() {
         Some("hook")
             if matches!(
                 args.get(1).map(String::as_str),
-                Some("claude" | "zcode" | "antigravity")
+                Some(
+                    "claude"
+                        | "zcode"
+                        | "antigravity"
+                        | "codex"
+                        | "antigravity-review"
+                        | "zcode-review"
+                )
             ) =>
         {
             let provider = &args[1];
@@ -74,7 +81,24 @@ fn main() {
             } else {
                 None
             };
-            if provider == "antigravity" {
+            if provider == "zcode-review" {
+                emit(
+                    payload
+                        .map(agenthub::zcode_hook)
+                        .unwrap_or_else(|| json!({})),
+                );
+            } else if provider == "antigravity-review" {
+                // "allow" delegates to the host's normal permission policy.
+                // Only the interactive review path can return auto_approve.
+                let response = payload
+                    .map(|j| agenthub::forward_hook(provider, j))
+                    .unwrap_or_default();
+                if response["decision"].is_string() {
+                    emit(response)
+                } else {
+                    emit(json!({"decision":"allow"}))
+                }
+            } else if provider == "antigravity" {
                 if let Some(input) = payload.filter(|j| j["hookEventName"] == "Stop") {
                     agenthub::forward_hook(provider, input);
                     emit(json!({"decision":"stop"}))
@@ -87,6 +111,8 @@ fn main() {
                 )
             }
         }
+        Some("--ask-mcp") => agenthub::sidecar::mcp(),
+        Some("--codex-hook") => emit(agenthub::codex_hook_config()),
         Some("--antigravity-statusline") => agenthub::antigravity_status_line(),
         Some("--antigravity-sidecar") => agenthub::sidecar::run(),
         Some(action @ ("--install-antigravity" | "--remove-antigravity" | "--export-zcode")) => {

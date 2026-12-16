@@ -1,4 +1,6 @@
 use super::*;
+mod prompt;
+pub(super) use prompt::GROUP;
 
 fn status(t: &Value) -> (&'static str, u32, u32) {
     match s(t, "status") {
@@ -89,7 +91,6 @@ pub(super) const MAX_WIDTH: i32 = W + SIDE + GAP;
 pub(super) const MAX_HEIGHT: i32 = H + GAP + 554;
 const DIVIDER: u32 = 0x25272a;
 const SUBTLE: u32 = 0x989da8;
-const TINT: u32 = 0x103428;
 
 fn rule(f: &mut Frame, x: i32, y: i32) {
     f.fill(Area(x + 17, y, W - 34, 1), 0, DIVIDER);
@@ -125,6 +126,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
         Page::Tasks => panel_height(count, offset),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
+        Page::Connections => 506,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
         Page::Project(..) => 402,
@@ -135,9 +137,8 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
                 return 554;
             }
             let body = expanded_text_height(&disclosure(t));
-            let choices = if options(t).is_empty() { 0 } else { 40 };
             let form = form_height(t);
-            HEAD + 44 + body + 32 + choices + form + FOOT
+            HEAD + 44 + body + 32 + form + FOOT
         }),
     }
 }
@@ -150,12 +151,18 @@ impl App {
         let open = self.expanded && !self.hidden;
         let data = sessions(&self.snapshot);
         let rows = filtered(&self.snapshot, self.tab);
-        let ph = panel_size(
-            &self.page,
-            &self.snapshot,
-            rows.len(),
-            self.offset,
-            self.reading,
+        let prompt = prompt::Prompt::new(self);
+        let ph = prompt.as_ref().map_or_else(
+            || {
+                panel_size(
+                    &self.page,
+                    &self.snapshot,
+                    rows.len(),
+                    self.offset,
+                    self.reading,
+                )
+            },
+            prompt::Prompt::height,
         );
         let wait = data.iter().filter(|t| pending(t)).count();
         let running = data.iter().filter(|t| t["status"] == "running").count();
@@ -346,6 +353,10 @@ impl App {
             f.hit(Area(x + 11, y + 5, TIP - 22, H - 10), Cmd::Usage);
             return f;
         }
+        if let Some(prompt) = prompt {
+            prompt.draw(self, &mut f, x, y);
+            return f;
+        }
         self.header(&mut f, x, y, [data.len(), wait, running]);
         match &self.page {
             Page::Tasks => self.tasks(&mut f, x, y, &rows),
@@ -353,6 +364,7 @@ impl App {
             Page::Detail(key) => self.detail(&mut f, x, y, ph, key),
             Page::Start(agent) | Page::Project(agent, ..) => self.start(&mut f, x, y, agent),
             Page::Settings => self.settings(&mut f, x, y),
+            Page::Connections => self.connections(&mut f, x, y),
         }
         self.footer(&mut f, x, y + ph - FOOT, rows.len());
         f
@@ -430,6 +442,7 @@ impl App {
             let title = match &self.page {
                 Page::Usage => "用量与接入",
                 Page::Settings => "悬浮窗设置",
+                Page::Connections => "问答接入",
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
                 Page::Project(..) => "独立新会话",
                 Page::Start(_) => "新建会话",
@@ -798,7 +811,7 @@ impl App {
         }
         for (i, (label, on, cmd)) in [
             ("桌面宠物", self.pet_on, Cmd::Pet),
-            ("系统通知", !self.quiet, Cmd::Quiet),
+            ("系统通知与问答弹窗", !self.quiet, Cmd::Quiet),
             ("本机观察 · 发现会话并刷新用量", self.watching(), Cmd::Watch),
             ("隔离演示模式", self.demo(), Cmd::Demo),
         ]
@@ -837,6 +850,13 @@ impl App {
             concat!("本机 · v", env!("CARGO_PKG_VERSION"))
         };
         f.center(Area(x + 326, y + 276, 140, 28), info, 12, FAINT);
+        f.button(
+            Area(x + 169, y + 275, 137, 28),
+            "问答接入  ›",
+            SKY,
+            TILE,
+            Cmd::Connections,
+        );
         let installed = desk["agyInstalled"] == true;
         for (i, (name, connected, action, button)) in [
             (
@@ -1128,6 +1148,7 @@ impl App {
                 Page::Tasks => "本机观察已开启",
                 Page::Usage => "显示剩余额度，点击每一行查看来源与重置时间。",
                 Page::Settings => "Ctrl + U  查看用量     Ctrl + N  新建会话",
+                Page::Connections => "问答与审批仅响应你明确提交的请求。",
                 _ => "Ctrl + Enter  发送",
             };
             f.text(Area(x + 53, y + 7, span, 30), info, 12, FAINT);
@@ -1301,7 +1322,6 @@ impl App {
         };
         let (label, color, _) = status(t);
         let relay = s(t, "relay");
-        let opt = options(t);
         let editable = can_draft(t);
         let verified = t["verified"] == true;
         let meta = y + HEAD;
@@ -1489,52 +1509,6 @@ impl App {
             self.local_composer_form(f, x, form, key, t);
             return;
         }
-        if !opt.is_empty() {
-            for (i, txt) in opt.iter().enumerate().skip(self.choice_base).take(3) {
-                let active = self.choice == Some(i);
-                let width = if opt.len() > 3 { 123 } else { 149 };
-                let pos = x + 17 + (i % 3) as i32 * width;
-                f.button(
-                    Area(pos, form - 39, width - 6, 30),
-                    format!("{}. {txt}", i + 1),
-                    if active { MINT } else { WHITE },
-                    if active { TINT } else { BTN },
-                    Cmd::Choose(key.clone(), i),
-                );
-            }
-            if opt.len() > 3 {
-                f.button(
-                    Area(x + 392, form - 39, 76, 30),
-                    "下一组",
-                    SKY,
-                    TILE,
-                    Cmd::More,
-                );
-            }
-        }
-        if can_write(t) && t["status"] == "approval" {
-            f.text(
-                Area(x + 20, form + 8, 203, 36),
-                "仅对本次请求生效",
-                13,
-                FAINT,
-            );
-            f.button(
-                Area(x + 233, form + 9, 99, 34),
-                "拒绝",
-                RED,
-                0x351d1d,
-                Cmd::Approve(key.clone(), false),
-            );
-            f.button(
-                Area(x + 343, form + 9, 124, 34),
-                "允许本次",
-                BASE,
-                MINT,
-                Cmd::Approve(key.clone(), true),
-            );
-            return;
-        }
         if cancel_queue(t).is_some() {
             f.text(
                 Area(x + 20, form + 8, 296, 34),
@@ -1559,8 +1533,8 @@ impl App {
             s(t, "verifyError")
         } else if editable {
             "输入消息，Ctrl + Enter 发送"
-        } else if !opt.is_empty() {
-            "选择一个选项，再提交回答。"
+        } else if pending(t) {
+            "暂无法核对完整请求，请到原客户端处理。"
         } else {
             "此会话暂未连接，无法直接回复。"
         };
@@ -1580,15 +1554,10 @@ impl App {
                 if verified { 0x285545 } else { 0x34363b },
             );
             f.fill(Area(x + 18, form + 1, W - 36, 106), 15, INPUT);
-            let note = if let Some(i) = self.choice {
-                format!("已选择第 {} 项，输入文字优先。", i + 1)
-            } else {
-                hint.to_owned()
-            };
             let note_area = Area(x + 29, form + 4, W - 58, 22);
-            f.text(note_area, &note, 12, hint_color);
+            f.text(note_area, hint, 12, hint_color);
             if !s(t, "deliveryHint").is_empty() {
-                f.hit(note_area, Cmd::Notice(note));
+                f.hit(note_area, Cmd::Notice(hint.into()));
             }
 
             f.input = Some(Area(x + 29, form + 31, W - 58, 34));
@@ -1626,23 +1595,7 @@ impl App {
                 send_button(f, x + 326, button_y, title, Cmd::Send(self.page.clone()));
             }
         } else {
-            let hint_area = Area(
-                x + 20,
-                form + 8,
-                if !opt.is_empty() { 298 } else { W - 40 },
-                34,
-            );
-            f.text(hint_area, hint, 12, hint_color);
-
-            if !opt.is_empty() {
-                send_button(
-                    f,
-                    x + 339,
-                    form + 9,
-                    "提交回答",
-                    Cmd::Send(self.page.clone()),
-                );
-            }
+            f.text(Area(x + 20, form + 8, W - 40, 34), hint, 12, hint_color);
         }
     }
 }

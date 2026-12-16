@@ -1,6 +1,8 @@
 //! Synchronous Claude Code hooks. Every request owns its receiver and token.
 //! A fall-through response is {}. It never grants a permission or changes a rule.
+pub(crate) mod questions;
 use crate::bridge::{self, Action};
+use questions::Form;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -15,8 +17,7 @@ struct Card<'a> {
     summary: String,
     detail: String,
     status: &'static str,
-    question: Option<&'a str>,
-    options: Vec<&'a str>,
+    form: Option<Form<'a>>,
 }
 
 fn invisible(c: char) -> bool {
@@ -118,8 +119,7 @@ impl<'a> Card<'a> {
             summary: String::new(),
             detail: format!("Claude Code · {session}\n工作目录  {cwd}"),
             status: "done",
-            question: None,
-            options: vec![],
+            form: None,
         };
         match event {
             "Stop" => card.summary = "本轮已结束，回到 Claude Code 查看结果".into(),
@@ -144,7 +144,8 @@ impl<'a> Card<'a> {
                     return None;
                 }
                 if tool == "AskUserQuestion" {
-                    card.parse_question()?;
+                    card.form = Some(Form::parse(card.input, Some(&card.detail))?);
+                    card.status = "question";
                 } else {
                     if event != "PermissionRequest" || !valid_tool(tool, card.input) {
                         return None;
@@ -166,96 +167,68 @@ impl<'a> Card<'a> {
         (card.detail.encode_utf16().count() <= DETAIL_LIMIT).then_some(card)
     }
 
-    fn parse_question(&mut self) -> Option<()> {
-        // Do not overwrite previous answers or silently skip a second question.
-        if self
-            .input
-            .as_object()?
-            .keys()
-            .any(|key| !matches!(key.as_str(), "questions" | "metadata"))
-        {
-            return None;
-        }
-        let [q] = self.input["questions"].as_array()?.as_slice() else {
-            return None;
-        };
-        if !matches!(q.get("multiSelect"), None | Some(Value::Bool(false))) {
-            return None;
-        }
-        let question = q["question"].as_str()?;
-        let choices = q["options"].as_array()?;
-        if !plain(question, 512) || !(2..=4).contains(&choices.len()) {
-            return None;
-        }
-        self.status = "question";
-        self.question = Some(question);
-        self.summary = question.to_owned();
-        self.detail.push_str(&format!("\n\n{question}"));
-        for (idx, item) in choices.iter().enumerate() {
-            let label = item["label"].as_str()?;
-            let description = item["description"].as_str().unwrap_or_default();
-            if !plain(label, 96)
-                || label.trim() != label
-                || self.options.contains(&label)
-                || item.get("preview").is_some()
-                || item.get("markdown").is_some()
-                || (!description.is_empty() && !plain(description, 512))
-            {
-                return None;
-            }
-            self.options.push(label);
-            self.detail
-                .push_str(&format!("\n{}. {label}  {description}", idx + 1));
-        }
-        Some(())
-    }
-
     fn delta(&self) -> Value {
-        let ask = self.question.is_some();
         let mut source = format!("claude:{}", self.session);
         if crate::codex::is_thread_id(self.session) {
             source.make_ascii_lowercase();
         }
-        json!({
-            "sourceId": source,"liveHook":true,
-            "status":self.status, "detail":self.detail, "summary":self.summary,
-            "options":self.options, "canText":ask, "canReply":false,
-            "readonly": !ask && self.status != "approval"
-        })
+        let mut delta = self.form.as_ref().map_or_else(
+            || {
+                json!({
+                    "status":self.status, "detail":self.detail, "summary":self.summary,
+                    "options":[], "canText":false, "canReply":false,
+                    "readonly": self.status != "approval"
+                })
+            },
+            |form| form.page(0),
+        );
+        delta["sourceId"] = json!(source);
+        delta["liveHook"] = json!(true);
+        delta
     }
 
     fn answer(&self, expected: &str, action: Action) -> Option<Value> {
-        if expected.is_empty() {
+        if expected.is_empty() || self.status != "approval" {
             return None;
         }
-        let decision = match (self.status, action) {
-            ("approval", Action::Approve { allow, request }) if request == expected => {
-                if allow {
-                    json!({"behavior":"allow"})
-                } else {
-                    json!({"behavior":"deny","message":"User denied this request in AgentHub."})
-                }
-            }
-            ("question", Action::Send { text, request })
-                if request == expected && !text.trim().is_empty() && !text.contains('\0') =>
-            {
-                let mut updated = self.input.clone();
-                let question = self.question?;
-                updated["answers"] = json!({(question):text});
-                if self.event == "PreToolUse" {
-                    return Some(json!({"hookSpecificOutput":{
-                        "hookEventName":"PreToolUse",
-                        "permissionDecision":"allow",
-                        "updatedInput":updated
-                    }}));
-                }
-                json!({"behavior":"allow","updatedInput":updated})
-            }
-            _ => return None,
+        let Action::Approve { request, allow } = action else {
+            return None;
+        };
+        if request != expected {
+            return None;
+        }
+        let decision = if allow {
+            json!({"behavior":"allow"})
+        } else {
+            json!({"behavior":"deny","message":"User denied this request in AgentHub."})
         };
         Some(json!({"hookSpecificOutput":{
             "hookEventName":"PermissionRequest", "decision":decision
         }}))
+    }
+    fn answer_form(&self, updated: Value) -> Value {
+        if updated.is_null() {
+            return json!({});
+        }
+        if self.event == "PreToolUse" {
+            return json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse",
+                "permissionDecision":"allow",
+                "updatedInput":updated
+            }});
+        }
+        json!({"hookSpecificOutput":{
+            "hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":updated}
+        }})
+    }
+
+    #[cfg(test)]
+    fn single(&self, expected: &str, action: Action) -> Option<Value> {
+        let mut step = Some((expected.to_owned(), action));
+        self.form
+            .as_ref()?
+            .collect(|_| step.take())
+            .map(|updated| self.answer_form(updated))
     }
 }
 
@@ -277,12 +250,18 @@ pub fn handle(input: Value) -> Value {
     let id = &conn.id;
     let mut response = json!({});
     if !token.is_empty() {
-        let reply = conn
-            .rx
-            .recv_timeout(DEADLINE)
-            .ok()
-            .and_then(|a| card.answer(&token, a));
-        let (status, summary) = if let Some(value) = reply {
+        let reply = if let Some(form) = &card.form {
+            form.ask(&conn, Some(&token), DEADLINE)
+                .map(|v| card.answer_form(v))
+        } else {
+            conn.rx
+                .recv_timeout(DEADLINE)
+                .ok()
+                .and_then(|a| card.answer(&token, a))
+        };
+        let (status, summary) = if reply.as_ref() == Some(&json!({})) {
+            ("stale", "已跳过，问题交回 Claude Code 处理")
+        } else if let Some(value) = reply {
             response = value;
             ("done", "已生成本次答复，处理结果以 Claude Code 为准")
         } else {
@@ -344,8 +323,18 @@ mod tests {
         let mut data = ask();
         data["hook_event_name"] = json!("PreToolUse");
         let c = Card::parse(&data).unwrap();
+        assert_eq!(c.delta()["canSkip"], true);
+        assert_eq!(
+            c.single(
+                "ok",
+                Action::Skip {
+                    request: "ok".into()
+                }
+            ),
+            Some(json!({}))
+        );
         assert_eq!(c.delta()["options"], json!(["地形", "矢量"]));
-        let r = c.answer("ok", send("卫星和边界")).unwrap();
+        let r = c.single("ok", send("卫星和边界")).unwrap();
         let h = &r["hookSpecificOutput"];
         assert!(h["decision"].is_null());
         assert_eq!(h["permissionDecision"], "allow");
@@ -364,10 +353,10 @@ mod tests {
     fn permission_question_never_grants_a_blank_approval() {
         let data = ask();
         let c = Card::parse(&data).unwrap();
-        assert!(c.answer("ok", approved("ok", true)).is_none());
-        assert!(c.answer("ok", send("  ")).is_none());
-        assert!(c.answer("bad", send("矢量")).is_none());
-        let r = c.answer("ok", send("矢量")).unwrap();
+        assert!(c.single("ok", approved("ok", true)).is_none());
+        assert!(c.single("ok", send("  ")).is_none());
+        assert!(c.single("bad", send("矢量")).is_none());
+        let r = c.single("ok", send("矢量")).unwrap();
         assert_eq!(
             r["hookSpecificOutput"]["decision"]["updatedInput"]["answers"]["选择图层？"],
             "矢量"
@@ -419,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_or_multi_question_inputs_fall_through() {
+    fn ambiguous_or_invalid_question_inputs_fall_through() {
         let mut data = ask();
         data["tool_input"]["questions"][0]["multiSelect"] = json!(true);
         assert_eq!(handle(data), json!({}));

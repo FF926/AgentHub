@@ -20,7 +20,7 @@ async function bounded(parent, ms, work) {
     }
 }
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 const CHANNEL = new Set(['IPC_PROFILE', 'IPC_KEY', 'IPC_CONNECT', 'IPC_AUTH',
     'IPC_TIMEOUT', 'IPC_FRAME', 'IPC_DENIED']);
 const STATES = {
@@ -80,6 +80,7 @@ export async function run(ctx, signal, attach = connect) {
     let pause = 1000;
     let startup = true;
     while (!signal.aborted) {
+        let bridge, wakeTimer, polling = false, dirty = false;
         try {
             const call = await attach(signal);
             const ready = await call({ ...base, event: 'ready', version: VERSION });
@@ -96,10 +97,23 @@ export async function run(ctx, signal, attach = connect) {
             // Don't inspect a workspace or request a grant before AgentHub
             // authenticates this launch and accepts observation.
             signal.throwIfAborted();
-            const bridge = adapter(ctx, signal);
+            // Prompt changes wake the outstanding poll, not a new global scan.
+            // A callback may arrive between preparing a row and starting I/O.
+            const wake = () => {
+                dirty = true;
+                if (!polling || wakeTimer || signal.aborted) return;
+                wakeTimer = setTimeout(() => {
+                    wakeTimer = undefined;
+                    if (polling && dirty && !signal.aborted) {
+                        void call({ ...base, event: 'wake' }).catch(() => {});
+                    }
+                }, 45);
+            };
+            bridge = adapter(ctx, signal, wake);
             let focus = ready.focusSessionId;
             while (!signal.aborted) {
                 let sessions;
+                dirty = false;
                 try {
                     if (['listSessions', 'readSession', 'sendToSession']
                         .some(name => typeof ctx.sessions?.[name] !== 'function')) {
@@ -137,7 +151,10 @@ export async function run(ctx, signal, attach = connect) {
                         }
                     }
                 }
+                polling = true;
+                if (dirty) wake();
                 const response = await call(poll);
+                polling = false;
                 report('online');
                 pause = 1000;
                 focus = response.focusSessionId;
@@ -152,6 +169,9 @@ export async function run(ctx, signal, attach = connect) {
         } catch (error) {
             if (signal.aborted) break;
             report('offline', CHANNEL.has(error?.agentHubCode) ? error.agentHubCode : '');
+        } finally {
+            clearTimeout(wakeTimer);
+            bridge?.close();
         }
         if (signal.aborted) break;
         // Retrying a listing rechecks grants. Never retry a prompt.

@@ -28,6 +28,19 @@ def serve():
         sid = os.environ["OTHER_SESSION"]
     print(json.dumps(dict(type="system", subtype="init", cwd=str(Path.cwd()), session_id=sid,
                           permissionMode="default", tools=["AskUserQuestion"])), flush=True)
+    if prompt == "第一条":
+        choices = [dict(label="A", description="第一项"), dict(label="B", description="第二项")]
+        questions = [dict(header="选择", question="底图", options=choices),
+                     dict(header="选择", question="颜色", options=choices)]
+        tool_input = dict(questions=questions, metadata=dict(source="test"))
+        request = dict(subtype="can_use_tool", tool_name="AskUserQuestion", input=tool_input)
+        print(json.dumps(dict(type="control_request", request_id="request-1",
+                              session_id=sid, request=request)), flush=True)
+        msg = json.loads(input())
+        expected = dict(tool_input, answers={"底图": "A", "颜色": "自定义"})
+        check(msg["type"] == "control_response" and msg["response"] ==
+              dict(subtype="success", request_id="request-1",
+                   response=dict(behavior="allow", updatedInput=expected)), "Form response mismatch")
     print(json.dumps(dict(type="result", subtype="success", is_error=False,
                           session_id=sid, result="收到 " + prompt)), flush=True)
     sys.stdin.read()
@@ -87,6 +100,16 @@ def run(hub, root):
                 packet = dict(id=card["id"], request=card["request"], text=prompt)
                 call("send", **packet)
                 call("send", ok=False, **packet)
+                if prompt == prompts[0]:
+                    for i, answer in enumerate(["A", "自定义"], 1):
+                        page = wait_for(lambda row: row["status"] == "question" and row["questionIndex"] == i)
+                        check(page["questionHeader"] == "选择" and page["questionCount"] == 2
+                              and page["optionDescriptions"] == ["第一项", "第二项"],
+                              "Questionnaire metadata lost")
+                        packet = dict(id=page["id"], request=page["request"])
+                        call("skip", ok=False, **packet)
+                        call("send", **packet, text=answer)
+                        call("send", ok=False, **packet, text=answer)
                 if prompt == prompts[-1]:
                     card = wait_for(lambda r: r.get("verifyError"))
                     check(card["relay"] == "resume", "Lost original card after refusal")
@@ -119,5 +142,5 @@ if __name__ == "__main__":
         parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
         with tempfile.TemporaryDirectory(prefix="agenthub-claude-resume-") as tmp:
             run(parser.parse_args().hub.resolve(strict=True), Path(tmp).resolve())
-        print("PASS simulated Claude CLI: same-project sessions, exact UUID resume, duplicate and "
+        print("PASS simulated Claude CLI: same-project sessions, multi-question reply, exact UUID resume, duplicate and "
               "foreign responses rejected, one card per thread, no new thread or fork.")

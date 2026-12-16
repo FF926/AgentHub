@@ -272,3 +272,58 @@ fn focus_is_only_sent_to_zcode_and_does_not_itself_authorize_a_reply() {
     h.stop_watch();
     assert!(focus(&h).is_none());
 }
+
+#[test]
+fn original_zcode_question_never_becomes_a_plain_message() {
+    let mut h = fixture();
+    let ordinary = send(&h);
+    let id = string(&ordinary, "id");
+    let interaction = json!({"id":"f".repeat(32),"kind":"question","detail":"选一个","summary":"选一个","questionHeader":"选择",
+        "options":["A","B"],"optionDescriptions":["第一项","第二项"],"canSkip":true});
+    let rows = ztargets(&json!([{"sessionId":ID,"targetKey":"a".repeat(32),
+        "cwd":std::env::current_dir().unwrap(),"interaction":interaction,"updated":now()}]))
+    .unwrap();
+    register(&mut h, ZC, CLIENT, rows).unwrap();
+    let snap = h.snapshot();
+    let q = &snap["sessions"][0];
+    assert_eq!(q["id"], id);
+    assert_eq!(q["status"], "question");
+    assert_eq!(q["optionDescriptions"][0], "第一项");
+    assert_eq!(q["relay"], "interaction");
+    assert!(h.submit(&ordinary).is_err());
+    let mut answer = json!({"op":"send","id":id,"request":q["request"],"text":"C"});
+    assert!(h.submit(&answer).is_err());
+    answer["text"] = json!("B");
+    assert!(h.submit(&answer).is_ok());
+    assert!(h.submit(&answer).is_err());
+    let issued = take(&mut h, ZC, CLIENT);
+    let job = &issued["job"];
+    assert_eq!(job["kind"], "answer");
+    assert_eq!(job["interactionId"], interaction["id"]);
+    assert_eq!(job["text"], "B");
+    let acked = json!({"sessionId":ID,"requestId":job["requestId"],"status":"accepted"});
+    assert!(ack(&mut h, ZC, CLIENT, &acked));
+    let now = h.snapshot();
+    assert_ne!(now["sessions"][0]["status"], "question");
+    assert_ne!(now["sessions"][0]["lastUser"], "B");
+    assert!(h.submit(&answer).is_err());
+}
+
+#[test]
+fn zcode_attention_without_an_offer_preserves_native_confirmation() {
+    let mut h = fixture();
+    let ordinary = send(&h);
+    let info = h
+        .desktop
+        .peers
+        .get_mut(ZC)
+        .unwrap()
+        .sessions
+        .get_mut(ID)
+        .unwrap();
+    info["needsAttention"] = json!(true);
+    let snap = h.snapshot();
+    assert_eq!(snap["sessions"][0]["readonly"], true);
+    assert!(string(&snap["sessions"][0], "replyHint").contains("等待确认"));
+    assert!(h.submit(&ordinary).is_err());
+}

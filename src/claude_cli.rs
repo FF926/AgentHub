@@ -1,6 +1,7 @@
 //! AgentHub-owned Claude Code conversations. Each turn owns its process and
 //! stdio pipes. No global hook installation, shell interpolation or auto-approval.
 use crate::bridge::{self, Action, Connection};
+use crate::claude::questions::Form;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -379,12 +380,6 @@ impl Session {
                         .ok_or(INVALID)?;
                     let response = self.answer(&event["request"]);
                     conn.put(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))?;
-                    if let Some(text) = response["updatedInput"]["answers"]
-                        .as_object()
-                        .and_then(|answers| answers.values().next()?.as_str())
-                    {
-                        bridge::chat_ephemeral(&self.conn.id, "user", text);
-                    }
                 }
                 "rate_limit_event" => {
                     let delta = crate::usage::claude_limits(&event, bridge::now());
@@ -424,24 +419,11 @@ impl Session {
     }
     fn answer(&self, req: &Value) -> Value {
         let deny = json!({"behavior":"deny","message":"AgentHub could not confirm this request."});
-        let Some((q, opts, detail)) = question(req) else {
+        let Some(form) = question(req) else {
             return deny;
         };
-        bridge::chat_ephemeral(&self.conn.id, "assistant", q);
-        let id = bridge::update(
-            &self.conn.id,
-            json!({"status":"question","summary":q,"detail":detail,"options":opts,"canText":true}),
-        );
-        if id.is_empty() {
-            return deny;
-        }
-        let result = self.conn.rx.recv_timeout(Duration::from_secs(90));
-        if let Ok(Action::Send { text, request }) = result {
-            if request == id && valid_text(&text) {
-                let mut updated = req["input"].clone();
-                updated["answers"] = json!({(q):text});
-                return json!({"behavior":"allow","updatedInput":updated});
-            }
+        if let Some(updated) = form.ask(&self.conn, None, Duration::from_secs(90)) {
+            return json!({"behavior":"allow","updatedInput":updated});
         }
         bridge::update(
             &self.conn.id,
@@ -455,60 +437,14 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         && b.is_absolute()
         && (a == b || matches!((a.canonicalize(),b.canonicalize()),(Ok(a),Ok(b)) if a==b))
 }
-fn question(req: &Value) -> Option<(&str, Vec<&str>, String)> {
+fn question(req: &Value) -> Option<Form<'_>> {
     if req["subtype"] != "can_use_tool"
         || req["tool_name"] != "AskUserQuestion"
         || !req["mcp_server"].is_null()
     {
         return None;
     }
-    let input = &req["input"];
-    if input
-        .as_object()?
-        .keys()
-        .any(|k| !matches!(k.as_str(), "questions" | "metadata"))
-    {
-        return None;
-    }
-    let [item] = input["questions"].as_array()?.as_slice() else {
-        return None;
-    };
-    if !matches!(item.get("multiSelect"), None | Some(Value::Bool(false))) {
-        return None;
-    }
-    let plain = |s: &str, n: usize| {
-        !s.trim().is_empty()
-            && s.chars().count() <= n
-            && !s.chars().any(|c| {
-                c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            })
-    };
-    let q = item["question"].as_str()?;
-    let choices = item["options"].as_array()?;
-    if !plain(q, 350) || !(2..=4).contains(&choices.len()) {
-        return None;
-    }
-    let mut opts = vec![];
-    let mut detail = q.to_owned();
-    for ch in choices {
-        let label = ch["label"].as_str()?;
-        let desc = ch["description"].as_str().unwrap_or_default();
-        if !plain(label, 96)
-            || opts.contains(&label)
-            || label.trim() != label
-            || ch.get("preview").is_some()
-            || ch.get("markdown").is_some()
-            || (!desc.is_empty() && !plain(desc, 512))
-        {
-            return None;
-        }
-        opts.push(label);
-        detail.push_str(&format!("\n{}. {label}  {desc}", opts.len()));
-    }
-    if detail.encode_utf16().count() > 4096 {
-        return None;
-    }
-    Some((q, opts, detail))
+    Form::parse(&req["input"], None)
 }
 
 fn tokens(event: &Value) -> u64 {
@@ -568,10 +504,10 @@ mod tests {
         assert!(!valid_text("   "));
     }
     #[test]
-    fn only_a_single_ask_user_question_is_answerable() {
+    fn only_unambiguous_ask_user_question_inputs_are_answerable() {
         let q = json!({"question":"选择图层？","options":[{"label":"地图"},{"label":"影像"}]});
         let request = json!({"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[q]}});
-        assert_eq!(question(&request).unwrap().1, ["地图", "影像"]);
+        assert!(question(&request).is_some());
         let mut bad = request.clone();
         bad["tool_name"] = json!("Bash");
         assert!(question(&bad).is_none());

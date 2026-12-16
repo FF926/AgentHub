@@ -15,6 +15,8 @@ const MARKET: &[(&str, &[u8])] = &[
     asset!("plugins/agenthub-zcode/.zcode-plugin/plugin.json"),
     asset!("plugins/agenthub-zcode/extension.mjs"),
     asset!("plugins/agenthub-zcode/transport.mjs"),
+    asset!("plugins/agenthub-zcode/interactions.mjs"),
+    asset!("plugins/agenthub-zcode/review.mjs"),
     asset!("plugins/agenthub-zcode/sessions.mjs"),
 ];
 fn export() -> Result<PathBuf, String> {
@@ -63,6 +65,10 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
     }
     let mut path = None;
     let text = match string(data, "action") {
+        "installAgyReview" => crate::sidecar::install_review()?,
+        "removeAgyReview" => crate::sidecar::remove_review()?,
+        "installZReview" => zconfig::configure(true)?,
+        "removeZReview" => zconfig::configure(false)?,
         "installAgy" => crate::sidecar::install()?,
         "removeAgy" => crate::sidecar::uninstall()?,
         "exportZcode" => {
@@ -73,8 +79,16 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
         _ => return Err("未知接入操作".into()),
     };
     let installed = crate::sidecar::installed();
+    let review = crate::sidecar::review_installed();
+    let zreview = zconfig::installed();
     mutate(|h| {
         h.desktop.installed = installed;
+        h.desktop.agy_review = review;
+        if h.desktop.z_review != zreview {
+            h.items
+                .retain(|_, e| e.row["agent"] != ZC || e.row["interactionId"].is_null());
+        }
+        h.desktop.z_review = zreview;
         if let Some(s) = &path {
             h.desktop.exported = s.clone()
         }

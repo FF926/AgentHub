@@ -174,7 +174,91 @@ private func signalChange() { changes.add(data: 1) }
                 if try sample().editable { throw fail }
             }
         }
+        guard var fields = rows.first(where: { $0["status"] as? String == "question" }) else { throw fail }
+        fields["relay"] = "interaction"
+        fields["agent"] = "ZCode"
+        let encoded = try JSONSerialization.data(withJSONObject: fields)
+        let interactive = try JSONDecoder().decode(Session.self, from: encoded)
+        guard interactive.interactive, !interactive.originalDesktop,
+              interactive.editable, !interactive.needsConfirmation else { throw fail }
+        fields["detail"] = interactive.summary + "\n可多选" + interactive.options.indices.map {
+            "\n" + interactive.options[$0] + "  " + interactive.explanation($0)
+        }.joined()
+        let multi = try JSONSerialization.data(withJSONObject: fields)
+        if try JSONDecoder().decode(Session.self, from: multi).interactionNote != "可多选" { throw fail }
+        fields["readonly"] = true
+        let passive = try JSONSerialization.data(withJSONObject: fields)
+        if try JSONDecoder().decode(Session.self, from: passive).interactive { throw fail }
         print("AgentHub macOS desktop reply target and receipt states passed")
+    }
+
+    private func checkInteractions(panel: NSPanel, question: Session, approval: Session) throws {
+        let failure = HubClient.Failure(message: "提问弹窗、键盘选择或待办身份核对失败。")
+        guard question.interactive, approval.interactive, question.options.count >= 2,
+              question.canSkip == true, !question.explanation(0).isEmpty,
+              question.questionHeader?.isEmpty == false else { throw failure }
+
+        func fixture(_ rows: [Session]) -> Snapshot {
+            Snapshot(sessions: rows, notice: "", revision: 1, demo: true, watching: false)
+        }
+        let one = fixture([question])
+        let two = fixture([question, approval])
+        let probe = HubState(muted: false)
+        let quiet = HubState(muted: true)
+        var activated = false
+        probe.activateEditor = { activated = true }
+        for ui in [probe, quiet] {
+            ui.receive(fixture([]), alert: false)
+            ui.receive(one, alert: true)
+        }
+        guard !activated, probe.expanded, probe.page == .interaction(question.key),
+              !quiet.expanded, quiet.snapshot.pending == 1 else { throw failure }
+        probe.receive(two, alert: true)
+        guard probe.page == .interaction(question.key), !activated else { throw failure }
+
+        func render(_ row: Session) throws {
+            probe.panelWidth = 560
+            probe.cardHeight = row.interactionHeight(width: probe.panelWidth)
+            let host = NSHostingView(rootView: HUD(hub: probe))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setContentSize(NSSize(width: probe.panelWidth, height: probe.cardHeight + 56))
+            host.layoutSubtreeIfNeeded()
+            guard host.bounds.width > 0, host.bounds.height >= probe.cardHeight else { throw failure }
+        }
+        try render(question)
+        guard probe.interactionKey(code: 18, number: 1, editing: false, repeated: false),
+              probe.answer(for: question) == question.options[0],
+              probe.interactionKey(code: 125, number: nil, editing: false, repeated: false),
+              probe.answer(for: question) == question.options[1],
+              probe.interactionKey(code: 126, number: nil, editing: false, repeated: false),
+              probe.answer(for: question) == question.options[0] else { throw failure }
+
+        probe.selectInteraction(question.key, choice: question.options.count)
+        probe.drafts[question.key] = "输入 123，不应切换选项"
+        guard !probe.interactionKey(code: 18, number: 1, editing: true, repeated: false),
+              probe.answer(for: question) == probe.drafts[question.key] else { throw failure }
+        try render(question)
+        probe.turnInteraction(question.key, delta: 1)
+        guard probe.page == .interaction(approval.key),
+              !probe.interactionKey(code: 36, number: nil, editing: false, repeated: false) else { throw failure }
+        try render(approval)
+        probe.turnInteraction(approval.key, delta: -1)
+        guard probe.page == .interaction(question.key),
+              probe.interactionKey(code: 53, number: nil, editing: false, repeated: false),
+              !probe.expanded, probe.snapshot.pending == 2,
+              probe.answer(for: question) == "输入 123，不应切换选项" else { throw failure }
+
+        // A delayed UI action for the first card must never apply to the next.
+        probe.open(.interaction(approval.key))
+        probe.skip(question.key)
+        probe.submit(question.key)
+        guard probe.page == .interaction(approval.key), (try HubClient.snapshot()).pending == 2 else { throw failure }
+        probe.open(.start)
+        probe.receive(fixture([]), alert: false)
+        probe.receive(two, alert: true)
+        guard probe.page == .start else { throw failure }
+        print("AgentHub macOS automatic question, mute, keyboard, drafts, queue and stale actions passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
@@ -258,11 +342,26 @@ private func signalChange() { changes.add(data: 1) }
             host.layoutSubtreeIfNeeded()
             guard host.bounds.width > 0 && host.bounds.height > 0 else { throw fail }
         }
+        try checkInteractions(panel: panel, question: question, approval: approval)
+        hub.open(.interaction(question.key))
+        hub.selectInteraction(question.key, choice: question.options.count)
         hub.drafts[question.key] = "仅供本地验证"
-        hub.submit(question.key)
-        guard hub.snapshot.find(question.key) == nil, hub.snapshot.find(approval.key) != nil else { throw fail }
+        guard hub.interactionKey(code: 36, number: nil, editing: false, repeated: false),
+              hub.snapshot.find(question.key) == nil, hub.snapshot.find(approval.key) != nil,
+              hub.page == .interaction(approval.key) else { throw fail }
         hub.submit(approval.key, allow: false)
-        guard hub.snapshot.pending == 0 && hub.message.isEmpty else { throw fail }
+        guard hub.snapshot.pending == 0 && hub.message.isEmpty && !hub.expanded else { throw fail }
+        try HubClient.call("demo", ["enabled": false])
+        try HubClient.call("demo", ["enabled": true])
+        hub.refresh(alert: false)
+        guard let another = hub.snapshot.requests.first(where: { $0.status == "question" }) else { throw fail }
+        hub.open(.interaction(another.key))
+        hub.collapse()
+        guard (try HubClient.snapshot()).find(another.key) != nil else { throw fail }
+        hub.open(.interaction(another.key))
+        hub.skip(another.key)
+        guard hub.snapshot.find(another.key) == nil, hub.snapshot.pending == 1 else { throw fail }
+        print("AgentHub macOS original request answer, decline, collapse and skip passed")
         try HubClient.call("demo", ["enabled": false])
     }
 }

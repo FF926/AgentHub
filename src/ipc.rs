@@ -202,6 +202,42 @@ fn timeout(stream: &Stream, seconds: u64) -> io::Result<()> {
         Ok(())
     }
 }
+// A ZCode hook process is killed if the original window answers first.
+// Stop offering its card as soon as the authenticated connection closes.
+fn connected(stream: &Stream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized, live pollfd and a zero timeout.
+        let n = unsafe { libc::poll(&mut fd, 1, 0) };
+        n == 0 || (n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
+    }
+    #[cfg(windows)]
+    {
+        use std::{
+            os::windows::io::{AsHandle, AsRawHandle},
+            ptr::null_mut,
+        };
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let Stream::NamedPipe(pipe) = stream;
+        // SAFETY: borrow the existing pipe only, request no data.
+        unsafe {
+            PeekNamedPipe(
+                pipe.as_handle().as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            ) != 0
+        }
+    }
+}
 fn serve(mut stream: Stream, key: Secret) -> io::Result<()> {
     timeout(&stream, 4)?;
     let a = random()?;
@@ -212,7 +248,7 @@ fn serve(mut stream: Stream, key: Secret) -> io::Result<()> {
         .map_err(|_| invalid())?;
     stream.write_all(&auth(&key, b"server", &a, &b).finalize().into_bytes())?;
     let data = receive(&mut stream)?;
-    let response = crate::dispatch(data);
+    let response = crate::dispatch(data, || connected(&stream));
     send(&mut stream, &response)
 }
 pub fn call(data: Value) -> io::Result<Value> {

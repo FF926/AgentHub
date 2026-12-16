@@ -1,5 +1,6 @@
 //! Managed Codex threads. A private stdio process is the only authority for a
 //! connection. Completed external threads can be resumed via the same CLI.
+pub(crate) mod external;
 mod observed;
 mod prompt;
 mod resume;
@@ -468,13 +469,15 @@ impl<'a> Driver<'a> {
         Ok(())
     }
     fn action(&mut self, action: Action) -> Result<(), Failure> {
-        if let Some(p) = self.prompts.front() {
-            if let Some(result) = p.answer(&action) {
-                self.io.send(result)?;
+        if let Some(p) = self.prompts.front_mut() {
+            if let Some(step) = p.answer(&action) {
+                if let prompt::Step::Reply(result) = step {
+                    self.io.send(result)?;
+                    self.prompts.pop_front();
+                }
                 if let Action::Send { text, .. } = &action {
                     bridge::chat_ephemeral(self.id, "user", text);
                 }
-                self.prompts.pop_front();
                 self.show_next("决定已发出，等待执行结果…")?;
             }
         } else if let Action::Send { text, request } = action {

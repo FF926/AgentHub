@@ -41,7 +41,7 @@ try {
     $exe = Join-Path $staging 'AgentHub.exe'
     Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
     $screenshot = Join-Path $dist 'agenthub-windows.bmp'
-    $views = @('windows', 'detail', 'usage', 'pill') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
+    $views = @('windows', 'detail', 'usage', 'pill', 'question') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
     foreach ($view in $views) {
         if (Test-Path -LiteralPath $view) { Remove-Item -LiteralPath $view -Force }
     }

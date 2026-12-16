@@ -42,6 +42,12 @@ struct DragSurface: NSViewRepresentable {
 }
 
 @MainActor final class FloatingPanel: NSPanel {
+    var handleInteractionKey: ((NSEvent) -> Bool)?
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && isKeyWindow && handleInteractionKey?(event) == true { return }
+        super.sendEvent(event)
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -93,6 +99,19 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         hub.layout = { [weak self] in self?.place() }
         hub.moveHUD = { [weak self] pet in self?.didDrag(pet: pet) }
         hub.activateEditor = { [weak self] in self?.panel.makeKeyAndOrderFront(nil) }
+        hub.resignEditor = { [weak self] in
+            guard let panel = self?.panel, panel.isKeyWindow else { return }
+            panel.makeFirstResponder(nil)
+            panel.resignKey()
+        }
+        panel.handleInteractionKey = { [weak self] event in
+            guard let self, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
+            let editor = self.panel.firstResponder as? NSTextView
+            guard editor?.hasMarkedText() != true else { return false }
+            let number = Int(event.charactersIgnoringModifiers ?? "")
+            return self.hub.interactionKey(code: event.keyCode, number: number,
+                                           editing: editor?.isEditable == true, repeated: event.isARepeat)
+        }
     }
 
     private func didDrag(pet: Bool) {
@@ -133,9 +152,12 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let margin: CGFloat = 7
         let available = visible.width - (vertical ? 136 : 18)
-        let width = min(available, 478)
+        var width = min(available, 478)
         var desired: CGFloat = 492
         switch hub.page {
+        case .interaction(let key):
+            width = min(available, 560)
+            desired = hub.snapshot.find(key)?.interactionHeight(width: width) ?? 225
         case .list:
             let count = hub.filter == 1 ? hub.snapshot.pending :
                 hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count

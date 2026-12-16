@@ -7,7 +7,7 @@ enum Placement: String, CaseIterable {
 }
 
 enum Page: Equatable {
-    case list, settings, usage, start, detail(RequestKey)
+    case list, settings, usage, start, detail(RequestKey), interaction(RequestKey)
     var title: String {
         switch self {
         case .list: return "会话"
@@ -15,6 +15,7 @@ enum Page: Equatable {
         case .usage: return "用量概览"
         case .start: return "新建会话"
         case .detail: return "会话详情"
+        case .interaction: return "待处理"
         }
     }
 }
@@ -33,9 +34,13 @@ enum Page: Equatable {
     @Published var pet = UserDefaults.standard.bool(forKey: "pet") {
         didSet { UserDefaults.standard.set(pet, forKey: "pet"); layout() }
     }
-    @Published var muted = UserDefaults.standard.bool(forKey: "muted") {
+    @Published var muted: Bool {
         didSet { UserDefaults.standard.set(muted, forKey: "muted") }
     }
+    init(muted: Bool = UserDefaults.standard.bool(forKey: "muted")) {
+        _muted = Published(wrappedValue: muted)
+    }
+
     @Published var folder = ""
     @Published var prompts: [String: String] = [:]
     @Published var selectedAgent = "Codex"
@@ -64,6 +69,7 @@ enum Page: Equatable {
     var layout: () -> Void = {}
     var moveHUD: (Bool) -> Void = { _ in }
     var activateEditor: () -> Void = {}
+    var resignEditor: () -> Void = {}
     var hooksReady = false
     let icon = Bundle.main.url(forResource: "otter", withExtension: "png")
         .flatMap { NSImage(contentsOf: $0) } ?? NSImage(size: NSSize(width: 28, height: 28))
@@ -81,28 +87,38 @@ enum Page: Equatable {
                 next.demo == snapshot.demo && next.watching == snapshot.watching &&
                 next.refreshing == snapshot.refreshing &&
                 next.notice == snapshot.notice { return }
-            let prior = snapshot
-            let newAlert = alert && loaded && !muted && next.sessions.contains { item in
-                item.deservesAlert(previous: prior.sessions.first { $0.id == item.id })
+            receive(next, alert: alert)
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    func receive(_ next: Snapshot, alert: Bool) {
+        let prior = snapshot
+        let notify = alert && loaded && !muted && prior.demo == next.demo
+        loaded = true
+        reconcile(previous: prior, next: next)
+        snapshot = next
+        if case .detail(let key) = page, next.find(key) == nil { closeHistory() }
+
+        // Showing an alert only repositions the non-activating panel. A
+        // keyboard focus change requires an explicit click in the panel.
+        if notify && (!expanded || (page == .list && !hovering)) {
+            if let first = next.requests.first(where: { prior.find($0.key)?.interactive != true }) {
+                open(.interaction(first.key))
+                return
             }
-            loaded = true
-            reconcile(previous: prior, next: next)
-            snapshot = next
-            // An expired approval must never silently become another thread.
-            if case .detail(let key) = page, next.find(key) == nil { closeHistory() }
-            // Preserve the open card and any matching draft. A new notification must not
-            // take the keyboard or turn a draft into input for another request.
-            if newAlert && !expanded {
+            if !expanded && next.sessions.contains(where: { item in
+                item.deservesAlert(previous: prior.sessions.first { $0.id == item.id })
+            }) {
                 page = .list
                 filter = 0
                 expanded = true
                 pinned = false
                 scheduleCollapse(after: 8)
             }
-            layout()
-        } catch {
-            message = error.localizedDescription
         }
+        layout()
     }
 
     // CLI verification and receipts change the request key asynchronously.
@@ -172,7 +188,8 @@ enum Page: Equatable {
 
     func configureDesktop(_ action: String) {
         guard !configuringDesktop, !snapshot.demo,
-              ["installAgy", "removeAgy", "exportZcode"].contains(action) else { return }
+              ["installAgy", "removeAgy", "exportZcode", "installAgyReview", "removeAgyReview",
+               "installZReview", "removeZReview"].contains(action) else { return }
         configuringDesktop = true
         setupNotice = ""
         DispatchQueue.global(qos: .userInitiated).async {
@@ -210,6 +227,17 @@ enum Page: Equatable {
         hoverWork?.cancel()
         dismissWork?.cancel()
         if target != .usage { usageAnchor = nil }
+        if case .interaction(let key) = page, target != page {
+            // The final row is the local custom-answer editor. Its sentinel
+            // must never appear as a selected option in the history pane.
+            if let row = snapshot.find(key), choices[key] == row.options.count {
+                choices.removeValue(forKey: key)
+            }
+        }
+        if case .interaction(let key) = target, let row = snapshot.find(key),
+           row.canText, choices[key] == nil, drafts[key]?.isEmpty == false {
+            choices[key] = row.options.count
+        }
         page = target
         pinned = true
         hoverAgent = nil
@@ -229,6 +257,7 @@ enum Page: Equatable {
         pinned = false
         hoverAgent = nil
         expanded = false
+        resignEditor()
         closeHistory()
         layout()
     }
@@ -237,14 +266,23 @@ enum Page: Equatable {
         if expanded && pinned { collapse() } else { open(page) }
     }
 
-    func focusPending() {
-        if expanded && page != .list {
-            // A locked prompt stays bound even if the user clicks another alert.
-            open(page)
-            return
+    func openSession(_ item: Session) {
+        guard let row = snapshot.find(item.key) else { return }
+        if row.interactive {
+            open(.interaction(row.key))
+            activateEditor()
+        } else {
+            open(.detail(row.key))
         }
-        filter = snapshot.pending > 0 ? 1 : 0
-        open(.list)
+    }
+
+    func focusPending() {
+        if let first = snapshot.requests.first {
+            openSession(first)
+        } else {
+            filter = snapshot.pending > 0 ? 1 : 0
+            open(.list)
+        }
     }
 
     func setPlacement(_ value: Placement) {
@@ -428,6 +466,9 @@ enum Page: Equatable {
             message = "请求已失效，请返回会话列表重新核对。"
             return
         }
+        if item.pending {
+            guard expanded, item.interactive, page == .interaction(key) || page == .detail(key) else { return }
+        }
         var fields: [String: Any] = ["id": key.id, "request": key.request]
         let op: String
         if let allow {
@@ -455,12 +496,34 @@ enum Page: Equatable {
             if !perform(op, fields) { waitingReceipt.removeValue(forKey: key.id) }
             return
         }
-        if perform(op, fields) {
-            drafts.removeValue(forKey: key)
-            choices.removeValue(forKey: key)
-            filter = 0
-            open(.list)
+        if perform(op, fields) { finishResponse(key, interactive: item.interactive) }
+    }
+
+    func skip(_ key: RequestKey) {
+        guard expanded, page == .interaction(key), let row = snapshot.find(key),
+              row.interactive, row.canSkip == true else { return }
+        if perform("skip", ["id": key.id, "request": key.request]) {
+            finishResponse(key, interactive: true)
         }
+    }
+
+    private func finishResponse(_ key: RequestKey, interactive: Bool) {
+        drafts.removeValue(forKey: key)
+        choices.removeValue(forKey: key)
+        filter = 0
+        if interactive {
+            let pending = snapshot.requests.filter { $0.key != key }
+            if let next = pending.first(where: { $0.id == key.id }) ?? pending.first {
+                open(.interaction(next.key))
+                return
+            }
+            if page == .interaction(key) {
+                page = .list
+                collapse()
+                return
+            }
+        }
+        open(.list)
     }
 
     func cancelQueue(_ key: RequestKey) {

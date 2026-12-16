@@ -40,6 +40,10 @@ struct Session: Decodable, Identifiable {
     let historyLimit: Int?
     let historyHint: String?
     let options: [String]
+    let optionDescriptions: [String]?
+    let questionHeader: String?
+    let questionIndex, questionCount: Int?
+    let canSkip: Bool?
     let canText, canReply, readonly: Bool
     let step, total: Int
     let tokens: UInt64
@@ -47,6 +51,18 @@ struct Session: Decodable, Identifiable {
 
     var key: RequestKey { RequestKey(id: id, request: request) }
     var pending: Bool { status == "question" || status == "approval" }
+    // A passive notification or a continuation token is never itself an answer channel.
+    var interactive: Bool {
+        guard pending, !readonly, !request.isEmpty, !id.isEmpty, !channelBusy,
+              !needsConfirmation, !summary.isEmpty else { return false }
+        if status == "approval" { return !detail.isEmpty }
+        return !options.isEmpty || canText || canSkip == true
+    }
+    var answerCount: Int { options.count + (canText ? 1 : 0) }
+    func explanation(_ index: Int) -> String {
+        guard let lines = optionDescriptions, lines.indices.contains(index) else { return "" }
+        return lines[index]
+    }
     var originalDesktop: Bool {
         relay == "desktop" && (agent == "ZCode" || (agent == "Antigravity" && agyOrigin == "app"))
     }
@@ -289,6 +305,8 @@ struct Snapshot: Decodable {
         let agyInstalled, agyConnected, zcodeConnected: Bool
         let zcodePath, version, agyHint, zcodeHint, diagnosis: String?
         let zcodeWritable: Int?
+        let agyReviewInstalled, zReviewInstalled: Bool?
+        let codexHookConfig: String?
     }
     let sessions: [Session]
     let notice: String
@@ -300,6 +318,13 @@ struct Snapshot: Decodable {
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
     var pending: Int { sessions.filter(\.pending).count }
+    // Oldest unanswered request first. A new alert may join the queue but
+    // never replace whichever request is already under the pointer.
+    var requests: [Session] {
+        sessions.filter(\.interactive).sorted {
+            $0.updated == $1.updated ? $0.id < $1.id : $0.updated < $1.updated
+        }
+    }
     var running: Int { sessions.filter { $0.status == "running" }.count }
     var sorted: [Session] {
         func rank(_ s: Session) -> Int { s.pending ? 0 : s.status == "running" ? 1 : 2 }

@@ -1,5 +1,7 @@
 //! The owner marker lives in our own manifest. Do not claim someone else's
 //! similarly named sidecar, or rewrite a partially parsed global config.
+mod review;
+pub use review::{install_review, remove_review, review_installed};
 use serde_json::{json, Value};
 use std::{
     env,
@@ -28,7 +30,7 @@ pub(super) fn home() -> Option<PathBuf> {
         })
 }
 
-fn program() -> Result<PathBuf, String> {
+pub(crate) fn program() -> Result<PathBuf, String> {
     let path = env::current_exe().map_err(|_| BLOCKED)?;
     #[cfg(target_os = "macos")]
     let path = if path.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
@@ -72,7 +74,7 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     Ok(Some(meta))
 }
 
-fn directory(dir: &Path, create: bool) -> Result<(), String> {
+pub(crate) fn directory(dir: &Path, create: bool) -> Result<(), String> {
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(BLOCKED.into());
     }
@@ -109,7 +111,7 @@ impl Files {
     }
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let Some(m) = metadata(path)? else {
         return Ok(None);
     };
@@ -140,7 +142,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 // Reject repeated JSON object keys, which Value would otherwise merge silently.
-fn parse(bytes: &[u8]) -> Result<Value, String> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Value, String> {
     fn keys(v: &Value) -> usize {
         match v {
             Value::Object(m) => m.len() + m.values().map(keys).sum::<usize>(),
@@ -168,7 +170,7 @@ fn parse(bytes: &[u8]) -> Result<Value, String> {
     Ok(value)
 }
 
-fn encode(value: &Value) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(value: &Value) -> Result<Vec<u8>, String> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| MALFORMED)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > MAX_BYTES {
@@ -177,7 +179,7 @@ fn encode(value: &Value) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn private_copy(path: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
+pub(crate) fn private_copy(path: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
     let name = path.with_extension(format!("json.agenthub-{}.{}", super::nonce()?, ext));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -194,7 +196,11 @@ fn private_copy(path: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, String>
 
 /// Stage on the same filesystem. Recheck immediately before changing the name
 /// so another editor's changes between reading and staging aren't overwritten.
-fn replace(path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> Result<(), String> {
+pub(crate) fn replace(
+    path: &Path,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<(), String> {
     if before == after {
         return if read(path)?.as_deref() == before {
             Ok(())

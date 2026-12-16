@@ -1,0 +1,226 @@
+// ZCode sessions API 1.4, rows protocol 4. The host only exposes interactions
+// in this extension's own projects. Ordinary ZCode projects may instead offer
+// their *own* PermissionRequest hook (review.mjs). Never answer with a prompt.
+import { createHash } from 'node:crypto';
+
+const hidden = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+const privateText = /bearer |authorization:|cookie:|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|token[=:]|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|\bsk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
+const plain = (value, max) => typeof value === 'string' && value.trim().length > 0 &&
+    value.length <= max && !hidden.test(value) && !privateText.test(value);
+const identifier = s => typeof s === 'string' && s.length > 0 && s.length <= 200 && !/[\s\u0000-\u001f]/.test(s);
+const record = x => x && typeof x === 'object' && !Array.isArray(x);
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
+
+// Use the host request identity, never the title or text, so both ways of
+// observing the very same question yield a single actionable notification.
+export function cardsFor(sessionId, requestId, toolCallId, payload) {
+    if (!identifier(requestId) || !identifier(toolCallId) || !record(payload) ||
+        payload.sensitive || payload.isSecret || payload.origin) return;
+    const id = index => hash([sessionId, requestId, toolCallId, index]);
+    if (payload.kind === 'permission') {
+        if (!plain(payload.toolName, 96) || !plain(payload.summary, 400) ||
+            /^(AskUserQuestion|ExitPlanMode|EnterPlanMode)$/i.test(payload.toolName) ||
+            !record(payload.detail) && typeof payload.detail !== 'string') return;
+        const args = typeof payload.detail === 'string' ? payload.detail :
+            JSON.stringify(payload.detail, null, 2);
+        // Never truncate a command before offering to approve it.
+        if (!plain(args, 3500)) return;
+        const detail = [payload.toolName, payload.summary, args].join('\n\n');
+        if (detail.length > 4000) return;
+        return [{ id: id(1), kind: 'approval', summary: payload.summary, detail,
+            questionHeader: payload.toolName, options: [], optionDescriptions: [],
+            canText: false, canSkip: false, questionIndex: 1, questionCount: 1 }];
+    }
+    if (payload.kind !== 'userInput' || payload.toolName !== 'AskUserQuestion') return;
+    const { questions } = payload;
+    if (!Array.isArray(questions) || !questions.length || questions.length > 4 ||
+        new Set(questions.map(q => q?.question)).size !== questions.length) return;
+    const cards = [];
+    for (const q of questions) {
+        if (!plain(q?.question, 460) || !plain(q.header, 96) || !Array.isArray(q.options) ||
+            !q.options.length || q.options.length > 8 || q.sensitive || q.isSecret ||
+            ['__proto__', 'constructor', 'prototype'].includes(q.question)) return;
+        const options = [], optionDescriptions = [];
+        for (const opt of q.options) {
+            if (!plain(opt?.label, 96) || opt.label.trim() !== opt.label ||
+                opt.label.includes('\n') || options.includes(opt.label) ||
+                (opt.value !== undefined && opt.value !== opt.label)) return;
+            const description = [opt.description, opt.preview].filter(Boolean).join('\n');
+            if (description && !plain(description, 1024)) return;
+            options.push(opt.label);
+            optionDescriptions.push(description);
+        }
+        const detail = [q.question, ...(q.multiSelect ? ['可多选，在其他回答中用逗号分隔各项。'] : []),
+            ...options.map((label, i) => label + '  ' + optionDescriptions[i])].join('\n');
+        if (detail.length > 4000) return;
+        const index = cards.length + 1;
+        cards.push({ id: id(index), kind: 'question', summary: q.question, detail,
+            options, optionDescriptions, questionHeader: q.header, canText: true,
+            canSkip: true, questionIndex: index, questionCount: questions.length });
+    }
+    return cards;
+}
+
+// Match ZCode's ElicitationDialog. AskUserQuestion is optional. Don't
+// manufacture a preference for a skipped question.
+export function contentFor(questions, answers) {
+    const content = { answers: Object.create(null) };
+    for (const [i, q] of questions.entries()) {
+        const text = answers[i];
+        if (!text) continue;
+        const selected = q.multiSelect && !q.options.some(o => o.label === text)
+            ? text.split(/[,，]/).map(x => x.trim()).filter(Boolean) : [text];
+        const values = selected.length ? selected : [text];
+        content.answers[q.question] = values.join(', ');
+        content['answer_' + i] = q.multiSelect ? values : text;
+        if (questions.length === 1) content.answer = content.answer_0;
+    }
+    return content;
+}
+
+export function answerFor(card, reply) {
+    if (card.kind === 'approval') {
+        if (typeof reply.allow !== 'boolean' || reply.skip || reply.text) return;
+        return reply.allow;
+    }
+    if (reply.allow != null) return;
+    if (reply.skip === true && !reply.text) return null;
+    if (reply.skip || typeof reply.text !== 'string' || !reply.text.trim() ||
+        Buffer.byteLength(reply.text) > 32768 || reply.text.includes('\0')) return;
+    return reply.text.trim();
+}
+
+function nativeReview(sessionId, item) {
+    const p = item?.payload;
+    if (!p || p.kind !== item.kind) return;
+    const cards = cardsFor(sessionId, item.interactionId, p.toolCallId, p);
+    if (!cards) return;
+    const review = { cards, interactionId: item.interactionId, question: 0, answers: [] };
+    if (p.kind === 'permission') {
+        const choices = p.options;
+        if (!Array.isArray(choices)) return;
+        const find = kind => choices.filter(c => c?.kind === kind);
+        const yes = find('allowOnce'), no = find('deny');
+        if (yes.length !== 1 || no.length !== 1) return;
+        const ids = [yes[0].optionId, no[0].optionId];
+        if (ids.some(id => !identifier(id) || ['fullAccess','allowAndSwitchGuarded'].includes(id) ||
+            choices.filter(c => c?.optionId === id).length !== 1)) return;
+        review.options = ids;
+    } else review.questions = p.questions;
+    return review;
+}
+
+// This is an event subscription, never a poll of all the chat histories.
+// Stay within ZCode's limit of eight live session mirrors per plugin.
+export function subscriptions(api, wake) {
+    const active = new Map(), answered = new Set(), attention = new Set();
+    let list, closed = false;
+    const dispose = sub => { try { sub?.dispose(); } catch { /* already disposed */ } };
+    function changed(event) {
+        if (closed) return;
+        const previous = new Set(attention);
+        if (event?.kind === 'snapshot') attention.clear();
+        for (const ref of event?.removed ?? []) attention.delete(ref.sessionId);
+        for (const row of (event?.sessions ?? event?.upserted ?? [])) {
+            const id = row?.session?.sessionId;
+            if (!id) continue;
+            if (row.status === 'needs_attention' && !row.archived) attention.add(id);
+            else attention.delete(id);
+        }
+        if (attention.size !== previous.size || [...attention].some(id => !previous.has(id))) wake();
+    }
+    function begin(id, key) {
+        const state = { key, revision: -1 };
+        active.set(id, state);
+        const error = () => {
+            if (closed || active.get(id) !== state) return;
+            if (state.review) wake();
+            state.review = undefined;
+            // e.g. forbidden for normal user projects. Don't keep asking
+            // while this host reports the same live task.
+            state.ended = true;
+        };
+        const update = event => {
+            if (closed || state.ended || active.get(id) !== state) return;
+            if (event?.sessionId !== id || typeof event.logEpoch !== 'string' ||
+                !Number.isSafeInteger(event.revision) || !Array.isArray(event.interactions)) return error();
+            if (event.logEpoch === state.epoch && event.revision <= state.revision) return;
+            const old = state.review;
+            const incoming = event.interactions[0];
+            const fingerprint = incoming && hash([event.logEpoch, incoming.interactionId, incoming.payload]);
+            state.epoch = event.logEpoch;
+            state.revision = event.revision;
+            if (fingerprint === state.fingerprint) return;
+            state.fingerprint = fingerprint;
+            state.review = incoming && nativeReview(id, incoming);
+            if (state.review && answered.has(state.review.cards[0].id)) state.review = undefined;
+            if (old || state.review) wake();
+        };
+        try { state.subscription = api.onDidChangeInteractions({ sessionId: id }, update, error); }
+        catch { error(); }
+    }
+    function sync(candidates, targetKey) {
+        if (closed || typeof api.onDidChangeInteractions !== 'function' ||
+            typeof api.resolveInteraction !== 'function') return;
+        if (!list && typeof api.onDidChangeList === 'function') {
+            try { list = api.onDidChangeList(changed, () => { attention.clear(); }); }
+            catch { list = {}; }
+        }
+        const priority = row => row.status === 'needs_attention' || attention.has(row.session.sessionId);
+        const desired = new Map(candidates.filter(row => priority(row) || row.status === 'running')
+            .sort((a,b) => Number(priority(b)) - Number(priority(a))).slice(0, 8)
+            .map(row => [row.session.sessionId, targetKey(row.session)]));
+        for (const [id, state] of active) {
+            if (state.key !== desired.get(id)) {
+                active.delete(id);
+                dispose(state.subscription);
+            }
+        }
+        for (const [id,key] of desired) if (!active.has(id)) begin(id,key);
+    }
+    const card = id => {
+        const current = active.get(id)?.review;
+        return current?.cards[current.question];
+    };
+    async function answer(job) {
+        const id = job.sessionId;
+        const review = active.get(id)?.review;
+        if (!review || card(id)?.id !== job.interactionId) return 'rejected';
+        const choice = answerFor(card(id), job);
+        if (choice === undefined) return 'rejected';
+        let answer;
+        if (review.options) {
+            answer = { optionId: review.options[choice ? 0 : 1] };
+        } else {
+            review.answers.push(choice);
+            review.question++;
+            if (review.question < review.cards.length) {
+                wake();
+                return 'accepted'; // one page recorded; only the final page resolves the request
+            }
+            answer = review.answers.some(Boolean) ?
+                { action: 'accept', content: contentFor(review.questions, review.answers) } :
+                { action: 'decline' };
+        }
+        active.get(id).review = undefined;
+        answered.add(review.cards[0].id);
+        if (answered.size > 512) answered.delete(answered.values().next().value);
+        try {
+            const result = await api.resolveInteraction({ sessionId: id, requestId: job.requestId,
+                interactionId: review.interactionId, answer });
+            // 'accepted' means the host accepted the command. ZCode may have
+            // already settled the question from another surface.
+            if (result?.status === 'accepted') return 'accepted';
+            if (result?.status === 'stale') return 'rejected';
+        } catch { /* never auto-resend after a lost reply */ }
+        return 'unknown';
+    }
+    function close() {
+        closed = true;
+        dispose(list);
+        for (const state of active.values()) dispose(state.subscription);
+        active.clear();
+        attention.clear();
+    }
+    return { sync, card, answer, close, waiting: id => attention.has(id) };
+}

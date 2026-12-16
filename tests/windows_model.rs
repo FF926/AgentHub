@@ -442,3 +442,88 @@ fn show_the_reported_period_and_hide_expired_or_duplicate_labels() {
     let same = json!({"agent":"Codex","project":"卫星","title":"开始处理","lastUser":"开始处理"});
     assert_ne!(headline(&same), "开始处理");
 }
+
+#[test]
+fn prompts_require_a_live_owner_and_a_complete_approval() {
+    let row = json!({"id":"a","request":"q1","status":"question","options":["重试"],"canSkip":true,"readonly":false});
+    let mut snap = json!({"sessions":[row.clone()]});
+    let none = json!({"sessions":[]});
+    assert_eq!(new_prompt(&snap, &none), Some(target(&row)));
+    assert!(new_prompt(&snap, &snap).is_none());
+    assert_eq!(
+        skip_request(&row),
+        Some(json!({"op":"skip","id":"a","request":"q1"}))
+    );
+    snap["sessions"][0]["request"] = json!("q2");
+    assert!(new_prompt(&snap, &json!({"sessions":[row.clone()]})).is_some());
+    for (k, v) in [
+        ("readonly", json!(true)),
+        ("request", json!("")),
+        ("id", json!("")),
+        ("delivery", json!("pending")),
+        ("status", json!("approval")),
+    ] {
+        let mut bad = row.clone();
+        bad[k] = v;
+        assert!(!actionable(&bad) && skip_request(&bad).is_none());
+    }
+    snap["sessions"][0]["canSkip"] = json!(false);
+    assert!(skip_request(&snap["sessions"][0]).is_none());
+    let approve = json!({"id":"b","request":"a1","status":"approval","detail":"允许执行 tests?","readonly":false});
+    assert!(actionable(&approve));
+    assert!(skip_request(&approve).is_none());
+    let combined = json!({"sessions":[row.clone(),{"id":"r","readonly":true,"status":"question","request":"qr"},approve.clone()]});
+    assert_eq!(
+        next_prompt(&combined, &target(&row)),
+        Some(target(&approve))
+    );
+    assert_eq!(
+        next_prompt(&combined, &target(&approve)),
+        Some(target(&row))
+    );
+    assert!(next_prompt(&snap, &target(&row)).is_none());
+}
+
+#[test]
+fn question_choices_never_submit_a_hidden_draft() {
+    let mut q = json!({"id":"a","request":"q","status":"question","readonly":false,"canText":true,
+        "options":["重试","退出"],"optionDescriptions":["再试一次","保留现有文件"],
+        "summary":"怎么处理？","detail":"怎么处理？\n• 重试　再试一次\n• 退出　保留现有文件"});
+    assert_eq!(prompt_body(&q), "怎么处理？");
+    assert_eq!(option_description(&q, 1), "保留现有文件");
+    assert_eq!(answer_text(&q, Some(1), "草稿"), Some("退出"));
+    assert!(answer_text(&q, Some(2), "草稿").is_none());
+    assert_eq!(answer_text(&q, None, "草稿"), Some("草稿"));
+    q["canText"] = false.into();
+    assert!(answer_text(&q, None, "草稿").is_none());
+    let long = "要先保留文件".repeat(60);
+    q["optionDescriptions"][0] = json!(long);
+    assert!(prompt_body(&q).contains(&long));
+}
+
+#[test]
+fn handoff_is_a_capability_and_desktop_questions_use_the_original_request() {
+    let mut a = json!({"agent":"Antigravity","status":"approval","detail":"执行本次命令","id":"a","request":"ag-original","readonly":false,"canSkip":true});
+    assert_eq!(
+        skip_request(&a),
+        Some(json!({"op":"skip","id":"a","request":"ag-original"}))
+    );
+    a["canSkip"] = false.into();
+    assert!(skip_request(&a).is_none());
+    let mut z = json!({"agent":"ZCode","relay":"interaction","status":"question","summary":"继续吗？","id":"z","request":"z-native","options":["继续","取消"],"canText":false,"readonly":false});
+    assert!(actionable(&z));
+    assert_eq!(
+        submitted(&z, "继续"),
+        Some(json!({"op":"send","id":"z","request":"z-native","text":"继续"}))
+    );
+    assert!(submitted(&z, "任意消息").is_none());
+    z["canText"] = true.into();
+    assert!(submitted(&z, "先保存").is_some());
+    z["readonly"] = true.into();
+    assert!(submitted(&z, "继续").is_none());
+    let c = json!({"status":"question","summary":"哪一个？","detail":"上下文\n\n哪一个？\n1. A  说明 1\n2. B  说明 2","options":["A","B"],"optionDescriptions":["说明 1","说明 2"]});
+    assert_eq!(prompt_body(&c), "哪一个？\r\n上下文");
+    let mut z = c;
+    z["detail"] = json!("哪一个？\n可多选\nA  说明 1\nB  说明 2");
+    assert_eq!(prompt_body(&z), "哪一个？\r\n可多选");
+}

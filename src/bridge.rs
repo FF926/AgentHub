@@ -20,6 +20,7 @@ pub use timeline::{chat, chat_ephemeral};
 pub enum Action {
     Send { text: String, request: String },
     Approve { allow: bool, request: String },
+    Skip { request: String },
 }
 pub struct Connection {
     pub id: String,
@@ -134,6 +135,17 @@ fn updatable(r: &Value) -> bool {
 }
 fn invalidate(row: &mut Value) {
     row["options"] = json!([]);
+    for field in [
+        "optionDescriptions",
+        "questionHeader",
+        "questionIndex",
+        "questionCount",
+        "canSkip",
+    ] {
+        if let Some(map) = row.as_object_mut() {
+            map.remove(field);
+        }
+    }
     row["canReply"] = json!(false);
     row["canText"] = json!(false);
     row["relay"] = json!("");
@@ -149,8 +161,9 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("agyOrigin", 16),
         ("project", 150),
         ("title", 96),
+        ("questionHeader", 96),
         ("cwd", 4096),
-        ("summary", 350),
+        ("summary", 512),
         ("detail", 4096),
         ("status", 16),
         ("sourceId", 256),
@@ -179,6 +192,8 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     }
     for k in [
         "step",
+        "questionIndex",
+        "questionCount",
         "total",
         "tokens",
         "quota",
@@ -206,9 +221,11 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     }
     for k in [
         "canText",
+        "canSkip",
         "canReply",
         "readonly",
         "liveHook",
+        "watchBound",
         "identityProbe",
     ] {
         if delta[k].is_boolean() {
@@ -222,6 +239,19 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
             .take(32)
             .filter(|s| s.chars().count() <= 512)
             .collect::<Vec<_>>())
+    }
+    if let Some(items) = delta["optionDescriptions"].as_array() {
+        if row["options"]
+            .as_array()
+            .is_some_and(|labels| labels.len() == items.len())
+        {
+            row["optionDescriptions"] = Value::Array(
+                items
+                    .iter()
+                    .map(|s| json!(short(s.as_str().unwrap_or_default(), 1024)))
+                    .collect(),
+            );
+        }
     }
     if readonly || row["readonly"] == true {
         row["readonly"] = json!(true);
@@ -323,13 +353,14 @@ impl Hub {
         }
         self.timeline.close(None);
         self.desktop.disconnect();
+        crate::codex::external::observe(!on && self.watch.is_some());
         self.testing = on;
         self.demo.clear();
         self.notice.clear();
         if on {
             self.notice = "演示数据 · 不会修改文件或联系模型".into();
             for (i,patch) in [
-     json!({"agent":"Codex","project":"MindGIS","title":"底图加载与超时重试","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
+     json!({"agent":"Codex","project":"MindGIS","title":"底图加载与超时重试","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录","切换备用底图"],"questionHeader":"底图加载","optionDescriptions":["每隔 5 秒重新请求，恢复后继续加载。","先显示已加载的地图，记录失败的切片编号。","使用本地缓存的底图继续浏览。"],"questionIndex":1,"questionCount":1,"canSkip":true,"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
      json!({"agent":"Claude Code","project":"MindGIS","title":"统一地图投影","lastUser":"把默认投影改成 Web Mercator。","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
      json!({"agent":"ZCode","project":"标准地图","title":"图幅编号质量检查","lastUser":"检查全省图幅，列出重号和漏号。","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"quota":72,"weekly":58,"resetAt":now()+9500,"weeklyResetAt":now()+378000,"readonly":true}),
      json!({"agent":"Antigravity","project":"海洋预警","title":"近岸异常周报","lastUser":"把高优先级的记录单列一页。","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"quota":84,"weekly":67,"resetAt":now()+8900,"weeklyResetAt":now()+204000,"readonly":true})
@@ -343,6 +374,7 @@ impl Hub {
         Ok(())
     }
     fn stop_watch(&mut self) {
+        crate::codex::external::observe(false);
         self.timeline.close(None);
         self.desktop.disconnect();
         self.epoch += 1;
@@ -350,7 +382,8 @@ impl Hub {
             let _ = w.stop.send(());
             w.join.thread().unpark();
         }
-        self.items.retain(|_, v| v.key.is_none());
+        self.items
+            .retain(|_, v| v.key.is_none() && v.row["watchBound"] != true);
         self.hidden_children.clear();
         self.queued.clear();
         self.refresh_id += 1;
@@ -381,6 +414,7 @@ impl Hub {
                 join,
                 _timer: timer,
             });
+            crate::codex::external::observe(true);
             if self.initialized {
                 let _ = thread::Builder::new()
                     .name("agenthub-refresh".into())
@@ -417,6 +451,7 @@ impl Hub {
             return Err("此操作已处理、过期或只读，请重新查看。".into());
         }
         let action = match (status(r), op) {
+            ("question" | "approval", "skip") if r["canSkip"] == true => Action::Skip { request },
             ("approval", "approve") => Action::Approve {
                 allow: j["allow"].as_bool().ok_or("必须明确选择允许或拒绝")?,
                 request,
@@ -444,6 +479,7 @@ impl Hub {
         };
         if demo {
             let response = match action {
+                Action::Skip { .. } => "演示 · 已跳过本题".into(),
                 Action::Approve { allow: true, .. } => "演示 · 已允许本次修改".into(),
                 Action::Approve { allow: false, .. } => "演示 · 已拒绝修改".into(),
                 Action::Send { text, .. } => {
@@ -483,7 +519,11 @@ pub fn connect(agent: &str, cwd: &str, project: &str, initial: Value) -> (Connec
         let id = h.token();
         let (tx, rx) = mpsc::channel();
         let mut request = String::new();
-        if !h.testing && !h.stopping && !h.hidden(&initial) {
+        if !h.testing
+            && !h.stopping
+            && !h.hidden(&initial)
+            && (initial["watchBound"] != true || h.watch.is_some())
+        {
             let mut row = empty(&id);
             merge(
                 &mut row,
@@ -878,7 +918,11 @@ pub fn closed(id: &str) {
 }
 impl Hub {
     fn close_connection(&mut self, id: &str) {
-        if self.items.get(id).is_some_and(|e| self.hidden(&e.row)) {
+        if self
+            .items
+            .get(id)
+            .is_some_and(|e| self.hidden(&e.row) || e.row["watchBound"] == true)
+        {
             self.timeline.forget(id);
             self.items.remove(id);
             self.changed();
@@ -1032,9 +1076,13 @@ pub fn execute(j: Value) -> Result<Value, String> {
         if !guard().initialized {
             let on = crate::providers::saved();
             let installed = crate::sidecar::installed();
+            let review = crate::sidecar::review_installed();
+            let zreview = desktop::zconfig::installed();
             mutate(|h| {
                 h.initialized = true;
                 h.desktop.installed = installed;
+                h.desktop.agy_review = review;
+                h.desktop.z_review = zreview;
                 h.monitor(on)
             })?;
             if on {
@@ -1068,7 +1116,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
         original::begin(&j, false)?;
     } else if op == "send" && original::is_enqueue(&j) {
         original::begin(&j, true)?;
-    } else if op == "send" || op == "cancelQueue" {
+    } else if matches!(op, "send" | "cancelQueue" | "skip" | "approve") {
         if let Some(next) = mutate(|h| h.submit(&j))? {
             launch(next)?;
         }
@@ -1095,7 +1143,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
     } else {
         mutate(|h| match op {
             "demo" => h.select_demo(j["enabled"].as_bool().ok_or("请指定开关")?),
-            "dismiss" | "approve" => h.apply(&j),
+            "dismiss" => h.apply(&j),
             "shutdown" => {
                 h.stopping = true;
                 h.stop_watch();

@@ -61,6 +61,7 @@ enum Dock {
 enum Page {
     Tasks,
     Settings,
+    Connections,
     Usage,
     Start(&'static str),
     Project(&'static str, Target, String, bool),
@@ -95,6 +96,11 @@ enum Cmd {
     Tab(u8),
     Open(Target),
     Choose(Target, usize),
+    Other(Target),
+    Skip(Target),
+    NextPrompt(Target),
+    Connections,
+    CopyCodexConfig,
     Approve(Target, bool),
     Send(Page),
     More,
@@ -116,6 +122,7 @@ enum Feedback {
     Markdown,
     Saved,
     Diagnostic,
+    CodexConfig,
     Checking,
     Path,
 }
@@ -380,9 +387,41 @@ impl App {
         });
         before
     }
+    // An incoming question can expand the island, but may not grab keyboard
+    // focus, replace an active draft, or dismiss another open request.
+    unsafe fn reveal_prompt(&mut self, before: &Value) {
+        if self.quiet
+            || self.hidden
+            || self.demo() != (before["demo"] == true)
+            || self.press.is_some()
+        {
+            return;
+        }
+        let Some(key) = new_prompt(&self.snapshot, before) else {
+            return;
+        };
+        if self.expanded && self.page != Page::Tasks {
+            let Page::Detail(previous) = &self.page else {
+                return;
+            };
+            // A new question can replace the stale "running" view of its
+            // own session, never a live question or a draft being edited.
+            if key.id != previous.id
+                || self.reading
+                || resolve(&self.snapshot, previous).is_some()
+                || resolve(before, previous).is_none_or(pending)
+                || self.bound.is_some() && !read_text(self.input).is_empty()
+            {
+                return;
+            }
+        }
+        self.error.clear();
+        self.navigate(Page::Detail(key), false);
+    }
     unsafe fn update(&mut self) {
         PENDING.store(false, Ordering::Release);
         let before = self.snapshot();
+        self.reveal_prompt(&before);
         let mut bounce = false;
         if !self.quiet && self.demo() == (before["demo"] == true) {
             let event = sessions(&self.snapshot).iter().find(|t| {
@@ -435,6 +474,9 @@ impl App {
         }
     }
     unsafe fn page(&mut self, p: Page) {
+        self.navigate(p, true);
+    }
+    unsafe fn navigate(&mut self, p: Page, focus: bool) {
         self.save_draft();
         self.page = p;
         self.chat.source = false;
@@ -448,7 +490,9 @@ impl App {
         self.hidden = false;
         self.preview = None;
         self.focused = None;
-        SetFocus(self.hwnd);
+        if focus {
+            SetFocus(self.hwnd);
+        }
         KillTimer(self.hwnd, AUTO_CLOSE);
     }
     unsafe fn draw_pet(&self, bounce: bool) {
@@ -599,7 +643,7 @@ impl App {
                 };
             } else {
                 f.hits
-                    .retain(|(_, c)| !matches!(c, Cmd::Approve(..) | Cmd::Send(..)));
+                    .retain(|(_, c)| !matches!(c, Cmd::Approve(..) | Cmd::Send(..) | Cmd::Skip(_)));
             }
             place_child(self.detail, *area, d);
         } else {
@@ -642,6 +686,18 @@ impl App {
         }
         true
     }
+    unsafe fn presented(&self, key: &Target, t: &Value) -> bool {
+        if self.hidden || !self.expanded || self.page != Page::Detail(key.clone()) {
+            return false;
+        }
+        let text = if actionable(t) {
+            prompt_body(t)
+        } else {
+            disclosure(t)
+        };
+        self.rendered.as_ref() == Some(&(key.clone(), text.clone()))
+            && read_text(self.detail) == text
+    }
     unsafe fn send(&mut self, p: Page) {
         if self.page != p {
             return;
@@ -681,10 +737,7 @@ impl App {
                     return;
                 };
                 let chat_visible = self.chat_target.as_ref() == Some(key) && !pending(t);
-                if !chat_visible
-                    && (self.rendered.as_ref() != Some(&(key.clone(), disclosure(t)))
-                        || read_text(self.detail) != disclosure(t))
-                {
+                if !chat_visible && !self.presented(key, t) {
                     self.error = "请重新核对完整请求。".into();
                     return;
                 }
@@ -701,9 +754,8 @@ impl App {
                     self.error = "请先确认连接状态，再手动发送。".into();
                     return;
                 }
-                let choice = self.choice.and_then(|i| choices(t).get(i).copied());
-                let text = if typed.trim().is_empty() {
-                    choice.unwrap_or("")
+                let text = if t["status"] == "question" {
+                    answer_text(t, self.choice, &typed).unwrap_or("")
                 } else {
                     &typed
                 };
@@ -811,10 +863,14 @@ impl App {
     }
 
     unsafe fn setup(&mut self, action: &str) {
-        if self.demo() || self.page != Page::Settings {
+        if self.demo() || !matches!(self.page, Page::Settings | Page::Connections) {
             return;
         }
         let prompt=match action {
+            "installAgyReview"=>"启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。",
+            "removeAgyReview"=>"移除反重力问答和命令复核？将移除 AgentHub 在用户 hooks.json 和 mcp_config.json 中添加的问答接入。请重启原客户端。",
+            "installZReview"=>"启用 ZCode 本机问答？将备份并更新 ~/.zcode/cli/config.json，接收问题及单次审批。重启 ZCode 后生效，无需安装 Node.js。",
+            "removeZReview"=>"移除 ZCode 本机问答？将移除 AgentHub 在 ~/.zcode/cli/config.json 中添加的问答和审批接入。重启 ZCode 后生效。",
             "installAgy"=>"将向 Antigravity 的本机配置添加 AgentHub 扩展，允许你向已有 App 对话发送消息。请保留当前程序路径，启用后重新启动 Antigravity App。继续吗？",
             "removeAgy"=>"将从 Antigravity 本机配置中移除 AgentHub 扩展。重启 Antigravity App 后生效。继续吗？",
             "exportZcode"=>"将 AgentHub 扩展导出为 ZCode 本地插件市场。完成后需在 ZCode 中添加此目录，安装扩展并确认会话读写权限。继续吗？",
@@ -842,6 +898,10 @@ impl App {
     }
 
     unsafe fn act(&mut self, c: Cmd) {
+        let handling_prompt = matches!(
+            &c,
+            Cmd::Approve(..) | Cmd::Skip(_) | Cmd::Send(Page::Detail(_))
+        ) && matches!(&self.page,Page::Detail(k) if resolve(&self.snapshot,k).is_some_and(actionable));
         let focus_editor = matches!(
             c,
             Cmd::Open(_)
@@ -851,7 +911,9 @@ impl App {
                 | Cmd::WithContext(_)
                 | Cmd::Verify(_)
                 | Cmd::Recheck(_)
+                | Cmd::Other(_)
         );
+        let other_requested = matches!(c, Cmd::Other(_));
         let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
         self.feedback = None;
@@ -1039,6 +1101,13 @@ impl App {
                 self.page(Page::Usage)
             }
             Cmd::Settings => self.page(Page::Settings),
+            Cmd::Connections => self.page(Page::Connections),
+            Cmd::CopyCodexConfig => {
+                let config = s(&self.snapshot["desktop"], "codexHookConfig").to_owned();
+                if self.page == Page::Connections && !self.demo() && !config.is_empty() {
+                    self.copy_source(&config, Feedback::CodexConfig);
+                }
+            }
             Cmd::New => {
                 if !matches!(self.page, Page::Start(_)) {
                     self.page(Page::Start(default_agent(&self.snapshot)));
@@ -1078,7 +1147,9 @@ impl App {
                 }
             }
             Cmd::Back => {
-                if self.reading {
+                if self.page == Page::Connections {
+                    self.page(Page::Settings);
+                } else if self.reading {
                     self.reading = false;
                 } else if let Page::Project(_, key, ..) = &self.page {
                     if resolve(&self.snapshot, key).is_some() {
@@ -1091,18 +1162,50 @@ impl App {
                 }
             }
             Cmd::Choose(k, j) => {
-                if self.page == Page::Detail(k) {
-                    self.choice = if self.choice == Some(j) {
-                        None
-                    } else {
-                        Some(j)
-                    };
+                if self.page == Page::Detail(k.clone())
+                    && resolve(&self.snapshot, &k).is_some_and(|t| {
+                        actionable(t) && t["status"] == "question" && j < choices(t).len()
+                    })
+                {
+                    self.choice = Some(j);
+                    self.choice_base = j / layout::GROUP * layout::GROUP;
+                    SetFocus(self.hwnd);
+                }
+            }
+            Cmd::Other(k) => {
+                if self.page == Page::Detail(k.clone())
+                    && resolve(&self.snapshot, &k)
+                        .is_some_and(|t| actionable(t) && t["status"] == "question" && can_edit(t))
+                {
+                    self.choice = None;
+                }
+            }
+            Cmd::NextPrompt(k) => {
+                if self.page == Page::Detail(k.clone()) {
+                    if let Some(next) = next_prompt(&self.snapshot, &k) {
+                        self.page(Page::Detail(next));
+                    }
+                }
+            }
+            Cmd::Skip(k) => {
+                let request = resolve(&self.snapshot, &k)
+                    .filter(|t| self.presented(&k, t))
+                    .and_then(skip_request);
+                if let Some(op) = request {
+                    if self.operation(op) {
+                        self.bound = None;
+                        self.drafts.remove(&self.page);
+                        self.page(Page::Tasks);
+                    }
+                } else {
+                    self.error = "请求已变更或不支持跳过。".into();
                 }
             }
             Cmd::More => {
                 if let Page::Detail(key) = &self.page {
                     if let Some(t) = resolve(&self.snapshot, key) {
-                        self.choice_base += 3;
+                        self.choice = None;
+                        self.choice_base += layout::GROUP;
                         if self.choice_base >= choices(t).len() {
                             self.choice_base = 0;
                         }
@@ -1112,10 +1215,9 @@ impl App {
             Cmd::Approve(k, allow) => {
                 if let Some(t) = resolve(&self.snapshot, &k) {
                     let valid = self.page == Page::Detail(k.clone())
-                        && can_write(t)
+                        && actionable(t)
                         && s(t, "status") == "approval"
-                        && self.rendered.as_ref() == Some(&(k.clone(), disclosure(t)))
-                        && read_text(self.detail) == disclosure(t);
+                        && self.presented(&k, t);
                     if valid {
                         if self.operation(
                             json!({"op":"approve","id":k.id,"request":k.request,"allow":allow}),
@@ -1219,9 +1321,21 @@ impl App {
                 }
             }
         }
-        self.snapshot();
+        let before = self.snapshot();
+        if handling_prompt && self.page == Page::Tasks && self.error.is_empty() {
+            if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
+                self.navigate(Page::Detail(next), false);
+            }
+        } else {
+            self.reveal_prompt(&before);
+        }
         self.refresh();
-        if focus_editor && self.bound.as_ref() == Some(&self.page) {
+        let answering_by_number = matches!(&self.page,Page::Detail(key) if resolve(&self.snapshot,key)
+            .is_some_and(|t|t["status"]=="question"&&!choices(t).is_empty()));
+        if focus_editor
+            && self.bound.as_ref() == Some(&self.page)
+            && (!answering_by_number || other_requested)
+        {
             SetFocus(self.input);
         }
     }
@@ -1409,10 +1523,60 @@ impl App {
         self.bound = None;
         self.page = Page::Tasks;
         self.snapshot();
-        self.act(Cmd::Open(q.clone()));
+        let empty = json!({"sessions":[],"demo":true});
+        self.quiet = true;
+        self.reveal_prompt(&empty);
+        self.quiet = false;
+        if self.page != Page::Tasks {
+            return false;
+        }
+        let mut prior = self.snapshot.clone();
+        prior["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| target(v) != q);
+        self.reveal_prompt(&prior);
+        if self.page != Page::Detail(q.clone()) {
+            return false;
+        }
+        self.refresh();
         if self.rendered.is_none() || self.bound.is_none() {
             return false;
         }
+        // The chosen row must remain bound to the original nonce and retain
+        // the custom draft when the user returns to the text form.
+        SetWindowTextW(self.input, wide("自己的选项").as_ptr());
+        let h = self.hwnd;
+        let key = |code: u16| MSG {
+            message: WM_KEYDOWN,
+            wParam: code as usize,
+            hwnd: h,
+            ..Default::default()
+        };
+        let right = key(VK_2);
+        if !self.prompt_key(&right, VK_2, false) || self.choice != Some(1) || self.bound.is_some() {
+            return false;
+        }
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-question.bmp")) {
+            return false;
+        }
+        self.act(Cmd::NextPrompt(q.clone()));
+        if self.page != Page::Detail(a.clone()) {
+            return false;
+        }
+        self.act(Cmd::NextPrompt(a.clone()));
+        if self.page != Page::Detail(q.clone()) || read_text(self.input) != "自己的选项" {
+            return false;
+        }
+        let stale = Target {
+            id: q.id.clone(),
+            request: "expired".into(),
+        };
+        self.act(Cmd::Skip(stale));
+        if self.error.is_empty() || resolve(&self.snapshot, &q).is_none() {
+            return false;
+        }
+        self.act(Cmd::Open(q.clone()));
         let draft = "先重试 3 次，仍然失败就记录图幅编号。";
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.act(Cmd::Usage);
@@ -1434,7 +1598,10 @@ impl App {
             return false;
         }
         self.act(Cmd::Send(Page::Detail(q.clone())));
-        if !self.error.is_empty() || resolve(&self.snapshot, &q).is_some() {
+        if !self.error.is_empty()
+            || resolve(&self.snapshot, &q).is_some()
+            || self.page != Page::Detail(a.clone())
+        {
             return false;
         }
         self.act(Cmd::Open(a.clone()));
@@ -1501,10 +1668,9 @@ impl App {
     }
     unsafe fn alert_open(&mut self, notify: bool) {
         // Never switch the target underneath a draft or an approval.
-        if matches!(
-            self.page,
-            Page::Detail(_) | Page::Start(_) | Page::Project(..)
-        ) && (self.expanded || self.drafts.contains_key(&self.page))
+        if (matches!(self.page, Page::Start(_) | Page::Project(..))
+            || matches!(&self.page,Page::Detail(k) if resolve(&self.snapshot,k).is_some()))
+            && (self.expanded || self.drafts.contains_key(&self.page))
         {
             self.hidden = false;
             self.pinned = true;
@@ -1688,9 +1854,65 @@ impl App {
         }
         true
     }
+    unsafe fn prompt_key(&mut self, m: &MSG, key: u16, ctrl: bool) -> bool {
+        let Page::Detail(target) = &self.page else {
+            return false;
+        };
+        if self.hidden || !self.expanded || self.reading {
+            return false;
+        }
+        let Some(row) = resolve(&self.snapshot, target).filter(|r| actionable(r)) else {
+            return false;
+        };
+        let repeated = m.lParam & (1 << 30) != 0;
+        if key == VK_ESCAPE {
+            if !repeated {
+                self.act(Cmd::Fold);
+            }
+            return true;
+        }
+        // Only a deliberate click or keyboard activation of a focused
+        // approval button can accept a tool operation. No global hotkeys.
+        if row["status"] != "question"
+            || m.hwnd != self.hwnd
+            || ctrl
+            || GetKeyState(VK_MENU as i32) < 0
+        {
+            return false;
+        }
+        let count = choices(row).len();
+        let index = match key {
+            VK_1..=VK_9 => Some((key - VK_1) as usize),
+            VK_NUMPAD1..=VK_NUMPAD9 => Some((key - VK_NUMPAD1) as usize),
+            VK_UP if count > 0 => Some(self.choice.map_or(count - 1, |i| (i + count - 1) % count)),
+            VK_DOWN if count > 0 => Some(self.choice.map_or(0, |i| (i + 1) % count)),
+            VK_RETURN if self.focused.is_none() && self.choice.is_some() => {
+                if !repeated {
+                    self.act(Cmd::Send(self.page.clone()));
+                }
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(i) = index {
+            if !repeated || matches!(key, VK_UP | VK_DOWN) {
+                if i < count {
+                    self.act(Cmd::Choose(target.clone(), i));
+                } else if i == count && can_edit(row) {
+                    self.act(Cmd::Other(target.clone()));
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     unsafe fn key(&mut self, m: &MSG) -> bool {
         let key = m.wParam as u16;
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if self.prompt_key(m, key, ctrl) {
+            return true;
+        }
         if ctrl && key == VK_A && [self.chat.hwnd, self.input, self.detail].contains(&m.hwnd) {
             SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
             return true;

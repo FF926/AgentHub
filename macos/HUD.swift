@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private extension Color {
+extension Color {
     init(rgb value: UInt32) {
         self.init(.sRGB, red: Double((value >> 16) & 255) / 255,
                   green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255, opacity: 1)
@@ -16,7 +16,7 @@ private extension Color {
     static let coral = Color(rgb: 0xff8b87)
 }
 
-private extension Session {
+extension Session {
     var tint: Color {
         if delivery == "unknown" || delivery == "rejected" { return .honey }
         if sendingDesktop { return .sky }
@@ -50,7 +50,7 @@ private extension Session {
     var agentTint: Color { agent.lowercased().contains("claude") ? .orange : .sky }
 }
 
-private struct Chip: ButtonStyle {
+struct Chip: ButtonStyle {
     var fg: Color = .white
     var bg: Color = Color.white.opacity(0.10)
     func makeBody(configuration: Configuration) -> some View {
@@ -65,7 +65,7 @@ private struct Chip: ButtonStyle {
 }
 
 @MainActor
-private struct Tool: View {
+struct Tool: View {
     let system: String
     let text: String
     var active = false
@@ -173,7 +173,8 @@ private struct Bar: View {
     @Environment(\.accessibilityReduceTransparency) private var opaque
     private func selectBubble() {
         if hub.expanded && hub.pinned && hub.page == .list { hub.collapse() }
-        else { hub.filter = hub.snapshot.pending > 0 ? 1 : 0; hub.open(.list) }
+        else if case .interaction = hub.page, hub.expanded { hub.filter = 1; hub.open(.list) }
+        else { hub.focusPending() }
     }
     private var badge: some View {
         let pending = hub.snapshot.pending
@@ -357,7 +358,7 @@ private struct SessionList: View {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { row in
                             SessionCard(item: row, hasDraft: hub.drafts[row.key]?.isEmpty == false) {
-                                hub.open(.detail(row.key))
+                                hub.openSession(row)
                             }
                             if row.id != rows.last?.id { Divider().padding(.leading, 45) }
                         }
@@ -1069,7 +1070,7 @@ private struct TokenBreakdown: View {
     private func bar(_ row: Session, peak: Double) -> some View {
         let amount = Double(row.tokens) / peak
         return Button {
-            hub.open(.detail(row.key))
+            hub.openSession(row)
         } label: {
             HStack(spacing: 7) {
                 Image(row.iconName).resizable().scaledToFit().frame(width: 15, height: 15)
@@ -1186,6 +1187,39 @@ private struct DesktopSetup: View {
         }
     }
 
+    private func reviewRow(_ label: String, _ enabled: Bool, _ key: String) -> some View {
+        HStack {
+            Text(label).fontWeight(.medium)
+            Text(enabled ? "已配置" : "未配置").font(.system(size: 11))
+                .foregroundColor(enabled ? .running : .dim)
+            Spacer()
+            Button(enabled ? "移除…" : "启用…") {
+                requestedAction = (enabled ? "remove" : "install") + key
+            }.buttonStyle(Chip(fg: enabled ? .coral : .sky))
+        }
+    }
+
+    private var review: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("问答接入").font(.headline)
+            reviewRow("反重力问答和命令复核", desktop?.agyReviewInstalled == true, "AgyReview")
+            reviewRow("ZCode 本机问答", desktop?.zReviewInstalled == true, "ZReview")
+            if let config = desktop?.codexHookConfig, !config.isEmpty {
+                HStack {
+                    Text("Codex 单次审批").fontWeight(.medium)
+                    Spacer()
+                    Button("复制审批配置") {
+                        let board = NSPasteboard.general
+                        board.clearContents()
+                        hub.message = board.setString(config, forType: .string) ? "已复制 Codex 审批配置，请在原客户端手动配置。" : "复制失败"
+                    }.buttonStyle(Chip(fg: .sky))
+                }
+            }
+            Text("自动弹出可处理的提问和审批。收起会保留待办，只有支持跳过的问卷才会显示跳过操作。")
+                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var zcode: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
@@ -1222,6 +1256,18 @@ private struct DesktopSetup: View {
         let question: String
         let button: String
         switch action {
+        case "installAgyReview":
+            question = "启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。"
+            button = "确认启用"
+        case "removeAgyReview":
+            question = "移除反重力 hooks.json 和 mcp_config.json 中的 AgentHub 问答和命令复核配置？重启原客户端后生效。"
+            button = "确认移除"
+        case "installZReview":
+            question = "启用 ZCode 本机问答？将备份并更新 ~/.zcode/cli/config.json，接收问题及单次审批。重启 ZCode 后生效，无需安装 Node.js。"
+            button = "确认启用"
+        case "removeZReview":
+            question = "移除 ~/.zcode/cli/config.json 中的 AgentHub 问答与审批配置？重启 ZCode 后生效。"
+            button = "确认移除"
         case "installAgy":
             question = "允许 AgentHub 写入本机 Sidecar 配置，并在 Antigravity App 中启用原会话回复？"
             button = "确认启用"
@@ -1241,7 +1287,7 @@ private struct DesktopSetup: View {
                     requestedAction = nil
                     copied = false
                     hub.configureDesktop(action)
-                }.buttonStyle(Chip(fg: .black, bg: action == "removeAgy" ? .coral : .running))
+                }.buttonStyle(Chip(fg: .black, bg: action.hasPrefix("remove") ? .coral : .running))
             }
         }
     }
@@ -1269,6 +1315,8 @@ private struct DesktopSetup: View {
                 antigravity
                 Divider()
                 zcode
+                Divider()
+                review
             }
             if hub.configuringDesktop {
                 ProgressView().controlSize(.small)
@@ -1426,6 +1474,13 @@ private struct Cards: View {
     @ViewBuilder private var bodyPage: some View {
         switch hub.page {
         case .list: SessionList(hub: hub)
+        case .interaction:
+            VStack(spacing: 16) {
+                Text("此请求已结束或已更新。").foregroundColor(.dim)
+                if !hub.snapshot.requests.isEmpty {
+                    Button("查看下一条待办") { hub.focusPending() }.buttonStyle(Chip(fg: .sky))
+                }
+            }
         case .detail(let key):
             Detail(hub: hub, key: key).id(hub.snapshot.find(key)?.panelIdentity ?? key)
         case .start: StartView(hub: hub)
@@ -1502,8 +1557,13 @@ struct HUD: View {
     @ObservedObject var hub: HubState
 
     @ViewBuilder private var attached: some View {
-        if hub.expanded { Cards(hub: hub) }
-        else if let item = hub.preview { Peek(item: item).frame(width: 276) }
+        if hub.expanded {
+            if case .interaction(let key) = hub.page, let row = hub.snapshot.find(key), row.interactive {
+                InteractionCard(hub: hub, row: row).id(key)
+            } else {
+                Cards(hub: hub)
+            }
+        } else if let item = hub.preview { Peek(item: item).frame(width: 276) }
     }
 
     var body: some View {
@@ -1525,8 +1585,10 @@ struct HUD: View {
         .environment(\.colorScheme, .dark)
         .onHover { hub.hover($0) }
         .onExitCommand {
-            if hub.page == .list { hub.collapse() }
-            else { hub.open(.list) }
+            switch hub.page {
+            case .list, .interaction: hub.collapse()
+            default: hub.open(.list)
+            }
         }
     }
 }

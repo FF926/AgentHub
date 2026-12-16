@@ -2,6 +2,7 @@
 // and enforces permissions. We never open, clone, resume or approve a session.
 import { createHash } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
+import { subscriptions } from './interactions.mjs';
 
 const SECRET = /bearer |authorization:|cookie:|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|token[=:]|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|sk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
 const SID = /^(?:sess|session)_[A-Za-z0-9._-]+$/;
@@ -116,8 +117,9 @@ function preview(messages) {
     };
 }
 
-export function adapter(ctx, owner) {
+export function adapter(ctx, owner, wake = () => {}) {
     const api = ctx.sessions;
+    const reviews = subscriptions(api, wake);
     const previews = new Map();
     const used = new Set();
     let offered = new Map();
@@ -172,7 +174,15 @@ export function adapter(ctx, owner) {
             }
         }
         signal.throwIfAborted();
+        // Don't let the 32-item preview cap suppress a new pending question.
+        for (const [id, entry] of catalog) {
+            if (entry.item.status === 'needs_attention' || reviews.waiting(id)) {
+                consider(id, entry);
+                catalog.delete(id);
+            }
+        }
         for (const [id, entry] of catalog) consider(id, entry);
+        reviews.sync(candidates, targetKey);
 
         const projects = new Map();
         const optional = [];
@@ -227,6 +237,11 @@ export function adapter(ctx, owner) {
                 status: ['running', 'needs_attention'].includes(item.status) ? 'running' : 'done',
                 ...previews.get(sessionId)?.value,
             };
+            const interaction = reviews.card(sessionId);
+            if (interaction) row.interaction = interaction;
+            if (interaction || reviews.waiting(sessionId) || item.status === 'needs_attention') {
+                row.needsAttention = true;
+            }
             const bytes = size(row);
             if (bytes > budget) {
                 diagnose(sessionId, 'limit');
@@ -246,7 +261,7 @@ export function adapter(ctx, owner) {
         const { kind, sessionId, requestId, text } = job;
         const ref = offered.get(sessionId);
         const response = { sessionId, requestId, status: 'rejected' };
-        if (!ref || job.targetKey !== targetKey(ref) || !['send', 'history'].includes(kind) || typeof requestId !== 'string' ||
+        if (!ref || job.targetKey !== targetKey(ref) || !['send', 'history', 'answer'].includes(kind) || typeof requestId !== 'string' ||
             !requestId.trim() || requestId.length > 256 || used.has(requestId)) return response;
         used.add(requestId);
         if (used.size > 512) used.delete(used.values().next().value);
@@ -265,6 +280,13 @@ export function adapter(ctx, owner) {
                 return { ...response, status: 'accepted', ...page };
             }
 
+            if (kind === 'answer') {
+                response.status = await reviews.answer(job);
+                return response;
+            }
+            // Never put a pending form answer into the normal message queue.
+            checked(result.summary.status !== 'needs_attention' && !reviews.waiting(sessionId) &&
+                !reviews.card(sessionId));
             checked(typeof text === 'string' && text.trim() && !text.includes('\0') &&
                 Buffer.byteLength(text) <= 32768);
             response.status = 'unknown'; // an exception now may mean a lost acknowledgement
@@ -279,5 +301,5 @@ export function adapter(ctx, owner) {
         return response;
     }
 
-    return { snapshot, handle, report: () => report };
+    return { snapshot, handle, close: reviews.close, report: () => report };
 }

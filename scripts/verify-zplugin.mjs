@@ -13,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { adapter } from '../integrations/zcode/plugins/agenthub-zcode/sessions.mjs';
 import { run } from '../integrations/zcode/plugins/agenthub-zcode/extension.mjs';
+import { review } from '../integrations/zcode/plugins/agenthub-zcode/review.mjs';
 import { exchange } from '../integrations/zcode/plugins/agenthub-zcode/transport.mjs';
 
 const root = new URL('../integrations/zcode/', import.meta.url);
@@ -21,7 +22,7 @@ const marketplace = await load('.claude-plugin/marketplace.json');
 const plugin = await load(marketplace.plugins[0].source + '/.zcode-plugin/plugin.json');
 assert.equal(plugin.name, marketplace.plugins[0].name);
 assert.deepEqual(plugin.extension.grants, ['sessions.write']);
-assert.deepEqual(plugin.extension.protocols, { sessions: 1 });
+assert.deepEqual(plugin.extension.protocols, { sessions: 1, rows: 4 });
 assert.deepEqual(plugin.extension.activationEvents, ['onAvailable']);
 
 const sessionId = 'sess_d0e21559-769f-4d6a-a05c-7d5272291f93';
@@ -320,7 +321,172 @@ async function mockFrame(forge = false) {
     assert.equal(writes, forge ? 1 : 2);
 }
 
+// Sessions 1.4 / rows 4 event and the matching PermissionRequest hook.
+// Keep fixtures independent of the card parser and of any user settings.
+const decisionQ = {
+    question: '配置更新后要怎么处理？', header: '更新方案',
+    options: [{ label: '保持现状', description: '先不改变当前设置' },
+        { label: '手动处理', description: '之后自行处理' }],
+};
+const barrier = {
+    kind: 'userInput', interactionId: 'perm_sample_1', payload: {
+        kind: 'userInput', toolName: 'AskUserQuestion', toolCallId: 'call-Q',
+        prompt: '请选择', freeText: true, questions: [decisionQ],
+    },
+};
+const approve = {
+    kind: 'permission', interactionId: 'perm_sample_2', payload: {
+        kind: 'permission', toolName: 'Read', toolCallId: 'call-P', summary: '读取项目说明',
+        detail: { file_path: 'README.md' }, options: [
+            { optionId: 'persist', label: '始终允许', kind: 'allowAlways' },
+            { optionId: 'one', label: '允许一次', kind: 'allowOnce' },
+            { optionId: 'no', label: '拒绝', kind: 'deny' }],
+    },
+};
+const hookInput = (cwd, item = barrier) => ({
+    hookEventName: 'PermissionRequest', sessionId, requestId: item.interactionId,
+    toolName: item.payload.toolName, toolCallId: item.payload.toolCallId, cwd,
+    toolInput: item.kind === 'userInput' ? { questions: item.payload.questions } : item.payload.detail,
+});
+function subscriptionHost(ctx, control) {
+    let list, watch, event, revision = 0;
+    const accepted = [], api = ctx.sessions;
+    function update(pending) {
+        control.summary.status = pending ? 'needs_attention' : 'idle';
+        event = { sessionId, logEpoch: 'epoch-A', revision: ++revision,
+            interactions: pending ? [structuredClone(pending)] : [] };
+        watch?.(event);
+        list?.({ kind: 'delta', rev: revision, upserted: [control.summary], removed: [] });
+    }
+    api.onDidChangeList = callback => {
+        list = callback;
+        callback({ kind: 'snapshot', rev: revision, sessions: [control.summary] });
+        return { dispose() { list = undefined; } };
+    };
+    api.onDidChangeInteractions = (target, callback, error) => {
+        assert.deepEqual(target, { sessionId });
+        watch = callback;
+        if (control.deny) error({ code: 'forbidden' });
+        else if (event) callback(event);
+        return { dispose() { watch = undefined; } };
+    };
+    api.resolveInteraction = async cmd => {
+        accepted.push(cmd);
+        if (control.lost) throw new Error('lost');
+        if (control.stale) return { status: 'stale' };
+        update(null);
+        return { status: 'accepted' };
+    };
+    return { accepted, update, stopped: () => !watch && !list };
+}
+
+async function mockQuestions() {
+    const { ctx, control } = fixture();
+    const host = subscriptionHost(ctx, control);
+    const abort = new AbortController();
+    const bridge = adapter(ctx, abort.signal);
+    const prompt = async item => {
+        host.update(item);
+        const [row] = await bridge.snapshot();
+        assert.equal(row.needsAttention, true);
+        return row.interaction;
+    };
+    let seq = 0;
+    const answer = (card, fields) => bridge.handle({ sessionId, targetKey,
+        kind: 'answer', interactionId: card.id, requestId: 'test-' + ++seq, ...fields });
+    const first = await prompt(barrier);
+    assert.equal(first.questionHeader, decisionQ.header);
+    assert.equal(first.optionDescriptions[0], decisionQ.options[0].description);
+    assert.equal((await bridge.handle(message('as-text'))).status, 'rejected');
+    assert.equal((await answer(first, { allow: true })).status, 'rejected');
+    host.update(null);
+    assert.equal((await answer(first, { text: '保持现状' })).status, 'rejected');
+    const next = await prompt(approve);
+    assert.equal((await answer(next, { text: 'yes' })).status, 'rejected');
+    assert.equal((await answer(next, { allow: true })).status, 'accepted');
+    assert.deepEqual(host.accepted[0].answer, { optionId: 'one' });
+    assert.equal((await answer(next, { allow: true })).status, 'rejected');
+    const other = { ...approve, interactionId: 'perm_deny' };
+    assert.equal((await answer(await prompt(other), { allow: false })).status, 'accepted');
+    assert.deepEqual(host.accepted[1].answer, { optionId: 'no' });
+    const secondQ = { ...decisionQ, question: '第二项决定', multiSelect: true };
+    const multiple = { ...barrier, interactionId: 'perm_multi', payload: {
+        ...barrier.payload, questions: [decisionQ, secondQ] } };
+    const q1 = await prompt(multiple);
+    assert.equal(q1.questionCount, 2);
+    assert.equal((await answer(q1, { skip: true })).status, 'accepted');
+    assert.equal(host.accepted.length, 2);
+    const q2 = (await bridge.snapshot())[0].interaction;
+    assert.notEqual(q1.id, q2.id);
+    assert.equal(q2.questionIndex, 2);
+    assert.equal((await answer(q2, { text: '保持现状，手动处理' })).status, 'accepted');
+    assert.equal(host.accepted[2].interactionId, multiple.interactionId);
+    assert.equal(host.accepted[2].answer.content.answers[secondQ.question], '保持现状, 手动处理');
+    assert.deepEqual(host.accepted[2].answer.content.answer_1, ['保持现状', '手动处理']);
+    assert.ok(!('answer_0' in host.accepted[2].answer.content));
+    const skipped = await prompt({ ...barrier, interactionId: 'perm_skip' });
+    assert.equal((await answer(skipped, { skip: true })).status, 'accepted');
+    assert.deepEqual(host.accepted[3].answer, { action: 'decline' });
+    const stale = await prompt({ ...barrier, interactionId: 'perm_stale' });
+    control.stale = true;
+    assert.equal((await answer(stale, { text: '其他' })).status, 'rejected');
+    assert.equal((await answer(stale, { text: '其他' })).status, 'rejected');
+    control.lost = true;
+    const uncertain = await prompt({ ...barrier, interactionId: 'perm_lost' });
+    assert.equal((await answer(uncertain, { text: '其他' })).status, 'unknown');
+    assert.equal((await answer(uncertain, { text: '其他' })).status, 'rejected');
+    for (const payload of [{ ...barrier.payload, sensitive: true },
+        { ...barrier.payload, toolName:'ExitPlanMode' },
+        { ...approve.payload, options: [approve.payload.options[0], approve.payload.options[2]] },
+        { ...approve.payload, detail: { file_path: 'private', token: 'Bearer secret' } }]) {
+        assert.equal(await prompt({ kind: payload.kind, payload, interactionId:'perm_blocked' }), undefined);
+    }
+    assert.equal(control.sent.length, 0);
+    assert.equal(host.accepted.length, 6);
+    host.update(null);
+    await bridge.snapshot();
+    control.deny = true;
+    assert.equal(await prompt(barrier), undefined);
+    bridge.close();
+    assert.ok(host.stopped());
+    assert.equal(plugin.hooks.PermissionRequest[0].hooks[0].type, 'process');
+
+    const frame = [];
+    const run = async (data, response) => review(data, async () => async body => {
+        frame.push(body);
+        const { requestId } = body.event;
+        return { ok: true, requestId, ...response };
+    });
+    const input = hookInput(process.cwd());
+    const original = structuredClone(input);
+    const reply = await run(input, { text: '自定义选择' });
+    assert.equal(frame[0].provider, 'zcode-review');
+    assert.equal(frame[0].event.requestId, first.id);
+    assert.deepEqual(input, original);
+    assert.deepEqual(JSON.parse(JSON.stringify(reply)), { hookSpecificOutput: {
+        hookEventName: 'PermissionRequest', decision: { behavior:'allow',
+            updatedInput: { ...original.toolInput, answers: { [decisionQ.question]: '自定义选择' } } } } });
+    assert.equal((await run(input, { skip: true })).hookSpecificOutput.decision.behavior, 'deny');
+    for (const [allow, expected] of [[false, 'deny'], [true, 'allow']]) {
+        const decision = (await run(hookInput(process.cwd(), approve), { allow })).hookSpecificOutput.decision;
+        assert.equal(decision.behavior, expected);
+        assert.ok(!decision.permissionUpdates && !decision.updatedPermissions);
+    }
+    const empty = [ { ...input, requestId: null }, { ...input, agent_type: 'child' },
+        { ...input, hookEventName: 'Stop' }, { ...input, session_id: 'sess_other' },
+        { ...input, toolName: 'ExitPlanMode' }, { ...input, toolInput: { ...input.toolInput, answers: {} } } ];
+    const before = frame.length;
+    for (const event of empty) assert.deepEqual(await run(event, { text: 'one' }), {});
+    assert.equal(frame.length, before);
+    for (const result of [{ allow:true }, { requestId: 'wrong', text:'test' }, { ok:false }, {}]) {
+        assert.deepEqual(await run(input, result), {});
+    }
+    assert.deepEqual(await review(input, async () => { throw new Error('offline'); }), {});
+    console.log('PASS ZCode 1.4 questions, pages, approval/denial, stale responses, one-shot permission hook and fallthrough.');
+}
+
 await mockApi();
+await mockQuestions();
 await focusedCatalog();
 await slowPreviews();
 await mockPoll();
@@ -345,9 +511,10 @@ async function integrated(hub) {
         cwd: home, env, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
     });
     const exited = new Promise(resolve => child.once('exit', resolve));
-    const timeout = setTimeout(() => child.kill(), 45_000);
+    const timeout = setTimeout(() => child.kill(), 65_000);
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
     const { ctx, control } = fixture(home);
+    const host = subscriptionHost(ctx, control);
     const call = async (op, args = {}) => {
         child.stdin.write(JSON.stringify({ op, ...args }) + '\n');
         const line = (await lines.next()).value;
@@ -374,7 +541,7 @@ async function integrated(hub) {
         assert.equal(setup.path, exportedRoot);
         assert.equal((await call('desktopSetup', { action: 'exportZcode' })).path, exportedRoot);
         for (const rel of ['.claude-plugin/marketplace.json',
-            ...['.zcode-plugin/plugin.json', 'extension.mjs', 'sessions.mjs', 'transport.mjs']
+            ...['.zcode-plugin/plugin.json', 'extension.mjs', 'sessions.mjs', 'transport.mjs', 'interactions.mjs', 'review.mjs']
                 .map(name => marketplace.plugins[0].source + '/' + name)]) {
             assert.deepEqual(await readFile(join(exportedRoot, rel)), await readFile(new URL(rel, root)));
         }
@@ -395,6 +562,62 @@ async function integrated(hub) {
         assert.deepEqual(page.history.map(m => m.text), [user, reply, text, '**已更新**']);
         assert.ok(page.history[1].md, 'Expected formatted Markdown on the assistant response');
         await call('historyClose', { id: target.id });
+
+        // The list and interaction subscriptions must wake an outstanding
+        // desktop poll. Simulate the user clicking a question, then explicitly
+        // rejecting an unrelated tool operation in the same original thread.
+        host.update(barrier);
+        const q = await wait(row => row.status === 'question' && !row.readonly, 'live ZCode question');
+        assert.equal(q.id, target.id);
+        assert.equal(q.relay, 'interaction');
+        assert.equal(q.canSkip, true);
+        assert.equal(q.questionHeader, decisionQ.header);
+        assert.deepEqual(q.options, decisionQ.options.map(o => o.label));
+        assert.deepEqual(q.optionDescriptions, decisionQ.options.map(o => o.description));
+        await call('send', { id: q.id, request: q.request, text: q.options[0] });
+        await wait(row => host.accepted.length && row.relay === 'desktop' && row.canReply, 'question resolved');
+        assert.equal(host.accepted[0].interactionId, barrier.interactionId);
+        assert.equal(host.accepted[0].answer.action, 'accept');
+        assert.equal(host.accepted[0].answer.content.answers[decisionQ.question], '保持现状');
+        host.update(approve);
+        const approval = await wait(row => row.status === 'approval' && !row.readonly, 'live ZCode permission');
+        assert.equal(approval.id, target.id);
+        assert.notEqual(approval.request, q.request);
+        await call('approve', { id: approval.id, request: approval.request, allow: false });
+        await wait(row => host.accepted.length === 2 && row.relay === 'desktop' && row.canReply, 'permission answered');
+        assert.equal(host.accepted[1].interactionId, approve.interactionId);
+        assert.deepEqual(host.accepted[1].answer, { optionId: 'no' });
+        assert.equal(control.sent.length, 1, 'answers must never be sent as normal prompts');
+        console.log('PASS authenticated native ZCode interaction wake, question and denial with original request IDs.');
+        // Run the actual process hook exported by the Rust binary. Native
+        // extension callbacks may be unavailable in a normal user project.
+        const pluginRoot = join(exportedRoot, marketplace.plugins[0].source);
+        const processHook = plugin.hooks.PermissionRequest[0].hooks[0];
+        const hook = spawn(process.execPath, processHook.args.map(arg =>
+            arg.replace('${ZCODE_PLUGIN_ROOT}', () => pluginRoot)), {
+            cwd: home, env, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+        });
+        let raw = '';
+        hook.stdout.setEncoding('utf8');
+        hook.stdout.on('data', s => { raw += s; });
+        const stopped = new Promise(resolve => hook.once('close', resolve));
+        try {
+            hook.stdin.end(JSON.stringify(hookInput(home, { ...barrier, interactionId: 'perm_hook_3' })) + '\n');
+            const card = await wait(row => row.status === 'question' && !row.readonly && row.liveHook,
+                'exported JS process hook');
+            assert.deepEqual(card.options, decisionQ.options.map(o => o.label));
+            await call('send', { id: card.id, request: card.request, text: '自定义回复' });
+            assert.equal(await stopped, 0);
+            const decision = JSON.parse(raw).hookSpecificOutput.decision;
+            assert.equal(decision.behavior, 'allow');
+            assert.deepEqual(decision.updatedInput.answers, { [decisionQ.question]: '自定义回复' });
+            assert.equal(control.sent.length, 1);
+            assert.equal(host.accepted.length, 2);
+            console.log('PASS exported JS permission process via authenticated IPC; exact updatedInput reply.');
+        } finally {
+            if (hook.exitCode === null) hook.kill();
+            await stopped;
+        }
         await call('watch', { enabled: false });
         assert.equal((await call('snapshot')).sessions.some(s => s.sourceId === 'zcode:' + sessionId), false);
         exported?.deactivate();

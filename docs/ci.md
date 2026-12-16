@@ -1,4 +1,4 @@
-# AgentHub 0.5.2 Alpha 构建、下载与校验
+# AgentHub 0.6.0 Alpha 构建、下载与校验
 
 仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
 
@@ -58,7 +58,12 @@ bash scripts/build-macos.sh
 dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
 ```
 
-## 0.5.2 Alpha 手工验收
+## 0.6.0 Alpha 手工验收
+
+1. 先开启演示，展开问卷，检查选项说明、键盘、收起后草稿、切换待办以及拒绝重复提交。Windows 的 agenthub-views 产物含 agenthub-question.bmp。
+2. 退出演示，打开本机观察，按[ZCode](zcode-interactions.md)、[Codex](codex-external.md)和[反重力](antigravity-review.md)分别触发原会话请求。原窗口先答、关闭进程、关闭观察或取消请求后，旧卡片不应向新请求提交任何内容。
+3. 使用隔离测试项目验证权限，核对「允许一次」与拒绝均不产生长期权限。对未经支持的内置表单，回原客户端作答。
+
 
 1. 在同一项目打开两个主对话，其中一个启动子智能体，启用插件与本机观察。结束后继续原对话。预期只有两个主对话，标题相同也不得串线。
 2. 翻页加载历史后连续两次发送相同的问题。预期保留两次主动发送，日志与实时回执不重复。
@@ -104,7 +109,7 @@ python3 scripts/verify-claude-cli.py --hub target/debug/agenthub --claude /path/
 
 普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
 
-示例标签 `v0.5.2-alpha.1` 生成预发布，`v0.5.2` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+示例标签 `v0.6.0-alpha.1` 生成预发布，`v0.6.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
 
 若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
 
