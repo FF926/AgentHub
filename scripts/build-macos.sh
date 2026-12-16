@@ -34,7 +34,10 @@ res="$app/Contents/Resources"
 mkdir -p "$mac" "$res"
 install -m 755 "$built/agenthub" "$mac/agenthub-cli"
 install -m 644 assets/otter.png "$res/otter.png"
-install -m 644 THIRD_PARTY_NOTICES.txt assets/icons/*.png assets/icons/LICENSE-lobehub.txt "$res/"
+install -m 644 THIRD_PARTY_NOTICES.txt assets/icons/LICENSE-lobehub.txt "$res/"
+for icon in codex claude zcode antigravity; do
+  install -m 644 "assets/icons/$icon.png" "$res/$icon.png"
+done
 # Use the same transparent pet image for Finder and menu bar previews.
 icons="$stage/AgentHub.iconset"
 mkdir -p "$icons"
@@ -81,6 +84,14 @@ bundle="AgentHub-macOS-$arch.zip"
 ditto -c -k --keepParent "$app" "$stage/$bundle"
 # Keep editable examples outside the signed app.
 /usr/bin/zip -q -j "$stage/$bundle" examples/otter-apricot.json examples/otter-mint.json
+# Check what ships, not just the signing input. CI will launch this extracted
+# bundle so Bundle.main, SwiftUI and AppKit all read the archived resources.
+ditto -x -k "$stage/$bundle" "$stage/unpacked"
+app="$stage/unpacked/AgentHub.app"
+codesign --verify --deep --strict "$app"
+for icon in otter.png codex.png claude.png zcode.png antigravity.png AgentHub.icns; do
+  cmp "$res/$icon" "$app/Contents/Resources/$icon"
+done
 if [[ -e "$dist/AgentHub.app" ]]; then mv "$dist/AgentHub.app" "$stage/previous.app"; fi
 mv "$app" "$dist/AgentHub.app"
 mv "$stage/$bundle" "$dist/$bundle"

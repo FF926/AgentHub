@@ -3,6 +3,8 @@
 mod kinetics;
 #[path = "../src/windows/model.rs"]
 mod model;
+#[path = "../src/windows/scroll.rs"]
+mod scroll;
 use model::*;
 use serde_json::json;
 #[test]
@@ -289,10 +291,10 @@ fn continuation_and_one_shot_queue_bind_to_an_exact_request() {
 
 #[test]
 fn short_list_uses_less_space() {
-    assert_eq!(panel_height(4, 0), 510);
-    assert_eq!(panel_height(10, 8), 302);
-    assert_eq!(panel_height(1, 0), 198);
-    assert_eq!(panel_height(15, 12), 406);
+    assert_eq!(panel_height(4), 510);
+    assert_eq!(panel_height(10), 510);
+    assert_eq!(panel_height(1), 198);
+    assert_eq!(panel_height(15), 510);
 }
 
 #[test]

@@ -1,0 +1,114 @@
+import AppKit
+import SwiftUI
+
+/// These are loose, signed bundle resources, not Xcode asset-catalog names.
+/// Resolve each file once. Never turn an untrusted session label into a path.
+@MainActor
+enum AppArtwork {
+    private static let images: [String: NSImage] = {
+        var loaded = [String: NSImage]()
+        for name in ["codex", "claude", "zcode", "antigravity", "otter"] {
+            loaded[name] = load(name, type: "png")
+        }
+        return loaded
+    }()
+    private static let finder = load("AgentHub", type: "icns")
+    static let otter = images["otter"] ?? PetArtwork.image(0, 0)
+        ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    static let application = finder ?? otter
+
+    static func provider(_ agent: String) -> NSImage? {
+        switch agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "codex": return images["codex"]
+        case "claude", "claude code": return images["claude"]
+        case "zcode": return images["zcode"]
+        case "antigravity", "antigravity app", "antigravity ide": return images["antigravity"]
+        default: return nil
+        }
+    }
+
+    private static func load(_ name: String, type: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: type),
+              let image = NSImage(contentsOf: url), image.isValid,
+              let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              visible(bitmap) else { return nil }
+        image.isTemplate = false
+        return image
+    }
+
+    /// Check actual contrast on the dark HUD. A valid but empty PNG would
+    /// otherwise make both the quota ring and the session button anonymous.
+    private static func visible(_ image: CGImage) -> Bool {
+        guard image.width >= 12, image.height >= 12 else { return false }
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        var lit = 0
+        for y in 0..<12 {
+            for x in 0..<12 {
+                guard let p = bitmap.colorAt(x: (2 * x + 1) * image.width / 24,
+                                             y: (2 * y + 1) * image.height / 24)?.usingColorSpace(.sRGB)
+                else { continue }
+                if p.alphaComponent > 0.35 && max(p.redComponent, p.greenComponent, p.blueComponent) > 0.40 {
+                    lit += 1
+                }
+            }
+        }
+        return lit >= 8
+    }
+
+    static func menuImage() -> NSImage {
+        // Never change the shared 192px image's point size to fit the menu bar.
+        let icon = NSImage(size: NSSize(width: 18, height: 18))
+        for rep in otter.representations { icon.addRepresentation(rep) }
+        icon.isTemplate = false
+        icon.accessibilityDescription = "AgentHub"
+        return icon
+    }
+
+    static func check() throws {
+        guard Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String == "AgentHub.icns",
+              finder != nil, images["otter"] != nil,
+              AgentInfo.names.allSatisfy({ provider($0) != nil }),
+              provider("Antigravity App") === provider("Antigravity"),
+              provider("OpenCode") == nil else {
+            throw HubClient.Failure(message: "安装包没有可见的应用、桌宠或智能体图标。")
+        }
+        let status = menuImage()
+        guard let bitmap = status.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              visible(bitmap), !status.isTemplate, status.size.width == 18 else {
+            throw HubClient.Failure(message: "菜单栏水獭图标为空。")
+        }
+        for agent in AgentInfo.names + ["OpenCode"] {
+            for size: CGFloat in [16, 23] {
+                let renderer = ImageRenderer(content: AgentLogo(agent: agent, side: size))
+                renderer.scale = size == 16 ? 1 : 2
+                guard let image = renderer.cgImage, visible(image) else {
+                    throw HubClient.Failure(message: "\(agent) 图标在 \(Int(size)) 点下不可见。")
+                }
+            }
+        }
+        print("AgentHub macOS signed Finder icon, otter, agent logos and fallback pixels passed")
+    }
+}
+
+@MainActor
+struct AgentLogo: View {
+    let agent: String
+    let side: CGFloat
+
+    var body: some View {
+        Group {
+            if let image = AppArtwork.provider(agent) {
+                Image(nsImage: image).renderingMode(.original).resizable().interpolation(.high).scaledToFit()
+            } else {
+                // OpenCode and any missing resource retain a recognizable tile.
+                let name = agent.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(name.lowercased() == "opencode" ? "OC" : (name.first.map { String($0).uppercased() } ?? "?"))
+                    .font(.system(size: side * 0.51, weight: .bold, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.7).foregroundColor(.white)
+                    .frame(width: side, height: side)
+                    .background(Color(rgb: 0x435481), in: RoundedRectangle(cornerRadius: side * 0.26))
+            }
+        }
+        .frame(width: side, height: side).fixedSize().accessibilityHidden(true)
+    }
+}

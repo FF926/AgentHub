@@ -54,6 +54,7 @@ private func signalChange() { changes.add(data: 1) }
         if CommandLine.arguments.contains("--demo") {
             _ = hub.perform("demo", ["enabled": true])
         }
+        hub.setDockVisible(hub.showInDock, persist: false)
         installMenu()
         hub.playNotice = { [weak self] waiting in
             guard let self else { return }
@@ -108,10 +109,25 @@ private func signalChange() { changes.add(data: 1) }
         for (title, handler) in entries {
             menu.addItem(withTitle: title, action: handler, keyEquivalent: "").target = self
         }
+        let position = NSMenu(title: "悬浮位置")
+        for place in Placement.allCases {
+            let label = place == .top && hub.snapshot.options.island ? "顶部灵动岛" : place.rawValue
+            let choice = position.addItem(withTitle: label, action: #selector(dockHUD(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = place.rawValue
+            choice.state = hub.placement == place ? .on : .off
+        }
+        menu.addItem(withTitle: "悬浮位置", action: nil, keyEquivalent: "").submenu = position
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 AgentHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
         menuSession = nil
+    }
+
+    @objc private func dockHUD(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String,
+              let place = Placement(rawValue: value) else { return }
+        windows?.dock(place)
     }
 
     @objc private func returnToThread() {
@@ -126,11 +142,15 @@ private func signalChange() { changes.add(data: 1) }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
         if let button = item.button {
+            button.image = AppArtwork.menuImage()
+            button.imageScaling = .scaleProportionallyDown
+            button.setAccessibilityLabel("AgentHub")
             button.target = self
             button.action = #selector(statusClick(_:))
             button.toolTip = "AgentHub · 单击查看会话，右键打开菜单"
             _ = button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        updateStatus()
 
         let main = NSMenu()
         let actionsMenu = NSMenu(title: "AgentHub")
@@ -160,10 +180,14 @@ private func signalChange() { changes.add(data: 1) }
     }
 
     private func updateStatus() {
+        guard let button = statusItem?.button else { return }
         let count = hub.badge.count
-        let title = count == 0 ? "AgentHub" : (hub.snapshot.options.showCounts
-            ? "AgentHub · \(count)" : "AgentHub •")
-        if statusItem?.button?.title != title { statusItem?.button?.title = title }
+        let badge = count == 0 ? "" : (hub.snapshot.options.showCounts
+            ? (count > 99 ? "99+" : String(count)) : "•")
+        let title = button.image == nil ? "AgentHub " + badge : badge
+        if button.title != title { button.title = title }
+        let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeft
+        if button.imagePosition != position { button.imagePosition = position }
     }
 
     @objc private func showList() { hub.filter = 0; hub.open(.list) }
@@ -569,8 +593,30 @@ private func signalChange() { changes.add(data: 1) }
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
     private func smokeTest() throws {
         let fail = HubClient.Failure(message: "演示会话、悬浮面板或回执异常。")
+        try AppArtwork.check()
+        installMenu()
+        defer { if let item = statusItem { NSStatusBar.system.removeStatusItem(item) } }
+        for visible in [false, true, false] {
+            hub.setDockVisible(visible, persist: false)
+            let policy: NSApplication.ActivationPolicy = visible ? .regular : .accessory
+            let deadline = Date(timeIntervalSinceNow: 1)
+            while NSApp.activationPolicy() != policy && Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            guard hub.showInDock == visible,
+                  NSApp.activationPolicy() == policy,
+                  !visible || NSApp.applicationIconImage?.isValid == true,
+                  let button = statusItem?.button, let image = button.image,
+                  image.isValid, !image.isTemplate, image.size.width == 18 else {
+                throw HubClient.Failure(message: "切换 Dock 后应用或菜单栏图标不可用。")
+            }
+        }
+        print("AgentHub macOS Dock switching and menu bar icon passed")
         try HubClient.call("demo", ["enabled": true])
         hub.refresh(alert: false)
+        updateStatus()
+        guard statusItem?.button?.image != nil, statusItem?.button?.title.isEmpty == false,
+              statusItem?.button?.imagePosition == .imageLeft else { throw fail }
         try checkDesktopStates()
         guard hub.snapshot.demo, hub.snapshot.pending >= 2,
               let question = hub.snapshot.sessions.first(where: { $0.status == "question" && $0.canText }),
@@ -589,6 +635,7 @@ private func signalChange() { changes.add(data: 1) }
         defer { panel.close() }
         try checkPet(panel: panel)
         try FeedbackChecks.run()
+        try DockChecks.run(hub, panel: panel)
         try IslandChecks.run(hub.snapshot)
         let (sampleHub, event) = try NoticeChecks.run()
         let preview = HUDHost(rootView: NoticeView(hub: sampleHub, event: event))

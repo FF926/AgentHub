@@ -81,6 +81,20 @@ enum NoticeChecks {
         guard tones.isEmpty, probe.compact == nil, !probe.expanded, probe.badge.count == 0 else { throw fail }
         let pending = event(hint, 2, "waiting")
         let ready = event(live, 2, "waiting")
+        let breathing = HubState(muted: false)
+        breathing.receive(baseline, alert: false)
+        breathing.receive(feed(hint, seq: 2, events: [pending], opt), alert: true)
+        let heldCue = breathing.pulse
+        if MotionPolicy.current(nil) == .normal && heldCue?.sustained != true { throw fail }
+        breathing.receive(feed(live, seq: 2, events: [ready], opt), alert: true)
+        guard breathing.pulse == heldCue else { throw fail }
+        breathing.open(.list)
+        breathing.collapse()
+        breathing.receive(feed(live, seq: 2, events: [ready], opt), alert: true)
+        guard breathing.pulse == nil else { throw fail }
+        breathing.receive(feed(hint, seq: 3, events: [event(hint, 3, "waiting")], opt), alert: true)
+        breathing.receive(feed(working, seq: 3, events: [], opt), alert: true)
+        guard breathing.pulse == nil else { throw fail }
         var badgeOnly = NotificationOptions()
         badgeOnly.popup = false
         badgeOnly.banner = false

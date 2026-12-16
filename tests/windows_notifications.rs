@@ -210,19 +210,33 @@ fn automatic_dialog_and_fallback_banner_have_independent_gates() {
 }
 
 #[test]
-fn animation_has_exact_endpoints_and_does_not_move_the_badge() {
+fn cue_uses_a_single_impulse_or_a_periodic_waiting_light() {
     for dpi in [72, 96, 120, 144, 192, 240] {
-        assert_eq!(notice_motion("off", 0, dpi), None);
-        assert_eq!(
-            notice_motion("bounce", 500, dpi),
-            Some(((5 * dpi + 48) / 96, 96))
-        );
-        assert_eq!(notice_motion("breathe", 750, dpi), Some((0, 255)));
-        for effect in ["bounce", "breathe"] {
-            assert_eq!(notice_motion(effect, 0, dpi), Some((0, 0)));
-            assert_eq!(notice_motion(effect, 2999, dpi), Some((0, 0)));
-            assert_eq!(notice_motion(effect, 3000, dpi), None);
-            assert_eq!(notice_motion(effect, u128::MAX, dpi), None);
-        }
+        assert_eq!(notice_motion("off", 0, dpi, true), None);
+        assert_eq!(notice_motion("bounce", 0, dpi, true), Some((0, 0)));
+        assert!(notice_motion("bounce", 55, dpi, false).unwrap().0 > 1);
+        assert_eq!(notice_motion("bounce", 550, dpi, true), None);
+        assert_eq!(notice_motion("breathe", 500, dpi, false), Some((0, 255)));
+        assert_eq!(notice_motion("breathe", 3500, dpi, true), Some((0, 255)));
+        assert_eq!(notice_motion("breathe", 90000, dpi, true), Some((0, 115)));
+        assert_eq!(notice_motion("breathe", 3000, dpi, false), None);
+        assert_eq!(notice_motion("breathe", u128::MAX, dpi, false), None);
     }
+}
+
+#[test]
+fn a_sustained_glow_belongs_to_one_live_request() {
+    let row =
+        json!({"id":"test","status":"question","request":"q","readonly":false,"canText":true});
+    let mut view = frame(4, "waiting", &row);
+    assert_eq!(waiting_seq(&view, &target(&row)), Some(4));
+    assert!(live_pulse(&view, 4));
+    assert!(!live_pulse(&view, 3));
+    view["sessions"][0]["request"] = json!("new");
+    assert!(!live_pulse(&view, 4));
+    view["alerts"][0]["request"] = json!("new");
+    assert!(live_pulse(&view, 4));
+    view["sessions"][0]["deadlineMs"] = json!(1);
+    assert!(!live_pulse(&view, 4));
+    assert!(!live_pulse(&frame(4, "done", &row), 4));
 }

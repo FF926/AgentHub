@@ -2,6 +2,7 @@
 //! Metrics in this module are device independent pixels, except inside paint().
 use super::*;
 mod inbox;
+mod rows;
 pub(super) const BASE: u32 = 0x040507;
 pub(super) const TILE: u32 = 0x101114;
 pub(super) const WHITE: u32 = 0xf4f5f6;
@@ -309,6 +310,7 @@ pub(super) struct Frame {
     pub strip: Area,
     pub lead_tint: Option<u32>,
     inbox: inbox::Inbox,
+    rows: Option<rows::Rows>,
     pub cue: attention::Cue,
     pub panel: Option<Area>,
     pub input: Option<Area>,
@@ -421,6 +423,7 @@ impl Frame {
             invalidate(hwnd);
             return;
         }
+        self.invalidate_rows(hwnd, old);
         if self.inbox != old.inbox || self.cue != old.cue {
             self.damage(hwnd, self.islands()[1].0);
         }
@@ -587,9 +590,6 @@ impl Frame {
     }
     unsafe fn render(&self, dst: &mut Dib, pet: bool) {
         let d = self.dpi;
-        let mut fonts = HashMap::new();
-        let dc = dst.dc;
-        SetBkMode(dc, TRANSPARENT as i32);
         let mut surf = dst.surface();
         if !pet {
             let [(meter, _), _] = self.islands();
@@ -604,7 +604,27 @@ impl Frame {
             }
             self.draw_inbox(dst, self.cue, false);
         }
-        for op in &self.ops {
+        if let Some(rows) = &self.rows {
+            rows.paint(dst.dc, d);
+            dst.pending = true;
+        }
+        Self::paint_ops(dst, d, &self.ops);
+        for (idx, focus) in [(self.hover, false), (self.focus, true)] {
+            if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
+                if matches!(cmd, Cmd::Toggle) {
+                    continue;
+                }
+                let mut r = area.scaled(d);
+                InflateRect(&mut r, -1, -1);
+                dst.surface().highlight(r, focus, d);
+            }
+        }
+    }
+    unsafe fn paint_ops(dst: &mut Dib, d: i32, ops: &[Op]) {
+        let mut fonts = HashMap::new();
+        let dc = dst.dc;
+        SetBkMode(dc, TRANSPARENT as i32);
+        for op in ops {
             match op {
                 Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), *c),
                 Op::Text(a, s, n, c, center) => {
@@ -646,16 +666,6 @@ impl Frame {
         for f in fonts.into_values() {
             DeleteObject(f);
         }
-        for (idx, focus) in [(self.hover, false), (self.focus, true)] {
-            if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
-                if matches!(cmd, Cmd::Toggle) {
-                    continue;
-                }
-                let mut r = area.scaled(d);
-                InflateRect(&mut r, -1, -1);
-                dst.surface().highlight(r, focus, d);
-            }
-        }
     }
     /// Reuse a single DIB for this short transition only. The display list
     /// is replaced on a model update, keeping prompt contents current.
@@ -676,7 +686,7 @@ impl Frame {
         if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
             let r = p.rcPaint;
-            if !pet && self.paint_inbox(dest, r) {
+            if !pet && (self.paint_inbox(dest, r) || self.paint_rows(dest, r)) {
                 EndPaint(hwnd, &p);
                 return;
             }

@@ -114,7 +114,8 @@ impl App {
         self.snapshot = json!({"sessions":[row]});
         self.page = Page::Tasks;
         self.preview = None;
-        self.offset = 0;
+        self.scroll = scroll::Scroll::default();
+        self.task_order.clear();
         self.tab = 0;
         let passes = [96, 144, 192].into_iter().all(|dpi| {
             self.page = Page::Tasks;

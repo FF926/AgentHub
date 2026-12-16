@@ -13,9 +13,11 @@ mod draw;
 mod fold_checks;
 mod kinetics;
 mod layout;
+mod list;
 mod model;
 mod motion;
 mod outline;
+mod scroll;
 mod tray;
 use draw::*;
 use layout::{MAX_HEIGHT, MAX_WIDTH};
@@ -56,6 +58,7 @@ const TRAY_LOST: u32 = CHANGE + 6;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
 const INBOX_ANIM: usize = 58;
+const LIST_ANIM: usize = 59;
 const PANEL_ANIM: usize = 45;
 const COPY_ACK: usize = 43;
 const PROMPT_TICK: usize = 57;
@@ -209,7 +212,8 @@ struct App {
     hover_exit: kinetics::HoverExit,
     expanded: bool,
     pinned: bool,
-    offset: usize,
+    scroll: scroll::Scroll,
+    task_order: HashMap<String, usize>,
     quiet: bool,
     alerts: Alerts,
     pet_on: bool,
@@ -429,7 +433,10 @@ impl App {
         let before = std::mem::replace(&mut self.snapshot, next);
         self.arm_expiry();
         let count = filtered(&self.snapshot, self.tab).len();
-        self.offset = self.offset.min(count.saturating_sub(1) / 4 * 4);
+        self.scroll.clamp(count);
+        if !self.task_order.is_empty() {
+            self.remember_list();
+        }
         // Verification and dispatch are asynchronous. Follow only an exact
         // observed identity, even if the user moved away from its open card.
         for old in sessions(&before) {
@@ -578,7 +585,7 @@ impl App {
             return;
         };
         if !self.demo() {
-            self.start_attention(event.waiting);
+            self.start_attention(event.waiting, Some(&event.key));
         }
         if event.sound && !self.demo() {
             self.ring_notice(event.waiting);
@@ -698,6 +705,13 @@ impl App {
             && deadline_left(row, wall_ms()) != Some(0)
     }
     unsafe fn refresh(&mut self) {
+        if self.hidden || !self.expanded || self.page != Page::Tasks {
+            self.stop_list();
+            self.task_order.clear();
+        } else if self.scroll.moving() && self.mode() != kinetics::Mode::Auto {
+            KillTimer(self.hwnd, LIST_ANIM);
+            self.scroll.finish();
+        }
         if self.expanded && !self.hidden {
             if let Page::Detail(key) = &self.page {
                 self.alerts.read(key, &self.snapshot);
@@ -706,9 +720,7 @@ impl App {
         self.sync_history();
         self.arm_prompt();
         self.draw_pet(false);
-        if self.attention.start.is_some() && !self.attention_allowed() {
-            self.inbox_tick();
-        }
+        self.reconcile_attention();
         let Some((amount, animate)) = self.panel_position() else {
             return;
         };
@@ -1023,7 +1035,7 @@ impl App {
             self.drafts.remove(&p);
             SetWindowTextW(self.input, wide("").as_ptr());
             self.tab = 0;
-            self.offset = 0;
+            self.reset_list();
             self.page(Page::Tasks);
         }
     }
@@ -1136,7 +1148,7 @@ impl App {
             }
             Cmd::Tab(t) => {
                 self.tab = t;
-                self.offset = 0;
+                self.reset_list();
                 self.page(Page::Tasks);
             }
             Cmd::Open(key) => {
@@ -1316,7 +1328,7 @@ impl App {
                 self.page(next);
             }
             Cmd::Usage | Cmd::Meter(_) => {
-                self.offset = 0;
+                self.reset_list();
                 self.page(Page::Usage)
             }
             Cmd::Settings => self.page(Page::Settings),
@@ -1493,11 +1505,8 @@ impl App {
                 }
             }
             Cmd::Scroll(next) => {
-                if next {
-                    self.offset += 4
-                } else {
-                    self.offset = self.offset.saturating_sub(4)
-                }
+                self.list_wheel(if next { -480 } else { 480 });
+                return;
             }
             Cmd::Dock(mode) => {
                 self.hidden = false;
@@ -1527,14 +1536,14 @@ impl App {
                 };
                 if proceed && self.operation(json!({"op":"watch","enabled":on})) && on {
                     self.tab = 0;
-                    self.offset = 0;
+                    self.reset_list();
                     self.page(Page::Tasks);
                 }
             }
             Cmd::Demo => {
                 if self.operation(json!({"op":"demo","enabled":!self.demo()})) {
                     self.tab = 0;
-                    self.offset = 0;
+                    self.reset_list();
                     self.page(Page::Tasks);
                     if self.demo_launch && self.snapshot["demo"] == true {
                         self.demo_launch = false;
@@ -1583,7 +1592,7 @@ impl App {
             resuming,
         );
         if preview_effect && self.error.is_empty() {
-            self.start_attention(true);
+            self.start_attention(true, None);
         }
         self.refresh();
         let answering_by_number = matches!(&self.page,Page::Detail(key) if resolve(&self.snapshot,key)
@@ -2044,6 +2053,7 @@ impl App {
             || !self.smoke_pet()
             || !self.smoke_notifications()
             || !self.smoke_zcode_notice()
+            || !self.smoke_list()
         {
             return crate::windows::smoke_failure();
         }
@@ -2503,7 +2513,7 @@ impl App {
                 // request, even if another card happens to head the queue.
                 self.page(Page::Tasks);
                 self.tab = 0;
-                self.offset = 0;
+                self.reset_list();
                 self.error = "通知对应的会话已变化，请重新选择。".into();
                 self.refresh();
             }
@@ -2756,7 +2766,7 @@ impl App {
                 self.pointer_left(pt, WindowFromPoint(pt));
             }
             WM_MOUSEWHEEL if !pet && self.page == Page::Tasks => {
-                self.act(Cmd::Scroll(((m.wParam >> 16) as i16) < 0));
+                self.list_wheel((m.wParam >> 16) as i16);
             }
             _ => return false,
         }
@@ -2934,6 +2944,14 @@ impl App {
         false
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
+        if self.scroll.moving()
+            && matches!(
+                m.message,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN | POPUP
+            )
+        {
+            self.stop_list();
+        }
         if self.motion.panel.moving() && self.block_during_motion(m) {
             return true;
         }
@@ -3005,6 +3023,9 @@ impl App {
                         self.refresh();
                     }
                 }
+            }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == LIST_ANIM => {
+                self.list_tick(std::time::Instant::now())
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == INBOX_ANIM => self.inbox_tick(),
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
@@ -3197,7 +3218,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         hover_exit: kinetics::HoverExit::default(),
         expanded: true,
         pinned: true,
-        offset: 0,
+        scroll: scroll::Scroll::default(),
+        task_order: HashMap::new(),
         quiet: false,
         alerts: Alerts::default(),
         pet_on: demo_launch && !smoke,

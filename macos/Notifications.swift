@@ -1,20 +1,22 @@
 import AppKit
 import SwiftUI
 
-/// A new live alert gets a short animation. Re-layout, history updates and
+/// A live alert starts the animation once. Re-layout, history updates and
 /// remounting the strip all refer to the original monotonic start time.
 struct NoticePulse: Equatable {
-    static let duration: UInt64 = 3_000_000_000
     let seq: UInt64
     let effect: String
     let start: UInt64
+    let sustained: Bool
+    var duration: UInt64 { effect == "bounce" ? 550_000_000 : 3_000_000_000 }
 
     init?(seq: UInt64, effect: String, policy: MotionPolicy,
-          start: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+          pendingWhileCollapsed: Bool = false, start: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard policy == .normal, effect == "bounce" || effect == "breathe" else { return nil }
         self.seq = seq
         self.effect = effect
         self.start = start
+        sustained = pendingWhileCollapsed && effect == "breathe"
     }
 
     struct Sample: Equatable {
@@ -23,17 +25,16 @@ struct NoticePulse: Equatable {
     }
 
     func sample(at now: UInt64) -> Sample {
-        guard now >= start, now - start < Self.duration else { return Sample() }
-        let t = Double(now - start) / Double(Self.duration)
+        guard now >= start, sustained || now - start < duration else { return Sample() }
+        let t = Double(now - start) / 1_000_000_000
         if effect == "bounce" {
-            // Three small double jumps, with a pause between each pair.
-            let phase = (t * 3).truncatingRemainder(dividingBy: 1)
-            if phase >= 0.64 { return Sample() }
-            let height = sin(.pi * phase / 0.32)
-            let amount = height * height * (phase < 0.32 ? 1.0 : 0.48)
-            return Sample(lift: CGFloat(3.5 * amount), glow: amount)
+            // Single damped impulse, response 0.30 s and damping 0.65.
+            // Evaluate by elapsed time to avoid queued frames after a stall.
+            let phase = 2 * Double.pi / 0.30 * t
+            let amount = 2.1 * exp(-0.65 * phase) * sin(sqrt(1 - 0.65 * 0.65) * phase)
+            return Sample(lift: CGFloat(4 * amount), glow: min(1, abs(amount)))
         }
-        return Sample(glow: 0.5 - 0.5 * cos(4 * .pi * t))
+        return Sample(glow: 0.725 - 0.275 * cos(2 * .pi * t))
     }
 }
 
@@ -59,7 +60,7 @@ struct NoticeGlyph: View {
 
     var body: some View {
         if let pulse, !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { _ in
+            TimelineView(.animation(minimumInterval: pulse.effect == "bounce" ? 1.0 / 60 : 1.0 / 24)) { _ in
                 symbol(pulse.sample(at: DispatchTime.now().uptimeNanoseconds))
             }
         } else { symbol(.init()) }
@@ -137,8 +138,7 @@ struct NoticeView: View {
                 HStack(spacing: 10) {
                     Button { hub.openCompact(event) } label: {
                         HStack(spacing: 10) {
-                            Image(row.iconName).renderingMode(.original).resizable()
-                                .scaledToFit().frame(width: 23, height: 23)
+                            AgentLogo(agent: row.agent, side: 23)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {
                                     Text(row.agent).foregroundColor(.white)

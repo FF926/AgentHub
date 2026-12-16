@@ -106,13 +106,21 @@ struct Session: Decodable, Identifiable {
         return agent + " · #" + threadTag
     }
     var promptPreview: String {
-        (lastUser ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        Self.preview(lastUser ?? "")
+    }
+    // The list only has one line. Bound string work during scrolling even
+    // when a complete Markdown response is available in the conversation.
+    private static func preview(_ text: String) -> String {
+        let head = text.prefix(512)
+        let value = head.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return head.endIndex == text.endIndex ? value : value + "…"
     }
     var updatePreview: String {
-        let latest = (lastAssistant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let showReply = !latest.isEmpty && (status == "done" || summary.isEmpty)
-        let detail = showReply ? String(latest.drop(while: { $0 == "#" || $0 == "*" || $0.isWhitespace })) : summary
-        return detail.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if status == "done" || summary.isEmpty, let lastAssistant {
+            let latest = lastAssistant.drop(while: { $0 == "#" || $0 == "*" || $0.isWhitespace })
+            if !latest.isEmpty { return Self.preview(String(latest.prefix(513))) }
+        }
+        return Self.preview(summary)
     }
     var externalAgy: Bool {
         agent == "Antigravity" && agyOrigin?.isEmpty == false &&
@@ -387,7 +395,6 @@ struct AgentInfo: Decodable, Identifiable {
     }
 
     var id: String { agent }
-    var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
     var primary: QuotaReading? { current(quota, quotaAmount, resetAt) }
     var secondary: QuotaReading? { current(weekly, weeklyAmount, weeklyResetAt) }
     // Keep a healthy pair on the normal short-period view, but never hide a
@@ -604,13 +611,9 @@ struct Snapshot: Decodable {
             return item
         }
     }
-    var stripAgents: [AgentInfo] {
-        let active = agents.filter { agent in
-            agent.stripValue != nil || agent.detail != nil || agent.detected == true || agent.canStart == true ||
-            sessions.contains { $0.agent == agent.agent }
-        }
-        return active.isEmpty ? agents : active
-    }
+    // Stable slots keep familiar apps accessible while quota refreshes or a
+    // monitor reconnects. A missing reading has no arc or invented amount.
+    var stripAgents: [AgentInfo] { agents }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }
     }

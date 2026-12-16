@@ -148,9 +148,9 @@ fn options(t: &Value) -> Vec<&str> {
     }
 }
 
-fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, reading: bool) -> i32 {
+fn panel_size(page: &Page, snapshot: &Value, count: usize, reading: bool) -> i32 {
     match page {
-        Page::Tasks => panel_height(count, offset),
+        Page::Tasks => panel_height(count),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
@@ -226,18 +226,10 @@ impl App {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
         let open = self.expanded && !self.hidden;
         let data = sessions(&self.snapshot);
-        let rows = filtered(&self.snapshot, self.tab);
+        let rows = self.task_rows();
         let prompt = prompt::Prompt::new(self);
         let ph = prompt.as_ref().map_or_else(
-            || {
-                panel_size(
-                    &self.page,
-                    &self.snapshot,
-                    rows.len(),
-                    self.offset,
-                    self.reading,
-                )
-            },
+            || panel_size(&self.page, &self.snapshot, rows.len(), self.reading),
             prompt::Prompt::height,
         );
         let wait = data.iter().filter(|t| pending(t)).count();
@@ -647,8 +639,24 @@ impl App {
             }
             return;
         }
-        for (i, t) in rows.iter().skip(self.offset).take(4).enumerate() {
-            let top = y + HEAD + i as i32 * ROW;
+        let first = self
+            .scroll
+            .first()
+            .min(rows.len().saturating_sub(scroll::VISIBLE));
+        let shift = if rows.len() > scroll::VISIBLE {
+            self.scroll.shift()
+        } else {
+            0
+        };
+        let height = rows.len().min(scroll::VISIBLE) as i32 * ROW;
+        let mut layer = Frame::default();
+        self.list_items(&mut layer, &rows[first..]);
+        f.rows(Area(x + 1, y + HEAD, W - 2, height), layer, first, shift);
+    }
+    fn list_items(&self, f: &mut Frame, rows: &[&Value]) {
+        let x = -1;
+        for (i, t) in rows.iter().take(scroll::VISIBLE + 1).enumerate() {
+            let top = i as i32 * ROW;
             let (status, col, bg) = status(t);
             if i > 0 {
                 f.fill(Area(x + 57, top, W - 76, 1), 0, DIVIDER);
@@ -1454,13 +1462,17 @@ impl App {
         if paged {
             f.center(
                 Area(x + 338, y + 6, 58, 32),
-                format!("{}/{}", self.offset / 4 + 1, count.div_ceil(4)),
+                format!(
+                    "{}–{}",
+                    self.scroll.first() + 1,
+                    (self.scroll.first() + scroll::VISIBLE).min(count)
+                ),
                 12,
                 FAINT,
             );
-            f.center(Area(x + 305, y + 6, 32, 32), "‹", 21, WHITE);
+            f.center(Area(x + 305, y + 6, 32, 32), "↑", 21, WHITE);
             f.hit(Area(x + 305, y + 6, 32, 32), Cmd::Scroll(false));
-            f.center(Area(x + 395, y + 6, 32, 32), "›", 21, WHITE);
+            f.center(Area(x + 395, y + 6, 32, 32), "↓", 21, WHITE);
             f.hit(Area(x + 395, y + 6, 32, 32), Cmd::Scroll(true));
         }
         if self.page == Page::Usage {

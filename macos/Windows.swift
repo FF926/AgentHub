@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Only the message bubble and the pet are drag handles. Input fields and actions
+/// Status, agent icons, the inbox and the pet are drag handles. Input fields
 /// never get swallowed by a global mouse monitor.
 struct DragSurface: NSViewRepresentable {
     let click: () -> Void
@@ -34,11 +34,13 @@ struct DragSurface: NSViewRepresentable {
             let dx = point.x - start.x, dy = point.y - start.y
             guard dragged || hypot(dx, dy) >= 5 else { return }
             dragged = true
+            (window as? FloatingPanel)?.draggingHUD = true
             window?.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
         }
         override func mouseUp(with event: NSEvent) {
             let action = pressAction
             pressAction = nil
+            (window as? FloatingPanel)?.draggingHUD = false
             if dragged { moved() } else { action?() }
             dragged = false
         }
@@ -73,8 +75,12 @@ struct DragSurface: NSViewRepresentable {
     }
 
 
+    var draggingHUD = false
     var handleInteractionKey: ((NSEvent) -> Bool)?
+    weak var listScroll: ListScrollProbe?
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel && listScroll?.handle(event) == true { return }
+        if event.type == .leftMouseDown || event.type == .rightMouseDown { listScroll?.stopWheel() }
         if event.type == .keyDown && isKeyWindow && handleInteractionKey?(event) == true { return }
         super.sendEvent(event)
     }
@@ -177,12 +183,13 @@ struct PanelReveal: Shape {
                 do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            // A monotone clip cannot overshoot and flash the last line twice.
+            // CodeIsland's standard springs. Clamp the revealed surface at
+            // full size and hold the host through the critically damped tail.
             let curve: Animation = expanded
-                ? .timingCurve(0.16, 0.78, 0.24, 1.0, duration: 0.20)
-                : .easeInOut(duration: 0.14)
+                ? .spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0)
+                : .spring(response: 0.38, dampingFraction: 1.0, blendDuration: 0)
             withAnimation(curve) { self?.revealed = expanded }
-            do { try await Task.sleep(nanoseconds: expanded ? 205_000_000 : 145_000_000) }
+            do { try await Task.sleep(nanoseconds: expanded ? 485_000_000 : 560_000_000) }
             catch { return }
             guard !Task.isCancelled, let self else { return }
             self.moving = false
@@ -242,17 +249,34 @@ struct PanelReveal: Shape {
         guard let screen else { return }
         preferredScreen = screen
         motion.settle(hub.expanded)
-        let bounds = screen.visibleFrame
         freeTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
-        if mouse.y > bounds.maxY - 20 { hub.setPlacement(.top) }
-        else if mouse.x < bounds.minX + 26 { hub.setPlacement(.left) }
-        else if mouse.x > bounds.maxX - 26 { hub.setPlacement(.right) }
-        else { hub.setPlacement(.floating) }
+        hub.setPlacement(EdgeDock.snap(cursor: mouse, in: screen.visibleFrame))
+    }
+
+    private func defaultDisplay() -> NSScreen? {
+        if hub.placement == .top && hub.snapshot.options.island,
+           let builtIn = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) {
+            return builtIn
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    func dock(_ side: Placement) {
+        if side == .top {
+            preferredScreen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? panel.screen ?? NSScreen.main
+        } else {
+            preferredScreen = panel.screen ?? NSScreen.main
+        }
+        motion.settle(hub.expanded)
+        hub.setPlacement(side)
     }
 
     func screensChanged() {
         motion.settle(hub.expanded)
-        preferredScreen = panel.screen ?? NSScreen.main
+        let old = preferredScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        preferredScreen = NSScreen.screens.first(where: {
+            old != nil && ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber) == old
+        }) ?? defaultDisplay()
         place()
     }
     func sleep(_ value: Bool) {
@@ -274,7 +298,7 @@ struct PanelReveal: Shape {
 
     func place() {
         onChange()
-        guard !asleep, let screen = preferredScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        guard !asleep, !panel.draggingHUD, let screen = preferredScreen ?? defaultDisplay() else { return }
         preferredScreen = screen
         let policy = MotionPolicy.current(hub.snapshot.pet)
         if policy != .normal { hub.stopPulse() }
@@ -291,7 +315,9 @@ struct PanelReveal: Shape {
         }
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
-        let margin: CGFloat = 7
+        let band = top && hub.snapshot.options.island ?
+            TopBand(screen: screen, numbers: hub.snapshot.options.showUsage) : nil
+        if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)
         var width = min(available, 478)
         var desired: CGFloat = 492
@@ -302,7 +328,7 @@ struct PanelReveal: Shape {
         case .list:
             let count = hub.filter == 1 ? hub.snapshot.pending :
                 hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count
-            desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * 105)
+            desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row)
         case .detail(let key):
             if let item = hub.snapshot.find(key) {
                 let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
@@ -332,8 +358,10 @@ struct PanelReveal: Shape {
             let extra: CGFloat = hub.expanded ? width + 6 : (peeking ? 282 : 0)
             let w = strip.railWidth + extra
             let h = hub.expanded ? max(strip.railHeight, height) : strip.railHeight
-            let x = hub.placement == .left ? visible.minX + margin : visible.maxX - w - margin
-            target = NSRect(x: x, y: visible.midY - h / 2, width: w, height: h)
+            target = EdgeDock.rail(in: visible, right: hub.placement == .right, width: w, height: h)
+        } else if let band {
+            target = band.frame(in: screen.frame, cardWidth: hub.expanded ? width : (peeking ? 282 : 0),
+                                extraHeight: hub.expanded ? height + 4 : (peeking ? 34 : 0))
         } else {
             let w = hub.expanded ? width : max(strip.width, peeking ? 282 : 0)
             let h: CGFloat = 52 + (hub.expanded ? height + 4 : (peeking ? 35 : 0))
@@ -343,7 +371,10 @@ struct PanelReveal: Shape {
             let rect = NSRect(x: anchor.x - w / 2, y: anchor.y - h, width: w, height: h)
             target = confined(rect, to: visible.insetBy(dx: 4, dy: 4))
         }
-        let level: NSWindow.Level = .floating
+        // Above the menu bar only for the attached strip. Floating windows
+        // and side rails respect menu items and the Dock's visible work area.
+        let level: NSWindow.Level = band == nil ? .floating :
+            NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         if panel.level != level { panel.level = level }
         panel.present(target, on: screen)
         placePet()

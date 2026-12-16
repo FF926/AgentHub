@@ -6,16 +6,21 @@ import SwiftUI
 @MainActor
 enum FeedbackChecks {
     static func run() throws {
+        try scrollChecks()
         let motionError = HubClient.Failure(message: "消息动效时间或降级策略异常。")
         guard let jump = NoticePulse(seq: 1, effect: "bounce", policy: .normal, start: 1),
               let breathe = NoticePulse(seq: 2, effect: "breathe", policy: .normal, start: 1),
+              let held = NoticePulse(seq: 3, effect: "breathe", policy: .normal,
+                                     pendingWhileCollapsed: true, start: 1),
               NoticePulse(seq: 3, effect: "off", policy: .normal) == nil,
               NoticePulse(seq: 3, effect: "bounce", policy: .economical) == nil,
               NoticePulse(seq: 3, effect: "breathe", policy: .still) == nil,
-              jump.sample(at: 1) == .init(), jump.sample(at: 160_000_001).lift > 3,
-              breathe.sample(at: 750_000_001).glow > 0.99,
-              breathe.sample(at: 750_000_001).lift == 0,
-              jump.sample(at: 3_000_000_001) == .init(),
+              jump.sample(at: 1) == .init(), jump.sample(at: 55_000_001).lift > 2.7,
+              breathe.sample(at: 500_000_001).glow > 0.99,
+              breathe.sample(at: 500_000_001).lift == 0,
+              held.sample(at: 10_500_000_001).glow > 0.99,
+              held.sample(at: 10_000_000_001).glow < 0.46,
+              jump.sample(at: 550_000_001) == .init(),
               breathe.sample(at: 3_000_000_001) == .init() else { throw motionError }
 
         let quotaError = HubClient.Failure(message: "额度预警颜色或多周期显示异常。")
@@ -55,5 +60,32 @@ enum FeedbackChecks {
                   center.alphaComponent > 0.99 else { throw surfaceError }
         }
         print("AgentHub macOS pulse timing, low quota thresholds and opaque collapse clips passed")
+    }
+
+    private static func scrollChecks() throws {
+        let fail = HubClient.Failure(message: "会话滚动反向、边界或顺序锁定异常。")
+        let down = SessionWheel(from: 100, delta: 90, limit: 600, prior: nil, start: 0)
+        let positions = (0...12).map { down.position(at: UInt64($0) * 10_000_000) }
+        guard positions.first == 100, positions.last == 190, positions == positions.sorted(),
+              positions[3] > 100, positions[3] < 190 else { throw fail }
+        let current = positions[3]
+        let again = SessionWheel(from: current, delta: 30, limit: 600, prior: down, start: 0)
+        let up = SessionWheel(from: current, delta: -30, limit: 600, prior: again, start: 0)
+        let top = SessionWheel(from: 30, delta: -200, limit: 100, prior: nil, start: 0)
+        let bottom = SessionWheel(from: 30, delta: 200, limit: 100, prior: nil, start: 0)
+        guard again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,
+              top.target == 0, bottom.target == 100,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 217,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 7,
+              SessionWheel.anchor(y: 0, old: ["a"], new: ["b", "a"]) == nil else { throw fail }
+        let rows = try HubClient.snapshot().sorted
+        let ids = rows.map(\.id)
+        let order = SessionOrder()
+        order.hover(true, ids: ids)
+        guard ids.count > 1, order.arrange(Array(rows.reversed())).map(\.id) == ids else { throw fail }
+        order.reset()
+        guard order.arrange(Array(rows.reversed())).map(\.id) == Array(ids.reversed()) else { throw fail }
+        try ListScrollProbe.checkNative(ids: ids)
+        print("AgentHub macOS smooth wheel, reversal, anchor and stable session order passed")
     }
 }

@@ -41,14 +41,6 @@ extension Session {
         default: return "link.badge.plus"
         }
     }
-    var iconName: String {
-        switch agent.lowercased() {
-        case "claude code": return "claude"
-        case "zcode": return "zcode"
-        case "antigravity": return "antigravity"
-        default: return "codex"
-        }
-    }
     var agentTint: Color { agent.lowercased().contains("claude") ? .orange : .sky }
 }
 
@@ -110,8 +102,7 @@ private struct Ring: View {
                         .rotationEffect(.degrees(-90))
                 }
             }
-            Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                .frame(width: 16, height: 16)
+            AgentLogo(agent: item.agent, side: 16)
         }
         .frame(width: 26, height: 26)
         .overlay(alignment: .bottomTrailing) {
@@ -127,20 +118,21 @@ private struct Ring: View {
 }
 
 @MainActor
-private struct Quota: View {
+struct Quota: View {
     @ObservedObject var hub: HubState
     let item: AgentInfo
     let width: CGFloat
     @State private var hover = false
+    private func openQuota() {
+        hub.usageAnchor = item.agent
+        hub.open(.usage)
+    }
     var body: some View {
-        Button {
-            hub.usageAnchor = item.agent
-            hub.open(.usage)
-        } label: {
+        Button(action: openQuota) {
             HStack(spacing: width < 73 ? 3 : 6) {
                 Ring(item: item)
-                if hub.snapshot.options.showUsage, let value = item.stripValue {
-                    Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
+                if width >= 52, hub.snapshot.options.showUsage, let value = item.stripValue {
+                    Text(value).monospacedDigit().font(.system(size: width < 73 ? 11 : 13, weight: .medium))
                         .foregroundColor(readingTint(item.leading))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -150,6 +142,7 @@ private struct Quota: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .overlay(DragSurface(click: openQuota, moved: { hub.moveHUD(false) }))
         .onHover { inside in
             hover = inside
             hub.previewQuota(item.agent, inside: inside)
@@ -187,7 +180,7 @@ private struct Peek: View {
 }
 
 @MainActor
-private struct Bar: View {
+struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
     @State private var messageHover = false
@@ -240,7 +233,7 @@ private struct Bar: View {
                 VStack(spacing: 8) {
                     contents(metrics)
                 }
-                .frame(width: hub.snapshot.options.showUsage ? 98 : 39).padding(.vertical, 9)
+                .frame(width: metrics.railWidth).padding(.vertical, 9)
             } else {
                 HStack(spacing: 5) {
                     contents(metrics)
@@ -256,7 +249,9 @@ private struct Bar: View {
     var body: some View {
         let metrics = hub.strip
         return Group {
-            if vertical {
+            if let band = hub.topBand, hub.placement == .top {
+                NotchStrip(hub: hub, band: band, inbox: badge)
+            } else if vertical {
                 VStack(spacing: 9) { strip(metrics); badge }
                     .frame(width: metrics.railWidth, height: metrics.railHeight)
             } else {
@@ -282,8 +277,9 @@ private struct SessionHeader: View {
                 Text(item.lastUpdate).monospacedDigit().lineLimit(1).fixedSize()
             }.font(.system(size: 11, weight: .medium)).foregroundColor(.dim)
             HStack(spacing: 6) {
-                Text(item.conversationTitle).font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1).truncationMode(.tail).help(item.conversationTitle)
+                let title = item.conversationTitle
+                Text(title).font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1).truncationMode(.tail).help(title)
                 Spacer(minLength: 2)
                 Label(item.statusTitle, systemImage: item.symbol).foregroundColor(item.tint)
                     .font(.system(size: 11, weight: .medium)).fixedSize()
@@ -301,11 +297,11 @@ private struct SessionCard: View {
     var body: some View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 12) {
-                Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                    .frame(width: 23, height: 23).padding(.top, 2)
+                AgentLogo(agent: item.agent, side: 23).padding(.top, 2)
                 VStack(alignment: .leading, spacing: 5) {
                     SessionHeader(item: item, showAgent: true)
                     let prompt = item.promptPreview
+                    let update = item.updatePreview
                     if !prompt.isEmpty {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text("你").foregroundColor(.running)
@@ -325,8 +321,8 @@ private struct SessionCard: View {
                         }
                         if item.sendingDesktop || item.delivery == "rejected" || item.delivery == "unknown" {
                             Text(item.guidance).lineLimit(1).help(item.guidance).foregroundColor(item.tint)
-                        } else if !item.updatePreview.isEmpty && item.updatePreview != prompt {
-                            Text(item.updatePreview).lineLimit(1).help(item.updatePreview)
+                        } else if !update.isEmpty && update != prompt {
+                            Text(update).lineLimit(1).help(update)
                                 .foregroundColor(item.pending ? .honey : .dim)
                         }
                         Spacer(minLength: 4)
@@ -349,10 +345,12 @@ private struct SessionCard: View {
 @MainActor
 private struct SessionList: View {
     @ObservedObject var hub: HubState
+    @StateObject private var order = SessionOrder()
     var body: some View {
-        let rows = hub.snapshot.sorted.filter {
+        let rows = order.arrange(hub.snapshot.sorted.filter {
             hub.filter == 1 ? $0.pending : hub.filter == 2 ? $0.status == "running" : true
-        }
+        })
+        let ids = rows.map(\.id)
         return Group {
             if rows.isEmpty {
                 VStack(spacing: 15) {
@@ -391,6 +389,10 @@ private struct SessionList: View {
                             SessionCard(item: row, hasDraft: hub.drafts[row.key]?.isEmpty == false) {
                                 hub.openSession(row)
                             }
+                            .frame(height: SessionWheel.row)
+                            .overlay(alignment: .bottom) {
+                                if row.id != ids.last { Divider().padding(.leading, 45) }
+                            }
                             .contextMenu {
                                 Button("查看此会话") { hub.openSession(row) }
                                 if row.canOpenOriginal && !hub.snapshot.demo {
@@ -403,10 +405,13 @@ private struct SessionList: View {
                                         .offset(x: 1, y: 14).allowsHitTesting(false)
                                 }
                             }
-                            if row.id != rows.last?.id { Divider().padding(.leading, 45) }
                         }
                     }
+                    .background(ListScrollBridge(hub: hub, order: order, ids: ids))
                 }
+                .onHover { order.hover($0, ids: ids) }
+                .onDisappear { order.reset() }
+                .transaction { $0.animation = nil }
             }
         }
     }
@@ -726,7 +731,7 @@ private struct Detail: View {
     private func identity(_ row: Session) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Image(row.iconName).renderingMode(.original).resizable().scaledToFit().frame(width: 23, height: 23)
+                AgentLogo(agent: row.agent, side: 23)
                 VStack(alignment: .leading, spacing: 4) {
                     SessionHeader(item: row)
                     HStack(spacing: 6) {
@@ -1084,8 +1089,7 @@ private struct AgentUsage: View {
     private var heading: some View {
         let active = hub.snapshot.refreshingAll == true || hub.snapshot.refreshingAgent == item.agent
         return HStack(spacing: 6) {
-            Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                .frame(width: 18, height: 18)
+            AgentLogo(agent: item.agent, side: 18)
             Text(item.agent).font(.system(size: 14, weight: .semibold))
             Text(hub.snapshot.demo ? "演示" : (active ? "刷新中…" : item.subtitle))
                 .font(.system(size: 11)).foregroundColor(item.available == true ? .running : .dim)
@@ -1160,7 +1164,7 @@ private struct TokenBreakdown: View {
             hub.openSession(row)
         } label: {
             HStack(spacing: 7) {
-                Image(row.iconName).resizable().scaledToFit().frame(width: 15, height: 15)
+                AgentLogo(agent: row.agent, side: 15)
                 Text(row.project.isEmpty ? row.agent : row.project).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
                 GeometryReader { g in
@@ -1248,8 +1252,7 @@ private struct DesktopSetup: View {
 
     private func header(_ agent: String, connected: Bool, installed: Bool = false) -> some View {
         HStack(spacing: 7) {
-            Image(agent == "ZCode" ? "zcode" : "antigravity")
-                .renderingMode(.original).resizable().scaledToFit().frame(width: 17, height: 17)
+            AgentLogo(agent: agent, side: 17)
             Text(agent).fontWeight(.medium)
             Text(connected ? "已连接" : (installed ? "已安装，等待连接" : "未连接"))
                 .font(.system(size: 11)).foregroundColor(connected ? .running : .dim)
@@ -1425,8 +1428,15 @@ private struct Preferences: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { hub.setPlacement($0) })) {
-                    ForEach(Placement.allCases, id: \.self) { place in Text(place.rawValue).tag(place) }
+                    ForEach(Placement.allCases, id: \.self) { place in
+                        Text(place == .top && hub.snapshot.options.island ? "顶部灵动岛" : place.rawValue).tag(place)
+                    }
                 }.pickerStyle(.segmented)
+                Text("拖动图标或消息气泡到顶边、左边或右边自动吸附。顶部灵动岛为摄像头预留空间。")
+                    .font(.caption).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+                Toggle("在 Dock 显示 AgentHub", isOn: Binding(
+                    get: { hub.showInDock }, set: { hub.setDockVisible($0) }
+                )).help("关闭后仍可点击菜单栏中的水獭图标。")
                 NoticePreferences(hub: hub)
                 Toggle("显示桌面宠物", isOn: $hub.pet)
                 PetPreferences(hub: hub)
@@ -1467,8 +1477,7 @@ private struct StartView: View {
             hub.selectedAgent = item.agent
         } label: {
             HStack(spacing: 5) {
-                Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
-                    .frame(width: 18, height: 18)
+                AgentLogo(agent: item.agent, side: 18)
                 Text(item.agent).lineLimit(1).minimumScaleFactor(0.75)
             }
         }.buttonStyle(Chip(fg: chosen ? .sky : .white,
@@ -1561,7 +1570,7 @@ private struct Cards: View {
 
     @ViewBuilder private var bodyPage: some View {
         switch hub.page {
-        case .list: SessionList(hub: hub)
+        case .list: SessionList(hub: hub).id(hub.filter)
         case .interaction:
             VStack(spacing: 16) {
                 Text("此请求已结束或已更新。").foregroundColor(.dim)
@@ -1682,6 +1691,8 @@ struct HUD: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment:
+               hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
         .font(.system(size: 13)).foregroundColor(.white)
         .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())

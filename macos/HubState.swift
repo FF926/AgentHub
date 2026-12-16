@@ -24,7 +24,9 @@ enum Page: Equatable {
     @Published private(set) var snapshot = Snapshot.empty
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
-    @Published private(set) var expanded = false
+    @Published private(set) var expanded = false {
+        didSet { if expanded && pulse?.sustained == true { stopPulse() } }
+    }
     @Published var panelAsleep = false {
         didSet { if panelAsleep { stopPulse() } }
     }
@@ -59,6 +61,7 @@ enum Page: Equatable {
         !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     @Published private(set) var hoverAgent: String?
+    @Published var topBand: TopBand?
     @Published var cardHeight: CGFloat = 480
     @Published var panelWidth: CGFloat = 482
     var preview: AgentInfo? {
@@ -75,13 +78,28 @@ enum Page: Equatable {
     var activateEditor: () -> Void = {}
     var resignEditor: () -> Void = {}
     var hooksReady = false
-    let icon = Bundle.main.url(forResource: "otter", withExtension: "png")
-        .flatMap { NSImage(contentsOf: $0) } ?? NSImage(size: NSSize(width: 28, height: 28))
+    let icon = AppArtwork.otter
+    @Published private(set) var showInDock = UserDefaults.standard.bool(forKey: "showInDock")
+
+    /// Preserve menu-bar-only operation by default. Changing activation
+    /// policy keeps the status item, conversations and floating panels alive.
+    func setDockVisible(_ visible: Bool, persist: Bool = true) {
+        let policy: NSApplication.ActivationPolicy = visible ? .regular : .accessory
+        guard NSApp.activationPolicy() == policy || NSApp.setActivationPolicy(policy) else {
+            showInDock = NSApp.activationPolicy() == .regular
+            message = "当前无法更改 Dock 图标，请稍后重试。"
+            return
+        }
+        NSApp.applicationIconImage = AppArtwork.application
+        showInDock = visible
+        if persist { UserDefaults.standard.set(visible, forKey: "showInDock") }
+    }
     private var hoverWork: DispatchWorkItem?
     private var dismissWork: DispatchWorkItem?
     private var previewWork: DispatchWorkItem?
     private var hoveredMeter: String?
     private var hovering = false
+    var listScrolling = false
     private var loaded = false
     private var lastAlert: UInt64 = 0
     @Published private(set) var compact: HubAlert?
@@ -122,16 +140,20 @@ enum Page: Equatable {
 
     private func remind(_ event: HubAlert) {
         if snapshot.options.sound { playNotice(event.waiting) }
+        let hold = event.waiting && !expanded && !snapshot.options.expands(waiting: true)
         guard let cue = NoticePulse(seq: event.seq, effect: snapshot.options.effect,
-                                    policy: .current(snapshot.pet)) else { stopPulse(); return }
+                                    policy: .current(snapshot.pet),
+                                    pendingWhileCollapsed: hold) else { stopPulse(); return }
         pulseEnd?.cancel()
+        pulseEnd = nil
         pulse = cue
+        guard !cue.sustained else { return }
         let end = DispatchWorkItem { [weak self] in
             guard let self, self.pulse == cue else { return }
             self.stopPulse()
         }
         pulseEnd = end
-        DispatchQueue.main.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: cue.start + NoticePulse.duration),
+        DispatchQueue.main.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: cue.start + cue.duration),
                                       execute: end)
     }
 
@@ -206,8 +228,12 @@ enum Page: Equatable {
         let follow = followPrompt(previous: prior, next: next)
         snapshot = next
         if !next.options.banner, compact != nil { compact = nil }
-        if let pulse, next.options.effect != pulse.effect || MotionPolicy.current(next.pet) != .normal {
-            stopPulse()
+        if let pulse {
+            let waiting = next.alerts?.contains {
+                $0.seq == pulse.seq && $0.waiting && $0.resolve(next) != nil
+            } ?? (next.nextWaiting != nil)
+            if next.options.effect != pulse.effect || MotionPolicy.current(next.pet) != .normal ||
+                (pulse.sustained && !waiting) { stopPulse() }
         }
         if let compact, compact.resolve(next) == nil {
             // When a list hint is replaced by a real form, the event is
@@ -256,7 +282,7 @@ enum Page: Equatable {
         remind(event)
         if expanded && page == .interaction(row.key) { layout(); return }
         let sameDetail = page == .detail(row.key)
-        let available = !expanded || (page == .list && !hovering) ||
+        let available = !expanded || (page == .list && !hovering && !listScrolling) ||
             (sameDetail && drafts[row.key]?.isEmpty != false)
         let popup = next.options.expands(waiting: event.waiting)
         if popup && available {
@@ -642,6 +668,10 @@ enum Page: Equatable {
         guard expanded, !pinned else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.hovering, !self.pinned, self.expanded else { return }
+            if self.page == .list && self.listScrolling {
+                self.scheduleCollapse(after: 0.16)
+                return
+            }
             if self.page == .start && !self.prompt.isEmpty { return }
             if case .detail(let key) = self.page, self.drafts[key]?.isEmpty == false ||
                 self.choices[key] != nil || self.snapshot.find(key)?.status == "approval" { return }

@@ -707,9 +707,9 @@ pub fn cancel_queue(v: &Value) -> Option<Value> {
 
 pub const TASK_ROW_HEIGHT: i32 = 104;
 
-/// The final page is allowed to collapse too, but empty states have room for onboarding.
-pub fn panel_height(count: usize, offset: usize) -> i32 {
-    match count.saturating_sub(offset) {
+/// The last viewport stays full so the footer never moves while scrolling.
+pub fn panel_height(count: usize) -> i32 {
+    match count {
         0 => 292,
         rows => 94 + rows.min(4) as i32 * TASK_ROW_HEIGHT,
     }
@@ -1068,21 +1068,15 @@ pub fn follow_notice(before: &Value, after: &Value, current: &Target) -> Option<
 // interactive form after the toast appeared, but a later question in the
 // same conversation must never inherit that toast's click.
 pub fn follow_waiting_preview(before: &Value, after: &Value, key: &Target) -> Option<Target> {
-    fn event_seq(view: &Value, key: &Target) -> Option<u64> {
-        view["alerts"]
-            .as_array()?
-            .iter()
-            .find(|entry| entry["kind"] == "waiting" && target(entry) == *key)?["seq"]
-            .as_u64()
-            .filter(|seq| *seq != 0)
-    }
     if resolve(before, key)?["nativePending"] != true {
         return None;
     }
     let next = follow_notice(before, after, key)?;
     let row = resolve(after, &next)?;
-    (actionable(row) && waiting_notice(row) && event_seq(before, key)? == event_seq(after, &next)?)
-        .then_some(next)
+    (actionable(row)
+        && waiting_notice(row)
+        && waiting_seq(before, key)? == waiting_seq(after, &next)?)
+    .then_some(next)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1191,25 +1185,46 @@ impl Alerts {
     }
 }
 
-/// Two full breaths or three hops. Use a measured time rather than frame
-/// counters so a delayed timer never replays a backlog after a sleep.
-pub fn notice_motion(style: &str, millis: u128, dpi: i32) -> Option<(i32, u8)> {
-    if millis >= 3000 {
-        return None;
-    }
-    let phase = |period| {
-        let x = (millis % period) as f32 / period as f32;
-        (1. - (x * std::f32::consts::TAU).cos()) * 0.5
-    };
+pub fn waiting_seq(view: &Value, key: &Target) -> Option<u64> {
+    view["alerts"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["kind"] == "waiting" && target(entry) == *key)?["seq"]
+        .as_u64()
+        .filter(|seq| *seq != 0)
+}
+
+/// A native question may acquire a form and a new request ID. The event
+/// number stays the same until a new question replaces it.
+pub fn live_pulse(view: &Value, seq: u64) -> bool {
+    view["demo"] != true
+        && seq > 0
+        && view["alerts"].as_array().is_some_and(|list| {
+            list.iter().any(|event| {
+                event["kind"] == "waiting"
+                    && event["seq"] == seq
+                    && resolve(view, &target(event)).is_some_and(waiting_notice)
+            })
+        })
+}
+
+/// A single damped impulse (response 300 ms, damping 0.65) for a new
+/// notification. An unresolved request can sustain a one-second glow.
+pub fn notice_motion(style: &str, millis: u128, dpi: i32, sustained: bool) -> Option<(i32, u8)> {
     match style {
-        "bounce" => {
-            let t = phase(1000);
+        "bounce" if millis < 550 => {
+            let phase = std::f32::consts::TAU * millis as f32 / 300.;
+            let impulse =
+                2.1 * (-0.65 * phase).exp() * ((1. - 0.65_f32.powi(2)).sqrt() * phase).sin();
             Some((
-                (5. * (dpi as f32 / 96.) * t * t).round() as i32,
-                (96. * t) as u8,
+                (4. * dpi as f32 / 96. * impulse).round() as i32,
+                (255. * impulse.abs()).round() as u8,
             ))
         }
-        "breathe" => Some((0, (255. * phase(1500)).round() as u8)),
+        "breathe" if sustained || millis < 3000 => {
+            let t = std::f32::consts::TAU * (millis % 1000) as f32 / 1000.;
+            Some((0, (255. * (0.725 - 0.275 * t.cos())).round() as u8))
+        }
         _ => None,
     }
 }

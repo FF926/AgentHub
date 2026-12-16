@@ -138,18 +138,22 @@ impl Panel {
             return end;
         };
         let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
-        let t = ms / if self.open { 240. } else { 150. };
+        let t = ms / if self.open { 240. } else { 190. };
         if t >= 1. {
             self.transition = None;
             self.presented = end;
             return end;
         }
-        // Never shrink a fully revealed region for a decorative bounce:
-        // that exposes the desktop for several frames at the far edge.
+        // CodeIsland Windows timings. Animate the anchored clip instead of
+        // the alpha of a window containing native edit controls. Match the
+        // critically damped close on Mac; normalize the tail to end exactly
+        // on the compact frame, without an exposed or transparent seam.
         let eased = if self.open {
             1. - (1. - t).powi(3)
         } else {
-            t * t * (3. - 2. * t)
+            let response =
+                |t: f32| 1. - (1. + std::f32::consts::TAU * t) * (-std::f32::consts::TAU * t).exp();
+            response(t) / response(1.)
         };
         self.presented = origin + (end - origin) * eased;
         self.presented
@@ -304,7 +308,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, true);
         let mid = panel.position(at(75));
-        assert_eq!(mid, 0.5);
+        assert!((0.25..0.35).contains(&mid));
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
         let mut previous = mid;
@@ -318,16 +322,16 @@ mod tests {
         assert!(!panel.moving());
         panel.target(at(316), false, true);
         let mut previous = 1.;
-        for ms in 317..466 {
+        for ms in 317..506 {
             let value = panel.position(at(ms));
             assert!((0.0..=previous).contains(&value));
             previous = value;
         }
-        assert_eq!(panel.position(at(466)), 0.);
+        assert_eq!(panel.position(at(506)), 0.);
         assert!(!panel.moving());
-        panel.target(at(467), true, true);
-        panel.target(at(468), true, false);
-        assert_eq!(panel.position(at(468)), 1.);
+        panel.target(at(507), true, true);
+        panel.target(at(508), true, false);
+        assert_eq!(panel.position(at(508)), 1.);
         assert!(!panel.moving());
     }
 }

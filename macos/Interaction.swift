@@ -174,7 +174,7 @@ struct InteractionCard: View {
                 hub.open(.detail(key))
             } label: {
                 HStack(spacing: 8) {
-                    Image(row.iconName).renderingMode(.original).resizable().scaledToFit().frame(width: 18, height: 18)
+                    AgentLogo(agent: row.agent, side: 18)
                     Text(row.agent).fontWeight(.semibold).fixedSize()
                     if !row.project.isEmpty && row.project != row.agent {
                         Text(row.project).foregroundColor(.dim).lineLimit(1).truncationMode(.middle)
