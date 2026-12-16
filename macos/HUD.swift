@@ -895,7 +895,10 @@ private struct Detail: View {
                     if row.canVerify && row.relay != "verify" {
                         Button("连接原会话") { hub.verify(key) }
                     }
-                    if row.readonly && row.agent == "ZCode" && !hub.snapshot.demo {
+                    if row.readonly && (row.agent == "ZCode" || row.agyOrigin == "app") && !hub.snapshot.demo {
+                        if row.agent == "ZCode" && hub.snapshot.desktop?.zcodeConnected == true {
+                            Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
+                        }
                         Button("设置原会话回复") { hub.open(.settings) }
                     } else if row.readonly {
                         Button("检查接入状态") {
@@ -1171,11 +1174,14 @@ private struct DesktopSetup: View {
         return VStack(alignment: .leading, spacing: 7) {
             HStack {
                 header("Antigravity App", connected: desktop?.agyConnected == true, installed: installed)
+                if installed && desktop?.agyConnected != true {
+                    Button("重新绑定…") { requestedAction = "installAgy" }.buttonStyle(Chip(fg: .sky))
+                }
                 Button(installed ? "移除扩展…" : "启用扩展…") {
                     requestedAction = installed ? "removeAgy" : "installAgy"
                 }.buttonStyle(Chip(fg: installed ? .coral : .sky))
             }
-            Text("使用 App 的 Sidecar 发送到原对话。更改后请重启 Antigravity App。独立 IDE 不支持此方式。")
+            Text(desktop?.agyHint ?? "更改后请重启 Antigravity App。独立 IDE 不支持此方式。")
                 .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1187,7 +1193,10 @@ private struct DesktopSetup: View {
                 Button("导出插件…") { requestedAction = "exportZcode" }
                     .buttonStyle(Chip(fg: .sky))
             }
-            Text("在 ZCode 插件市场添加导出的本地目录，安装 AgentHub 插件并授权会话读写（sessions.write）。重新加载扩展后打开原任务。")
+            if let hint = desktop?.zcodeHint {
+                Text(hint).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("在 ZCode 添加导出的本地插件市场，更新插件并允许会话读写。重新加载扩展后打开原任务。")
                 .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
             if folder.hasPrefix("/"), !folder.hasPrefix("//") {
                 HStack(spacing: 7) {
@@ -1239,7 +1248,18 @@ private struct DesktopSetup: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text("原会话回复").font(.headline)
+            HStack {
+                Text("原会话回复").font(.headline)
+                if let version = desktop?.version { Text("v" + version).foregroundColor(.dim) }
+                Spacer()
+                if let note = desktop?.diagnosis {
+                    Button("复制连接诊断") {
+                        let board = NSPasteboard.general
+                        board.clearContents()
+                        hub.message = board.setString(note, forType: .string) ? "已复制连接诊断" : "复制失败"
+                    }.buttonStyle(Chip(fg: .sky))
+                }
+            }
             if !hub.snapshot.watching {
                 Text("使用前请开启本机观察。").foregroundColor(.honey)
             }

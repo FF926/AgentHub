@@ -4,8 +4,8 @@
   "plugins": [
     {
       "name": "agenthub-zcode",
-      "description": "授权后同步近期项目、会话和对话，向所选 ZCode 桌面会话发送消息。",
-      "version": "0.5.1",
+      "description": "开启 AgentHub 本机观察后，请在 ZCode 确认会话读写授权。仅向选中的原会话发送消息。",
+      "version": "0.5.2",
       "category": "productivity",
       "source": "./plugins/agenthub-zcode"
     }

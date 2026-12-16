@@ -2,14 +2,17 @@
 //! https://antigravity.google/docs/sidecars/ documents agentapi on its PATH.
 //! The authenticated AgentHub channel never exposes a general command runner.
 mod config;
+mod launcher;
 pub use config::{install, installed, uninstall};
+use launcher::Launcher;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     env,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    io::Read,
+    process::Stdio,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -20,29 +23,11 @@ fn nonce() -> Result<String, String> {
     Ok(format!("{:032x}", u128::from_be_bytes(id)))
 }
 
-// Only the actual binary on the host-provided PATH. Never let Windows
-// resolve an executable from the sidecar's working directory or use cmd.
-fn agentapi() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "agentapi.exe"
-    } else {
-        "agentapi"
-    };
-    env::split_paths(&env::var_os("PATH")?)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(name))
-        .find(|path| {
-            let Ok(m) = path.metadata() else { return false };
-            #[cfg(unix)]
-            if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 == 0 {
-                return false;
-            }
-            m.is_file()
-        })
-}
-
-fn invoke(program: &Path, id: &str, text: &str, timeout: Duration) -> &'static str {
-    let mut cmd = Command::new(program);
+// agentapi can exit successfully with a JSON error, even for an unknown
+// conversation. Keep raw stdout in this process and never log it or send it
+// back over IPC. A timeout after dispatch is an unknown outcome, not a retry.
+fn invoke(program: &Launcher, id: &str, text: &str, timeout: Duration) -> &'static str {
+    let mut cmd = program.command();
     cmd.args(["send-message", id]);
     if text.starts_with('-') {
         // Markdown lists and horizontal rules must not be parsed as CLI flags.
@@ -50,27 +35,70 @@ fn invoke(program: &Path, id: &str, text: &str, timeout: Duration) -> &'static s
     }
     cmd.arg(text)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
     let Ok(mut child) = cmd.spawn() else {
         return "rejected";
     };
     let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(exit)) if exit.success() => return "accepted",
-            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
-            // The client may have accepted the message before a timeout or
-            // error. Do not retry the prompt or silently start a new thread.
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return "unknown";
+    let result = (|| {
+        let stream = child.stdout.take()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("agentapi-result".into())
+            .spawn(move || {
+                const LIMIT: u64 = 256 * 1024;
+                let mut bytes = Vec::new();
+                if stream.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 <= LIMIT
+                {
+                    let _ = tx.send(bytes);
+                }
+            })
+            .ok()?;
+        let stdout = rx
+            .recv_timeout(timeout.checked_sub(start.elapsed())?)
+            .ok()?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(exit)) => return Some(receipt(&stdout, id, exit.success())),
+                Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(15)),
+                _ => return None,
             }
         }
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result.unwrap_or("unknown")
+}
+
+fn receipt(bytes: &[u8], id: &str, success: bool) -> &'static str {
+    let Ok(reply) = serde_json::from_slice::<Value>(bytes) else {
+        return "unknown";
+    };
+    if reply
+        .get("error")
+        .is_some_and(|v| !v.is_null() && v != "" && v != false)
+    {
+        return "rejected";
+    }
+    let result = &reply["response"]["sendMessage"];
+    if !success || !result.is_object() || !result["error"].is_null() || result["success"] == false {
+        return "unknown";
+    }
+    for key in [
+        "recipientId",
+        "recipient_id",
+        "conversationId",
+        "conversation_id",
+    ] {
+        if result.get(key).is_some_and(|v| v != id) {
+            return "unknown";
+        }
+    }
+    "accepted"
 }
 
 #[derive(Default)]
@@ -128,9 +156,9 @@ impl Receipts {
     }
 }
 
-fn exchange(client: &str, program: &Path, receipts: &mut Receipts) -> bool {
+fn exchange(client: &str, program: &Launcher, receipts: &mut Receipts) -> bool {
     let Ok(response) = crate::ipc::call(json!({
-        "provider":"desktop","agent":"Antigravity","event":"poll","client":client
+        "provider":"desktop","agent":"Antigravity","event":"poll","client":client,"version":env!("CARGO_PKG_VERSION")
     })) else {
         return false;
     };
@@ -158,10 +186,34 @@ pub fn run() {
     let Ok(client) = nonce() else { return };
     let mut receipts = Receipts::default();
     let mut delay = 1;
-    while installed() {
+    let mut transient = 0;
+    loop {
+        // The host can rewrite config.json while it starts sidecars. Only a
+        // verified active configuration may join IPC or send a message.
+        match config::current() {
+            Ok(true) => transient = 0,
+            Err(_) if transient < 5 => {
+                transient += 1;
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            _ => return,
+        }
         // Long poll via a named pipe / Unix domain socket, with offline backoff.
         let start = Instant::now();
-        if agentapi().is_some_and(|program| exchange(&client, &program, &mut receipts)) {
+        let active = match launcher::discover() {
+            Ok(program) => exchange(&client, &program, &mut receipts),
+            Err(status) => {
+                // Send diagnostics even when the actual local sender isn't
+                // available. A status notification must never claim a job.
+                let _ = crate::ipc::call(json!({
+                    "provider":"desktop","agent":"Antigravity","event":"status","client":client,
+                    "status":status,"version":env!("CARGO_PKG_VERSION")
+                }));
+                false
+            }
+        };
+        if active {
             delay = 1;
             thread::sleep(Duration::from_millis(75).saturating_sub(start.elapsed()));
         } else {
@@ -207,6 +259,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn never_confirm_an_error_or_the_wrong_recipient() {
+        for (output, code_ok, state) in [
+            (
+                r#"{"response":{"sendMessage":{"recipientId":"abc"}}}"#,
+                true,
+                "accepted",
+            ),
+            (r#"{"response":{"sendMessage":{}}}"#, true, "accepted"),
+            (
+                r#"{"response":{"sendMessage":{"recipientId":"another"}}}"#,
+                true,
+                "unknown",
+            ),
+            (
+                r#"{"response":{"sendMessage":{"recipientId":"abc"}}}"#,
+                false,
+                "unknown",
+            ),
+            (r#"{"error":"trajectory not found"}"#, true, "rejected"),
+            (r#"{"error":{"code":404}}"#, false, "rejected"),
+            ("", true, "unknown"),
+            ("unrecognized response", true, "unknown"),
+        ] {
+            assert_eq!(receipt(output.as_bytes(), "abc", code_ok), state);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn fake_agentapi_receives_only_arguments_and_exact_markdown() {
@@ -225,27 +305,29 @@ case "$3" in
 esac
 test "$#" = 3 || exit 3
 printf %s "$3" > "$0.prompt"
+printf %s '{"response":{"sendMessage":{"recipientId":"abc"}}}'
 "#,
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let deadline = Duration::from_secs(2);
+        let api = Launcher::test(&exe);
         for prompt in [
             "# 地图\n\n**完成**，写入 `$HOME`；'quote'",
             "- 列表\n- 下一步",
         ] {
-            assert_eq!(invoke(&exe, "abc", prompt, deadline), "accepted");
+            assert_eq!(invoke(&api, "abc", prompt, deadline), "accepted");
             assert_eq!(
                 std::fs::read_to_string(root.join("agentapi.prompt")).unwrap(),
                 prompt
             );
         }
-        assert_eq!(invoke(&exe, "abc", "error", deadline), "unknown");
+        assert_eq!(invoke(&api, "abc", "error", deadline), "unknown");
         assert_eq!(
-            invoke(&exe, "abc", "timeout", Duration::from_millis(5)),
+            invoke(&api, "abc", "timeout", Duration::from_millis(5)),
             "unknown"
         );
         std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(invoke(&exe, "abc", "missing", deadline), "rejected");
+        assert_eq!(invoke(&api, "abc", "missing", deadline), "rejected");
     }
 }

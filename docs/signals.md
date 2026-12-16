@@ -1,4 +1,4 @@
-# AgentHub 0.5.1 Alpha 接入指南
+# AgentHub 0.5.2 Alpha 接入指南
 
 ## 套餐额度
 
@@ -32,18 +32,20 @@
 
 先在 AgentHub 设置打开本机观察并退出演示。以下两种连接使用同一系统用户的本机通道。选择会话，核对项目、标题、上一条消息和编号后确认发送。发送会使用原客户端账号和权限，可能消耗额度。无需把账号或密钥交给 AgentHub。
 
+打开设置中的「原会话回复」检查连接。「复制连接诊断」可提供程序与插件版本、本机通道、观察状态、授权或接口问题、ZCode 可写数量，不含会话编号、目录和聊天内容。仅安装插件或能看见本机历史并不代表已收到可写会话。先确认没有旧版进程占用通道。
+
 ### Antigravity App
 
 1. 将解压后的程序放到固定目录，Mac 请把 AgentHub.app 放到应用程序目录。在 AgentHub 设置中启用 Antigravity App 扩展并确认。安装向 `~/.gemini/config/sidecars/agenthub-reply/` 添加启动配置，在全局配置中启用它。已有全局配置需要更改时先备份。移动可执行文件后请重新安装。
 2. 完全退出并重新启动 Antigravity App。它负责启动 Sidecar、提供 [agentapi](https://antigravity.google/docs/sidecars/) 及管理事件记录。无需单独运行命令行或打开网络端口。确认设置显示已连接，并在 App 里打开一个近期有本机记录的原对话。
 3. AgentHub 只把已确认的文本发给原 App 对话编号。若有多个来源使用同一个编号、无法确认归属、客户端未提供 agentapi 或找不到日志，停止发送。独立 IDE 会话不使用此接口。
-4. 要停用，在 AgentHub 设置中移除扩展，再重启原客户端。若当前程序版本更新后路径变化，重新启用。不会改写第三方 Sidecar 条目。
+4. 要停用，在 AgentHub 设置中移除扩展，再重启原客户端。若当前程序版本更新后路径变化，使用「启用扩展」或「重新绑定」，完全重启 App。Windows 支持识别指向本机语言服务器的官方 agentapi.bat 转发格式，直接调用可执行程序，消息不经过命令解释器。不会改写第三方 Sidecar 条目。
 
 ### ZCode 桌面
 
 1. 在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
-2. 安装 `agenthub-zcode`，检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
-3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件报告最多 32 条符合条件的近期桌面会话。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
+2. 安装或更新 `agenthub-zcode` 到 0.5.2。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
+3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件每批报告最多 32 条可写任务，优先核对当前打开的完整会话编号。若近期列表未收录它，插件会向宿主查询该编号的摘要。点击「重新核对」只会刷新身份和权限，草稿不会自动发送。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
 4. 插件只读取可见的对话和预览，调用原任务的发送接口。排队不意味着已经执行。审批和问题仍需在原客户端处理。停用时请在 ZCode 的插件管理关闭或卸载此扩展。
 
 ### 发送和隐私

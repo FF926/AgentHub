@@ -1,4 +1,4 @@
-//! Private local transport for an explicitly configured Claude hook. No HTTP or TCP server.
+//! Private local transport for desktop extensions and hooks. No HTTP or TCP server.
 //! Per-launch key in the user's profile. Authenticate both peers *before* reading hook content.
 use hmac::{Hmac, Mac};
 #[cfg(windows)]
@@ -20,13 +20,71 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     thread,
 };
 
 const LIMIT: usize = 256 * 1024;
+
+// UI state only, not proof that any particular integration has authenticated.
+// No paths, OS messages or request content are sent to the UI.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Availability {
+    Offline,
+    Starting,
+    Ready,
+    Busy,
+    Invalid,
+    Retrying,
+}
+
+static START: Mutex<()> = Mutex::new(());
+static STATE: AtomicU8 = AtomicU8::new(Availability::Offline as u8);
+
+pub(crate) fn status() -> &'static str {
+    match STATE.load(Ordering::Acquire) {
+        x if x == Availability::Starting as u8 => "starting",
+        x if x == Availability::Ready as u8 => "ready",
+        x if x == Availability::Busy as u8 => "busy",
+        x if x == Availability::Invalid as u8 => "invalid",
+        x if x == Availability::Retrying as u8 => "retrying",
+        _ => "offline",
+    }
+}
+
+fn publish(next: Availability) {
+    if STATE.swap(next as u8, Ordering::AcqRel) != next as u8 {
+        crate::bridge::ipc_changed();
+    }
+}
+
+fn profile(
+    explicit: Option<PathBuf>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    // A restricted child environment may lack LOCALAPPDATA/HOME. Do not
+    // override an explicit directory or search other users' profiles.
+    let base = explicit
+        .or_else(|| {
+            let user = home()?;
+            Some(if cfg!(windows) {
+                user.join("AppData").join("Local")
+            } else {
+                user
+            })
+        })
+        .filter(|p| p.is_absolute())
+        .ok_or_else(invalid)?;
+    Ok(base.join(if cfg!(windows) {
+        "AgentHub"
+    } else {
+        ".agenthub"
+    }))
+}
+
 type Secret = [u8; 32];
 type Sign = Hmac<Sha256>;
 fn invalid() -> io::Error {
@@ -38,20 +96,15 @@ fn random() -> io::Result<Secret> {
     Ok(x)
 }
 pub(crate) fn location() -> io::Result<PathBuf> {
-    let base = env::var_os(if cfg!(windows) {
-        "LOCALAPPDATA"
-    } else {
-        "HOME"
-    })
-    .ok_or_else(invalid)?;
-    let p = PathBuf::from(base).join(if cfg!(windows) {
-        "AgentHub"
-    } else {
-        ".agenthub"
-    });
-    if !p.is_absolute() {
-        return Err(invalid());
-    }
+    let p = profile(
+        env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        })
+        .map(PathBuf::from),
+        env::home_dir,
+    )?;
     let b = fs::DirBuilder::new();
     #[cfg(unix)]
     let mut b = b;
@@ -179,26 +232,70 @@ pub fn call(data: Value) -> io::Result<Value> {
     receive(&mut s)
 }
 pub fn listen() -> io::Result<()> {
+    let _start = START.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(status(), "ready" | "retrying") {
+        return Err(io::Error::new(io::ErrorKind::AddrInUse, "AgentHub 已启动"));
+    }
+    publish(Availability::Starting);
+    let result = start_listener();
+    if let Err(e) = &result {
+        publish(match e.kind() {
+            io::ErrorKind::AddrInUse => Availability::Busy,
+            io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied => Availability::Invalid,
+            _ => Availability::Offline,
+        });
+    }
+    result
+}
+
+fn start_listener() -> io::Result<()> {
     let dir = location()?;
     let mut opt = OpenOptions::new();
     opt.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     opt.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let lock = opt.open(dir.join("instance.lock"))?;
-    lock.try_lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::AddrInUse, "AgentHub 已启动"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "AgentHub 已启动"))
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
     let key = random()?;
     let listener = listen_at(&dir, &key)?;
     let mut f = opt.open(dir.join("channel"))?;
     f.set_len(0)?;
     f.write_all(&key)?;
     f.flush()?;
+    drop(f);
+    publish(Availability::Ready);
     thread::Builder::new()
         .name("agenthub-ipc".into())
         .spawn(move || {
             let _guard = lock;
             let count = Arc::new(AtomicUsize::new(0));
-            while let Ok(stream) = listener.accept() {
+            // A single cancelled client or transient OS resource error must
+            // not close the listener, drop the instance lock, and silently
+            // disconnect every integration until the next GUI launch.
+            let mut delay = 50;
+            loop {
+                let stream = match listener.accept() {
+                    Ok(stream) => {
+                        delay = 50;
+                        publish(Availability::Ready);
+                        stream
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        publish(Availability::Retrying);
+                        thread::sleep(std::time::Duration::from_millis(delay));
+                        delay = (delay * 2).min(2_000);
+                        continue;
+                    }
+                };
                 #[cfg(unix)]
                 let stream = stream.0;
                 if count.load(Ordering::Relaxed) >= 16 {
@@ -225,6 +322,22 @@ pub fn listen() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_fallback_is_only_for_missing_variables() {
+        let user = env::temp_dir().join("AgentHub-test-user");
+        assert!(profile(None, || None).is_err());
+        assert!(profile(Some("relative".into()), || Some(user.clone())).is_err());
+        let conventional = if cfg!(windows) {
+            user.join("AppData/Local/AgentHub")
+        } else {
+            user.join(".agenthub")
+        };
+        assert_eq!(profile(None, || Some(user.clone())).unwrap(), conventional);
+        let custom = user.join("local");
+        assert!(profile(Some(custom.clone()), || None)
+            .unwrap()
+            .starts_with(custom));
+    }
     #[test]
     fn reject_oversized_or_truncated() {
         assert!(receive(&mut &u32::MAX.to_be_bytes()[..]).is_err());

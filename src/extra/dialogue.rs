@@ -31,7 +31,7 @@ fn page(mut latest: Vec<Value>, limit: usize, clipped: bool) -> Page {
 
 pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
     let (source, id) = key.split_once(':')?;
-    if !valid_id(id) {
+    if !(valid_id(id) || (source == "zcode" && valid_db_session(id))) {
         return None;
     }
     let limit = limit.clamp(1, crate::history::MAX_MESSAGES);

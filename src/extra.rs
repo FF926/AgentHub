@@ -2,6 +2,7 @@
 //! cards. The full selected transcript is read separately, on demand.
 mod antigravity;
 mod dialogue;
+mod workspace;
 use crate::observe::{caption, snippet};
 pub(crate) use antigravity::{agy_app_exists, agy_cli_idle};
 pub(crate) use dialogue::history;
@@ -17,6 +18,7 @@ use std::{
     ptr,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub(crate) use workspace::same_workspace;
 
 const WEEK: u64 = 7 * 86400;
 const TRANSCRIPT_BYTES: u64 = 192 * 1024;
@@ -26,6 +28,22 @@ fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+// ZCode accepts opaque dotted IDs in both current and legacy format. Keep
+// this exception strictly on the parameterized SQL path, never on filenames.
+fn valid_db_session(id: &str) -> bool {
+    valid_id(id)
+        || (id.len() <= 128
+            && !id.contains("..")
+            && id
+                .strip_prefix("sess_")
+                .or_else(|| id.strip_prefix("session_"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                }))
 }
 fn plain(path: &Path) -> Option<fs::Metadata> {
     let md = path.symlink_metadata().ok()?;
@@ -309,7 +327,7 @@ impl Session {
         }
     }
     fn row(&self, agent: &str, id: &str, now: u64) -> Option<(String, Value)> {
-        if !valid_id(id)
+        if !(valid_id(id) || (agent == "ZCode" && valid_db_session(id)))
             || self.time == 0
             || self.time > now + 60
             || now.saturating_sub(self.time) > WEEK
@@ -434,7 +452,7 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
                            WHERE 1{cond} ORDER BY rowid DESC LIMIT 256"
         );
         db.query(&sql, |s| {
-            if valid_id(s.text(0)) {
+            if valid_id(s.text(0)) || (zcode && valid_db_session(s.text(0))) {
                 if s.n(4) == 1 {
                     if !sessions.contains_key(s.text(0)) {
                         hidden.insert(s.text(0).to_owned());
@@ -803,6 +821,26 @@ pub fn scan() -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dotted_zcode_ids_are_opaque_database_keys_only() {
+        for id in ["sess_x.y", "session_legacy.594e9b9d"] {
+            assert!(valid_db_session(id));
+            assert!(!valid_id(id));
+        }
+        for bad in [
+            "..",
+            "sess_a..b",
+            "session_/x",
+            r"sess_x\y",
+            "sess_../x",
+            "abc.def",
+            "session_中文",
+            "sess_x.1' ",
+        ] {
+            assert!(!valid_db_session(bad));
+        }
+    }
+
     fn memory(sql: &[&str]) -> Db {
         let db = Db::connect(":memory:", 6).unwrap();
         for statement in sql {

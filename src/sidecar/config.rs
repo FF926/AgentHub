@@ -18,7 +18,7 @@ const CHANGED: &str = "Antigravity 设置正在变化，请稍后重试。";
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn home() -> Option<PathBuf> {
+pub(super) fn home() -> Option<PathBuf> {
     env::var_os("GEMINI_CLI_HOME")
         .map(PathBuf::from)
         .filter(|v| v.is_absolute())
@@ -250,12 +250,21 @@ fn update(base: &Path, executable: &Path, on: bool) -> Result<(), String> {
     {
         return Err(CONFLICT.into());
     }
-    if previous.is_some_and(|v| v != &json!({"enabled":true}) && v != &json!({"enabled":false})) {
-        return Err(CONFLICT.into());
+    // App settings can attach the optional projectId field even for
+    // send-only sidecars. Keep it on upgrade. Never change the target project.
+    if let Some(entry) = previous {
+        if !entry["enabled"].is_boolean()
+            || entry.get("projectId").is_some_and(|p| !p.is_string())
+            || entry
+                .as_object()
+                .is_none_or(|obj| obj.keys().any(|k| k != "enabled" && k != "projectId"))
+        {
+            return Err(CONFLICT.into());
+        }
     }
     let config_changed = if on {
         let changed = previous.is_none_or(|v| v["enabled"] != true);
-        global["sidecars"][NAME] = json!({"enabled":true});
+        global["sidecars"][NAME]["enabled"] = json!(true);
         changed
     } else if let Some(list) = global["sidecars"].as_object_mut() {
         let removed = list.remove(NAME).is_some();
@@ -293,11 +302,27 @@ fn enabled(base: &Path, executable: &Path) -> Result<bool, String> {
     let files = Files::open(base, false)?;
     let own = parse(&read(&files.own)?.ok_or(BLOCKED)?)?;
     let global = parse(&read(&files.global)?.ok_or(BLOCKED)?)?;
-    Ok(own == manifest(executable) && global["sidecars"][NAME]["enabled"] == true)
+    let configured = Path::new(own["command"].as_str().ok_or(CONFLICT)?);
+    if !configured.is_absolute()
+        || own != manifest(configured)
+        || global["sidecars"][NAME]["enabled"] != true
+    {
+        return Ok(false);
+    }
+    // The App can canonicalize paths before launch (macOS /private, Windows
+    // verbatim paths). A different version's path must still require repair.
+    Ok(configured == executable
+        || fs::canonicalize(configured)
+            .ok()
+            .is_some_and(|path| fs::canonicalize(executable).is_ok_and(|current| current == path)))
+}
+
+pub(super) fn current() -> Result<bool, String> {
+    enabled(&home().ok_or(BLOCKED)?, &program()?)
 }
 
 pub fn installed() -> bool {
-    home().is_some_and(|dir| program().and_then(|p| enabled(&dir, &p)).unwrap_or(false))
+    current().unwrap_or(false)
 }
 
 pub fn install() -> Result<String, String> {
@@ -385,6 +410,23 @@ mod tests {
         }
         assert!(replace(&files.global, Some(b"{ }"), Some(b"{\"new\":true}")).is_err());
         assert_eq!(fs::read_to_string(&files.global).unwrap(), "{}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn upgrading_the_sidecar_path_preserves_the_app_project() {
+        let (base, files, path) = fixture();
+        update(&base, &path, true).unwrap();
+        let mut global = parse(&fs::read(&files.global).unwrap()).unwrap();
+        global["sidecars"][NAME] = json!({"enabled":false,"projectId":"selected-project"});
+        fs::write(&files.global, encode(&global).unwrap()).unwrap();
+        let new = base.join("new install").join("AgentHub");
+        assert!(!enabled(&base, &new).unwrap());
+        update(&base, &new, true).unwrap();
+        assert!(enabled(&base, &new).unwrap());
+        assert!(!enabled(&base, &path).unwrap());
+        let global = parse(&fs::read(&files.global).unwrap()).unwrap();
+        assert_eq!(global["sidecars"][NAME]["projectId"], "selected-project");
         fs::remove_dir_all(base).unwrap();
     }
 

@@ -156,6 +156,101 @@ async function mockApi() {
     stop.abort();
 }
 
+async function focusedCatalog() {
+    const stop = new AbortController();
+    const { ctx, control } = fixture();
+    const bridge = adapter(ctx, stop.signal);
+    const item = (id, changes = {}) => ({
+        ...control.summary, session: { ...control.ref, sessionId: id }, ...changes,
+    });
+    const other = Array.from({ length: 36 }, (_, i) => item('session_old.' + i));
+    const read = ctx.sessions.readSession;
+    let lookups = 0;
+    ctx.sessions.readSession = async input => {
+        if (input.view === 'summary') lookups++;
+        if (input.view === 'messages' && input.session.sessionId !== sessionId) {
+            return { view: 'messages', session: input.session, messages: [] };
+        }
+        return read(input);
+    };
+    control.visible = [...other, control.summary];
+    const list = await bridge.snapshot();
+    assert.equal(list.length, 32);
+    assert.equal(list[0].sessionId, 'session_old.0');
+    assert.ok(bridge.report().diagnostics.some(d => d.sessionId === sessionId && d.reason === 'limit'));
+    assert.equal((await bridge.handle(message('outside'))).status, 'rejected');
+    const focus = () => bridge.snapshot(stop.signal, sessionId);
+    assert.equal((await focus())[0].sessionId, sessionId);
+    assert.equal(lookups, 0, 'In-page focus should reuse discovery');
+    assert.equal((await bridge.handle(message('prioritized'))).status, 'accepted');
+
+    // An old task outside the discovery page must resolve by the full ID
+    // through the host. A different ID in the same project is never a match.
+    control.visible = other;
+    const [focused] = await focus();
+    assert.equal(focused.sessionId, sessionId);
+    assert.equal(lookups, 2);
+    assert.equal((await bridge.handle(message('older'))).status, 'accepted');
+    assert.equal(lookups, 3, 'Dispatch must re-read the current summary');
+    control.summary.session = { ...control.ref, sessionId: 'session_other' };
+    assert.ok(!(await focus()).some(item => item.sessionId === sessionId));
+    assert.deepEqual(bridge.report().diagnostics[0], { sessionId, reason: 'missing' });
+    assert.equal((await bridge.handle(message('mismatch'))).status, 'rejected');
+    control.summary.session = control.ref;
+    control.summary.taskType = 'subagent_child';
+    assert.ok(!(await focus()).some(item => item.sessionId === sessionId));
+    assert.ok(!JSON.stringify(bridge.report()).includes(sessionId));
+    delete control.summary.taskType;
+
+    const invalidCwd = process.platform === 'win32' ? '/remote/project' : 'C:\\remote\\project';
+    const seen = lookups;
+    control.visible = [
+        item(sessionId, { availableActions: ['readSession'] }),
+        item('sess_dup'), item('sess_dup'),
+        item('sess_archived', { archived: true }),
+        item('sess_remote', { availableActions: [] }),
+        item('sess_nested', { parentSessionId: sessionId }), item('sess_nested'),
+        item('sess_unsafe..id'), item('session_has/path'),
+        item('sess_bad', { session: { ...control.ref, sessionId: 'sess_bad', workspacePath: invalidCwd } }),
+        item('sess_ok'),
+    ];
+    assert.deepEqual((await focus()).map(s => s.sessionId), ['sess_ok']);
+    assert.deepEqual(bridge.report(), { seenCount: 6, diagnostics: [
+        { sessionId, reason: 'readonly' }, { sessionId: 'sess_dup', reason: 'ambiguous' },
+        { sessionId: 'sess_archived', reason: 'archived' }, { sessionId: 'sess_remote', reason: 'remote' },
+        { sessionId: 'sess_bad', reason: 'workspace' },
+    ] });
+    assert.equal(lookups, seen);
+    assert.equal((await bridge.handle(message('readonly'))).status, 'rejected');
+    assert.equal(control.sent.length, 2);
+    control.visible = [];
+    ctx.sessions.readSession = async () => { throw Object.assign(new Error('private'), { code: 'forbidden' }); };
+    assert.deepEqual(await focus(), []);
+    assert.deepEqual(bridge.report().diagnostics, [{ sessionId, reason: 'permission' }]);
+    const grant = Object.assign(new Error('grant'), { code: 'not-granted' });
+    ctx.sessions.readSession = async () => { throw grant; };
+    await assert.rejects(focus(), error => error === grant);
+    control.visible = [control.summary];
+    await assert.rejects(bridge.snapshot(), error => error === grant);
+    stop.abort();
+}
+
+async function slowPreviews() {
+    const stop = new AbortController();
+    const { ctx, control } = fixture();
+    const bridge = adapter(ctx, stop.signal);
+    const read = ctx.sessions.readSession;
+    const stuck = () => new Promise(() => {});
+    ctx.sessions.listProjects = stuck;
+    ctx.sessions.readSession = input => input.view === 'messages' ? stuck() : read(input);
+    const [row] = await bridge.snapshot();
+    assert.equal(row.sessionId, sessionId);
+    assert.equal(row.lastUser, undefined);
+    assert.equal((await bridge.handle(message('no-preview'))).status, 'accepted');
+    assert.equal(control.sent.length, 1);
+    stop.abort();
+}
+
 async function mockPoll() {
     const { ctx, control } = fixture();
     const stop = new AbortController();
@@ -220,16 +315,18 @@ async function mockFrame(forge = false) {
     stream.push(a.subarray(0, 7));
     process.nextTick(() => stream.push(a.subarray(7)));
     const call = exchange(stream, key, challenge, new AbortController().signal);
-    if (forge) await assert.rejects(call);
+    if (forge) await assert.rejects(call, { agentHubCode: 'IPC_AUTH' });
     else assert.deepEqual(await call, reply);
     assert.equal(writes, forge ? 1 : 2);
 }
 
 await mockApi();
+await focusedCatalog();
+await slowPreviews();
 await mockPoll();
 await mockFrame();
 await mockFrame(true);
-console.log('PASS ZCode extension fixture: authenticated IPC framing, workspace/identity checks, native send, duplicate protection, history paging, private content filtering.');
+console.log('PASS ZCode extension fixture: authenticated IPC framing, exact focus, diagnostics, slow previews, workspace/identity checks, native send, duplicate protection, history paging, private content filtering.');
 
 async function integrated(hub) {
     const windows = process.platform === 'win32';

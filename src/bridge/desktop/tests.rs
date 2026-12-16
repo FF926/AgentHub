@@ -109,6 +109,8 @@ fn connection_cannot_send_to_ide_or_ambiguous_transcript() {
         },
     );
     assert!(target(&h, "obs").is_some());
+    h.items.get_mut("obs").unwrap().row["status"] = json!("stale");
+    assert!(target(&h, "obs").is_some());
     for origin in ["ide", "conflict", "unknown", "cli"] {
         h.items.get_mut("obs").unwrap().row["agyOrigin"] = json!(origin);
         assert!(target(&h, "obs").is_none());
@@ -182,4 +184,91 @@ fn closed_or_child_rows_are_not_reintroduced_by_the_same_desktop_sample() {
         assert!(h.desktop.suppressed(key, &json!({"updated":10})));
         assert!(!h.desktop.suppressed(key, &json!({"updated":11})));
     }
+}
+
+#[test]
+fn one_bad_workspace_does_not_erase_other_tasks_but_an_ambiguous_id_is_blocked() {
+    let cwd = std::env::current_dir().unwrap();
+    let record = |id: &str, dir: &str| json!({"sessionId":id,"cwd":dir,"targetKey":"f".repeat(32)});
+    let local = cwd.to_str().unwrap();
+    let rows = ztargets(&json!([
+        record(ID, local),
+        record("sess_secondary", "relative"),
+        record("sess_z.03", local),
+        record("session_old.3", local),
+        record(ID, "invalid"),
+        record("sess_x..y", local)
+    ]))
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains_key("sess_z.03") && rows.contains_key("session_old.3"));
+}
+
+#[test]
+fn revocation_blocks_unclaimed_sends_and_diagnostics_are_sanitized() {
+    let mut h = fixture();
+    let cmd = send(&h);
+    let data = json!({"version":"0.5.2","title":"PRIVATE","status":"grantRequired"});
+    let before = h.desktop.peers[ZC].sessions.clone();
+    h.submit(&cmd).unwrap();
+    assert!(!diagnostics::problem(
+        &mut h,
+        ZC,
+        "another-desktop",
+        &data,
+        "grantRequired"
+    ));
+    assert!(!diagnostics::problem(&mut h, ZC, CLIENT, &data, "PRIVATE"));
+    assert!(diagnostics::problem(
+        &mut h,
+        ZC,
+        CLIENT,
+        &data,
+        "grantRequired"
+    ));
+    let snap = h.snapshot();
+    assert_eq!(snap["desktop"]["zcodeStatus"], "grantRequired");
+    assert_eq!(snap["desktop"]["zcodeWritable"], 0);
+    let note = string(&snap["desktop"], "diagnosis");
+    for needle in [
+        "PRIVATE",
+        "地图任务",
+        "第一条",
+        ID,
+        std::env::current_dir().unwrap().to_str().unwrap(),
+    ] {
+        assert!(!note.contains(needle));
+    }
+    assert_eq!(snap["sessions"][0]["delivery"], "rejected");
+    assert!(snap["sessions"][0]["readonly"] == true);
+    assert!(register(&mut h, ZC, CLIENT, before).is_some());
+    diagnostics::online(&mut h, ZC, &data);
+    assert!(take(&mut h, ZC, CLIENT)["job"].is_null());
+    assert!(h.submit(&cmd).is_err());
+    assert_eq!(h.snapshot()["desktop"]["zcodeWritable"], 2);
+}
+
+#[test]
+fn focus_is_only_sent_to_zcode_and_does_not_itself_authorize_a_reply() {
+    let mut h = fixture();
+    let cmd = send(&h);
+    let id = string(&cmd, "id");
+    let signal = register(&mut h, ZC, CLIENT, HashMap::new()).unwrap();
+    assert!(focus(&h).is_none());
+    h.timeline.select(id, 32);
+    refocus(&mut h);
+    assert!(signal.try_recv().is_ok());
+    assert_eq!(reply(&h, ZC, json!({"ok":true}))["focusSessionId"], ID);
+    assert!(reply(&h, ZC, json!({"ok":false}))["focusSessionId"].is_null());
+    assert!(reply(&h, AG, json!({"ok":true}))["focusSessionId"].is_null());
+    diagnostics::online(
+        &mut h,
+        ZC,
+        &json!({"diagnostics":[{"sessionId":ID,"reason":"archived"}]}),
+    );
+    let snap = h.snapshot();
+    assert!(string(&snap["sessions"][0], "replyHint").contains("已归档"));
+    assert!(h.submit(&cmd).is_err());
+    h.stop_watch();
+    assert!(focus(&h).is_none());
 }

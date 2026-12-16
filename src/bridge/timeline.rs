@@ -112,7 +112,7 @@ impl State {
         self.live.remove(id);
         self.close(Some(id));
     }
-    fn select(&mut self, id: &str, limit: usize) {
+    pub(super) fn select(&mut self, id: &str, limit: usize) {
         if self.focus.as_ref().is_none_or(|f| f.id != id) {
             self.focus = Some(Focus {
                 id: id.to_owned(),
@@ -143,7 +143,11 @@ pub(super) fn handle(j: &Value) -> Result<(), String> {
                 .as_u64()
                 .unwrap_or(32)
                 .clamp(1, MAX_MESSAGES as u64) as usize;
+            let first = h.timeline.focused_id() != Some(id);
             h.timeline.select(id, limit);
+            if first {
+                desktop::refocus(h);
+            }
         }
         h.changed();
         Ok(())

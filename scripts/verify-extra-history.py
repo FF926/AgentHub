@@ -19,6 +19,10 @@ def check(ok, reason):
         raise AssertionError(reason)
 
 
+def db_session(agent):
+    return "session_legacy.594e9b9d" if agent == "zcode" else "test"
+
+
 def fixture(root):
     now = int(time.time() * 1000)
     for folder, sid in (("antigravity", "app"), ("antigravity-cli", "cli"), ("antigravity-ide", "ide"),
@@ -52,6 +56,7 @@ def fixture(root):
     for agent, file in (("zcode", ".zcode/cli/db/db.sqlite"), ("opencode", ".local/share/opencode/opencode.db")):
         path = root / file
         path.parent.mkdir(parents=True, exist_ok=True)
+        sid = db_session(agent)
         db = sqlite3.connect(path)
         try:
             db.executescript("""
@@ -59,16 +64,16 @@ def fixture(root):
                 CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT, sequence INT);
                 CREATE TABLE part(message_id TEXT, session_id TEXT, data TEXT, sequence INT);
             """)
-            db.execute("INSERT INTO session VALUES(?,?,?,?)", ("test", str(root / "海洋工程"), now, agent+"巡检"))
+            db.execute("INSERT INTO session VALUES(?,?,?,?)", (sid, str(root / "海洋工程"), now, agent+"巡检"))
             db.execute("ALTER TABLE session ADD COLUMN parent_id TEXT")
-            db.execute("INSERT INTO session VALUES(?,?,?,?,?)", ("child", str(root), now, "HIDDEN", "test"))
+            db.execute("INSERT INTO session VALUES(?,?,?,?,?)", ("child", str(root), now, "HIDDEN", sid))
             for n, role in enumerate(("user", "assistant")):
                 mid = "mid_" + str(n)
                 data = dict(role=role, finish="stop", time=dict(created=now, completed=now))
-                db.execute("INSERT INTO message VALUES(?,?,?,?,?)", (mid, "test", now, json.dumps(data), n))
+                db.execute("INSERT INTO message VALUES(?,?,?,?,?)", (mid, sid, now, json.dumps(data), n))
                 for kind, label in (("text", agent+role), ("reasoning", "HIDDEN"), ("tool", "HIDDEN")):
                     db.execute("INSERT INTO part VALUES(?,?,?,?)",
-                               (mid, "test", json.dumps(dict(type=kind, text=label)), 0))
+                               (mid, sid, json.dumps(dict(type=kind, text=label)), 0))
             db.commit()
         finally:
             db.close()
@@ -147,7 +152,7 @@ def verify(hub):
                               and "引用结束" in excerpt["draft"], "Context exceeded selected window")
                         check(len(snapshot()) == 6, "Preparing a draft must not start a new session")
                 for agent in ("opencode", "zcode"):
-                    key = agent + ":test"
+                    key = agent + ":" + db_session(agent)
                     check(rows[key]["project"] == "海洋工程" and rows[key].get("title") == agent+"巡检"
                           and rows[key].get("lastUser") == agent+"user", "Wrong database list preview")
                     page = history(key, 10)

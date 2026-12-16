@@ -287,7 +287,8 @@ struct AgentInfo: Decodable, Identifiable {
 struct Snapshot: Decodable {
     struct Desktop: Decodable {
         let agyInstalled, agyConnected, zcodeConnected: Bool
-        let zcodePath: String?
+        let zcodePath, version, agyHint, zcodeHint, diagnosis: String?
+        let zcodeWritable: Int?
     }
     let sessions: [Session]
     let notice: String

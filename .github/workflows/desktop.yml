@@ -76,6 +76,7 @@ jobs:
           python_bin=python3
           if [[ "$RUNNER_OS" == "Windows" ]]; then python_bin=python; fi
           "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub
+          node scripts/verify-zhost.mjs
           node scripts/verify-zplugin.mjs --hub target/debug/agenthub
           "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub
           "$python_bin" scripts/verify-zcode-quota.py --hub target/debug/agenthub

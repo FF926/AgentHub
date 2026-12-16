@@ -28,7 +28,7 @@ fn choose(
 }
 
 pub(super) fn read(db: &Db, id: &str, limit: usize) -> Option<Page> {
-    if !valid_id(id) {
+    if !valid_db_session(id) {
         return None;
     }
     db.query("BEGIN", |_| {})?;
@@ -252,7 +252,7 @@ impl CardBatch {
                     } else {
                         owners.get(mid).copied().unwrap_or("")
                     };
-                    if !valid_id(sid) || !valid_id(mid) {
+                    if !valid_db_session(sid) || !valid_id(mid) {
                         return;
                     }
                     let Some(parts) = self.prompts.get_mut(&(sid.to_owned(), mid.to_owned()))

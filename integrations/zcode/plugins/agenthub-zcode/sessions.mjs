@@ -1,10 +1,11 @@
 // ZCode extension API 1.3+, sessions protocol 1. The host owns the session
 // and enforces permissions. We never open, clone, resume or approve a session.
 import { createHash } from 'node:crypto';
-import { posix, win32 } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 
 const SECRET = /bearer |authorization:|cookie:|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|token[=:]|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|sk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
-const SID = /^(?:sess|session)_[A-Za-z0-9_-]+$/;
+const SID = /^(?:sess|session)_[A-Za-z0-9._-]+$/;
+const validId = id => typeof id === 'string' && id.length <= 128 && SID.test(id) && !id.includes('..');
 const MAX_ROWS = 32;
 const MAX_PAYLOAD = 246 * 1024; // leave space for the IPC envelope
 const size = obj => Buffer.byteLength(JSON.stringify(obj)) + 1;
@@ -34,21 +35,40 @@ function delegated(item, id, task) {
         .some(k => typeof item[k] === 'string' && item[k].trim() && item[k] !== id);
 }
 
-function usable(row) {
+// Do not register paths from another OS. In particular win32.isAbsolute('/tmp')
+// accepts a drive-relative path which the native listener rejects.
+function workspace(cwd) {
+    return typeof cwd === 'string' && cwd.length <= 4096 && isAbsolute(cwd) &&
+        !/[\0-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(cwd) &&
+        (process.platform !== 'win32' || /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(cwd));
+}
+
+function restriction(row) {
     const ref = row?.session;
+    if (ref?.kind !== 'app' || !validId(ref.sessionId)) return 'unsupportedId';
     const task = row?.taskType ?? row?.task_type ?? ref?.taskType ?? ref?.task_type;
-    return ref?.kind === 'app' && typeof ref.sessionId === 'string' &&
-        ref.sessionId.length <= 128 && SID.test(ref.sessionId) &&
-        typeof ref.workspacePath === 'string' && ref.workspacePath.length <= 4096 &&
-        !/[\0-\x1f\u202a-\u202e\u2066-\u2069]/.test(ref.workspacePath) &&
-        (posix.isAbsolute(ref.workspacePath) || win32.isAbsolute(ref.workspacePath)) &&
-        !delegated(row, ref.sessionId, task) && !delegated(ref, ref.sessionId, task) &&
-        !row.archived && Array.isArray(row.availableActions) &&
-        row.availableActions.includes('readSession') && row.availableActions.includes('sendToSession');
+    if (delegated(row, ref.sessionId, task) || delegated(ref, ref.sessionId, task)) return 'child';
+    if (row.archived) return 'archived';
+    // App discovery advertises remote sources with an empty action list.
+    if (Array.isArray(row.availableActions) && !row.availableActions.length) return 'remote';
+    if (!Array.isArray(row.availableActions) || !row.availableActions.includes('readSession') ||
+        !row.availableActions.includes('sendToSession')) return 'readonly';
+    if (!workspace(ref.workspacePath)) return 'workspace';
+    return '';
 }
 
 function checked(condition) {
     if (!condition) throw new Error('ZCode target unavailable');
+}
+
+// Slow optional reads must not cost every other session its writable lease.
+async function within(ms, promise) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('ZCode lookup timed out')), ms);
+    });
+    try { return await Promise.race([promise, timeout]); }
+    finally { clearTimeout(timer); }
 }
 
 // Messages are paginated oldest first. A first page alone is not a preview
@@ -63,6 +83,7 @@ async function tail(sessions, ref, limit, signal, pages) {
         signal.throwIfAborted();
         const result = await sessions.readSession({ session: ref, view: 'messages', limit: 160,
             ...(cursor ? { cursor } : {}) });
+        signal.throwIfAborted();
         checked(result.view === 'messages' && same(result.session, ref) &&
             Array.isArray(result.messages) && result.messages.length <= 160);
         for (const m of result.messages) {
@@ -100,60 +121,123 @@ export function adapter(ctx, owner) {
     const previews = new Map();
     const used = new Set();
     let offered = new Map();
+    let report = { seenCount: 0, diagnostics: [] };
 
-    async function snapshot(signal = owner) {
+    async function snapshot(signal = owner, focusSessionId) {
         signal.throwIfAborted();
-        const { sessions } = await api.listSessions({ limit: 64 });
+        const { sessions } = await api.listSessions({ limit: 128 });
         checked(Array.isArray(sessions));
+        signal.throwIfAborted();
+        const catalog = new Map();
+        for (const item of sessions) {
+            const id = item?.session?.sessionId;
+            if (!validId(id)) continue;
+            // Duplicate IDs from different sources cannot be resolved by ID.
+            // Keep descendants hidden even in a duplicate group.
+            const previous = catalog.get(id);
+            if (previous?.reason === 'child') continue;
+            const reason = restriction(item);
+            catalog.set(id, { item, reason: previous && reason !== 'child' ? 'ambiguous' : reason });
+        }
+        const diagnostics = [];
+        const candidates = [];
+        let skipped = 0;
+        const diagnose = (sessionId, reason) => {
+            if (reason === 'child') return;
+            skipped++;
+            if (diagnostics.length < 128) diagnostics.push({ sessionId, reason });
+        };
+        const consider = (id, { item, reason }) => {
+            if (reason) diagnose(id, reason);
+            else if (candidates.length >= MAX_ROWS) diagnose(id, 'limit');
+            else candidates.push(item);
+        };
+        // The user may be reading an older task from local history. Prioritize
+        // that exact ID, even outside the discovery page. Never retry a denied,
+        // ambiguous or delegated catalog entry through a different selector.
+        if (validId(focusSessionId)) {
+            if (catalog.has(focusSessionId)) {
+                consider(focusSessionId, catalog.get(focusSessionId));
+                catalog.delete(focusSessionId);
+            } else {
+                try {
+                    const result = await within(1500, api.readSession({ sessionId: focusSessionId, view: 'summary' }));
+                    if (result?.view !== 'summary' || result.summary?.session?.sessionId !== focusSessionId) {
+                        diagnose(focusSessionId, 'missing');
+                    } else consider(focusSessionId, { item: result.summary, reason: restriction(result.summary) });
+                } catch (error) {
+                    if (error?.code === 'not-granted') throw error;
+                    diagnose(focusSessionId, error?.code === 'forbidden' ? 'permission' : 'unavailable');
+                }
+            }
+        }
+        signal.throwIfAborted();
+        for (const [id, entry] of catalog) consider(id, entry);
+
         const projects = new Map();
-        if (api.listProjects) {
-            try {
+        const optional = [];
+        if (candidates.length && api.listProjects) {
+            optional.push((async () => {
                 const result = await api.listProjects({});
                 for (const row of result.projects) {
                     const { sourceServerId, projectId } = row.project;
                     projects.set(JSON.stringify([sourceServerId, projectId]), display(row.title, 100));
                 }
-            } catch { /* directory name is still available */ }
+            })());
         }
-        const counts = new Map();
-        for (const { session: ref } of sessions) {
-            counts.set(ref.sessionId, (counts.get(ref.sessionId) || 0) + 1);
+        const previewSignal = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+        let reads = 4;
+        for (const item of candidates) {
+            const ref = item.session;
+            const revision = JSON.stringify([identity(ref), item.updatedAt, item.status]);
+            const cached = previews.get(ref.sessionId);
+            if (cached?.revision === revision) continue;
+            previews.delete(ref.sessionId);
+            if (!reads) continue;
+            reads--;
+            // A late read can only update this revision, never another target.
+            const entry = { revision, value: {} };
+            previews.set(ref.sessionId, entry);
+            optional.push(tail(api, ref, 12, previewSignal, 3).then(page => {
+                entry.value = preview(page.messages);
+            }));
         }
+        if (optional.length) {
+            // Ordinary preview failures do not invalidate the catalog. A
+            // revoked host grant does, even if the catalog was just read.
+            const batch = optional.map(p => p.catch(error => {
+                if (error?.code === 'not-granted') throw error;
+            }));
+            try { await within(250, Promise.all(batch)); }
+            catch (error) { if (error?.code === 'not-granted') throw error; }
+        }
+        signal.throwIfAborted();
         const targets = new Map();
         const rows = [];
         let budget = MAX_PAYLOAD;
-        let reads = 4;
-        for (const item of sessions) {
-            signal.throwIfAborted();
+        for (const item of candidates) {
             const ref = item.session;
-            if (!usable(item) || counts.get(ref.sessionId) !== 1) continue;
             const { sessionId, workspacePath: cwd } = ref;
-            const revision = JSON.stringify([identity(ref), item.updatedAt, item.status]);
-            // Read only a few changed previews per poll. Detailed history is
-            // fetched separately when the user opens a specific conversation.
-            if (previews.get(sessionId)?.revision !== revision && reads > 0) {
-                reads--;
-                let value = {};
-                try { value = preview((await tail(api, ref, 12, signal, 3)).messages); }
-                catch { /* listing and sending can work without a transcript */ }
-                previews.set(sessionId, { revision, value });
-            }
             const row = {
                 sessionId, cwd, targetKey: targetKey(ref),
                 title: display(item.title, 160),
                 project: projects.get(JSON.stringify([ref.sourceServerId, ref.project?.projectId])) ||
-                    display(win32.basename(cwd), 100) || 'ZCode',
+                    display(basename(cwd), 100) || 'ZCode',
                 updated: Math.max(0, Math.floor(Date.parse(item.updatedAt) / 1000) || 0),
                 status: ['running', 'needs_attention'].includes(item.status) ? 'running' : 'done',
-                ...(previews.get(sessionId)?.revision === revision ? previews.get(sessionId).value : {}),
+                ...previews.get(sessionId)?.value,
             };
-            if (size(row) > budget) break;
-            budget -= size(row);
+            const bytes = size(row);
+            if (bytes > budget) {
+                diagnose(sessionId, 'limit');
+                continue;
+            }
+            budget -= bytes;
             rows.push(row);
             targets.set(sessionId, ref);
-            if (rows.length >= MAX_ROWS) break;
         }
         for (const id of previews.keys()) if (!targets.has(id)) previews.delete(id);
+        report = { seenCount: targets.size + skipped, diagnostics };
         offered = targets;
         return rows;
     }
@@ -171,13 +255,13 @@ export function adapter(ctx, owner) {
             // Re-resolve by the host's ID, compare origin and workspace, then
             // pass the complete immutable reference to the native operation.
             const result = await api.readSession({ sessionId, view: 'summary' });
-            checked(result.view === 'summary' && usable(result.summary) && same(result.summary.session, ref));
+            checked(result.view === 'summary' && !restriction(result.summary) && same(result.summary.session, ref));
             signal.throwIfAborted();
             if (kind === 'history') {
                 const n = Number.isInteger(job.limit) ? Math.min(256, Math.max(1, job.limit)) : 32;
                 const page = await tail(api, ref, n, signal, 24);
                 const cached = previews.get(sessionId);
-                if (cached && n >= 12) cached.value = preview(page.messages);
+                if (cached && n >= 12) previews.set(sessionId, { ...cached, value: preview(page.messages) });
                 return { ...response, status: 'accepted', ...page };
             }
 
@@ -195,5 +279,5 @@ export function adapter(ctx, owner) {
         return response;
     }
 
-    return { snapshot, handle };
+    return { snapshot, handle, report: () => report };
 }

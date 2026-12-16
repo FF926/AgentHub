@@ -6,6 +6,7 @@ use crate::history::{message, Page};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
+mod diagnostics;
 mod setup;
 pub(super) use setup::setup;
 
@@ -48,6 +49,7 @@ struct Receipt {
 #[derive(Default)]
 pub(super) struct State {
     peers: HashMap<String, Peer>,
+    reports: HashMap<String, diagnostics::Report>,
     jobs: VecDeque<Job>,
     receipts: HashMap<String, Receipt>,
     suppressed: HashMap<String, u64>,
@@ -72,7 +74,7 @@ impl State {
     }
     pub(super) fn dismiss(&mut self, id: &str, row: &Value) {
         let key = string(row, "sourceId");
-        if matches!(key.split_once(':'), Some(("zcode" | "antigravity" | "opencode", sid)) if valid(sid))
+        if matches!(key.split_once(':'), Some(("zcode" | "antigravity" | "opencode", sid)) if valid(sid) || (key.starts_with("zcode:") && valid_zid(sid)))
         {
             if self.suppressed.len() >= 256 {
                 self.suppressed.clear();
@@ -103,7 +105,7 @@ impl State {
         };
         if delta.get("agent").is_some_and(|agent| agent != ZC)
             || delta.get("sourceId").is_some_and(|id| id != key)
-            || (!string(&delta, "cwd").is_empty() && delta["cwd"] != live["cwd"])
+            || (!string(&delta, "cwd").is_empty() && !workspace(&delta, live))
             || delta["hiddenChild"] == true
         {
             return delta;
@@ -140,6 +142,7 @@ impl State {
     }
     pub(super) fn disconnect(&mut self) {
         self.peers.clear();
+        self.reports.clear();
         self.jobs.clear();
         self.receipts.clear();
         self.suppressed.clear();
@@ -169,6 +172,22 @@ fn valid(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
+fn workspace(row: &Value, live: &Value) -> bool {
+    crate::extra::same_workspace(string(row, "cwd"), string(live, "cwd"))
+}
+fn valid_zid(sid: &str) -> bool {
+    sid.len() <= 128
+        && sid
+            .strip_prefix("sess_")
+            .or_else(|| sid.strip_prefix("session_"))
+            .is_some_and(|tail| {
+                !tail.is_empty()
+                    && !tail.contains("..")
+                    && tail
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            })
+}
 fn field(s: &str, n: usize) -> String {
     message("user", s, 0).map_or_else(String::new, |v| short(string(&v, "text"), n))
 }
@@ -184,7 +203,8 @@ fn target<'a>(h: &'a Hub, id: &str) -> Option<(&'a Peer, &'a str, &'a str, &'a s
     let key = e.key.as_deref()?;
     if key != string(r, "sourceId")
         || e.sender.is_some()
-        || !matches!(status(r), "running" | "done" | "error")
+        || !(matches!(status(r), "running" | "done" | "error")
+            || (status(r) == "stale" && r["agent"] == AG && r["agyOrigin"] == "app"))
     {
         return None;
     }
@@ -195,14 +215,18 @@ fn target<'a>(h: &'a Hub, id: &str) -> Option<(&'a Peer, &'a str, &'a str, &'a s
         ZC => {
             let sid = key.strip_prefix("zcode:")?;
             let info = p.sessions.get(sid)?;
-            if !string(r, "cwd").is_empty() && r["cwd"] != info["cwd"] {
+            if !string(r, "cwd").is_empty() && !workspace(r, info) {
                 return None;
             }
             (sid, string(info, "targetKey"))
         }
         _ => return None,
     };
-    if !valid(sid)
+    if !(if agent == ZC {
+        valid_zid(sid)
+    } else {
+        valid(sid)
+    }) || h.hidden(r)
         || h.items
             .values()
             .any(|v| v.sender.is_some() && v.row["sourceId"] == key)
@@ -236,6 +260,7 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     let d = &h.desktop;
     out["desktop"] = json!({"agyInstalled":!h.testing && d.installed,"agyConnected":permitted(h) && d.online(AG).is_some(),
         "zcodeConnected":permitted(h) && d.online(ZC).is_some(),"zcodePath":if h.testing{""}else{d.exported.as_str()}});
+    diagnostics::decorate(h, &mut out["desktop"]);
     let Some(rows) = out["sessions"].as_array_mut() else {
         return;
     };
@@ -258,6 +283,8 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
             } else {
                 "将发送到原 ZCode 任务，忙时由客户端排队。"
             });
+        } else if let Some(note) = diagnostics::unavailable(h, &id, r) {
+            r["replyHint"] = json!(note);
         }
         if let Some(rec) = d.receipts.get(&id) {
             r["delivery"] = json!(rec.status);
@@ -409,6 +436,7 @@ fn finish(h: &mut Hub, job: Job, reply: &Value) {
     h.changed();
 }
 fn expire(h: &mut Hub) {
+    diagnostics::expire_reports(h);
     let now = Instant::now();
     let count = h.desktop.peers.len();
     h.desktop.peers.retain(|_, p| p.seen.elapsed() < LEASE);
@@ -436,7 +464,9 @@ fn monitor(h: &mut Hub) -> bool {
             thread::sleep(Duration::from_secs(4));
             if !mutate(|h| {
                 expire(h);
-                h.desktop.timer = !h.desktop.peers.is_empty() || !h.desktop.jobs.is_empty();
+                h.desktop.timer = !h.desktop.peers.is_empty()
+                    || !h.desktop.jobs.is_empty()
+                    || !h.desktop.reports.is_empty();
                 h.desktop.timer
             }) {
                 break;
@@ -451,20 +481,27 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
         return None;
     }
     let mut out = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for src in rows {
         let sid = string(src, "sessionId");
         let cwd = string(src, "cwd");
         let binding = string(src, "targetKey");
-        if !valid(sid)
-            || !(sid.starts_with("sess_") || sid.starts_with("session_"))
-            || binding.len() != 32
+        // One invalid or remote workspace must not hide every other task.
+        // Conflicting IDs are ineligible as a group, regardless of row order.
+        if !valid_zid(sid) {
+            continue;
+        }
+        if !seen.insert(sid) {
+            out.remove(sid);
+            continue;
+        }
+        if binding.len() != 32
             || !binding.bytes().all(|b| b.is_ascii_hexdigit())
             || cwd.chars().any(char::is_control)
             || cwd.chars().count() > 4096
-            || !std::path::Path::new(cwd).is_absolute()
-            || out.contains_key(sid)
+            || !crate::extra::same_workspace(cwd, cwd)
         {
-            return None;
+            continue;
         }
         let mut row = json!({"targetKey":binding, "cwd":cwd,"agent":ZC,"sessionId":sid,"sourceId":format!("zcode:{sid}"),
             "status":if src["status"]=="running"{"running"}else{"done"},
@@ -509,11 +546,14 @@ fn sync_rows(h: &mut Hub, rows: &HashMap<String, Value>) {
             sender: None,
         });
         let r = &mut e.row;
-        if !string(r, "cwd").is_empty() && r["cwd"] != src["cwd"] {
+        if !string(r, "cwd").is_empty() && !workspace(r, src) {
             continue;
         }
         let old = r.clone();
         merge(r, src, String::new(), true);
+        if !string(&old, "cwd").is_empty() {
+            r["cwd"] = old["cwd"].clone();
+        }
         set_route(r, "", String::new());
         // The extension host (not the database title or project name) owns this identity.
         if *r != old {
@@ -619,6 +659,63 @@ fn ack(h: &mut Hub, agent: &str, client: &str, v: &Value) -> bool {
     finish(h, job, v);
     true
 }
+// Only share the focused local ZCode ID with the authenticated ZCode
+// extension. This is a lookup hint, never a write target or send request.
+fn focus(h: &Hub) -> Option<&str> {
+    if !permitted(h) {
+        return None;
+    }
+    let id = h.timeline.focused_id()?;
+    let entry = h.items.get(id)?;
+    let key = entry.key.as_deref()?;
+    let sid = key.strip_prefix("zcode:")?;
+    (entry.row["agent"] == ZC
+        && entry.row["sourceId"] == key
+        && valid_zid(sid)
+        && !h.hidden(&entry.row)
+        && h.visible(id))
+    .then_some(sid)
+}
+
+pub(super) fn refocus(h: &mut Hub) {
+    if focus(h).is_none() {
+        return;
+    }
+    if let Some(p) = h.desktop.peers.get_mut(ZC) {
+        if let Some(sender) = p.signal.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+pub(super) fn recheck(j: &Value) -> Result<(), String> {
+    mutate(|h| {
+        if !permitted(h) {
+            return Err("请先退出演示并开启本机观察。".into());
+        }
+        let id = string(j, "id");
+        if h.timeline.focused_id() != Some(id) || !h.visible(id) {
+            return Err("请重新打开原会话。".into());
+        }
+        if focus(h).is_none() {
+            return Err("此编号不是可核对的 ZCode 桌面会话。".into());
+        }
+        if h.desktop.online(ZC).is_none() {
+            return Err(string(&h.snapshot()["desktop"], "zcodeHint").into());
+        }
+        refocus(h);
+        h.changed();
+        Ok(())
+    })
+}
+fn reply(h: &Hub, agent: &str, mut out: Value) -> Value {
+    if agent == ZC && out["ok"] == true {
+        if let Some(sid) = focus(h) {
+            out["focusSessionId"] = json!(sid);
+        }
+    }
+    out
+}
 /// Reachable only through the mutually authenticated per-launch socket.
 /// The consumer has no method to start a send, grant permission or launch a task.
 pub(crate) fn handle(data: &Value) -> Value {
@@ -628,22 +725,36 @@ pub(crate) fn handle(data: &Value) -> Value {
         return json!({"ok":false});
     }
     match string(data, "event") {
-        "ready" => json!({"ok":permitted(&guard())}),
+        "ready" => {
+            let h = guard();
+            let ok = permitted(&h) && h.desktop.online(agent).is_none_or(|p| p.client == client);
+            reply(&h, agent, json!({"ok":ok,"diagnostics":true}))
+        }
+        "status" => {
+            json!({"ok":mutate(|h|diagnostics::problem(h,agent,client,data,string(data,"status")))})
+        }
         "poll" => {
             let sessions = if agent == ZC {
                 let Some(rows) = ztargets(&data["sessions"]) else {
+                    mutate(|h| diagnostics::problem(h, agent, client, data, "badList"));
                     return json!({"ok":false});
                 };
                 rows
             } else {
                 HashMap::new()
             };
-            let Some(rx) = mutate(|h| register(h, agent, client, sessions)) else {
+            let Some(rx) = mutate(|h| {
+                let rx = register(h, agent, client, sessions)?;
+                diagnostics::online(h, agent, data);
+                Some(rx)
+            }) else {
                 return json!({"ok":false});
             };
             match rx.recv_timeout(POLL) {
-                Ok(()) => mutate(|h| take(h, agent, client)),
-                Err(mpsc::RecvTimeoutError::Timeout) => json!({"ok":true,"job":null}),
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => mutate(|h| {
+                    let out = take(h, agent, client);
+                    reply(h, agent, out)
+                }),
                 Err(_) => json!({"ok":false}),
             }
         }

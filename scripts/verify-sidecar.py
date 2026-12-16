@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from threading import Timer
@@ -21,7 +22,7 @@ from threading import Timer
 APP = "18223fee-6a14-4250-8008-185ad1acf5d2"
 IDE = "0a22a0ef-19a0-4510-9832-f22b0df8a572"
 CLASH = "bac7f748-e91e-4561-808f-138ae2f9d790"
-TEXT = '# 继续检查\n\n**坐标系统** 和 `投影`，保留 "EPSG" 及 $HOME。'
+TEXT = '# 继续检查\n\n**坐标系统** 和 `投影`，保留 "EPSG" 及 $HOME、%USERPROFILE%、! & |。'
 NAME = "agenthub-reply"
 
 
@@ -44,16 +45,32 @@ def launcher(root):
     stub.write_text(r"""
 use std::io::Write;
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if cfg!(any(windows, target_os = "macos")) {
+        assert_eq!(args.remove(0), "agentapi");
+    }
     let mut f = std::fs::OpenOptions::new()
         .create(true).append(true).open(std::env::var_os("TEST_TRACE").unwrap()).unwrap();
     writeln!(f, "{}", args.join("\0")).unwrap();
     assert_eq!(args.len(), 3);
     assert_eq!(args[0], "send-message");
+    println!(r#"{{"response":{{"sendMessage":{{"recipientId":"{}"}}}}}}"#, args[1]);
 }
 """, encoding="utf-8")
-    exe = root / ("agentapi.exe" if os.name == "nt" else "agentapi")
+    exe = root / ("test.exe" if os.name == "nt" else "test-api")
     subprocess.run(["rustc", "--edition=2021", stub, "-o", exe], check=True, cwd=root, timeout=60)
+    if os.name == "nt":
+        # Real Windows App releases generate this UTF-8 LF wrapper with
+        # an absolute path. There is intentionally no agentapi.exe here.
+        host = root / '程序 测试' / 'antigravity' / 'resources' / 'bin' / 'language_server.exe'
+        host.parent.mkdir(parents=True)
+        exe.rename(host)
+        wrapper = root / '.gemini/antigravity/bin/agentapi.bat'
+        wrapper.parent.mkdir(parents=True)
+        return wrapper, f'@echo off\n"{host}" agentapi %*\n'.encode()
+    if sys.platform == 'darwin':
+        return root / 'language_server', exe
+    return root / 'agentapi', exe
 
 
 def fixture(root):
@@ -73,7 +90,7 @@ def fixture(root):
 
 def delivery(hub, root, env, manifest, manifest_path):
     fixture(root)
-    launcher(root)
+    client_path, activate = launcher(root)
     trace = root / "trace"
     with subprocess.Popen([hub, "--stdio"], env=env, cwd=root, text=True, encoding="utf-8",
                           stdout=subprocess.PIPE, stdin=subprocess.PIPE) as proc:
@@ -107,11 +124,29 @@ def delivery(hub, root, env, manifest, manifest_path):
             before = wait(lambda row: row.get("agyOrigin") == "app")
             check(not before[APP]["canReply"], "App was writable without the Sidecar")
             child_env = dict(env, TEST_TRACE=str(trace), **manifest["env"])
+            if sys.platform == 'darwin':
+                child_env["ANTIGRAVITY_AGENTAPI_EXE"] = str(client_path)
             with subprocess.Popen([manifest["command"], *manifest["args"]], cwd=manifest_path.parent,
                                   env=child_env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 try:
+                    # No writable relay may exist before discovery succeeds.
+                    for _ in range(120):
+                        info = call("snapshot")["desktop"]
+                        if info.get("agyStatus") in ("apiMissing", "launcherUnsupported"):
+                            break
+                        time.sleep(.05)
+                    check(info.get("agyStatus") in ("apiMissing", "launcherUnsupported"),
+                          f"Missing launcher diagnostic {info}")
+                    check(not info["agyConnected"], "Missing launcher reported online")
+                    if isinstance(activate, bytes):
+                        client_path.write_bytes(activate)
+                    else:
+                        activate.rename(client_path)
                     rows = wait(lambda row: row.get("relay") == "desktop" and row["canReply"])
+                    info = call("snapshot")["desktop"]
+                    check(info.get("agyStatus") == "online" and info["agyConnected"],
+                          "Failed to recover from missing launcher")
                     original = rows[APP]
                     check(original["sessionId"] == APP and original["verified"], "Wrong target")
                     for other in (IDE, CLASH):

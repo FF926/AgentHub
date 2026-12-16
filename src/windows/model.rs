@@ -93,7 +93,10 @@ pub fn can_edit(t: &Value) -> bool {
             && can_write(t)
             && t["canReply"] == true
             && t["canText"] == true
-            && matches!(s(t, "status"), "done" | "running" | "error");
+            && (matches!(s(t, "status"), "done" | "running" | "error")
+                || (t["status"] == "stale"
+                    && t["agyOrigin"] == "app"
+                    && t["agent"] == "Antigravity"));
     }
     if agy_route(t) {
         return external_agy(t)

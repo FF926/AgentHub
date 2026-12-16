@@ -834,7 +834,7 @@ impl App {
         } else if !self.watching() {
             "请先开启本机观察"
         } else {
-            "仅限本机"
+            concat!("本机 · v", env!("CARGO_PKG_VERSION"))
         };
         f.center(Area(x + 326, y + 276, 140, 28), info, 12, FAINT);
         let installed = desk["agyInstalled"] == true;
@@ -860,14 +860,28 @@ impl App {
         .enumerate()
         {
             let top = y + 307 + i as i32 * 44;
-            let (label, color) = if self.demo() {
-                ("演示", FAINT)
-            } else if connected {
-                ("已连接", MINT)
-            } else if i == 0 && installed {
-                ("等待连接", AMBER)
-            } else {
-                ("未连接", FAINT)
+            let stage = s(desk, if i == 0 { "agyStatus" } else { "zcodeStatus" });
+            let count = format!("{} 条可写", desk["zcodeWritable"].as_u64().unwrap_or(0));
+            let (label, color) = match stage {
+                "demo" => ("演示", FAINT),
+                "watchOff" => ("观察已关", AMBER),
+                "grantRequired" => ("待授权", AMBER),
+                "loading" => ("核对中", SKY),
+                "apiMissing" => ("缺少接口", AMBER),
+                "launcherUnsupported" | "apiUnsupported" => ("需更新", AMBER),
+                "listTimeout" | "listFailed" | "badList" => ("读取失败", AMBER),
+                "busy" | "invalid" | "retrying" => ("通道异常", AMBER),
+                _ if connected && i == 1 => (
+                    count.as_str(),
+                    if desk["zcodeWritable"] == 0 {
+                        AMBER
+                    } else {
+                        MINT
+                    },
+                ),
+                _ if connected => ("已连接", MINT),
+                _ if i == 0 && installed => ("等待连接", AMBER),
+                _ => ("未连接", FAINT),
             };
             f.text(Area(x + 20, top, 148, 31), name, 14, WHITE);
             f.fill(Area(x + 176, top + 13, 6, 6), 3, color);
@@ -884,6 +898,15 @@ impl App {
                 );
             }
         }
+        if installed && !self.demo() && desk["agyConnected"] != true {
+            f.button(
+                Area(x + 270, y + 307, 83, 31),
+                "重新绑定",
+                SKY,
+                TILE,
+                Cmd::Setup("installAgy"),
+            );
+        }
         if !self.demo() && !s(desk, "zcodePath").is_empty() {
             f.center(
                 Area(x + 270, y + 351, 83, 31),
@@ -897,17 +920,21 @@ impl App {
             );
             f.hit(Area(x + 270, y + 351, 83, 31), Cmd::CopyPath);
         }
-        f.text(
-            Area(x + 20, y + 394, W - 40, 20),
-            "启用后重启 Antigravity App。ZCode 需在插件市场添加导出的",
-            12,
-            FAINT,
-        );
-        f.text(
-            Area(x + 20, y + 413, W - 40, 20),
-            "本地目录，安装插件，授权会话读写后重新加载扩展。",
-            12,
-            FAINT,
+        for (i, key) in ["agyHint", "zcodeHint"].into_iter().enumerate() {
+            let line = Area(x + 20, y + 394 + i as i32 * 20, W - 40, 20);
+            f.text(line, s(desk, key), 12, FAINT);
+            f.hit(line, Cmd::Notice(s(desk, "diagnosis").into()));
+        }
+        f.button(
+            Area(x + 166, y + 450, 168, 32),
+            if self.feedback == Some(Feedback::Diagnostic) {
+                "已复制 ✓"
+            } else {
+                "复制连接诊断"
+            },
+            SKY,
+            TILE,
+            Cmd::CopyDiagnostic,
         );
         rule(f, x, y + 442);
         f.button(
@@ -1138,8 +1165,10 @@ impl App {
         };
         let hint = if !error.is_empty() {
             error
+        } else if (zcode || t["agyOrigin"] == "app") && !s(t, "replyHint").is_empty() {
+            s(t, "replyHint")
         } else if zcode {
-            "尚未连接 ZCode 原会话。请在 ZCode 中安装并授权 AgentHub 插件。"
+            "尚未收到 ZCode 原会话连接，请查看连接诊断。"
         } else if t["agyOrigin"] == "app" && !self.demo() {
             "暂未连接 Antigravity App。打开设置，启用扩展后重启 App。"
         } else if matches!(s(t, "agyOrigin"), "app" | "ide")
@@ -1201,6 +1230,28 @@ impl App {
         );
         if zcode || (t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported") {
             if !self.demo() {
+                let desk = &self.snapshot["desktop"];
+                if zcode && desk["zcodeConnected"] == true {
+                    f.button(
+                        Area(x + 140, row, 133, 32),
+                        if self.feedback == Some(Feedback::Checking) {
+                            "核对中…"
+                        } else {
+                            "重新核对"
+                        },
+                        SKY,
+                        BTN,
+                        Cmd::Recheck(k.clone()),
+                    );
+                } else {
+                    f.button(
+                        Area(x + 140, row, 133, 32),
+                        "连接诊断",
+                        SKY,
+                        BTN,
+                        Cmd::Notice(s(desk, "diagnosis").into()),
+                    );
+                }
                 f.button(
                     Area(x + 326, row, 128, 32),
                     "设置接入",

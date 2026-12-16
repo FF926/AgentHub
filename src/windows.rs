@@ -75,6 +75,8 @@ enum Cmd {
     Refresh,
     CancelQueue(Target),
     Verify(Target),
+    Recheck(Target),
+    CopyDiagnostic,
     LoadEarlier(Target),
     Latest(Target),
     HistoryView(Target),
@@ -113,6 +115,8 @@ enum Feedback {
     Draft,
     Markdown,
     Saved,
+    Diagnostic,
+    Checking,
     Path,
 }
 struct Press {
@@ -827,7 +831,7 @@ impl App {
         let mut note = s(&response, "message").to_owned();
         if action == "exportZcode" {
             let path = s(&response, "path");
-            note.push_str(&format!("\r\n\r\n{path}\r\n\r\n在 ZCode 插件市场中选「添加插件市场」，选择上述本地目录。安装 AgentHub，允许会话读写并重新加载扩展。请开启 AgentHub 本机观察。"));
+            note.push_str(&format!("\r\n\r\n{path}\r\n\r\n在 ZCode 插件市场中选「添加插件市场」，选择上述本地目录。确认安装的是新版 AgentHub，在启动页「扩展」确认激活，允许会话读写并重新加载扩展。请开启 AgentHub 本机观察。"));
         }
         MessageBoxW(
             self.hwnd,
@@ -846,6 +850,7 @@ impl App {
                 | Cmd::Project(_)
                 | Cmd::WithContext(_)
                 | Cmd::Verify(_)
+                | Cmd::Recheck(_)
         );
         let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
@@ -884,6 +889,20 @@ impl App {
                 self.page(Page::Detail(key));
                 if let Some(req) = auto {
                     self.operation(req);
+                }
+            }
+            Cmd::Recheck(key) => {
+                if self.page == Page::Detail(key.clone())
+                    && !self.demo()
+                    && self.operation(json!({"op":"desktopRecheck","id":key.id}))
+                {
+                    self.feedback = Some(Feedback::Checking);
+                }
+            }
+            Cmd::CopyDiagnostic => {
+                let note = s(&self.snapshot["desktop"], "diagnosis").to_owned();
+                if !note.is_empty() {
+                    self.copy_source(&note, Feedback::Diagnostic);
                 }
             }
             Cmd::Verify(key) => {
@@ -2055,7 +2074,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         if !demo_launch {
             app.operation(json!({"op":"init"}));
             if let Err(error) = agenthub::listen() {
-                app.error = format!("未开启钩子服务 · {error}");
+                app.error = format!("本机通信服务未开启 · {error}");
             }
         }
         app.tray(NIM_ADD, None);

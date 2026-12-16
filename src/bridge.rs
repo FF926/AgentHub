@@ -731,7 +731,7 @@ pub fn observed(key: &str, delta: Value) {
         if h.hidden_children.contains_key(key) || h.desktop.suppressed(key, &delta) {
             return None;
         }
-        let delta = h.desktop.prefer_live(key, delta);
+        let mut delta = h.desktop.prefer_live(key, delta);
         let id = h
             .items
             .iter()
@@ -748,6 +748,14 @@ pub fn observed(key: &str, delta: Value) {
             key: Some(key.to_owned()),
             sender: None,
         });
+        if key.starts_with("zcode:")
+            && crate::extra::same_workspace(
+                delta["cwd"].as_str().unwrap_or_default(),
+                e.row["cwd"].as_str().unwrap_or_default(),
+            )
+        {
+            delta["cwd"] = e.row["cwd"].clone();
+        }
         let before = e.row.clone();
         let row = &mut e.row;
         if [
@@ -927,6 +935,10 @@ impl Hub {
         }
     }
 }
+pub(crate) fn ipc_changed() {
+    mutate(|h| h.changed());
+}
+
 pub fn can_receive() -> bool {
     let h = guard();
     !h.testing && !h.stopping && (QUERY.get() == 0 || QUERY.get() == h.refresh_id)
@@ -1012,7 +1024,9 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "historyDraft" {
         return timeline::draft(&j);
     }
-    if op == "history" || op == "historyClose" {
+    if op == "desktopRecheck" {
+        desktop::recheck(&j)?;
+    } else if op == "history" || op == "historyClose" {
         timeline::handle(&j)?;
     } else if op == "init" {
         if !guard().initialized {

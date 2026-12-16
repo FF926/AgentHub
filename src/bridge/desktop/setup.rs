@@ -80,6 +80,7 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
         }
         if string(data, "action") == "removeAgy" {
             h.desktop.peers.remove(AG);
+            h.desktop.reports.remove(AG);
         }
         h.changed()
     });
