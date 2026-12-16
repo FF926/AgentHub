@@ -114,20 +114,22 @@ impl Sprite<'_> {
         }
     }
     fn hands(&mut self, s: Skin, pose: u8, f: i32) {
-        let typing = (1..=3).contains(&pose);
-        let (a, b) = if typing && f > 0 {
-            let up = if pose == 1 { f % 4 < 2 } else { f % 2 == 0 };
-            if up {
-                (3, 0)
-            } else {
-                (0, 3)
+        // Lift one logical pixel at a time. Both strides divide the
+        // twelve-frame loop, so the last keystroke joins the first.
+        let (a, b) = match pose {
+            1 if f > 0 => {
+                let up = (f % 6 - 2).abs();
+                (up, 3 - up)
             }
-        } else {
-            (0, 0)
+            2 | 3 if f > 0 => {
+                let up = (f % 4 - 1).abs();
+                (up, 2 - up)
+            }
+            _ => (0, 0),
         };
         self.bun(26, 34 - b, 4, 4, s.fur);
         if matches!(pose, 4 | 5 | 7) {
-            let swing = [0, 0, -1, -2, -2, -1, 0, 1, 1, 0, -1, -1, 0][f as usize];
+            let swing = [0, 0, -1, -2, -2, -1, 0, 1, 1, 0, -1, 0, 1][f as usize];
             self.bun(11, 33, 4, 4, s.fur);
             self.bun(7 + swing, 30 + swing, 4, 5, s.cream);
             self.oval(7 + swing, 31 + swing, 2, 1, shade(s.fur, INK, 3));
@@ -206,7 +208,8 @@ impl Sprite<'_> {
         self.bar(x, y, 1, 2, APPROVAL);
     }
     fn signal(&mut self, s: Skin, p: u8, f: i32) {
-        let lift = i32::from((2..=5).contains(&f) || (8..=10).contains(&f));
+        let rise = [0, 0, 1, 2, 2, 1, 0, 0, 1, 2, 1, 0, 0][f as usize];
+        let lift = i32::from(rise != 0);
         match p {
             1 => {
                 self.star(41, 10 - lift, s.accent);
@@ -222,12 +225,12 @@ impl Sprite<'_> {
                     self.bar(x + 1, y, 7, 8, INK);
                     self.bar(x + 1, y + 1, 7, 6, if i == 1 { s.laptop } else { s.accent });
                     self.bar(x + 1, y + 2, 7, 1, INK);
-                    self.bar(x + 2, y + 4, 2 + (f / 2 + i as i32) % 4, 1, INK);
+                    self.bar(x + 2, y + 4, 2 + (f / 3 + i as i32) % 4, 1, INK);
                     self.bar(x + 2, y + 5, 3, 1, INK);
                 }
             }
             4 | 5 => {
-                let y = 10 - lift * 2;
+                let y = 10 - rise;
                 let color = if p == 4 { QUESTION } else { COMPLETE };
                 self.bun(39, y, 7, 7, color);
                 self.bar(34, y + 5, 4, 3, INK);
@@ -262,7 +265,7 @@ impl Sprite<'_> {
                     }
                 }
             }
-            7 => self.shield(39, 10 - lift * 2),
+            7 => self.shield(39, 10 - rise),
             _ => {}
         }
     }
@@ -285,7 +288,7 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
     let mut a = Sprite(rgba);
     let phase = [0, 0, 1, 1, 1, 0, 0, 0, -1, -1, 0, 0, 0][f as usize];
     let height = match p {
-        1..=3 => 19 - (f % 3 == 1) as i32,
+        1..=3 => 19 - i32::from((3..=6).contains(&f)),
         4 | 5 | 7 => 18 - phase,
         6 => 22,
         _ => 19 - phase,
@@ -299,6 +302,15 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
     a.body(s, phase);
     a.head(s, height, look, p == 6 || f == 7, p == 5);
     a.hands(s, p, f);
-    a.laptop(s, if (1..=3).contains(&p) { 3 + f } else { 0 });
+    // This is a keyboard light, not a measured progress bar. Return it
+    // smoothly instead of blanking the entire stripe at each loop.
+    a.laptop(
+        s,
+        if (1..=3).contains(&p) {
+            15 - 2 * (f - 6).abs()
+        } else {
+            0
+        },
+    );
     a.signal(s, p, f);
 }

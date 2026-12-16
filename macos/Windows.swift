@@ -64,7 +64,10 @@ struct DragSurface: NSViewRepresentable {
             context.allowsImplicitAnimation = false
             if resize { setFrame(target, display: false, animate: false) }
             contentView?.layoutSubtreeIfNeeded()
-            contentView?.displayIfNeeded()
+            // Flush the final layout and window background together, never
+            // displaying the intermediate, transparent size of the host.
+            if resize { contentView?.needsDisplay = true }
+            displayIfNeeded()
             if !isVisible { orderFrontRegardless() }
         }
     }
@@ -116,7 +119,32 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     return NSRect(x: x, y: y, width: rect.width, height: rect.height)
 }
 
-/// Only transform the card, leaving the pill and its drag handle fixed.
+/// Reveal the opaque surface from the attached edge. Fading a whole window
+/// or card makes the document behind it legible through the message text.
+struct PanelReveal: Shape {
+    let placement: Placement
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func visible(in rect: CGRect) -> CGRect {
+        let amount = min(1, max(0, progress))
+        var area = rect
+        if placement.vertical {
+            area.size.width = rect.width * amount
+            if placement == .right { area.origin.x = rect.maxX - area.width }
+        } else {
+            area.size.height = rect.height * amount
+        }
+        return area
+    }
+
+    func path(in rect: CGRect) -> Path { Path(visible(in: rect)) }
+}
+
+/// Only clip the card, leaving the pill and its drag handle fixed.
 /// Hold the old window while collapsing and commit geometry once at the end.
 @MainActor final class PanelMotion: ObservableObject {
     @Published private(set) var moving = false
@@ -136,20 +164,25 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     func update(expanded: Bool, animated: Bool, onSettled: @escaping () -> Void) {
         guard animated, target != nil else { settle(expanded); return }
         guard expanded != target else { return }
+        // A reversal before the first expanded frame has no visible surface
+        // to close. Do not leave a transparent hit target on the desktop.
+        if !expanded && !revealed { settle(false); return }
+        let reversing = moving
         movement?.cancel()
         target = expanded
         moving = true
         movement = Task { @MainActor [weak self] in
             // Let the hosting view mount the hidden card in the new frame.
-            if expanded {
+            if expanded && !reversing {
                 do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
             }
             guard !Task.isCancelled else { return }
+            // A monotone clip cannot overshoot and flash the last line twice.
             let curve: Animation = expanded
-                ? .spring(response: 0.23, dampingFraction: 0.76, blendDuration: 0)
-                : .easeOut(duration: 0.14)
+                ? .timingCurve(0.16, 0.78, 0.24, 1.0, duration: 0.20)
+                : .easeInOut(duration: 0.14)
             withAnimation(curve) { self?.revealed = expanded }
-            do { try await Task.sleep(nanoseconds: expanded ? 265_000_000 : 145_000_000) }
+            do { try await Task.sleep(nanoseconds: expanded ? 205_000_000 : 145_000_000) }
             catch { return }
             guard !Task.isCancelled, let self else { return }
             self.moving = false
@@ -243,6 +276,19 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         onChange()
         guard !asleep, let screen = preferredScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         preferredScreen = screen
+        let policy = MotionPolicy.current(hub.snapshot.pet)
+        if policy != .normal { hub.stopPulse() }
+        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal) {
+            [weak self] in self?.place()
+        }
+        if motion.holdingFrame {
+            // History close, a notification, or an island expiry may change
+            // the desired card size. Hold the SwiftUI layout as well as the
+            // panel frame until the clip finishes.
+            placePet()
+            placeNotice(on: screen)
+            return
+        }
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let margin: CGFloat = 7
@@ -299,11 +345,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         }
         let level: NSWindow.Level = .floating
         if panel.level != level { panel.level = level }
-        motion.update(expanded: hub.expanded,
-                      animated: panel.isVisible && MotionPolicy.current(hub.snapshot.pet) == .normal) {
-            [weak self] in self?.place()
-        }
-        if !motion.holdingFrame { panel.present(target, on: screen) }
+        panel.present(target, on: screen)
         placePet()
         placeNotice(on: screen)
     }
@@ -315,7 +357,8 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     }
 
     private func placeNotice(on screen: NSScreen) {
-        guard let event = hub.compact, !hub.muted, event.resolve(hub.snapshot) != nil else {
+        guard let event = hub.compact, !hub.muted, hub.snapshot.options.banner,
+              event.resolve(hub.snapshot) != nil else {
             clearNotice()
             return
         }

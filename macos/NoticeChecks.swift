@@ -11,6 +11,7 @@ enum NoticeChecks {
               let done = demo.sessions.first(where: { $0.status == "done" }) else { throw fail }
         let fields: [(String, KeyPath<NotificationOptions, Bool>)] = [
             ("sound", \.sound), ("popupDone", \.popupDone), ("popupWaiting", \.popupWaiting),
+            ("popup", \.popup), ("banner", \.banner),
             ("showCounts", \.showCounts), ("showUsage", \.showUsage), ("island", \.island)
         ]
         for (name, path) in fields {
@@ -19,6 +20,14 @@ enum NoticeChecks {
             guard try HubClient.snapshot().options[keyPath: path] != original else { throw fail }
             try HubClient.call("notificationSettings", [name: original])
         }
+        for effect in ["off", "bounce", "breathe", saved.effect] {
+            try HubClient.call("notificationSettings", ["effect": effect])
+            guard try HubClient.snapshot().options.effect == effect else { throw fail }
+        }
+        let legacy = try JSONDecoder().decode(NotificationOptions.self,
+            from: Data(#"{"popupWaiting":false,"popupDone":true}"#.utf8))
+        guard legacy.popup, legacy.banner, legacy.effect == "breathe", !legacy.expands(waiting: true),
+              legacy.expands(waiting: false) else { throw fail }
         guard try HubClient.snapshot().options == saved else { throw fail }
         let data = try HubClient.call("snapshot")
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -72,6 +81,40 @@ enum NoticeChecks {
         guard tones.isEmpty, probe.compact == nil, !probe.expanded, probe.badge.count == 0 else { throw fail }
         let pending = event(hint, 2, "waiting")
         let ready = event(live, 2, "waiting")
+        var badgeOnly = NotificationOptions()
+        badgeOnly.popup = false
+        badgeOnly.banner = false
+        badgeOnly.popupDone = true
+        badgeOnly.effect = "bounce"
+        let badges = HubState(muted: false)
+        var sounds = 0
+        badges.playNotice = { _ in sounds += 1 }
+        badges.receive(baseline, alert: false)
+        badges.receive(feed(hint, seq: 2, events: [pending], badgeOnly), alert: true)
+        let originalPulse = badges.pulse
+        if MotionPolicy.current(nil) == .normal, originalPulse?.effect != "bounce" { throw fail }
+        for _ in 0..<20 { badges.receive(feed(live, seq: 2, events: [ready], badgeOnly), alert: true) }
+        guard !badges.expanded, badges.compact == nil, badges.badge.waiting, sounds == 1,
+              badges.pulse == originalPulse else { throw fail }
+        badges.receive(feed(done, seq: 3, events: [event(done, 3, "done")], badgeOnly), alert: true)
+        guard !badges.expanded, badges.compact == nil, badges.badge.count == 1,
+              !badges.badge.waiting, sounds == 2 else { throw fail }
+        badges.panelAsleep = true
+        guard badges.pulse == nil else { throw fail }
+        badges.panelAsleep = false
+        badgeOnly.banner = true
+        badgeOnly.effect = "off"
+        let newHint = event(hint, 4, "waiting")
+        badges.receive(feed(hint, seq: 4, events: [newHint], badgeOnly), alert: true)
+        guard !badges.expanded, badges.compact == newHint, badges.pulse == nil, sounds == 3 else { throw fail }
+        badgeOnly.banner = false
+        badgeOnly.popup = true
+        badges.receive(feed(hint, seq: 4, events: [newHint], badgeOnly), alert: true)
+        guard !badges.expanded, badges.compact == nil, sounds == 3 else { throw fail }
+        badges.receive(feed(live, seq: 5, events: [event(live, 5, "waiting")], badgeOnly), alert: true)
+        guard badges.page == .interaction(live.key), badges.compact == nil, sounds == 4 else { throw fail }
+        badges.collapse()
+        print("AgentHub macOS motion settings, independent popup and banner, sound and event dedup passed")
         // A direct read that happens before a wake still delivers once.
         probe.receive(feed(hint, seq: 2, events: [pending], opt), alert: false)
         guard probe.compact == pending, probe.badge.waiting, !probe.expanded, tones == [true],
@@ -119,7 +162,7 @@ enum NoticeChecks {
         quiet.playNotice = { tones.append($0) }
         quiet.receive(baseline, alert: false)
         quiet.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
-        guard !quiet.expanded, quiet.compact == nil, quiet.badge.count == 1,
+        guard !quiet.expanded, quiet.compact == nil, quiet.pulse == nil, quiet.badge.count == 1,
               tones == [true, false] else { throw fail }
 
         opt.sound = false

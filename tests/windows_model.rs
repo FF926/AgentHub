@@ -115,6 +115,86 @@ fn amounts_are_not_percentages_and_expire_per_window() {
 }
 
 #[test]
+fn quota_colors_follow_displayed_remaining_including_expiry_and_exhaustion() {
+    use QuotaWarning::{Critical, Low};
+    for (pct, label, warning) in [
+        (0., "0%", Some(Critical)),
+        (10., "10%", Some(Critical)),
+        (10.99, "10%", Some(Critical)),
+        (11., "11%", Some(Low)),
+        (25.99, "25%", Some(Low)),
+        (26., "26%", None),
+        (100., "100%", None),
+        (101., "", None),
+        (-1., "", None),
+    ] {
+        let row = json!({"quota":pct});
+        assert_eq!(pill_value(&row, 10), label);
+        assert_eq!(reading(&row, false, 10).and_then(Reading::warning), warning);
+    }
+    assert_eq!(Reading::Amount(0).warning(), Some(Critical));
+    assert_eq!(Reading::Amount(1).warning(), None);
+    let price =
+        json!({"quota":1,"expiresAt":20,"costUsd":0.03,"tokens":10,"usageDetail":"MCP 剩余 0 次"});
+    assert_eq!(pill_value(&price, 20), "$0.03");
+    assert_eq!(reading(&price, false, 20), None);
+}
+
+#[test]
+fn more_urgent_quota_drives_the_meter_even_if_numbers_are_hidden() {
+    use QuotaWarning::{Critical, Low};
+    let hidden = json!({"notifications":{"showUsage":false}});
+    for (row, weekly, label, warning) in [
+        (
+            json!({"quota":89,"weekly":10}),
+            true,
+            "周 10%",
+            Some(Critical),
+        ),
+        (json!({"quota":25,"weekly":11}), true, "周 11%", Some(Low)),
+        (json!({"quota":25,"weekly":25}), false, "25%", Some(Low)),
+        (json!({"quota":9,"weekly":10}), false, "9%", Some(Critical)),
+        (json!({"quota":87,"weekly":26}), false, "87%", None),
+        (
+            json!({"quota":87,"weekly":0,"weeklyResetAt":10}),
+            false,
+            "87%",
+            None,
+        ),
+        (
+            json!({"quota":0,"resetAt":10,"weekly":67}),
+            true,
+            "周 67%",
+            None,
+        ),
+        (
+            json!({"quotaAmount":1,"weekly":16,"weeklyLabel":"每月"}),
+            true,
+            "每月 16%",
+            Some(Low),
+        ),
+        (
+            json!({"quota":3,"weeklyAmount":0}),
+            true,
+            "周余0",
+            Some(Critical),
+        ),
+        (
+            json!({"quotaAmount":0,"weekly":3}),
+            false,
+            "余0",
+            Some(Critical),
+        ),
+    ] {
+        let (second, lead) = meter_reading(reading(&row, false, 10), reading(&row, true, 10));
+        assert_eq!(second, weekly);
+        assert_eq!(lead.and_then(Reading::warning), warning);
+        assert_eq!(strip_value(&json!({}), &row, 10), label);
+        assert_eq!(strip_value(&hidden, &row, 10), "");
+    }
+}
+
+#[test]
 fn independent_tool_reading_and_one_shot_expiry_ignore_old_deadlines() {
     let snapshot = json!({"providers":[
         {"agent":"ZCode","usageDetail":"MCP 剩余 0 次","detailAt":100,"detailExpiresAt":120,"expiresAt":250},

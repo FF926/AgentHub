@@ -106,11 +106,21 @@ enum Mode {
     Eco,
     Reduced,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Effect {
+    Off,
+    Bounce,
+    Breathe,
+}
 /// Notification preferences share the atomic local profile, but the skin
 /// importer only accepts Pack. A palette cannot change alert policy.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 struct Notifications {
+    effect: Effect,
+    banner: bool,
+    popup: bool,
     sound: bool,
     popup_waiting: bool,
     popup_done: bool,
@@ -120,6 +130,9 @@ struct Notifications {
 }
 impl Notifications {
     const DEFAULT: Self = Self {
+        effect: Effect::Breathe,
+        banner: true,
+        popup: true,
         sound: true,
         popup_waiting: true,
         popup_done: false,
@@ -132,6 +145,12 @@ impl Notifications {
         let obj = j.as_object().filter(|obj| obj.len() == 2).ok_or(bad)?;
         let (key, v) = obj.iter().find(|(k, _)| k.as_str() != "op").ok_or(bad)?;
         let option = match key.as_str() {
+            "effect" => {
+                self.effect = serde_json::from_value(v.clone()).map_err(|_| bad)?;
+                return Ok(());
+            }
+            "popup" => &mut self.popup,
+            "banner" => &mut self.banner,
             "sound" => &mut self.sound,
             "popupWaiting" => &mut self.popup_waiting,
             "popupDone" => &mut self.popup_done,

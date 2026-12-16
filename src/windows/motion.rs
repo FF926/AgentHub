@@ -71,7 +71,7 @@ impl Motion {
 }
 
 impl App {
-    fn mode(&self) -> Mode {
+    pub(super) fn mode(&self) -> Mode {
         match s(&self.snapshot["pet"], "mode") {
             _ if self.motion.system_reduced => Mode::Reduced,
             "reduced" => Mode::Reduced,
@@ -132,11 +132,13 @@ impl App {
         if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 16, None) == 0 {
             panel.target(now, open, false);
         }
-        let amount = panel.position(now);
+        // Only the timer presents closing frames. Snapshot refreshes must
+        // not advance this clip behind the compositor's back.
         if panel.moving() && !open {
             VIEW.with(|v| v.borrow_mut().cache_transition(true));
             return None;
         }
+        let amount = panel.position(now);
         if moving && !panel.moving() {
             KillTimer(self.hwnd, PANEL_ANIM);
         }
@@ -201,6 +203,10 @@ impl App {
     }
 
     pub(super) unsafe fn draw_pet(&mut self, tick: bool) -> bool {
+        self.draw_pet_at(tick, Instant::now())
+    }
+
+    unsafe fn draw_pet_at(&mut self, tick: bool, now: Instant) -> bool {
         if !self.pet_on || self.hidden {
             if self.pet_frame.take().is_some() || tick {
                 KillTimer(self.hwnd, PET_ANIM);
@@ -218,7 +224,6 @@ impl App {
         } else {
             self.mode()
         };
-        let now = Instant::now();
         let changed = self.motion.pet.observe(now, pose, s(pet, "cue"), mode);
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
@@ -368,9 +373,29 @@ impl App {
         if !self.draw_pet(false) {
             return crate::windows::smoke_failure();
         }
+        // Sample two complete loops through the native painting path. Only
+        // the companion window may be dirtied, even at a cycle boundary.
+        let policy = (self.motion.system_reduced, self.motion.system_eco);
+        (self.motion.system_reduced, self.motion.system_eco) = (false, false);
+        self.snapshot["pet"] = json!({"pose":1,"count":0,"revision":2,"mode":"auto"});
+        let start = Instant::now();
+        UpdateWindow(self.hwnd);
+        for step in 0..=24 {
+            let at = start + std::time::Duration::from_millis(step * 80);
+            let frame = 1 + (step % 12) as u8;
+            if !self.draw_pet_at(true, at)
+                || self.pet_frame.is_none_or(|f| f.sprite != (1, frame))
+                || self.draw_pet_at(false, at)
+                || GetUpdateRect(self.hwnd, null_mut(), 0) != 0
+            {
+                return crate::windows::smoke_failure();
+            }
+            UpdateWindow(self.pet);
+        }
+        (self.motion.system_reduced, self.motion.system_eco) = policy;
         self.hidden = true;
         self.draw_pet(false);
-        if self.pet_frame.is_some() || IsWindowVisible(self.pet) != 0 {
+        if self.draw_pet(true) || self.pet_frame.is_some() || IsWindowVisible(self.pet) != 0 {
             return crate::windows::smoke_failure();
         }
         self.hidden = false;

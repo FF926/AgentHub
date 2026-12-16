@@ -6,9 +6,11 @@ fn smoke_failure() -> bool {
     false
 }
 
+mod attention;
 mod chat;
 mod document;
 mod draw;
+mod fold_checks;
 mod kinetics;
 mod layout;
 mod model;
@@ -53,6 +55,7 @@ const REOPEN: u32 = CHANGE + 5;
 const TRAY_LOST: u32 = CHANGE + 6;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
+const INBOX_ANIM: usize = 58;
 const PANEL_ANIM: usize = 45;
 const COPY_ACK: usize = 43;
 const PROMPT_TICK: usize = 57;
@@ -131,6 +134,7 @@ enum Cmd {
     Appearance,
     Notifications,
     Notification(&'static str),
+    Effect(&'static str),
     PreviewSound,
     PetTheme(&'static str),
     PetMode(&'static str),
@@ -211,6 +215,7 @@ struct App {
     pet_on: bool,
     pet_frame: Option<PetFrame>,
     motion: motion::Motion,
+    attention: attention::Animation,
     hidden: bool,
     press: Option<Press>,
     position: POINT,
@@ -562,7 +567,7 @@ impl App {
         if (submitted || resolved)
             && popup_allowed
             && !self.quiet
-            && notice_option(&self.snapshot, "popupWaiting")
+            && auto_open(&self.snapshot, true)
         {
             if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
                 self.navigate(Page::Detail(next), false);
@@ -572,6 +577,9 @@ impl App {
         let Some(event) = event else {
             return;
         };
+        if !self.demo() {
+            self.start_attention(event.waiting);
+        }
         if event.sound && !self.demo() {
             self.ring_notice(event.waiting);
         }
@@ -582,7 +590,7 @@ impl App {
             self.navigate(Page::Detail(event.key), false);
             return;
         }
-        if self.demo() {
+        if self.demo() || !notice_option(&self.snapshot, "banner") {
             return;
         }
         let Some(t) = resolve(&self.snapshot, &event.key) else {
@@ -698,6 +706,9 @@ impl App {
         self.sync_history();
         self.arm_prompt();
         self.draw_pet(false);
+        if self.attention.start.is_some() && !self.attention_allowed() {
+            self.inbox_tick();
+        }
         let Some((amount, animate)) = self.panel_position() else {
             return;
         };
@@ -706,29 +717,22 @@ impl App {
             .min(96 * (r.right - r.left) / MAX_WIDTH)
             .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
             .max(48);
-        let mut f = self.layout(d);
-        let (w, h) = (px(d, f.width), px(d, f.height));
-        let (x, y) = match self.dock {
-            Dock::Free => (self.position.x - w / 2, self.position.y),
-            Dock::Top => ((r.left + r.right - w) / 2, r.top),
-            Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
-            Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
-        };
-        let (x, y) = (clamp(x, r.left, r.right - w), clamp(y, r.top, r.bottom - h));
+        let (mut f, host) = self.anchored_layout(d, r);
+        f.cue = VIEW.with(|v| v.borrow().cue);
+        let (x, y) = (host.left, host.top);
+        let (w, h) = (host.right - x, host.bottom - y);
         let reflow = VIEW.with(|v| {
             let last = v.borrow();
-            last.dpi != f.dpi
-                || last.width != f.width
-                || last.height != f.height
-                || last.strip.0 != f.strip.0
-                || last.strip.1 != f.strip.1
-                || last.strip.2 != f.strip.2
-                || last.strip.3 != f.strip.3
-                || last.panel.map(|v| (v.0, v.1, v.2, v.3)) != f.panel.map(|v| (v.0, v.1, v.2, v.3))
+            last.dpi != f.dpi || last.strip != f.strip || last.panel != f.panel
         });
+        // Keep the text and editor intact until the host region excludes
+        // them. This also applies to immediate (reduced-motion) closes.
+        let defer_hide = !self.hidden && !self.expanded;
         if self.dpi != d {
             let new = font(d, 14);
-            self.chat.hide();
+            if !defer_hide {
+                self.chat.hide();
+            }
             for ctrl in [self.input, self.detail] {
                 SendMessageW(ctrl, WM_SETFONT, new as usize, 0);
             }
@@ -754,7 +758,9 @@ impl App {
         } else {
             self.save_draft();
             self.bound = None;
-            ShowWindow(self.input, SW_HIDE);
+            if !defer_hide {
+                ShowWindow(self.input, SW_HIDE);
+            }
         }
         if let Some((area, text)) = &f.detail {
             if text != &self.detail_value || read_text(self.detail) != *text {
@@ -785,7 +791,9 @@ impl App {
             place_child(self.detail, *area, d);
         } else {
             self.rendered = None;
-            ShowWindow(self.detail, SW_HIDE);
+            if !defer_hide {
+                ShowWindow(self.detail, SW_HIDE);
+            }
         }
         self.chat_target = None;
         if let (Some(area), Page::Detail(key)) = (f.chat, &self.page) {
@@ -800,7 +808,7 @@ impl App {
                     f.hits.retain(|(_, c)| !matches!(c, Cmd::Send(..)));
                 }
             }
-        } else {
+        } else if !defer_hide {
             self.chat.hide();
         }
         // Reordering cannot move keyboard focus onto a different action.
@@ -845,6 +853,11 @@ impl App {
             );
         }
         self.motion.fringe.show();
+        if defer_hide {
+            ShowWindow(self.input, SW_HIDE);
+            ShowWindow(self.detail, SW_HIDE);
+            self.chat.hide();
+        }
         if present_now {
             redraw_panel(self.hwnd);
             if !self.motion.panel.moving() {
@@ -1091,6 +1104,7 @@ impl App {
         };
         let handoff = matches!(&c, Cmd::ReturnNative(_));
         let resuming = self.quiet && c == Cmd::Quiet;
+        let preview_effect = matches!(c, Cmd::Effect(_)) && self.page == Page::Notifications;
         let focus_editor = matches!(
             c,
             Cmd::Open(_)
@@ -1311,6 +1325,11 @@ impl App {
             Cmd::Notification(key) => {
                 if self.page == Page::Notifications {
                     self.operation(json!({"op":"notificationSettings",(key):!notice_option(&self.snapshot,key)}));
+                }
+            }
+            Cmd::Effect(effect) => {
+                if self.page == Page::Notifications {
+                    self.operation(json!({"op":"notificationSettings","effect":effect}));
                 }
             }
             Cmd::PreviewSound => {
@@ -1563,6 +1582,9 @@ impl App {
             handling_prompt && self.page == Page::Tasks,
             resuming,
         );
+        if preview_effect && self.error.is_empty() {
+            self.start_attention(true);
+        }
         self.refresh();
         let answering_by_number = matches!(&self.page,Page::Detail(key) if resolve(&self.snapshot,key)
             .is_some_and(|t|t["status"]=="question"&&!choices(t).is_empty()));
@@ -1583,7 +1605,7 @@ impl App {
                 key,
                 waiting: true,
                 sound: false,
-                popup: notice_option(&self.snapshot, "popupWaiting"),
+                popup: auto_open(&self.snapshot, true),
             });
         self.present_alert(before, false, event);
     }
@@ -1612,6 +1634,8 @@ impl App {
             "sound",
             "popupWaiting",
             "popupDone",
+            "popup",
+            "banner",
             "showCounts",
             "showUsage",
         ];
@@ -1620,11 +1644,13 @@ impl App {
             self.dock = dock;
             for dpi in [96, 144, 192] {
                 let f = self.layout(dpi);
-                for cmd in keys
-                    .map(Cmd::Notification)
-                    .into_iter()
-                    .chain([Cmd::Quiet, Cmd::PreviewSound])
-                {
+                for cmd in keys.map(Cmd::Notification).into_iter().chain([
+                    Cmd::Quiet,
+                    Cmd::PreviewSound,
+                    Cmd::Effect("bounce"),
+                    Cmd::Effect("breathe"),
+                    Cmd::Effect("off"),
+                ]) {
                     let Some((r, _)) = f.hits.iter().find(|(_, c)| *c == cmd) else {
                         return crate::windows::smoke_failure();
                     };
@@ -1639,8 +1665,17 @@ impl App {
         self.dock = prev;
         let original = self.snapshot["notifications"].clone();
         if keys.map(|key| original[key].as_bool())
-            != [true, true, true, false, true, true].map(Some)
+            != [true, true, true, false, true, true, true, true].map(Some)
         {
+            return crate::windows::smoke_failure();
+        }
+        for style in ["bounce", "off", "breathe"] {
+            self.act(Cmd::Effect(style));
+            if self.snapshot["notifications"]["effect"] != style {
+                return crate::windows::smoke_failure();
+            }
+        }
+        if !VIEW.with(|v| v.borrow().smoke_inbox()) {
             return crate::windows::smoke_failure();
         }
         let full = self.layout(96).strip.2;
@@ -1752,6 +1787,34 @@ impl App {
         // These readings are confined to this demo frame. Never probe a
         // real provider in the UI smoke test.
         let original = self.snapshot.clone();
+        self.snapshot["providers"] = json!([
+            {"agent":"Codex","quota":83,"weekly":8,"source":"演示"},
+            {"agent":"Claude Code","quota":22,"weekly":64,"source":"演示"},
+            {"agent":"ZCode","quota":0,"weekly":41,"source":"演示"},
+            {"agent":"Antigravity","quota":67,"weekly":42,"source":"演示"}
+        ]);
+        let dock = self.dock;
+        for numbers in [false, true] {
+            self.snapshot["notifications"]["showUsage"] = json!(numbers);
+            for (edge, dpi) in [
+                (Dock::Left, 96),
+                (Dock::Right, 120),
+                (Dock::Free, 192),
+                (Dock::Top, 144),
+            ] {
+                self.dock = edge;
+                let frame = self.layout(dpi);
+                if !frame.smoke_quota_marks(numbers)
+                    || (numbers
+                        && edge == Dock::Top
+                        && !frame.smoke_named(self.hwnd, "agenthub-quota.bmp"))
+                {
+                    return crate::windows::smoke_failure();
+                }
+            }
+        }
+        self.dock = dock;
+        self.snapshot.clone_from(&original);
         let Some(rows) = self.snapshot["providers"].as_array_mut() else {
             return crate::windows::smoke_failure();
         };
@@ -1995,6 +2058,7 @@ impl App {
         };
         self.act(Cmd::Fold);
         if !self.smoke_island()
+            || !self.smoke_fold_layout()
             || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp"))
         {
             return crate::windows::smoke_failure();
@@ -2171,7 +2235,9 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
-        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp")) {
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
+            || !self.smoke_fold_editor(example)
+        {
             return crate::windows::smoke_failure();
         }
         self.bound = None;
@@ -2624,10 +2690,16 @@ impl App {
                             y: pos.top,
                         };
                     } else {
-                        self.position = POINT {
-                            x: (pos.left + pos.right) / 2,
-                            y: pos.top,
-                        };
+                        // Preserve the actual strip anchor when dragging from a
+                        // bottom, side, or horizontally clamped layout.
+                        self.position = VIEW.with(|view| {
+                            let f = view.borrow();
+                            let r = f.strip.scaled(f.dpi);
+                            POINT {
+                                x: pos.left + (r.left + r.right) / 2,
+                                y: pos.top + r.top,
+                            }
+                        });
                         self.dock = if at.y <= r.top + 24 {
                             Dock::Top
                         } else if at.x <= r.left + 24 {
@@ -2934,6 +3006,7 @@ impl App {
                     }
                 }
             }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == INBOX_ANIM => self.inbox_tick(),
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
                 self.draw_pet(true);
             }
@@ -3130,6 +3203,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         pet_on: demo_launch && !smoke,
         pet_frame: None,
         motion: motion::Motion::new(hwnd, smoke),
+        attention: attention::Animation::default(),
         hidden: false,
         press: None,
         position: POINT {

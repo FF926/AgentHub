@@ -25,7 +25,9 @@ enum Page: Equatable {
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false
-    @Published var panelAsleep = false
+    @Published var panelAsleep = false {
+        didSet { if panelAsleep { stopPulse() } }
+    }
     @Published private(set) var pinned = false
     @Published var filter = 0
     @Published var message = ""
@@ -38,7 +40,7 @@ enum Page: Equatable {
     @Published var muted: Bool {
         didSet {
             UserDefaults.standard.set(muted, forKey: "muted")
-            if muted { compact = nil }
+            if muted { compact = nil; stopPulse() }
             layout()
         }
     }
@@ -83,6 +85,8 @@ enum Page: Equatable {
     private var loaded = false
     private var lastAlert: UInt64 = 0
     @Published private(set) var compact: HubAlert?
+    @Published private(set) var pulse: NoticePulse?
+    private var pulseEnd: DispatchWorkItem?
     @Published private(set) var unread: [RequestKey] = []
     var playNotice: (_ waiting: Bool) -> Void = { _ in }
     var badge: Snapshot.Badge {
@@ -109,6 +113,27 @@ enum Page: Equatable {
         return prompt
     }
     private var waitingReceipt: [String: RequestKey] = [:]
+
+    func stopPulse() {
+        pulseEnd?.cancel()
+        pulseEnd = nil
+        if pulse != nil { pulse = nil }
+    }
+
+    private func remind(_ event: HubAlert) {
+        if snapshot.options.sound { playNotice(event.waiting) }
+        guard let cue = NoticePulse(seq: event.seq, effect: snapshot.options.effect,
+                                    policy: .current(snapshot.pet)) else { stopPulse(); return }
+        pulseEnd?.cancel()
+        pulse = cue
+        let end = DispatchWorkItem { [weak self] in
+            guard let self, self.pulse == cue else { return }
+            self.stopPulse()
+        }
+        pulseEnd = end
+        DispatchQueue.main.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: cue.start + NoticePulse.duration),
+                                      execute: end)
+    }
 
     func refresh(alert: Bool = true) {
         do {
@@ -161,6 +186,7 @@ enum Page: Equatable {
             replacement = nil
             unread = []
             compact = nil
+            stopPulse()
             lastAlert = 0
         } else if let alerts = next.alerts {
             events = next.demo ? [] : alerts.filter {
@@ -179,6 +205,10 @@ enum Page: Equatable {
         reconcile(previous: prior, next: next)
         let follow = followPrompt(previous: prior, next: next)
         snapshot = next
+        if !next.options.banner, compact != nil { compact = nil }
+        if let pulse, next.options.effect != pulse.effect || MotionPolicy.current(next.pet) != .normal {
+            stopPulse()
+        }
         if let compact, compact.resolve(next) == nil {
             // When a list hint is replaced by a real form, the event is
             // still the same. Retarget the visible toast without a new tone.
@@ -213,7 +243,7 @@ enum Page: Equatable {
         // Following the already open transcript is independent of notifying.
         // It must still show a live question even while popups are disabled.
         if let row = follow {
-            if expanded && !muted && !panelAsleep && next.options.popupWaiting && row.interactive {
+            if expanded && !muted && !panelAsleep && next.options.expands(waiting: true) && row.interactive {
                 page = .interaction(row.key)
                 closeHistory()
             } else {
@@ -223,12 +253,12 @@ enum Page: Equatable {
         }
         guard !muted, !panelAsleep, let event = events.first,
               let row = event.resolve(next) else { layout(); return }
-        if next.options.sound { playNotice(event.waiting) }
+        remind(event)
         if expanded && page == .interaction(row.key) { layout(); return }
         let sameDetail = page == .detail(row.key)
         let available = !expanded || (page == .list && !hovering) ||
             (sameDetail && drafts[row.key]?.isEmpty != false)
-        let popup = event.waiting ? next.options.popupWaiting : next.options.popupDone
+        let popup = next.options.expands(waiting: event.waiting)
         if popup && available {
             compact = nil
             if row.interactive {
@@ -240,7 +270,7 @@ enum Page: Equatable {
             return
         }
         // Never replace another open question, a user's draft or preferences.
-        if !expanded || (!sameDetail && page != .interaction(row.key)) {
+        if next.options.banner && (!expanded || (!sameDetail && page != .interaction(row.key))) {
             compact = event
         }
         layout()

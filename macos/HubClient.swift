@@ -263,11 +263,35 @@ struct Session: Decodable, Identifiable {
 }
 struct NotificationOptions: Decodable, Equatable {
     var sound = true
+    var effect = "breathe"
+    var popup = true
+    var banner = true
     var popupWaiting = true
     var popupDone = false
     var showCounts = true
     var showUsage = true
     var island = true
+
+    // Older snapshots lack the motion and popup controls. Preserve the user's
+    // existing per-event preferences instead of failing the whole snapshot.
+    enum CodingKeys: String, CodingKey {
+        case sound, effect, popup, banner, popupWaiting, popupDone, showCounts, showUsage, island
+    }
+    init() {}
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sound = try values.decodeIfPresent(Bool.self, forKey: .sound) ?? sound
+        effect = try values.decodeIfPresent(String.self, forKey: .effect) ?? effect
+        popup = try values.decodeIfPresent(Bool.self, forKey: .popup) ?? popup
+        banner = try values.decodeIfPresent(Bool.self, forKey: .banner) ?? banner
+        popupWaiting = try values.decodeIfPresent(Bool.self, forKey: .popupWaiting) ?? popupWaiting
+        popupDone = try values.decodeIfPresent(Bool.self, forKey: .popupDone) ?? popupDone
+        showCounts = try values.decodeIfPresent(Bool.self, forKey: .showCounts) ?? showCounts
+        showUsage = try values.decodeIfPresent(Bool.self, forKey: .showUsage) ?? showUsage
+        island = try values.decodeIfPresent(Bool.self, forKey: .island) ?? island
+    }
+
+    func expands(waiting: Bool) -> Bool { popup && (waiting ? popupWaiting : popupDone) }
 }
 
 /// Only the core issues notices. Resolve against a live row again on click.
@@ -288,6 +312,21 @@ struct HubAlert: Decodable, Equatable {
 /// when the number happens to be between zero and one hundred.
 enum QuotaReading: Equatable {
     case percent(Int), amount(UInt64)
+
+    // Apply alerts to the same integer the user sees. An absolute count
+    // cannot be converted to a percentage, but zero still means exhausted.
+    enum Level { case regular, low, critical }
+    var lowRemaining: Int? {
+        switch self {
+        case .percent(let value) where (0...25).contains(value): return value
+        case .amount(0): return 0
+        default: return nil
+        }
+    }
+    var level: Level {
+        guard let lowRemaining else { return .regular }
+        return lowRemaining <= 10 ? .critical : .low
+    }
 
     var percent: Int? {
         if case .percent(let value) = self { return value }
@@ -351,11 +390,20 @@ struct AgentInfo: Decodable, Identifiable {
     var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
     var primary: QuotaReading? { current(quota, quotaAmount, resetAt) }
     var secondary: QuotaReading? { current(weekly, weeklyAmount, weeklyResetAt) }
-    var leading: QuotaReading? { primary ?? secondary }
+    // Keep a healthy pair on the normal short-period view, but never hide a
+    // tighter weekly limit. Keep the caption, arc and text on the same period.
+    private var stripReading: (value: QuotaReading, weekly: Bool)? {
+        let first = primary, second = secondary
+        guard let first else { return second.map { ($0, true) } }
+        if let second, let remaining = second.lowRemaining, remaining < (first.lowRemaining ?? Int.max) {
+            return (second, true)
+        }
+        return (first, false)
+    }
+    var leading: QuotaReading? { stripReading?.value }
     var stripValue: String? {
-        if let primary { return primary.compact }
-        if let secondary { return "\(longCaption) \(secondary.compact)" }
-        return price
+        guard let reading = stripReading else { return price }
+        return reading.weekly ? "\(longCaption) \(reading.value.compact)" : reading.value.compact
     }
     var stripWidth: CGFloat {
         guard let text = stripValue else { return 30 }

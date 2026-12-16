@@ -27,6 +27,13 @@ enum MotionPolicy: Equatable {
         case .still: return []
         }
     }
+
+    func frameIndex(elapsed: UInt64, count: Int) -> Int? {
+        guard count > 0, self != .still else { return nil }
+        let tick = Int(elapsed / period)
+        if self == .normal { return tick % count }
+        return tick < count ? tick : nil
+    }
 }
 
 /// A badge-only change does not restart the animation. Switching to another
@@ -46,13 +53,16 @@ struct PetPlayback: Equatable {
         self.muted = muted
     }
 
-    func clip(after old: Self?) -> (pose: UInt8, frames: [UInt8]) {
+    func clip(after old: Self?, resuming: Bool = false) -> (pose: UInt8, frames: [UInt8]) {
         // Only a confirmed completion from the core can trigger pose 5.
         // Losing a connection or dismissing a running row must stay quiet.
         let changed = pose != old?.pose || cue != old?.cue
         let alert = [4, 5, 7].contains(pose)
         let animate = (1...3).contains(pose) || (alert && !muted && !cue.isEmpty)
-        return (pose, changed && animate ? policy.frames(pose: pose) : [])
+        // Resume an active loop after sleep, a theme/power change or showing
+        // the pet again. Economical reminders are still strictly one-shot.
+        let restart = changed || (policy == .normal && (resuming || old != self))
+        return (pose, restart && animate ? policy.frames(pose: pose) : [])
     }
 }
 
@@ -81,7 +91,7 @@ enum PetArtwork {
     }
 }
 
-/// A burst owns one cancellable task. Idle owns only a one-shot sleep timer.
+/// One cancellable loop for the current action, one-shot timer for idle.
 /// All frames are local to this small window; no hub reads or main HUD redraws.
 @MainActor final class PetPlayer: ObservableObject {
     @Published private(set) var image: NSImage?
@@ -91,6 +101,7 @@ enum PetArtwork {
     private var active = false
     private var animation: Task<Void, Never>?
     private var sleep: Task<Void, Never>?
+    private var frames: [UInt8: NSImage] = [:]
     private(set) var sleeping = false
     private(set) var rendered = 0
     var scheduled: Bool { animation != nil || sleep != nil }
@@ -100,12 +111,17 @@ enum PetArtwork {
         sleep?.cancel()
         animation = nil
         sleep = nil
+        frames.removeAll()
         active = false
         sleeping = false
     }
 
     private func paint(_ pose: UInt8, _ frame: UInt8 = 0) {
-        image = PetArtwork.image(pose, frame)
+        // Cache at most one 12-frame action, invalidated on any pose, skin
+        // or policy change. Never re-rasterize a repeating cycle.
+        let next = frames[frame] ?? PetArtwork.image(pose, frame)
+        if policy == .normal && frame != 0 { frames[frame] = next }
+        image = next
         rendered &+= 1
     }
 
@@ -114,37 +130,37 @@ enum PetArtwork {
         if self.badge != badge { self.badge = badge }
         let next = PetPlayback(status, policy: policy, muted: muted)
         guard !active || next != playback else { return }
-        let clip = next.clip(after: playback)
+        let clip = next.clip(after: playback, resuming: !active)
         let wasResting = sleeping
         stop()
         playback = next
         active = true
         if self.policy != policy { self.policy = policy }
         if wasResting && next.pose == 0 { rest(); return }
-        play(clip.pose, frames: clip.frames, returningTo: next.pose)
+        play(clip.pose, frames: clip.frames)
         if next.pose == 0 { armSleep() }
     }
 
-    private func play(_ pose: UInt8, frames: [UInt8], returningTo base: UInt8) {
-        guard let first = frames.first else { paint(base); return }
+    private func play(_ pose: UInt8, frames: [UInt8]) {
+        guard let first = frames.first else { paint(pose); return }
         paint(pose, first)
         let start = DispatchTime.now().uptimeNanoseconds
-        let period = policy.period
+        let timing = policy
+        let period = timing.period
         animation = Task { @MainActor [weak self] in
             // A delayed frame never causes a backlog on the main thread.
             var painted = 0
-            while !Task.isCancelled {
+            while !Task.isCancelled && self != nil {
                 let elapsed = DispatchTime.now().uptimeNanoseconds - start
-                let index = Int(elapsed / period)
-                if index >= frames.count { break }
-                if index > painted {
+                guard let index = timing.frameIndex(elapsed: elapsed, count: frames.count) else { break }
+                if index != painted {
                     self?.paint(pose, frames[index])
                     painted = index
                 }
                 do { try await Task.sleep(nanoseconds: period - elapsed % period) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            self?.paint(base)
+            self?.paint(pose)
             self?.animation = nil
         }
     }
@@ -272,7 +288,7 @@ struct PetPreferences: View {
                         .buttonStyle(Chip())
                         .help("恢复经典主题和自动动效，保留导入的皮肤")
                 }
-                Text("闲置 45 秒后休息。低功耗模式只短暂提醒待答、审批和完成，系统减少动态效果优先。")
+                Text("自动模式在工作、待回复、待审批和完成提示期间循环动作，闲置 45 秒后休息。低功耗时仅短暂提醒，减少动态时显示静态姿态。")
                     .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 if hub.snapshot.demo {
                     Text("演示模式仅预览主题和动效，退出演示后还原。")

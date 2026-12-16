@@ -126,6 +126,33 @@ mod tests {
         }
     }
     #[test]
+    fn looping_motion_does_not_snap_the_head_or_flash_the_laptop_at_the_seam() {
+        for pose in [1, 2, 3, 4, 5, 7] {
+            let first = render(pose, 1);
+            let last = render(pose, FRAME_COUNT - 1);
+            // Hands may move one logical pixel on the downbeat, but
+            // the face and status icons must not jump at the seam.
+            assert_eq!(region(&first, 0, 0, 96, 46), region(&last, 0, 0, 96, 46));
+            let changed_pixels = |a: &[u8], b: &[u8]| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .filter(|(l, r)| l != r)
+                    .count()
+            };
+            let diff = changed_pixels(&first, &last);
+            assert!(
+                (1..=320).contains(&diff),
+                "pose {pose} changed {diff} pixels"
+            );
+            let light = |frame: &[u8]| region(frame, 48, 80, 30, 2);
+            // At most two logical pixels of the keyboard light change.
+            assert!(changed_pixels(&light(&first), &light(&last)) <= 8);
+        }
+    }
+
+    #[test]
     fn paws_blink_and_alert_move_independently_of_laptop_and_feet() {
         let still = render(1, 0);
         let raised = render(1, 2);

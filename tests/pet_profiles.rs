@@ -229,12 +229,14 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
     let original = snapshot(&mut hub);
     assert_eq!(
         original["notifications"],
-        json!({"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":true,"island":true})
+        json!({"effect":"breathe","banner":true,"popup":true,"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":true,"island":true})
     );
     assert_eq!(original["alerts"], json!([]));
     let mut expected = original["notifications"].clone();
     for name in [
         "sound",
+        "banner",
+        "popup",
         "popupWaiting",
         "popupDone",
         "showCounts",
@@ -248,7 +250,16 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
         expected[name] = json!(on);
         assert_eq!(snapshot(&mut hub)["notifications"], expected);
     }
+    for style in ["off", "breathe", "bounce"] {
+        hub.call(json!({"op":"notificationSettings","effect":style}), true);
+        expected["effect"] = json!(style);
+        assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    }
     for j in [
+        json!({"op":"notificationSettings","effect":"spin"}),
+        json!({"op":"notificationSettings","effect":false}),
+        json!({"op":"notificationSettings","popup":"false"}),
+        json!({"op":"notificationSettings","banner":1}),
         json!({"op":"notificationSettings","sound":"yes"}),
         json!({"op":"notificationSettings","popupWaiting":true,"popupDone":false}),
         json!({"op":"notificationSettings","volume":true}),
@@ -271,5 +282,27 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
     assert_eq!(snapshot(&mut hub)["notifications"], expected);
     hub.set("reset", json!(true));
     assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    hub.stop();
+}
+
+#[test]
+fn upgrade_from_partial_notification_profile_retains_opt_out() {
+    let home = Home::new();
+    let mut hub = Hub::start(&home.0);
+    hub.set("theme", json!("berry"));
+    hub.stop();
+    let mut disk: Value = serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+    disk["notifications"] = json!({"sound":false,"popupWaiting":false,"popupDone":true,
+        "island":false,"showCounts":false,"showUsage":true});
+    fs::write(home.config(), serde_json::to_vec(&disk).unwrap()).unwrap();
+    let mut hub = Hub::start(&home.0);
+    let opts = hub.call(json!({"op":"snapshot"}), true)["notifications"].clone();
+    assert_eq!(opts["popup"], true);
+    assert_eq!(opts["banner"], true);
+    assert_eq!(opts["effect"], "breathe");
+    for (k, v) in disk["notifications"].as_object().unwrap() {
+        assert_eq!(&opts[k], v);
+    }
+    assert_eq!(hub.pet()["theme"], "berry");
     hub.stop();
 }

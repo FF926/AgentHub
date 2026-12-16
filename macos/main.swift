@@ -507,6 +507,21 @@ private func signalChange() { changes.add(data: 1) }
               MotionPolicy.resolve(mode: "eco", reduced: true, lowPower: false) == .still,
               MotionPolicy.resolve(mode: "auto", reduced: false, lowPower: true) == .economical
         else { throw fail }
+        player.update(status, policy: .normal, muted: false)
+        guard player.scheduled else { throw fail }
+        player.stop()
+        player.update(status, policy: .normal, muted: false)
+        guard player.scheduled else { throw fail }
+        player.update(status, policy: .normal, muted: true)
+        guard !player.scheduled else { throw fail }
+        player.update(status, policy: .normal, muted: false)
+        guard player.scheduled else { throw fail }
+        for tick in 0...60 {
+            let time = UInt64(tick) * MotionPolicy.normal.period
+            guard MotionPolicy.normal.frameIndex(elapsed: time, count: 12) == tick % 12 else { throw fail }
+        }
+        guard MotionPolicy.economical.frameIndex(elapsed: 480_000_000, count: 3) == nil,
+              MotionPolicy.still.frameIndex(elapsed: 80_000_000, count: 12) == nil else { throw fail }
         let pet = NSHostingView(rootView: Companion(hub: hub, player: player))
         pet.sizingOptions = []
         panel.contentView = pet
@@ -518,10 +533,13 @@ private func signalChange() { changes.add(data: 1) }
         motion.update(expanded: true, animated: true) {}
         guard motion.moving, !motion.holdingFrame else { throw fail }
         motion.update(expanded: false, animated: true) {}
+        guard !motion.moving, !motion.revealed else { throw fail }
+        motion.settle(true)
+        motion.update(expanded: false, animated: true) {}
         guard motion.holdingFrame else { throw fail }
         motion.update(expanded: true, animated: false) {}
         guard !motion.moving, motion.revealed else { throw fail }
-        print("AgentHub macOS pet frames, cues, idle and motion policy passed")
+        print("AgentHub macOS pet loops, cues, wake, idle and motion policy passed")
 
         guard hub.perform("petSettings", ["reset": true]) else { throw fail }
         let classic = PetArtwork.pixels(0, 0)
@@ -570,6 +588,7 @@ private func signalChange() { changes.add(data: 1) }
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
         try checkPet(panel: panel)
+        try FeedbackChecks.run()
         try IslandChecks.run(hub.snapshot)
         let (sampleHub, event) = try NoticeChecks.run()
         let preview = HUDHost(rootView: NoticeView(hub: sampleHub, event: event))

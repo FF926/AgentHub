@@ -27,20 +27,25 @@ fn token_text(v: u64) -> String {
         "—".into()
     }
 }
-fn quota_color(v: Option<i32>) -> u32 {
-    match v {
-        Some(0..=10) => RED,
-        Some(11..=30) => AMBER,
-        Some(_) => MINT,
-        None => FAINT,
+pub(super) const QUOTA_RED: u32 = 0xff646d;
+pub(super) const QUOTA_YELLOW: u32 = 0xffd45f;
+
+fn reading_color(value: Option<Reading>) -> u32 {
+    match (value.and_then(Reading::warning), value) {
+        (Some(QuotaWarning::Critical), _) => QUOTA_RED,
+        (Some(QuotaWarning::Low), _) => QUOTA_YELLOW,
+        (_, Some(Reading::Amount(_))) => SKY,
+        (_, Some(Reading::Percent(_))) => MINT,
+        (_, None) => FAINT,
     }
 }
-fn reading_color(value: Option<Reading>) -> u32 {
-    match value {
-        Some(Reading::Amount(0)) => RED,
-        Some(Reading::Amount(_)) => SKY,
-        Some(Reading::Percent(q)) => quota_color(Some(q)),
-        None => FAINT,
+
+// At 0% the arc is empty. Keep the warning visible even with numbers hidden
+// without drawing a misleading sliver of progress.
+fn quota_dot(f: &mut Frame, Area(x, y, w, h): Area, value: Option<Reading>) {
+    if value.and_then(Reading::warning).is_some() {
+        f.fill(Area(x + w - 9, y + h - 9, 10, 10), 5, BASE);
+        f.fill(Area(x + w - 7, y + h - 7, 6, 6), 3, reading_color(value));
     }
 }
 fn until(reset: u64, now: u64) -> String {
@@ -92,9 +97,10 @@ const HEAD: i32 = 50;
 const ROW: i32 = TASK_ROW_HEIGHT;
 const FOOT: i32 = 44;
 const GAP: i32 = 8;
+const PANEL_MAX: i32 = 554;
 const USAGE_ROW: i32 = 91;
 pub(super) const MAX_WIDTH: i32 = W + SIDE + GAP;
-pub(super) const MAX_HEIGHT: i32 = H + GAP + 554;
+pub(super) const MAX_HEIGHT: i32 = H + GAP + PANEL_MAX;
 const DIVIDER: u32 = 0x25272a;
 const SUBTLE: u32 = 0x989da8;
 
@@ -169,7 +175,54 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
 // The island's size is independent of the open work panel. Unknown providers
 // stay accessible from Usage without occupying an empty numeric slot.
 impl App {
+    /// Use one HWND coordinate system while a card opens, closes, changes its
+    /// height, or the live island expires. SetWindowRgn is relative to the
+    /// *current* owner, so moving/resizing it after changing its region would
+    /// briefly punch a hole through the meter and reveal windows behind it.
+    /// Only the actual islands and visible portion of the panel accept input.
+    pub(super) fn anchored_layout(&self, d: i32, r: RECT) -> (Frame, RECT) {
+        let side = matches!(self.dock, Dock::Right | Dock::Left);
+        let w = px(d, if side { MAX_WIDTH } else { W });
+        let h = px(d, if side { PANEL_MAX } else { MAX_HEIGHT });
+        // Use the other side of the anchor if a free-floating strip was
+        // dragged to the bottom of the work area. Never cover the taskbar.
+        let up = self.dock == Dock::Free
+            && self.position.y + h > r.bottom
+            && self.position.y + px(d, H) / 2 > (r.top + r.bottom) / 2;
+        let (x, y) = match self.dock {
+            Dock::Free => (
+                self.position.x - w / 2,
+                self.position.y - if up { px(d, MAX_HEIGHT - H) } else { 0 },
+            ),
+            Dock::Top => ((r.left + r.right - w) / 2, r.top),
+            Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
+            Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
+        };
+        let x = clamp(x, r.left, r.right - w);
+        let y = clamp(y, r.top, r.bottom - h);
+        let center = if self.dock == Dock::Free {
+            (clamp(self.position.x - x, 0, w) * 96 + d / 2) / d
+        } else {
+            W / 2
+        };
+        let frame = self.compose(d, Some((center, up)));
+        (
+            frame,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+        )
+    }
+
+    /// Cropped layout for off-screen previews and isolated UI tests.
     pub(super) fn layout(&self, d: i32) -> Frame {
+        self.compose(d, None)
+    }
+
+    fn compose(&self, d: i32, anchor: Option<(i32, bool)>) -> Frame {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
         let open = self.expanded && !self.hidden;
         let data = sessions(&self.snapshot);
@@ -206,7 +259,7 @@ impl App {
             .map(|a| {
                 let v = provider(&self.snapshot, a);
                 let label = strip_value(&self.snapshot, v, now);
-                let p = reading(v, false, now).or_else(|| reading(v, true, now));
+                let (_, p) = meter_reading(reading(v, false, now), reading(v, true, now));
                 let value_span = if label.is_empty() {
                     0
                 } else if matches!(p, Some(Reading::Amount(_))) {
@@ -239,84 +292,51 @@ impl App {
             };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
-        let tip_span = if side {
-            TIP + SIDE + GAP
+        let card = if open {
+            Some((W, ph))
         } else {
-            TIP.max(extent)
+            tooltip.map(|_| (TIP, H))
         };
-        let strip = if side {
-            Area(
-                if open && self.dock == Dock::Right {
-                    W + GAP
-                } else if tooltip.is_some() && self.dock == Dock::Right {
-                    TIP + GAP
-                } else {
-                    0
-                },
-                if open { (ph - extent).max(0) / 2 } else { 0 },
-                SIDE,
-                extent,
-            )
-        } else {
-            Area(
-                if open {
-                    (W - extent) / 2
-                } else if tooltip.is_some() {
-                    (tip_span - extent) / 2
-                } else {
-                    0
-                },
-                0,
-                extent,
-                H,
-            )
-        };
-        let panel = open.then_some(Area(
-            if side && self.dock == Dock::Left {
-                SIDE + GAP
+        let (strip, panel) = if side {
+            let right = self.dock == Dock::Right;
+            let (w, h) = card.unwrap_or_default();
+            let span = if anchor.is_some() {
+                PANEL_MAX
             } else {
-                0
-            },
-            if side { 0 } else { H + GAP },
-            W,
-            ph,
-        ));
-        let panel = panel.or_else(|| {
-            tooltip.map(|_| {
-                if side {
-                    Area(
-                        if self.dock == Dock::Left {
-                            SIDE + GAP
-                        } else {
-                            0
-                        },
-                        (extent - H) / 2,
-                        TIP,
-                        H,
-                    )
-                } else {
-                    Area((tip_span - TIP) / 2, H + GAP, TIP, H)
-                }
-            })
-        });
-        let width = if tooltip.is_some() {
-            tip_span
-        } else if !open {
-            strip.2
-        } else if side {
-            MAX_WIDTH
+                h.max(extent)
+            };
+            let x = match (right, anchor.is_some(), card) {
+                (true, true, _) => W + GAP,
+                (true, false, Some(_)) => w + GAP,
+                _ => 0,
+            };
+            let strip = Area(x, (span - extent) / 2, SIDE, extent);
+            let panel = card.map(|(w, h)| {
+                Area(
+                    if right { x - GAP - w } else { SIDE + GAP },
+                    (span - h) / 2,
+                    w,
+                    h,
+                )
+            });
+            (strip, panel)
         } else {
-            W
+            let width = if anchor.is_some() {
+                W
+            } else {
+                card.map_or(extent, |(w, _)| w.max(extent))
+            };
+            let (center, up) = anchor.unwrap_or((width / 2, false));
+            let x = |w| clamp(center - w / 2, 0, width - w);
+            let strip = Area(x(extent), if up { MAX_HEIGHT - H } else { 0 }, extent, H);
+            let panel =
+                card.map(|(w, h)| Area(x(w), if up { strip.1 - GAP - h } else { H + GAP }, w, h));
+            (strip, panel)
         };
-        let height = if tooltip.is_some() && !side {
-            H * 2 + GAP
-        } else if !open {
-            strip.3
-        } else if side {
-            ph.max(extent)
-        } else {
-            ph + H + GAP
-        };
+        // The backing bitmap only needs the painted extent. In particular a
+        // folded top strip does not allocate a panel-sized DIB on each tick.
+        let width = (strip.0 + strip.2).max(panel.map_or(0, |p| p.0 + p.2));
+        let height = (strip.1 + strip.3).max(panel.map_or(0, |p| p.1 + p.3));
         let mut f = Frame::with_size(d, width, height, strip, panel);
         f.hit(strip, Cmd::Toggle);
         if let Some(row) = live {
@@ -324,15 +344,11 @@ impl App {
         }
         let mut pos = lead + if side { strip.1 + 8 } else { strip.0 + 7 };
         for (name, label, p, span) in slots {
-            let color = if p.is_none() && !label.is_empty() {
-                AMBER
-            } else {
-                reading_color(p)
-            };
+            let color = reading_color(p);
             let (x, y) = if side {
                 (strip.0 + 14, pos + 4)
             } else {
-                (pos + 5, 8)
+                (pos + 5, strip.1 + 8)
             };
             if matches!(p, Some(Reading::Amount(_))) {
                 f.logo(Area(x + 2, y + 2, 24, 24), name, false);
@@ -345,6 +361,7 @@ impl App {
                 f.ring(Area(x, y, 28, 28), percent, color);
                 f.logo(Area(x + 5, y + 5, 18, 18), name, true);
             }
+            quota_dot(&mut f, Area(x, y, 28, 28), p);
             if side {
                 let dy = if label.is_empty() { 38 } else { 55 };
                 if !label.is_empty() {
@@ -360,7 +377,7 @@ impl App {
                 pos += dy;
             } else {
                 if !label.is_empty() {
-                    let area = Area(x + 31, 0, span, H);
+                    let area = Area(x + 31, strip.1, span, H);
                     if live.is_some() {
                         island::caption(&mut f, area, &label, color);
                     } else {
@@ -368,35 +385,17 @@ impl App {
                         f.center(area, label, size, color);
                     }
                 }
-                f.hit(Area(pos + 1, 5, 37 + span, 34), Cmd::Meter(name));
+                f.hit(Area(pos + 1, strip.1 + 5, 37 + span, 34), Cmd::Meter(name));
                 pos += 39 + span;
             }
         }
         let bubble = if side {
             Area(strip.0, strip.1 + extent - SIDE, SIDE, SIDE)
         } else {
-            Area(strip.0 + extent - H, 0, H, H)
+            Area(strip.0 + extent - H, strip.1, H, H)
         };
-        let (cx, cy) = (bubble.0 + bubble.2 / 2, bubble.1 + bubble.3 / 2);
         let (activity, waiting) = self.alerts.badge(&self.snapshot);
-        let tint = if waiting { AMBER } else { MINT };
-        f.glyph(Area(cx - 12, cy - 10, 22, 22), "bubble", WHITE);
-        if activity > 0 && !show_badge(&self.snapshot) {
-            f.fill(Area(cx + 6, cy - 14, 9, 9), 5, tint);
-        } else if activity > 0 {
-            let w = if activity > 9 { 22 } else { 16 };
-            f.fill(Area(cx + 7 - w / 2, cy - 18, w, 16), 8, tint);
-            f.center(
-                Area(cx + 7 - w / 2, cy - 18, w, 16),
-                if activity > 99 {
-                    "99+".into()
-                } else {
-                    activity.to_string()
-                },
-                -10,
-                BASE,
-            );
-        }
+        f.inbox(bubble, activity, waiting, show_badge(&self.snapshot));
         let inbox = inbox_target(&self.snapshot, &self.alerts)
             .filter(|k| !open || self.page != Page::Detail(k.clone()));
         let bubble_action = if let Some(key) = inbox {
@@ -491,7 +490,7 @@ impl App {
             Area(x + 250, y + 5, 80, 34),
             price.as_deref().unwrap_or("—"),
             -13,
-            if price.is_some() { AMBER } else { FAINT },
+            if price.is_some() { WHITE } else { FAINT },
         );
     }
 
@@ -761,7 +760,7 @@ impl App {
             }
             let short = reading(v, false, now);
             let weekly = reading(v, true, now);
-            let p = short.or(weekly);
+            let (use_weekly, p) = meter_reading(short, weekly);
             let detail = usage_detail(v, now);
             let cost = cost(v);
             let (state, ink) = if self.demo() {
@@ -780,14 +779,15 @@ impl App {
             if matches!(p, Some(Reading::Amount(_))) {
                 f.logo(Area(x + 20, top + 15, 24, 24), agent, false);
             } else {
-                let value = remaining(v, short.is_none(), now);
+                let value = remaining(v, use_weekly, now);
                 f.ring(
                     Area(x + 19, top + 14, 26, 26),
                     value.unwrap_or(0),
-                    quota_color(value),
+                    reading_color(p),
                 );
                 f.logo(Area(x + 24, top + 19, 16, 16), agent, true);
             }
+            quota_dot(f, Area(x + 19, top + 14, 26, 26), p);
             f.text(Area(x + 55, top + 7, 103, 22), agent, -14, WHITE);
             f.text(Area(x + 55, top + 29, 88, 20), state, 12, ink);
             let amount = cost.as_deref().unwrap_or("—");
@@ -846,7 +846,7 @@ impl App {
                         "暂无读数"
                     },
                     -14,
-                    if cost.is_some() { AMBER } else { WHITE },
+                    WHITE,
                 );
             }
             let last = [
@@ -1247,7 +1247,7 @@ impl App {
             "reduced" => "关闭动画，仍会显示任务状态和待办角标。",
             _ if self.motion.system_eco => "Windows 已启用节电，仅保留简短的提醒和完成动作。",
             "eco" => "仅保留简短的提醒和完成动作，悬浮窗直接展开或收起。",
-            _ => "状态变化时播放动作，空闲 45 秒后休眠。跟随系统节电设置。",
+            _ => "工作、待办和完成提示期间循环动作。空闲 45 秒后休眠。",
         };
         f.text(Area(x + 20, y + 352, W - 40, 25), hint, 13, FAINT);
         f.button(

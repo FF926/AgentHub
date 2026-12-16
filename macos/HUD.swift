@@ -87,27 +87,26 @@ struct Tool: View {
     }
 }
 
-private func levelTint(_ value: Int?) -> Color {
-    guard let value else { return .dim }
-    return value < 20 ? .coral : value < 40 ? .honey : .running
-}
-
-private func readingTint(_ reading: QuotaReading?) -> Color {
+func readingTint(_ reading: QuotaReading?) -> Color {
     guard let reading else { return .dim }
-    if case .amount(let value) = reading { return value == 0 ? .coral : .sky }
-    return levelTint(reading.percent)
+    switch reading.level {
+    case .critical: return Color(rgb: 0xff646d)
+    case .low: return Color(rgb: 0xffd45f)
+    case .regular: return reading.percent == nil ? .sky : .running
+    }
 }
 
 private struct Ring: View {
     let item: AgentInfo
     var body: some View {
-        let value = item.leading?.percent
+        let reading = item.leading
+        let tint = readingTint(reading)
         return ZStack {
-            if let value {
+            if let value = reading?.percent {
                 Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.75)
                 if value > 0 {
                     Circle().trim(from: 0, to: CGFloat(value) / 100)
-                        .stroke(levelTint(value), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                        .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
             }
@@ -115,6 +114,14 @@ private struct Ring: View {
                 .frame(width: 16, height: 16)
         }
         .frame(width: 26, height: 26)
+        .overlay(alignment: .bottomTrailing) {
+            // A real 0% has no arc. Keep the warning visible even with the
+            // numbers hidden, without inventing remaining progress.
+            if let reading, reading.level != .regular {
+                Circle().fill(tint).frame(width: 8, height: 8)
+                    .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
+            }
+        }
         .accessibilityHidden(true)
     }
 }
@@ -134,7 +141,7 @@ private struct Quota: View {
                 Ring(item: item)
                 if hub.snapshot.options.showUsage, let value = item.stripValue {
                     Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
-                        .foregroundColor(item.leading == nil ? .honey : readingTint(item.leading))
+                        .foregroundColor(readingTint(item.leading))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
@@ -169,11 +176,11 @@ private struct Peek: View {
                 amount(item.shortCaption, item.primary)
                 amount(item.longCaption, item.secondary)
             }
-            if let price = item.price { Text(price).foregroundColor(.honey) }
+            if let price = item.price { Text(price).foregroundColor(.dim) }
         }
         .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
         .minimumScaleFactor(0.8).padding(.horizontal, 13).frame(height: 30)
-        .background(Color.shell.opacity(0.96), in: Capsule())
+        .background(Color.shell, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.10)))
         .allowsHitTesting(false)
     }
@@ -196,12 +203,7 @@ private struct Bar: View {
         let count = badgeValue.count
         let color: Color = badgeValue.waiting ? (hub.snapshot.nextWaiting?.tint ?? .honey) : .running
         return ZStack(alignment: .topTrailing) {
-            Image(systemName: "bubble.left")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundColor(messageHover ? .running : .white)
-                .frame(width: 37, height: 37)
-                .background(messageHover ? Color.card : .shell, in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.11)))
+            NoticeGlyph(pulse: hub.pulse, tint: color, hovering: messageHover)
             if count > 0 && !hub.snapshot.options.showCounts {
                 Circle().fill(color).frame(width: 9, height: 9)
                     .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
@@ -1055,12 +1057,12 @@ private struct PeriodMeter: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.12))
                         if percent > 0 {
-                            Capsule().fill(levelTint(percent)).frame(width: g.size.width * CGFloat(percent) / 100)
+                            Capsule().fill(readingTint(value)).frame(width: g.size.width * CGFloat(percent) / 100)
                         }
                     }
                 }.frame(width: 102, height: 4)
                 Text("\(percent)%").monospacedDigit().fontWeight(.medium)
-                    .foregroundColor(levelTint(percent)).frame(width: 49, alignment: .trailing)
+                    .foregroundColor(readingTint(value)).frame(width: 49, alignment: .trailing)
             } else {
                 Text(value.map { "剩余 " + $0.text } ?? "—")
                     .monospacedDigit().fontWeight(.medium).foregroundColor(readingTint(value))
@@ -1090,7 +1092,7 @@ private struct AgentUsage: View {
                 .lineLimit(1).minimumScaleFactor(0.85)
             Spacer(minLength: 2)
             if let price = item.price {
-                Text(price).foregroundColor(.honey).monospacedDigit()
+                Text(price).foregroundColor(.dim).monospacedDigit()
             }
             if item.canStart == true && !hub.snapshot.demo {
                 Tool(system: "plus.bubble", text: "新建 \(item.agent) 会话") {
@@ -1649,14 +1651,6 @@ struct HUD: View {
         self.motion = motion ?? PanelMotion()
     }
 
-    private var origin: UnitPoint {
-        switch hub.placement {
-        case .left: return .leading
-        case .right: return .trailing
-        case .top, .floating: return .top
-        }
-    }
-
     @ViewBuilder private var attached: some View {
         if hub.expanded || motion.moving {
             Group {
@@ -1666,8 +1660,8 @@ struct HUD: View {
                     Cards(hub: hub)
                 }
             }
-            .scaleEffect(motion.revealed ? 1 : 0.91, anchor: origin)
-            .opacity(motion.revealed ? 1 : 0)
+            .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
+            .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)
         } else if let item = hub.preview { Peek(item: item).frame(width: 276) }

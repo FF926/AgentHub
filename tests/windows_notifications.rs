@@ -181,3 +181,48 @@ fn hiding_strip_numbers_does_not_remove_tools_or_hide_usage_detail() {
     assert_eq!(strip_agents(&snapshot, 40), vec!["ZCode"]);
     assert_eq!(pill_value(&row, 40), "87%");
 }
+
+#[test]
+fn automatic_dialog_and_fallback_banner_have_independent_gates() {
+    for waiting in [true, false] {
+        for bits in 0..32 {
+            let mut inbox = Alerts::default();
+            inbox.observe(&json!({"alertSeq":0}), false);
+            let row = if waiting {
+                json!({"id":"a","status":"approval","readonly":false,"request":"aa","detail":"读取项目文件"})
+            } else {
+                json!({"id":"a","status":"done","request":""})
+            };
+            let mut view = frame(1, if waiting { "waiting" } else { "done" }, &row);
+            view["notifications"] = json!({"popup":bits&1!=0, "popupWaiting":bits&2!=0,
+                "popupDone":bits&4!=0, "banner":bits&8!=0,"sound":bits&16!=0});
+            let event = inbox.observe(&view, false).unwrap();
+            assert_eq!(
+                event.popup,
+                bits & 1 != 0 && bits & if waiting { 2 } else { 4 } != 0
+            );
+            assert_eq!(event.sound, bits & 16 != 0);
+            assert_eq!(notice_option(&view, "banner"), bits & 8 != 0);
+            assert!(inbox.observe(&view, false).is_none());
+            assert_eq!(inbox.badge(&view), (1, waiting));
+        }
+    }
+}
+
+#[test]
+fn animation_has_exact_endpoints_and_does_not_move_the_badge() {
+    for dpi in [72, 96, 120, 144, 192, 240] {
+        assert_eq!(notice_motion("off", 0, dpi), None);
+        assert_eq!(
+            notice_motion("bounce", 500, dpi),
+            Some(((5 * dpi + 48) / 96, 96))
+        );
+        assert_eq!(notice_motion("breathe", 750, dpi), Some((0, 255)));
+        for effect in ["bounce", "breathe"] {
+            assert_eq!(notice_motion(effect, 0, dpi), Some((0, 0)));
+            assert_eq!(notice_motion(effect, 2999, dpi), Some((0, 0)));
+            assert_eq!(notice_motion(effect, 3000, dpi), None);
+            assert_eq!(notice_motion(effect, u128::MAX, dpi), None);
+        }
+    }
+}

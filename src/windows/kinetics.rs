@@ -1,4 +1,4 @@
-//! Motion is a short sequence sampled from monotonic time. A delayed WM_TIMER
+//! Motion is sampled from monotonic time. A delayed WM_TIMER
 //! skips missed frames instead of queuing redraws or extending the animation.
 use std::time::Instant;
 
@@ -25,7 +25,6 @@ impl PetClock {
         if !changed && self.mode == mode {
             return false;
         }
-        // Changing just the preference must not replay the previous alert.
         let action = match pose {
             // Successful completion is explicitly signalled by the core.
             // A dropout, failure or cancellation must never celebrate.
@@ -33,8 +32,10 @@ impl PetClock {
             4 | 5 | 7 if !cue.is_empty() => Some(pose),
             _ => None,
         };
+        // Auto follows the live state, including after leaving power saving.
+        // Eco only plays a short clip when a *new* alert arrives.
         self.action =
-            action.filter(|&a| changed && (mode == Mode::Auto || (mode == Mode::Eco && a >= 4)));
+            action.filter(|&a| mode == Mode::Auto || (changed && mode == Mode::Eco && a >= 4));
         if changed {
             self.started = Some(now);
             self.base = pose;
@@ -60,23 +61,16 @@ impl PetClock {
             .started
             .map_or(0, |t| now.saturating_duration_since(t).as_millis());
         if let Some(action) = self.action {
-            let (period, frames) = if self.mode == Mode::Eco {
-                (160, 3)
-            } else {
-                (80, 12)
-            };
-            let step = elapsed / period;
-            if step < frames {
-                let frame = if self.mode == Mode::Eco {
-                    step * 4 + 2
-                } else {
-                    step + 1
-                };
-                return (
-                    action,
-                    frame as u8,
-                    Some((period - elapsed % period) as u32),
-                );
+            let sample =
+                |period: u128, frame: u8| (action, frame, Some((period - elapsed % period) as u32));
+            if self.mode == Mode::Auto {
+                // Frame 0 is a still. Wrapping through it would drop both
+                // paws once per cycle, even while the task is ongoing.
+                let cycle = u128::from(agenthub::pet::FRAME_COUNT - 1);
+                return sample(80, 1 + (elapsed / 80 % cycle) as u8);
+            }
+            if elapsed < 3 * 160 {
+                return sample(160, 2 + 4 * (elapsed / 160) as u8);
             }
         }
         match self.base {
@@ -108,6 +102,7 @@ impl HoverExit {
 
 pub(super) struct Panel {
     pub open: bool,
+    presented: f32,
     transition: Option<(Instant, f32)>,
 }
 
@@ -115,6 +110,7 @@ impl Panel {
     pub fn new() -> Self {
         Self {
             open: true,
+            presented: 1.,
             transition: None,
         }
     }
@@ -124,10 +120,14 @@ impl Panel {
     }
 
     pub fn target(&mut self, now: Instant, open: bool, allow_motion: bool) {
+        let end = if open { 1. } else { 0. };
         if !allow_motion {
             self.transition = None;
+            self.presented = end;
         } else if self.open != open {
-            self.transition = Some((now, self.position(now)));
+            // A delayed timer hasn't shown the frame its timestamp implies.
+            // Reverse from the last actual clip, not an unseen extrapolation.
+            self.transition = (self.presented != end).then_some((now, self.presented));
         }
         self.open = open;
     }
@@ -141,18 +141,18 @@ impl Panel {
         let t = ms / if self.open { 240. } else { 150. };
         if t >= 1. {
             self.transition = None;
+            self.presented = end;
             return end;
         }
-        // The clipping region must stay within the final window. Settle
-        // gently inwards after the first extension instead of overshooting it.
-        let eased = if !self.open {
-            t * t * (3. - 2. * t)
-        } else if t < 0.65 {
-            1. - (1. - t / 0.65).powi(2)
+        // Never shrink a fully revealed region for a decorative bounce:
+        // that exposes the desktop for several frames at the far edge.
+        let eased = if self.open {
+            1. - (1. - t).powi(3)
         } else {
-            1. - 0.014 * ((t - 0.65) / 0.35 * std::f32::consts::PI).sin().powi(2)
+            t * t * (3. - 2. * t)
         };
-        origin + (end - origin) * eased
+        self.presented = origin + (end - origin) * eased;
+        self.presented
     }
 }
 
@@ -162,25 +162,43 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn one_burst_per_pose_and_request() {
+    fn auto_keeps_phase_across_refreshes_and_wraps_directly_to_motion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for pose in [1, 2, 3, 4, 5, 7] {
+            let mut pet = PetClock::default();
+            let cue = if pose <= 3 { "" } else { "A" };
+            assert!(pet.observe(start, pose, cue, Mode::Auto));
+            for step in 0..62 {
+                let t = at(step * 80);
+                let frame = (step % 12 + 1) as u8;
+                assert_eq!(pet.sample(t), (pose, frame, Some(80)));
+                assert!(!pet.observe(at(step * 80 + 79), pose, cue, Mode::Auto));
+                assert_eq!(pet.sample(at(step * 80 + 79)), (pose, frame, Some(1)));
+            }
+            // Delayed delivery skips missed samples and stays aligned.
+            assert_eq!(pet.sample(at(5_791)), (pose, 1, Some(49)));
+            assert!(pet.observe(at(6_000), 0, "", Mode::Auto));
+            assert_eq!(pet.sample(at(6_000)), (0, 0, Some(45_000)));
+            assert_eq!(pet.sample(at(51_000)), (6, 0, None));
+        }
+    }
+
+    #[test]
+    fn only_valid_cues_loop_and_a_new_request_starts_its_own_cycle() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut pet = PetClock::default();
-        for pose in 1..=3 {
-            let t = start + Duration::from_millis(100 * pose as u64);
-            assert!(pet.observe(t, pose, "", Mode::Auto));
-            assert_eq!(pet.sample(t), (pose, 1, Some(80)));
-            assert!(!pet.observe(t, pose, "", Mode::Auto));
+        for pose in [4, 5, 7] {
+            assert!(pet.observe(start, pose, "", Mode::Auto));
+            assert_eq!(pet.sample(start), (pose, 0, None));
+            assert!(pet.observe(at(1), pose, "A", Mode::Auto));
+            assert_eq!(pet.sample(at(1_441)), (pose, 7, Some(80)));
+            assert!(pet.observe(at(1_442), pose, "B", Mode::Auto));
+            assert_eq!(pet.sample(at(1_442)), (pose, 1, Some(80)));
+            assert!(pet.observe(at(1_443), pose, "", Mode::Auto));
+            assert_eq!(pet.sample(at(1_444)), (pose, 0, None));
         }
-        assert!(pet.observe(at(400), 4, "A", Mode::Auto));
-        assert!(!pet.observe(at(1359), 4, "A", Mode::Auto));
-        assert_eq!(pet.sample(at(1359)), (4, 12, Some(1)));
-        assert_eq!(pet.sample(at(1360)), (4, 0, None));
-        assert!(pet.observe(at(1361), 4, "B", Mode::Auto));
-        assert_eq!(pet.sample(at(1361)), (4, 1, Some(80)));
-        assert_eq!(pet.sample(at(3000)), (4, 0, None));
-        assert!(pet.observe(at(3001), 0, "", Mode::Auto));
-        assert_eq!(pet.sample(at(3001)), (0, 0, Some(45_000)));
     }
 
     #[test]
@@ -202,7 +220,9 @@ mod tests {
         pet.observe(at(45_003), 4, "A", Mode::Reduced);
         assert_eq!(pet.sample(at(45_003)), (4, 0, None));
         pet.observe(at(45_004), 4, "A", Mode::Auto);
-        assert_eq!(pet.sample(at(45_004)), (4, 0, None));
+        assert_eq!(pet.sample(at(45_004)), (4, 1, Some(78)));
+        pet.observe(at(45_005), 4, "A", Mode::Eco);
+        assert_eq!(pet.sample(at(45_005)), (4, 0, None));
         pet.observe(at(45_005), 4, "B", Mode::Reduced);
         assert_eq!(pet.sample(at(45_005)), (4, 0, None));
     }
@@ -218,7 +238,10 @@ mod tests {
             pet.observe(start, pose, "A", Mode::Auto);
             assert_eq!(pet.sample(start), (pose, 1, Some(80)));
             assert!(!pet.observe(start, pose, "A", Mode::Auto));
-            assert_eq!(pet.sample(start + Duration::from_secs(1)), (pose, 0, None));
+            assert_eq!(
+                pet.sample(start + Duration::from_secs(1)),
+                (pose, 1, Some(40))
+            );
             pet.observe(start, pose, "B", Mode::Reduced);
             assert_eq!(pet.sample(start), (pose, 0, None));
         }
@@ -235,7 +258,7 @@ mod tests {
         assert_eq!(pet.sample(later), (0, 0, Some(45_000)));
         pet.observe(later, 4, "A", Mode::Auto);
         assert!(!pet.wake(later + Duration::from_secs(2)));
-        assert_eq!(pet.sample(later + Duration::from_secs(2)), (4, 0, None));
+        assert_eq!(pet.sample(later + Duration::from_secs(2)), (4, 2, Some(80)));
     }
 
     #[test]
@@ -255,6 +278,26 @@ mod tests {
     }
 
     #[test]
+    fn reverse_uses_last_presented_clip_even_when_timer_is_late() {
+        let mut panel = Panel::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        panel.target(start, false, true);
+        panel.target(at(80), true, true); // no intermediate frame
+        assert!(!panel.moving());
+        assert_eq!(panel.position(at(80)), 1.);
+        panel.target(at(81), false, true);
+        let last = panel.position(at(121));
+        panel.target(at(220), true, true);
+        assert_eq!(panel.position(at(220)), last);
+        let next = panel.position(at(245));
+        panel.target(at(288), false, true);
+        assert_eq!(panel.position(at(288)), next);
+        assert_eq!(panel.position(at(599)), 0.);
+        assert!(!panel.moving());
+    }
+
+    #[test]
     fn clipped_panel_reverses_without_jump_and_stops() {
         let mut panel = Panel::new();
         let start = Instant::now();
@@ -264,13 +307,22 @@ mod tests {
         assert_eq!(mid, 0.5);
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
+        let mut previous = mid;
         for ms in 76..315 {
             panel.target(at(ms), true, true);
-            assert!((mid..=1.).contains(&panel.position(at(ms))));
+            let value = panel.position(at(ms));
+            assert!((previous..=1.).contains(&value));
+            previous = value;
         }
         assert_eq!(panel.position(at(315)), 1.);
         assert!(!panel.moving());
         panel.target(at(316), false, true);
+        let mut previous = 1.;
+        for ms in 317..466 {
+            let value = panel.position(at(ms));
+            assert!((0.0..=previous).contains(&value));
+            previous = value;
+        }
         assert_eq!(panel.position(at(466)), 0.);
         assert!(!panel.moving());
         panel.target(at(467), true, true);

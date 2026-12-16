@@ -589,7 +589,33 @@ pub enum Reading {
     Amount(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaWarning {
+    Critical,
+    Low,
+}
+
 impl Reading {
+    // Follow the integer shown by the provider. Without an allowance total
+    // a remaining count can prove exhaustion, but not a low percentage.
+    fn low_remaining(self) -> Option<i32> {
+        match self {
+            Self::Percent(p @ 0..=25) => Some(p),
+            Self::Amount(0) => Some(0),
+            _ => None,
+        }
+    }
+
+    pub fn warning(self) -> Option<QuotaWarning> {
+        self.low_remaining().map(|p| {
+            if p <= 10 {
+                QuotaWarning::Critical
+            } else {
+                QuotaWarning::Low
+            }
+        })
+    }
+
     pub fn label(self) -> String {
         match self {
             Self::Percent(percent) => format!("{percent}%"),
@@ -689,28 +715,34 @@ pub fn panel_height(count: usize, offset: usize) -> i32 {
     }
 }
 
-/// Show the most useful valid window instead of an empty short-window label.
+/// Keep the short period unless a valid second period is more urgent.
+/// Return its identity alongside the reading so the ring and label agree.
+pub fn meter_reading(short: Option<Reading>, weekly: Option<Reading>) -> (bool, Option<Reading>) {
+    let low = weekly.and_then(Reading::low_remaining);
+    if short.is_none()
+        || low.is_some_and(|p| short.and_then(Reading::low_remaining).is_none_or(|q| p < q))
+    {
+        (true, weekly)
+    } else {
+        (false, short)
+    }
+}
+
 pub fn pill_value(v: &Value, now: u64) -> String {
-    if let Some(q) = reading(v, false, now) {
-        return match q {
-            Reading::Percent(_) => q.label(),
-            Reading::Amount(_) => format!("余{}", q.compact()),
-        };
+    let (weekly, q) = meter_reading(reading(v, false, now), reading(v, true, now));
+    let Some(q) = q else {
+        return cost(v).unwrap_or_default();
+    };
+    let label = match (weekly, period(v, true)) {
+        (false, _) => "",
+        (true, "本周" | "每周") => "周",
+        (true, alt) => alt,
+    };
+    match q {
+        Reading::Percent(_) if weekly => format!("{label} {}", q.label()),
+        Reading::Percent(_) => q.label(),
+        Reading::Amount(_) => format!("{label}余{}", q.compact()),
     }
-    if let Some(q) = reading(v, true, now) {
-        let label = match period(v, true) {
-            "本周" | "每周" => "周",
-            alt => alt,
-        };
-        return match q {
-            Reading::Percent(_) => format!("{label} {}", q.label()),
-            Reading::Amount(_) => format!("{label}余{}", q.compact()),
-        };
-    }
-    if let Some(c) = cost(v) {
-        return c;
-    }
-    String::new()
 }
 
 pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
@@ -937,8 +969,13 @@ pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) 
 pub fn notice_option(snapshot: &Value, key: &str) -> bool {
     snapshot["notifications"][key].as_bool().unwrap_or(matches!(
         key,
-        "sound" | "popupWaiting" | "showCounts" | "showUsage" | "island"
+        "sound" | "banner" | "popup" | "popupWaiting" | "showCounts" | "showUsage" | "island"
     ))
+}
+
+pub fn auto_open(snapshot: &Value, waiting: bool) -> bool {
+    notice_option(snapshot, "popup")
+        && notice_option(snapshot, if waiting { "popupWaiting" } else { "popupDone" })
 }
 
 /// Use the core's short-lived projection; a historical done row or a
@@ -1109,10 +1146,7 @@ impl Alerts {
                     key,
                     waiting,
                     sound: notice_option(snapshot, "sound"),
-                    popup: notice_option(
-                        snapshot,
-                        if waiting { "popupWaiting" } else { "popupDone" },
-                    ),
+                    popup: auto_open(snapshot, waiting),
                 });
             }
         }
@@ -1154,5 +1188,28 @@ impl Alerts {
         } else {
             (self.unread.len(), false)
         }
+    }
+}
+
+/// Two full breaths or three hops. Use a measured time rather than frame
+/// counters so a delayed timer never replays a backlog after a sleep.
+pub fn notice_motion(style: &str, millis: u128, dpi: i32) -> Option<(i32, u8)> {
+    if millis >= 3000 {
+        return None;
+    }
+    let phase = |period| {
+        let x = (millis % period) as f32 / period as f32;
+        (1. - (x * std::f32::consts::TAU).cos()) * 0.5
+    };
+    match style {
+        "bounce" => {
+            let t = phase(1000);
+            Some((
+                (5. * (dpi as f32 / 96.) * t * t).round() as i32,
+                (96. * t) as u8,
+            ))
+        }
+        "breathe" => Some((0, (255. * phase(1500)).round() as u8)),
+        _ => None,
     }
 }

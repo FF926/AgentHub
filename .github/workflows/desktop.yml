@@ -124,6 +124,7 @@ jobs:
             dist/agenthub-approval.bmp
             dist/agenthub-pet.bmp
             dist/agenthub-notifications.bmp
+            dist/agenthub-quota.bmp
             dist/agenthub-edges.bmp
             dist/agenthub-zcode.bmp
             dist/agenthub-island.bmp

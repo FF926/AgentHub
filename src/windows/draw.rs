@@ -1,6 +1,7 @@
 //! An immutable display list keeps Win32 paint callbacks independent of the model.
 //! Metrics in this module are device independent pixels, except inside paint().
 use super::*;
+mod inbox;
 pub(super) const BASE: u32 = 0x040507;
 pub(super) const TILE: u32 = 0x101114;
 pub(super) const WHITE: u32 = 0xf4f5f6;
@@ -120,7 +121,13 @@ impl Fringe {
         self.mask.is_some()
             && IsWindowVisible(self.window) != 0
             && GetWindowLongPtrW(self.window, GWL_EXSTYLE) as u32 & style == style
-            && (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+            && (a.left, a.top) == (b.left, b.top)
+            && b.right <= a.right
+            && b.bottom <= a.bottom
+            && self
+                .mask
+                .as_ref()
+                .is_some_and(|m| m.size == (b.right - b.left, b.bottom - b.top))
     }
     pub unsafe fn show(&self) {
         if self.mask.is_some() && IsWindowVisible(self.window) == 0 {
@@ -301,6 +308,8 @@ pub(super) struct Frame {
     pub height: i32,
     pub strip: Area,
     pub lead_tint: Option<u32>,
+    inbox: inbox::Inbox,
+    pub cue: attention::Cue,
     pub panel: Option<Area>,
     pub input: Option<Area>,
     pub detail: Option<(Area, String)>,
@@ -411,6 +420,9 @@ impl Frame {
         if self.input != old.input || self.detail != old.detail || self.chat != old.chat {
             invalidate(hwnd);
             return;
+        }
+        if self.inbox != old.inbox || self.cue != old.cue {
+            self.damage(hwnd, self.islands()[1].0);
         }
         let common = self
             .ops
@@ -535,11 +547,12 @@ impl Frame {
             ))
         } else {
             let inset = (w as f32 * 0.08 * (1. - amount)).round() as i32;
+            let height = (h as f32 * amount).round() as i32;
             Some(Area(
                 x + inset,
-                y,
+                if self.strip.1 > y { y + h - height } else { y },
                 w - 2 * inset,
-                (h as f32 * amount).round() as i32,
+                height,
             ))
         }
     }
@@ -579,16 +592,17 @@ impl Frame {
         SetBkMode(dc, TRANSPARENT as i32);
         let mut surf = dst.surface();
         if !pet {
-            let [(meter, _), (bubble, _)] = self.islands();
+            let [(meter, _), _] = self.islands();
             let hues: Vec<_> = self.meter_hues(meter).collect();
             surf.pill(meter.scaled(d), d, &hues);
-            surf.pill(bubble.scaled(d), d, &[]);
+
             if let Some(a) = self.panel {
                 let mut r = a.scaled(d);
                 surf.round(r, px(d, 20), 0x303335);
                 InflateRect(&mut r, -1, -1);
                 surf.round(r, px(d, 20) - 1, BASE);
             }
+            self.draw_inbox(dst, self.cue, false);
         }
         for op in &self.ops {
             match op {
@@ -662,6 +676,10 @@ impl Frame {
         if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
             let r = p.rcPaint;
+            if !pet && self.paint_inbox(dest, r) {
+                EndPaint(hwnd, &p);
+                return;
+            }
             let blit = |dst: &Dib| {
                 let (x, y) = (r.left.max(0), r.top.max(0));
                 let (cx, cy) = (r.right.min(w) - x, r.bottom.min(h) - y);
@@ -693,7 +711,13 @@ impl Frame {
             return false;
         };
         let (front, back) = if self.strip.3 <= self.strip.2 {
-            ((x + w / 2, y + h / 4), (x + w / 2, y + 3 * h / 4))
+            let a = (x + w / 2, y + h / 4);
+            let b = (x + w / 2, y + 3 * h / 4);
+            if self.strip.1 > y {
+                (b, a)
+            } else {
+                (a, b)
+            }
         } else if self.strip.0 > x {
             ((x + 3 * w / 4, y + h / 2), (x + w / 4, y + h / 2))
         } else {
@@ -749,6 +773,43 @@ impl Frame {
 
     pub unsafe fn smoke(&self, hwnd: HWND) -> bool {
         self.smoke_named(hwnd, "")
+    }
+
+    /// Sample the actual meter pixels, including an empty arc with no label.
+    pub unsafe fn smoke_quota_marks(&self, numbers: bool) -> bool {
+        let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
+        let Some(mut dib) = Dib::new(w, h, BASE) else {
+            return false;
+        };
+        self.render(&mut dib, false);
+        let pixels = dib.surface();
+        for (percent, ink) in [
+            (8, layout::QUOTA_RED),
+            (22, layout::QUOTA_YELLOW),
+            (0, layout::QUOTA_RED),
+        ] {
+            let Some(r) = self.ops.iter().find_map(|op| match op {
+                Op::Badge(r, p, color)
+                    if *p == percent && *color == ink && self.strip.contains(r.0, r.1) =>
+                {
+                    Some(*r)
+                }
+                _ => None,
+            }) else {
+                return false;
+            };
+            let x = px(self.dpi, r.0 + r.2 - 4);
+            let y = px(self.dpi, r.1 + r.3 - 4);
+            let suffix = format!("{percent}%");
+            let labelled = self.ops.iter().any(|op| {
+                matches!(op, Op::Text(r, text, _, color, _)
+                if *color == ink && self.strip.contains(r.0, r.1) && text.ends_with(&suffix))
+            });
+            if labelled != numbers || pixels.data.get((y * w + x) as usize) != Some(&ink) {
+                return false;
+            }
+        }
+        true
     }
     /// Use the actual display list and native child controls for CI snapshots.
     pub unsafe fn smoke_named(&self, hwnd: HWND, name: &str) -> bool {
