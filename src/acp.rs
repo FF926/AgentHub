@@ -238,6 +238,31 @@ fn text(v: &Value, n: usize) -> Option<&str> {
             })
     })
 }
+fn permission_card(tool: &Value) -> Option<Value> {
+    let title = text(&tool["title"], 240)?;
+    let input = &tool["rawInput"];
+    let detail = serde_json::to_string_pretty(tool).ok()?;
+    if !input.is_object() || !crate::claude::approval_detail(&detail) {
+        return None;
+    }
+    let object = ["command", "CommandLine", "file_path", "path", "url"]
+        .iter()
+        .find_map(|key| input[*key].as_str().filter(|v| !v.trim().is_empty()))
+        .unwrap_or(title);
+    let operation = match tool["kind"].as_str() {
+        Some("read") => "读取",
+        Some("edit") => "编辑",
+        Some("delete") => "删除",
+        Some("move") => "移动",
+        Some("execute") => "执行命令",
+        Some("fetch") => "获取",
+        Some("search") => "搜索",
+        _ => "工具调用",
+    };
+    Some(json!({"status":"approval","summary":title,"detail":detail,
+        "approvalTarget":crate::claude::approval_target(operation, object)}))
+}
+
 fn permit(c: &Connection, p: &Value) -> Value {
     let cancel = json!({"outcome":{"outcome":"cancelled"}});
     let Some(options) = p["options"].as_array() else {
@@ -259,23 +284,21 @@ fn permit(c: &Connection, p: &Value) -> Value {
     {
         return cancel;
     }
-    let tool = &p["toolCall"];
-    let detail = serde_json::to_string_pretty(tool).unwrap_or_default();
-    if detail.len() > 3800
-        || text(&tool["title"], 240).is_none()
-        || tool["rawInput"].is_null()
-        || detail
-            .chars()
-            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-    {
+    let Some(mut card) = permission_card(&p["toolCall"]) else {
+        return cancel;
+    };
+    let limit = Duration::from_secs(120);
+    let until = Instant::now() + limit;
+    card["deadlineMs"] = json!(bridge::deadline_ms(limit));
+    let request = bridge::update(&c.id, card);
+    if request.is_empty() {
         return cancel;
     }
-    let request = bridge::update(
-        &c.id,
-        json!({"status":"approval","summary":tool["title"],"detail":detail}),
-    );
-    match c.rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Action::Approve { allow, request: id }) if id == request => {
+    match c
+        .rx
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
+        Ok(Action::Approve { allow, request: id }) if id == request && Instant::now() < until => {
             json!({"outcome":{"outcome":"selected","optionId":if allow{yes}else{no}}})
         }
         _ => cancel,
@@ -469,4 +492,31 @@ fn launch(
             "无法启动 ACP 工作线程".to_owned()
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    #[test]
+    fn one_time_only_with_a_complete_safe_tool_call() {
+        let mut tool = json!({"toolCallId":"test","title":"读取地图","kind":"read",
+            "rawInput":{"path":"地图/北京.json","offset":123,"limit":456}});
+        let card = permission_card(&tool).unwrap();
+        assert_eq!(card["approvalTarget"], "读取 · 地图/北京.json");
+        assert_eq!(
+            serde_json::from_str::<Value>(card["detail"].as_str().unwrap()).unwrap(),
+            tool
+        );
+        assert_ne!(card["canSkip"], true);
+        assert_ne!(card["canReturn"], true);
+        for unsafe_input in [
+            Value::Null,
+            json!({"token":"test"}),
+            json!({"path":"x\u{202e}"}),
+            json!({"path":"😀".repeat(2048)}),
+        ] {
+            tool["rawInput"] = unsafe_input;
+            assert!(permission_card(&tool).is_none());
+        }
+    }
 }

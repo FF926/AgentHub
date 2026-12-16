@@ -2,6 +2,11 @@ import AppKit
 import SwiftUI
 
 extension Session {
+    var interactionTarget: String {
+        if let target = approvalTarget, !target.isEmpty { return target }
+        return "请核对下方参数"
+    }
+
     var interactionNote: String {
         guard status == "question" else { return detail }
         if detail == summary { return "" }
@@ -38,10 +43,15 @@ extension Session {
             return ceil(rect.height) + 3
         }
         var amount: CGFloat = 131 + height(summary, size: 15, inset: 98)
+        if status == "approval" {
+            amount += 36 + height(interactionTarget, size: 13, inset: 118)
+            if !cwd.isEmpty { amount += 7 + height(cwd, size: 13, inset: 118) }
+        }
         if !interactionNote.isEmpty {
             amount += height(interactionNote, size: 13, inset: 68) + (status == "approval" ? 27 : 9)
         }
         if status == "question" {
+            if canSkipQuestion { amount += 9 + height(skipExplanation, size: 12, inset: 68) }
             for n in options.indices {
                 amount += 26 + height(options[n], size: 14, inset: 102)
                 let description = explanation(n)
@@ -59,9 +69,12 @@ extension HubState {
     func interactionKey(code: UInt16, number: Int?, editing: Bool, repeated: Bool) -> Bool {
         guard expanded, case .interaction(let key) = page else { return false }
         if code == 53 { collapse(); return true }
+        // Suppress repeats before dispatching to a newly focused button or
+        // text field. The panel has already excluded marked IME text.
+        if repeated && (code == 36 || code == 76 || (code == 49 && !editing)) { return true }
         guard !editing, let row = snapshot.find(key), row.interactive, row.status == "question" else { return false }
         if code == 36 || code == 76 {
-            if !repeated, answer(for: row) != nil { submit(key) }
+            if answer(for: row) != nil { submit(key) }
             return true
         }
         let count = row.answerCount
@@ -206,10 +219,21 @@ struct InteractionCard: View {
         }.padding(.horizontal, 5).padding(.vertical, 5)
     }
 
+    private func metadata(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text(label).font(.system(size: 12)).foregroundColor(.dim).fixedSize()
+            Text(verbatim: value).font(.system(size: 13, design: .monospaced))
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }.padding(.horizontal, 6)
+    }
+
     @ViewBuilder private var note: some View {
         if !row.interactionNote.isEmpty {
             if approval {
-                Text(row.interactionNote).font(.system(size: 13, design: .monospaced)).lineSpacing(2)
+                metadata("操作对象", row.interactionTarget)
+                if !row.cwd.isEmpty { metadata("工作目录", row.cwd) }
+                Text("完整参数").font(.system(size: 12)).foregroundColor(.dim).padding(.leading, 6)
+                Text(verbatim: row.interactionNote).font(.system(size: 13, design: .monospaced)).lineSpacing(2)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 10))
@@ -218,6 +242,10 @@ struct InteractionCard: View {
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 6)
             }
+        }
+        if row.canSkipQuestion {
+            Text(row.skipExplanation).font(.system(size: 12)).foregroundColor(.honey)
+                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 6)
         }
     }
 
@@ -273,42 +301,6 @@ struct InteractionCard: View {
         }
     }
 
-    private var footer: some View {
-        let valid = hub.answer(for: row) != nil
-        return HStack(spacing: 9) {
-            if approval {
-                Text("仅对本次生效").foregroundColor(.honey)
-            } else if writing {
-                Text("回车提交").foregroundColor(.dim)
-            } else {
-                Text(row.options.isEmpty ? "Esc 收起" : "数字或 ↑↓ 选择   ↩ 提交")
-                    .foregroundColor(.dim).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
-                .help("保留待办与草稿（Esc）")
-            if approval {
-                if row.canSkip == true {
-                    Button("交回原客户端") { hub.skip(key) }.buttonStyle(Chip()).disabled(!ready)
-                        .help("交回原客户端，继续按原有权限规则处理")
-                }
-                Button("拒绝") { hub.submit(key, allow: false) }.buttonStyle(Chip(fg: .coral)).disabled(!ready)
-                Button("仅允许本次") { hub.submit(key, allow: true) }
-                    .buttonStyle(Chip(fg: .black, bg: .sky)).disabled(!ready)
-            } else {
-                if row.canSkip == true {
-                    Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).disabled(!ready)
-                        .help("向原请求提交跳过")
-                }
-                if !row.options.isEmpty || row.canText {
-                    Button("提交") { hub.submit(key) }
-                        .buttonStyle(Chip(fg: valid ? .black : .dim, bg: valid ? .running : Color.card))
-                        .disabled(!valid || !ready)
-                }
-            }
-        }.font(.system(size: 12)).frame(height: 48)
-    }
-
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
@@ -319,7 +311,7 @@ struct InteractionCard: View {
                 Text(hub.message).font(.system(size: 12)).foregroundColor(.honey)
                     .lineLimit(2).help(hub.message).padding(.top, 5)
             }
-            footer
+            DecisionFooter(hub: hub, row: row, ready: ready, writing: writing)
         }
         .padding(.horizontal, 13)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
@@ -333,6 +325,73 @@ struct InteractionCard: View {
             // next card rendered at exactly the same screen position.
             do { try await Task.sleep(nanoseconds: 360_000_000) } catch { return }
             ready = true
+        }
+    }
+}
+
+// Only the visible footer ticks. Updating it must not remeasure the command
+// body, move the scroll position, or poll the service.
+@MainActor
+private struct DecisionFooter: View {
+    @ObservedObject var hub: HubState
+    let row: Session
+    let ready, writing: Bool
+    @State private var now = Date()
+
+    var body: some View {
+        let key = row.key
+        let approval = row.status == "approval"
+        let valid = hub.answer(for: row) != nil
+        let remaining = row.remainingSeconds(at: now)
+        let enabled = ready && !hub.panelAsleep && remaining != 0
+        return HStack(spacing: 8) {
+            if let remaining {
+                Text(remaining == 0 ? "已到期" : "剩余 \(remaining) 秒")
+                    .monospacedDigit().foregroundColor(remaining <= 10 ? .coral : .honey)
+            } else if approval {
+                Text("以原端为准").foregroundColor(.honey).help("原客户端未提供截止时间")
+            } else if writing {
+                Text("回车提交").foregroundColor(.dim)
+            } else {
+                Text(row.options.isEmpty ? "Esc 收起" : "数字或 ↑↓ 选择   ↩ 提交")
+                    .foregroundColor(.dim).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
+                .help("保留待办与草稿（Esc）")
+            Group {
+                if row.canReturn == true {
+                    Button("交回原客户端") { hub.returnNative(key) }.buttonStyle(Chip())
+                        .help("由原客户端处理，此处不提交允许或拒绝")
+                }
+                if approval {
+                    Button("拒绝") { hub.submit(key, allow: false) }.buttonStyle(Chip(fg: .coral))
+                    Button("仅允许本次") { hub.submit(key, allow: true) }
+                        .buttonStyle(Chip(fg: .black, bg: .sky))
+                } else {
+                    if row.canSkipQuestion {
+                        Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)
+                    }
+                    if !row.options.isEmpty || row.canText {
+                        Button("提交") { hub.submit(key) }
+                            .buttonStyle(Chip(fg: valid ? .black : .dim, bg: valid ? .running : Color.card))
+                            .disabled(!valid)
+                    }
+                }
+            }.disabled(!enabled).opacity(enabled ? 1 : 0.5)
+        }.font(.system(size: 12)).frame(height: 48)
+        // A quick reopen can reuse the same card during its exit animation.
+        .task(id: !hub.expanded || hub.panelAsleep ? nil : row.deadlineMs) {
+            guard let deadline = row.deadlineMs, deadline > 0 else { return }
+            while !Task.isCancelled && hub.expanded && !hub.panelAsleep && hub.page == .interaction(key) {
+                now = Date()
+                let left = Double(deadline) / 1_000 - now.timeIntervalSince1970
+                guard left > 0 else { return }
+                // Wake on the next displayed second, including a partial one.
+                let delay = max(0.01, left - ceil(left) + 1)
+                do { try await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+                catch { return }
+            }
         }
     }
 }

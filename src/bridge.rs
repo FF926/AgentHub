@@ -4,6 +4,7 @@ mod cards;
 pub(crate) mod desktop;
 mod original;
 mod refresh;
+mod review;
 mod timeline;
 use crate::codex::is_thread_id as is_uuid;
 pub(crate) use cards::notify;
@@ -22,6 +23,7 @@ pub enum Action {
     Send { text: String, request: String },
     Approve { allow: bool, request: String },
     Skip { request: String },
+    ReturnNative { request: String },
 }
 pub struct Connection {
     pub id: String,
@@ -100,6 +102,16 @@ fn mutate<T>(f: impl FnOnce(&mut Hub) -> T) -> T {
     }
     r
 }
+// Wall time is for display and a fail-closed check at the UI boundary.
+// Each bounded provider also checks its own monotonic deadline.
+pub(crate) fn deadline_ms(duration: std::time::Duration) -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(duration)
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,6 +154,11 @@ fn invalidate(row: &mut Value) {
         "questionIndex",
         "questionCount",
         "canSkip",
+        "skipHint",
+        "canReturn",
+        "approvalTarget",
+        "deadlineMs",
+        "queueOrder",
     ] {
         if let Some(map) = row.as_object_mut() {
             map.remove(field);
@@ -165,6 +182,8 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("questionHeader", 96),
         ("cwd", 4096),
         ("summary", 512),
+        ("approvalTarget", 240),
+        ("skipHint", 240),
         ("detail", 4096),
         ("status", 16),
         ("sourceId", 256),
@@ -200,6 +219,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         "quota",
         "weekly",
         "updated",
+        "deadlineMs",
         "quotaAt",
         "weeklyAt",
         "resetAt",
@@ -223,6 +243,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     for k in [
         "canText",
         "canSkip",
+        "canReturn",
         "canReply",
         "readonly",
         "liveHook",
@@ -254,12 +275,27 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
             );
         }
     }
+    if status(row) == "approval"
+        && delta["detail"]
+            .as_str()
+            .is_some_and(|s| s.chars().count() > 4096)
+    {
+        row["readonly"] = json!(true);
+        row["detail"] = json!("参数过长，无法完整核对。请在原客户端处理。");
+    }
     if readonly || row["readonly"] == true {
         row["readonly"] = json!(true);
         invalidate(row);
     } else if change
         && (waiting(row) || (matches!(status(row), "done" | "running") && row["canReply"] == true))
     {
+        if waiting(row) {
+            // Locally issued request tokens end in the issuing sequence.
+            // Desktop offers receive their sequence at authenticated ingress.
+            if let Some(order) = review::local_order(&token) {
+                row["queueOrder"] = json!(order);
+            }
+        }
         row["request"] = json!(token);
         row["relay"] = json!(if status(row) == "running" {
             "steer"
@@ -323,19 +359,7 @@ impl Hub {
         self.refresh = refresh::Queue::default();
     }
     fn snapshot(&self) -> Value {
-        let mut visible = self.cards();
-        visible.sort_by_key(|r| {
-            (
-                match status(r) {
-                    "question" | "approval" => 0,
-                    "error" => 1,
-                    "running" => 2,
-                    _ => 3,
-                },
-                std::cmp::Reverse(r["updated"].as_u64().unwrap_or(0)),
-                r["id"].to_string(),
-            )
-        });
+        let visible = self.cards();
         let providers = self.inventory.render(
             &visible.iter().collect::<Vec<_>>(),
             self.testing,
@@ -345,6 +369,8 @@ impl Hub {
         let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refresh.busy(),"refreshingAgent":self.refresh.target(),"refreshingAll":self.refresh.all(),"revision":self.revision,"notice":self.notice,"demo":self.testing,"watching":self.watch.is_some()});
         result["sessions"] = Value::Array(visible);
         desktop::decorate(self, &mut result);
+        review::order(&mut result["sessions"]);
+        result["pet"] = review::activity(&result["sessions"], crate::pet::skin::snapshot());
         self.timeline.decorate(&mut result);
         result
     }
@@ -368,13 +394,14 @@ impl Hub {
         crate::codex::external::observe(!on && self.watch.is_some());
         self.cancel_refresh();
         self.testing = on;
+        crate::pet::skin::demo(on);
         self.demo.clear();
         self.notice.clear();
         if on {
             self.notice = "演示数据 · 不会修改文件或联系模型".into();
             for (i,patch) in [
      json!({"agent":"Codex","project":"MindGIS","title":"底图加载与超时重试","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录","切换备用底图"],"questionHeader":"底图加载","optionDescriptions":["每隔 5 秒重新请求，恢复后继续加载。","先显示已加载的地图，记录失败的切片编号。","使用本地缓存的底图继续浏览。"],"questionIndex":1,"questionCount":1,"canSkip":true,"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
-     json!({"agent":"Claude Code","project":"MindGIS","title":"统一地图投影","lastUser":"把默认投影改成 Web Mercator。","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
+     json!({"agent":"Claude Code","project":"MindGIS","title":"统一地图投影","lastUser":"把默认投影改成 Web Mercator。","status":"approval","summary":"请求修改地图的默认投影配置","canReturn":true,"approvalTarget":"编辑 · src/config/projection.ts","deadlineMs":deadline_ms(std::time::Duration::from_secs(120)),"detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
      json!({"agent":"ZCode","project":"标准地图","title":"图幅编号质量检查","lastUser":"检查全省图幅，列出重号和漏号。","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"quota":72,"weekly":58,"resetAt":now()+9500,"weeklyResetAt":now()+378000,"readonly":true}),
      json!({"agent":"Antigravity","project":"海洋预警","title":"近岸异常周报","lastUser":"把高优先级的记录单列一页。","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"quota":84,"weekly":67,"resetAt":now()+8900,"weeklyResetAt":now()+204000,"readonly":true})
     ].into_iter().enumerate(){
@@ -462,8 +489,12 @@ impl Hub {
         if request.is_empty() || r["request"] != request || r["readonly"] == true {
             return Err("此操作已处理、过期或只读，请重新查看。".into());
         }
+        review::check(r, j)?;
         let action = match (status(r), op) {
-            ("question" | "approval", "skip") if r["canSkip"] == true => Action::Skip { request },
+            ("question", "skip") if r["canSkip"] == true => Action::Skip { request },
+            ("question" | "approval", "returnNative") if r["canReturn"] == true => {
+                Action::ReturnNative { request }
+            }
             ("approval", "approve") => Action::Approve {
                 allow: j["allow"].as_bool().ok_or("必须明确选择允许或拒绝")?,
                 request,
@@ -491,6 +522,7 @@ impl Hub {
         };
         if demo {
             let response = match action {
+                Action::ReturnNative { .. } => "演示 · 已交回原客户端，未作决定".into(),
                 Action::Skip { .. } => "演示 · 已跳过本题".into(),
                 Action::Approve { allow: true, .. } => "演示 · 已允许本次修改".into(),
                 Action::Approve { allow: false, .. } => "演示 · 已拒绝修改".into(),
@@ -1057,12 +1089,16 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "historyDraft" {
         return timeline::draft(&j);
     }
-    if op == "desktopRecheck" {
+    if op == "petSettings" {
+        crate::pet::skin::configure(&j)?;
+        mutate(|h| h.changed());
+    } else if op == "desktopRecheck" {
         desktop::recheck(&j)?;
     } else if op == "history" || op == "historyClose" {
         timeline::handle(&j)?;
     } else if op == "init" {
         if !guard().initialized {
+            crate::pet::skin::load();
             let on = crate::providers::saved();
             let installed = crate::sidecar::installed();
             let review = crate::sidecar::review_installed();
@@ -1105,7 +1141,10 @@ pub fn execute(j: Value) -> Result<Value, String> {
         original::begin(&j, false)?;
     } else if op == "send" && original::is_enqueue(&j) {
         original::begin(&j, true)?;
-    } else if matches!(op, "send" | "cancelQueue" | "skip" | "approve") {
+    } else if matches!(
+        op,
+        "send" | "cancelQueue" | "skip" | "approve" | "returnNative"
+    ) {
         if let Some(next) = mutate(|h| h.submit(&j))? {
             launch(next)?;
         }

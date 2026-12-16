@@ -47,7 +47,7 @@ export async function review(data, attach = connect) {
             Object.keys(input).some(k => !['questions','metadata'].includes(k)) :
             !allowedTool(toolName, input)) return {};
         const payload = ask ? { kind: 'userInput', toolName, questions: input.questions } :
-            { kind: 'permission', toolName, summary: toolName + ' 请求本次授权', detail: input };
+            { kind: 'permission', toolName, summary: toolName + ' 请求本次授权', detail: input, reason: data.reason };
         const cards = cardsFor(sessionId, requestId, toolCallId, payload);
         if (!cards) return {};
         const signal = AbortSignal.timeout(78_000 * cards.length);

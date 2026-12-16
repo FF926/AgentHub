@@ -40,6 +40,7 @@ enum Op {
     Badge(Area, i32, u32),
     Glyph(Area, &'static str, u32),
     Otter(Area),
+    Sprite(Area, Vec<u8>),
     Logo(Area, &'static [u8]),
 }
 #[derive(Default)]
@@ -54,6 +55,7 @@ pub(super) struct Frame {
     pub chat: Option<Area>,
     pub hits: Vec<(Area, Cmd)>,
     ops: Vec<Op>,
+    transition: Option<Dib>,
     pub hover: Option<usize>,
     pub focus: Option<usize>,
 }
@@ -120,6 +122,10 @@ impl Frame {
     pub fn otter(&mut self, r: Area) {
         self.ops.push(Op::Otter(r))
     }
+    pub fn sprite(&mut self, r: Area, pose: u8, frame: u8) {
+        self.ops
+            .push(Op::Sprite(r, agenthub::pet::render(pose, frame)));
+    }
     // The compact meter and the message button are separate islands. The gap
     // must be click-through, even on monitors with fractional scaling.
     fn islands(&self) -> [(Area, i32); 2] {
@@ -136,19 +142,45 @@ impl Frame {
             ]
         }
     }
-    pub unsafe fn region(&self, hwnd: HWND) {
+    /// Reveal from the edge nearest the meter. All children keep their final
+    /// layout and the two meter islands retain their exact hit regions.
+    fn visible_panel(&self, amount: f32) -> Option<Area> {
+        let Area(x, y, w, h) = self.panel?;
+        if amount <= 0. {
+            return None;
+        }
+        if self.strip.3 > self.strip.2 {
+            let width = (w as f32 * amount).round() as i32;
+            Some(Area(
+                if self.strip.0 > x { x + w - width } else { x },
+                y,
+                width,
+                h,
+            ))
+        } else {
+            let inset = (w as f32 * 0.08 * (1. - amount)).round() as i32;
+            Some(Area(
+                x + inset,
+                y,
+                w - 2 * inset,
+                (h as f32 * amount).round() as i32,
+            ))
+        }
+    }
+
+    unsafe fn build_region(&self, amount: f32) -> HRGN {
         let d = self.dpi;
         let h = CreateRectRgn(0, 0, 0, 0);
         if h.is_null() {
-            return;
+            return h;
         }
         for (area, radius) in self
             .islands()
             .into_iter()
-            .chain(self.panel.map(|a| (a, 20)))
+            .chain(self.visible_panel(amount).map(|a| (a, 20)))
         {
             let r = area.scaled(d);
-            let diameter = px(d, radius * 2);
+            let diameter = px(d, (radius * 2).min(area.2).min(area.3));
             let b =
                 CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, diameter, diameter);
             if !b.is_null() {
@@ -156,7 +188,11 @@ impl Frame {
                 DeleteObject(b);
             }
         }
-        if SetWindowRgn(hwnd, h, 0) == 0 {
+        h
+    }
+    pub unsafe fn region(&self, hwnd: HWND, amount: f32) {
+        let h = self.build_region(amount);
+        if !h.is_null() && SetWindowRgn(hwnd, h, 0) == 0 {
             DeleteObject(h);
         }
     }
@@ -210,34 +246,7 @@ impl Frame {
                     SelectObject(dc, old);
                     dst.pending = true;
                 }
-                Op::Otter(a) if pet => {
-                    // Pixel art uses a hard color key on its own transparent window.
-                    let bmp = include_bytes!("../../assets/otter.bmp");
-                    let r = a.scaled(d);
-                    let mut info = BITMAPINFO::default();
-                    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-                    info.bmiHeader.biWidth = 192;
-                    info.bmiHeader.biHeight = 192;
-                    info.bmiHeader.biPlanes = 1;
-                    info.bmiHeader.biBitCount = 24;
-                    SetStretchBltMode(dc, COLORONCOLOR);
-                    StretchDIBits(
-                        dc,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        0,
-                        0,
-                        192,
-                        192,
-                        bmp[54..].as_ptr().cast(),
-                        &info,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                    dst.pending = true;
-                }
+                Op::Sprite(a, rgba) => dst.surface().sprite(a.scaled(d), rgba),
                 Op::Otter(a) => {
                     let bmp = if a.2 >= 70 {
                         include_bytes!("../../assets/icons/otter-card.bmp")
@@ -265,18 +274,73 @@ impl Frame {
             }
         }
     }
+    /// Reuse a single DIB for this short transition only. The display list
+    /// is replaced on a model update, keeping prompt contents current.
+    pub unsafe fn cache_transition(&mut self, active: bool) {
+        if !active {
+            self.transition = None;
+        } else if self.transition.is_none() {
+            let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
+            if let Some(mut dst) = Dib::new(w, h, 0x101116) {
+                self.render(&mut dst, false);
+                self.transition = Some(dst);
+            }
+        }
+    }
     pub unsafe fn paint(&self, hwnd: HWND, pet: bool) {
         let mut p = PAINTSTRUCT::default();
         let dest = BeginPaint(hwnd, &mut p);
         if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
-            if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
+            if let Some(dst) = &self.transition {
+                BitBlt(dest, 0, 0, w, h, dst.dc, 0, 0, SRCCOPY);
+            } else if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
                 self.render(&mut dst, pet);
                 BitBlt(dest, 0, 0, w, h, dst.dc, 0, 0, SRCCOPY);
             }
         }
         EndPaint(hwnd, &p);
     }
+    pub unsafe fn smoke_sprite(&self) -> bool {
+        let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
+        let Some(mut dib) = Dib::new(w, h, KEY) else {
+            return false;
+        };
+        self.render(&mut dib, true);
+        let pixels = dib.surface();
+        pixels.data[0] == KEY && pixels.data.iter().filter(|&&c| c != KEY).count() > 100
+    }
+
+    pub unsafe fn smoke_reveal(&self) -> bool {
+        let Some(Area(x, y, w, h)) = self.panel else {
+            return false;
+        };
+        let (front, back) = if self.strip.3 <= self.strip.2 {
+            ((x + w / 2, y + h / 4), (x + w / 2, y + 3 * h / 4))
+        } else if self.strip.0 > x {
+            ((x + 3 * w / 4, y + h / 2), (x + w / 4, y + h / 2))
+        } else {
+            ((x + w / 4, y + h / 2), (x + 3 * w / 4, y + h / 2))
+        };
+        [(0., false, false), (0.5, true, false), (1., true, true)]
+            .into_iter()
+            .all(|(amount, a, b)| {
+                let region = self.build_region(amount);
+                if region.is_null() {
+                    return false;
+                }
+                let inside = |(x, y)| PtInRegion(region, px(self.dpi, x), px(self.dpi, y)) != 0;
+                let success = inside(front) == a
+                    && inside(back) == b
+                    && self
+                        .islands()
+                        .into_iter()
+                        .all(|(r, _)| inside((r.0 + r.2 / 2, r.1 + r.3 / 2)));
+                DeleteObject(region);
+                success
+            })
+    }
+
     pub unsafe fn smoke(&self, hwnd: HWND) -> bool {
         self.smoke_named(hwnd, "")
     }
@@ -479,6 +543,25 @@ fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(0xff00ff) | blend(0xff00)
 }
 impl Surface<'_> {
+    // Nearest-neighbor from the shared 96 px sprite keeps pixel art crisp
+    // at fractional DPI. An opaque custom color must never become a hole.
+    fn sprite(&mut self, r: RECT, rgba: &[u8]) {
+        if rgba.len() != 96 * 96 * 4 {
+            return;
+        }
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let sy = (y - r.top) * 96 / (r.bottom - r.top);
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let sx = (x - r.left) * 96 / (r.right - r.left);
+                let idx = ((sy * 96 + sx) * 4) as usize;
+                if rgba[idx + 3] != 0 {
+                    let color = u32::from_be_bytes([0, rgba[idx], rgba[idx + 1], rgba[idx + 2]]);
+                    self.data[(y * self.w + x) as usize] =
+                        if color == KEY { KEY - 1 } else { color };
+                }
+            }
+        }
+    }
     // Inset light follows the meter order on both axes. No extra layered
     // windows or animation timer. Unknown readings produce a neutral outline.
     fn pill(&mut self, r: RECT, dpi: i32, hues: &[u32]) {

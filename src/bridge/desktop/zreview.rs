@@ -5,6 +5,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+const PAGE_LIMIT: Duration = Duration::from_secs(75);
+
 fn alias<'a>(data: &'a Value, name: &str, alt: &str) -> Option<&'a Value> {
     match (data.get(name), data.get(alt)) {
         (Some(a), Some(b)) if a != b => None,
@@ -139,10 +141,16 @@ fn build(data: &Value) -> Option<Vec<Value>> {
             )?;
         }
     } else if eligible(tool, input) {
+        let field = if matches!(tool, "Bash" | "PowerShell") {
+            "command"
+        } else {
+            "file_path"
+        };
+        let target = format!("{tool} · {}", string(input, field));
         let args = serde_json::to_string_pretty(input).ok()?;
         let detail = format!("{tool}\n{}\n{args}", string(data, "reason"));
         add(
-            json!({"kind":"approval","summary":format!("{tool} 请求本次授权"),"questionHeader":tool,"detail":detail}),
+            json!({"kind":"approval","summary":format!("{tool} 请求本次授权"),"questionHeader":tool,"approvalTarget":target,"detail":detail}),
         )?;
     } else {
         return None;
@@ -157,7 +165,12 @@ fn respond(data: &Value, mut send: impl FnMut(&Value) -> Option<Value>) -> Optio
     let decision = |decision: Value| json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":decision}});
     for (i, e) in events.iter().enumerate() {
         let reply = send(e)?;
-        if reply["ok"] != true || reply["requestId"] != e["requestId"] {
+        // Returning the whole request discards earlier page answers too.
+        // Emit {} for the host, never deny, skip, or authorize implicitly.
+        if reply["ok"] != true
+            || reply["requestId"] != e["requestId"]
+            || reply.get("returnNative").is_some()
+        {
             return None;
         }
         let msg = &e["interaction"];
@@ -207,38 +220,52 @@ pub fn zcode_hook(event: Value) -> Value {
     .unwrap_or_else(|| json!({}))
 }
 
-fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<(Connection, String)> {
+fn current_project(h: &Hub, key: &str, cwd: &str) -> bool {
+    !h.hidden_children.contains_key(key)
+        && crate::extra::same_workspace(cwd, cwd)
+        && !h.items.values().any(|e| {
+            e.row["sourceId"] == key
+                && !string(&e.row, "cwd").is_empty()
+                && !crate::extra::same_workspace(cwd, string(&e.row, "cwd"))
+        })
+        && h.desktop
+            .live_zcode(key)
+            .is_none_or(|live| crate::extra::same_workspace(cwd, string(live, "cwd")))
+}
+struct Pending {
+    conn: Connection,
+    token: String,
+    deadline: Instant,
+    workspace: Option<String>,
+}
+fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<Pending> {
     let sid = string(event, "sessionId");
     let cwd = string(event, "cwd");
     let request = string(event, "requestId");
     if !permitted(h)
         || (native != h.desktop.z_review)
         || !valid_zid(sid)
-        || !crate::extra::same_workspace(cwd, cwd)
         || request != string(&event["interaction"], "id")
         || h.desktop.resolved.iter().any(|s| s == request)
     {
         return None;
     }
-    let card = interactions::card(&event["interaction"])?;
+    let mut card = interactions::card(&event["interaction"])?;
     let key = format!("zcode:{sid}");
-    if h.hidden_children.contains_key(&key)
+    if !current_project(h, &key, cwd)
         || h.items.values().any(|e| {
-            e.row["sourceId"] == key
-                && ((!string(&e.row, "cwd").is_empty()
-                    && !crate::extra::same_workspace(cwd, string(&e.row, "cwd")))
-                    || (e.sender.is_some() && waiting(&e.row) && e.row["interactionId"] == request))
+            e.row["sourceId"] == key && e.sender.is_some() && e.row["interactionId"] == request
         })
+        || h.desktop
+            .live_zcode(&key)
+            .is_some_and(|live| live["interaction"]["interactionId"] == request)
     {
         return None;
     }
-    if let Some(live) = h.desktop.live_zcode(&key) {
-        if !crate::extra::same_workspace(cwd, string(live, "cwd"))
-            || live["interaction"]["interactionId"] == request
-        {
-            return None;
-        }
-    }
+    let workspace = h
+        .desktop
+        .live_zcode(&key)
+        .map(|live| string(live, "targetKey").to_owned());
     let id = h.token();
     let token = h.token();
     let (tx, rx) = mpsc::channel();
@@ -254,6 +281,11 @@ fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<(Connection, String
         String::new(),
         false,
     );
+    // Both short-lived hook implementations accept an empty decision.
+    // Bind the displayed deadline once, alongside the monotonic timer.
+    let deadline = Instant::now() + PAGE_LIMIT;
+    card["canReturn"] = json!(true);
+    card["deadlineMs"] = json!(crate::bridge::deadline_ms(PAGE_LIMIT));
     merge(&mut row, &card, token.clone(), false);
     row["interactionId"] = json!(request);
     if h.hidden(&row) {
@@ -268,7 +300,12 @@ fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<(Connection, String
         },
     );
     h.changed();
-    Some((Connection { id, rx }, token))
+    Some(Pending {
+        conn: Connection { id, rx },
+        token,
+        deadline,
+        workspace,
+    })
 }
 // Bound each connection probe by the original per-page deadline. A late
 // wake-up or a busy hub lock must not extend the user's approval window.
@@ -276,51 +313,71 @@ fn wait_slice(now: Instant, deadline: Instant) -> Option<Duration> {
     (now < deadline).then(|| (deadline - now).min(Duration::from_millis(350)))
 }
 pub(crate) fn receive(event: Value, native: bool, connected: impl Fn() -> bool) -> Value {
-    let Some((conn, token)) = mutate(|h| begin(h, &event, native)) else {
+    let Some(pending) = mutate(|h| begin(h, &event, native)) else {
         return json!({"ok":false});
     };
-    let deadline = Instant::now() + Duration::from_secs(75);
     let answer = loop {
         if !connected() {
             break Err(mpsc::RecvTimeoutError::Disconnected);
         }
-        let Some(wait) = wait_slice(Instant::now(), deadline) else {
+        let Some(wait) = wait_slice(Instant::now(), pending.deadline) else {
             break Err(mpsc::RecvTimeoutError::Timeout);
         };
-        match conn.rx.recv_timeout(wait) {
+        match pending.conn.rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             v => break v,
         }
     };
-    let alive = connected();
-    mutate(|h| {
-        let current = h.items.remove(&conn.id);
-        h.timeline.forget(&conn.id);
-        h.changed();
-        let request_id = string(&event, "requestId");
-        if !alive
-            || current.is_none()
-            || !permitted(h)
-            || h.desktop.z_review != native
-            || h.desktop.resolved.iter().any(|s| s == request_id)
-        {
-            return json!({"ok":false});
+    mutate(|h| finish(h, &event, native, pending, answer.ok(), connected))
+}
+fn finish(
+    h: &mut Hub,
+    event: &Value,
+    native: bool,
+    pending: Pending,
+    answer: Option<Action>,
+    connected: impl Fn() -> bool,
+) -> Value {
+    let Pending {
+        conn,
+        token,
+        deadline,
+        workspace,
+    } = pending;
+    let current = h.items.remove(&conn.id);
+    h.timeline.forget(&conn.id);
+    h.changed();
+    let request_id = string(event, "requestId");
+    let key = format!("zcode:{}", string(event, "sessionId"));
+    if current.is_none()
+        || !permitted(h)
+        || h.desktop.z_review != native
+        || !current_project(h, &key, string(event, "cwd"))
+        || workspace.is_some_and(|expected| {
+            h.desktop
+                .live_zcode(&key)
+                .is_none_or(|live| live["targetKey"] != expected)
+        })
+        || h.desktop.resolved.iter().any(|s| s == request_id)
+    {
+        return json!({"ok":false});
+    }
+    let mut out = json!({"ok":true,"requestId":request_id});
+    match answer {
+        Some(Action::Send { text, request }) if request == token => out["text"] = json!(text),
+        Some(Action::Approve { allow, request }) if request == token => out["allow"] = json!(allow),
+        Some(Action::Skip { request }) if request == token => out["skip"] = json!(true),
+        Some(Action::ReturnNative { request }) if request == token => {
+            out["returnNative"] = json!(true)
         }
-        let mut out = json!({"ok":true,"requestId":request_id});
-        match answer {
-            Ok(Action::Send { text, request }) if request == token => out["text"] = json!(text),
-            Ok(Action::Approve { allow, request }) if request == token => {
-                out["allow"] = json!(allow)
-            }
-            Ok(Action::Skip { request }) if request == token => out["skip"] = json!(true),
-            _ => return json!({"ok":false}),
-        }
-        if wait_slice(Instant::now(), deadline).is_none() {
-            return json!({"ok":false});
-        }
-        interactions::remember(h, request_id);
-        out
-    })
+        _ => return json!({"ok":false}),
+    }
+    // The host can resolve while we wait for the hub lock.
+    if !connected() || wait_slice(Instant::now(), deadline).is_none() {
+        return json!({"ok":false});
+    }
+    interactions::remember(h, request_id);
+    out
 }
 
 #[cfg(test)]
@@ -344,6 +401,133 @@ mod tests {
     }
 
     #[test]
+    fn hook_handoff_discards_earlier_pages_and_cannot_be_a_decision() {
+        let data = sample();
+        let mut pages = 0;
+        let result = respond(&data, |e| {
+            pages += 1;
+            let mut reply = json!({"ok":true,"requestId":e["requestId"],"text":"保持现状"});
+            if pages == 2 {
+                reply["returnNative"] = json!(true);
+            }
+            Some(reply)
+        });
+        assert_eq!(pages, 2);
+        assert!(result.is_none());
+        let denied = respond(&data, |e| {
+            Some(json!({"ok":true,"requestId":e["requestId"],"skip":true}))
+        })
+        .unwrap();
+        assert_eq!(denied["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        let mut read = data;
+        read["toolName"] = json!("Read");
+        read["toolInput"] = json!({"file_path":"文档/说明.md"});
+        assert!(respond(&read, |e| Some(
+            json!({"ok":true,"requestId":e["requestId"],"returnNative":true,"allow":true})
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn hook_has_one_fixed_deadline_and_returns_once() {
+        for native in [true, false] {
+            let mut h = super::super::tests::fixture();
+            h.desktop.z_review = native;
+            let event = &build(&sample()).unwrap()[0];
+            assert!(begin(&mut h, event, !native).is_none());
+            let earliest = crate::bridge::deadline_ms(PAGE_LIMIT);
+            let pending = begin(&mut h, event, native).unwrap();
+            assert!(begin(&mut h, event, native).is_none());
+            let row = &h.snapshot()["sessions"][0];
+            assert_eq!(row["id"], pending.conn.id);
+            assert_eq!(row["canReturn"], true);
+            assert_eq!(row["canSkip"], true);
+            assert!(string(row, "skipHint").contains("全部跳过将拒绝"));
+            let until = row["deadlineMs"].as_u64().unwrap();
+            assert!((earliest..=crate::bridge::deadline_ms(PAGE_LIMIT)).contains(&until));
+            assert_eq!(h.snapshot()["sessions"][0]["deadlineMs"], until);
+            let action = json!({"id":row["id"],"request":row["request"],"op":"returnNative"});
+            h.submit(&action).unwrap();
+            assert!(h.submit(&action).is_err());
+            assert!(begin(&mut h, event, native).is_none());
+            let answer = pending.conn.rx.try_recv().unwrap();
+            let reply = finish(&mut h, event, native, pending, Some(answer), || true);
+            assert_eq!(
+                reply,
+                json!({"ok":true,"requestId":event["requestId"],"returnNative":true})
+            );
+            assert!(begin(&mut h, event, native).is_none());
+        }
+    }
+
+    #[test]
+    fn hook_rechecks_revocation_project_connection_and_deadline_before_deciding() {
+        let mut data = sample();
+        data["sessionId"] = json!("sess_z01");
+        data["toolName"] = json!("Read");
+        data["toolInput"] = json!({"file_path":"文档/说明.md","offset":6,"limit":120});
+        let event = &build(&data).unwrap()[0];
+        for reason in [
+            "revoked", "changed", "rebound", "closed", "expired", "valid",
+        ] {
+            let mut h = super::super::tests::fixture();
+            let mut pending = begin(&mut h, event, false).unwrap();
+            let row = &h.items[&pending.conn.id].row;
+            assert_eq!(row["approvalTarget"], "Read · 文档/说明.md");
+            assert_eq!(row["canSkip"], false);
+            let command =
+                json!({"id":row["id"],"request":row["request"],"op":"approve","allow":true});
+            h.submit(&command).unwrap();
+            let answer = pending.conn.rx.try_recv().unwrap();
+            match reason {
+                "revoked" => h.desktop.z_review = true,
+                "changed" => {
+                    h.desktop
+                        .peers
+                        .get_mut(ZC)
+                        .unwrap()
+                        .sessions
+                        .get_mut("sess_z01")
+                        .unwrap()["cwd"] = json!(std::env::current_dir().unwrap().parent().unwrap())
+                }
+                "rebound" => {
+                    h.desktop
+                        .peers
+                        .get_mut(ZC)
+                        .unwrap()
+                        .sessions
+                        .get_mut("sess_z01")
+                        .unwrap()["targetKey"] = json!("f".repeat(32))
+                }
+                "expired" => pending.deadline = Instant::now(),
+                _ => (),
+            }
+            let reply = finish(&mut h, event, false, pending, Some(answer), || {
+                reason != "closed"
+            });
+            assert_eq!(reply["ok"], reason == "valid", "{reason}");
+            assert_eq!(reply.get("allow").is_some(), reason == "valid", "{reason}");
+        }
+    }
+
+    #[test]
+    fn only_target_can_shorten_not_the_approval_input() {
+        let mut data = sample();
+        data["toolName"] = json!("Bash");
+        let command = format!("echo {} 最后一项", "核对 ".repeat(1280));
+        data["toolInput"] =
+            json!({"command":command,"file_path":"无关项","nested":{"value":"中文文件名"}});
+        let event = &build(&data).unwrap()[0];
+        let card = interactions::card(&event["interaction"]).unwrap();
+        let target = string(&card, "approvalTarget");
+        assert!(target.starts_with("Bash · echo") && target.ends_with('…'));
+        assert!(string(&card, "detail").contains(&command));
+        assert!(string(&card, "detail").contains("中文文件名"));
+        data["toolInput"]["extra"] = json!("长".repeat(500));
+        assert!(build(&data).is_none());
+    }
+
+    #[test]
     fn never_publish_secret_approval_fields_or_private_questions() {
         let mut bash = sample();
         bash["toolName"] = json!("Bash");
@@ -359,6 +543,9 @@ mod tests {
         }
         for data in [
             json!({"token":"abc"}),
+            json!({"accessToken":"abc"}),
+            json!(r#"{"secret":"abc"}"#),
+            json!(r#"{"cookie":"abc"}"#),
             json!([{"isSecret":true}]),
             json!({"command":"sk-abcdefghij"}),
             json!("a".repeat(49)),

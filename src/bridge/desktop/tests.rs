@@ -1,7 +1,7 @@
 use super::*;
 const ID: &str = "sess_z01";
 const CLIENT: &str = "zcode-desktop-live";
-fn fixture() -> Hub {
+pub(super) fn fixture() -> Hub {
     let (stop, _) = mpsc::channel();
     let (timer, _) = mpsc::channel();
     let mut h = Hub {
@@ -279,7 +279,8 @@ fn original_zcode_question_never_becomes_a_plain_message() {
     let ordinary = send(&h);
     let id = string(&ordinary, "id");
     let interaction = json!({"id":"f".repeat(32),"kind":"question","detail":"选一个","summary":"选一个","questionHeader":"选择",
-        "options":["A","B"],"optionDescriptions":["第一项","第二项"],"canSkip":true});
+        "options":["A","B"],"optionDescriptions":["第一项","第二项"],"canSkip":true,
+        "canReturn":true,"deadlineMs":123,"skipHint":"无影响"});
     let rows = ztargets(&json!([{"sessionId":ID,"targetKey":"a".repeat(32),
         "cwd":std::env::current_dir().unwrap(),"interaction":interaction,"updated":now()}]))
     .unwrap();
@@ -290,6 +291,12 @@ fn original_zcode_question_never_becomes_a_plain_message() {
     assert_eq!(q["status"], "question");
     assert_eq!(q["optionDescriptions"][0], "第一项");
     assert_eq!(q["relay"], "interaction");
+    assert_ne!(q["canReturn"], true);
+    assert!(q["deadlineMs"].is_null());
+    assert!(string(q, "skipHint").contains("全部跳过将拒绝"));
+    assert!(h
+        .submit(&json!({"op":"returnNative","id":id,"request":q["request"]}))
+        .is_err());
     assert!(h.submit(&ordinary).is_err());
     let mut answer = json!({"op":"send","id":id,"request":q["request"],"text":"C"});
     assert!(h.submit(&answer).is_err());

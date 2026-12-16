@@ -9,6 +9,17 @@ const ACCENT: u32 = 0x162332;
 const MUTED: u32 = 0x8c96a1;
 const FORM_TOP: i32 = 82;
 
+// Disabled decisions have no hit region. A press that starts while the
+// guard is active cannot become a click even if its release arrives later.
+fn decision(f: &mut Frame, area: Area, title: &str, fg: u32, bg: u32, cmd: Cmd, ready: bool) {
+    if ready {
+        f.button(area, title, fg, bg, cmd);
+    } else {
+        f.fill(area, 13, BTN);
+        f.center(area, title, 13, FAINT);
+    }
+}
+
 pub(super) struct Prompt<'a> {
     key: &'a Target,
     row: &'a Value,
@@ -108,12 +119,14 @@ impl<'a> Prompt<'a> {
             value => value,
         };
         let tag_color = if approval { AMBER } else { SKY };
+        let left = deadline_left(row, wall_ms());
+        let numbered = !approval && n(row, "questionCount") > 1;
         let badge = (tag
             .chars()
             .map(|c| if c.is_ascii() { 8 } else { 13 })
             .sum::<i32>()
             + 20)
-            .clamp(64, 148);
+            .clamp(64, if numbered && left.is_some() { 96 } else { 148 });
         f.fill(
             Area(x + GUTTER, y + 50, badge, 22),
             7,
@@ -125,19 +138,31 @@ impl<'a> Prompt<'a> {
             -12,
             tag_color,
         );
-        if n(row, "questionCount") > 1 {
+        let mut info_x = x + GUTTER + badge + 8;
+        if numbered {
             f.text(
-                Area(x + GUTTER + badge + 10, y + 46, 82, 30),
+                Area(info_x, y + 46, 66, 30),
                 format!(
-                    "第 {} / {} 题",
+                    "第 {}/{} 题",
                     n(row, "questionIndex").max(1),
                     n(row, "questionCount")
                 ),
                 12,
                 FAINT,
             );
+            info_x += 70;
         }
-        if expanded_text_height(&self.text) > self.body_height + 12
+        if approval || left.is_some() {
+            f.text(
+                Area(info_x, y + 46, x + 270 - info_x, 30),
+                deadline_label(left),
+                12,
+                if left == Some(0) { RED } else { FAINT },
+            );
+            if approval && self.body_height >= 252 {
+                f.text(Area(x + 192, y + 46, 77, 30), "滚动核对 ↓", 12, SKY);
+            }
+        } else if expanded_text_height(&self.text) > self.body_height + 12
             && self.body_height >= 100
             && n(row, "questionCount") <= 1
         {
@@ -165,7 +190,7 @@ impl<'a> Prompt<'a> {
                     .into_iter()
                     .find(|s| !s.is_empty())
                     .unwrap_or(""),
-                disclosure(row)
+                self.text
             )),
         );
         let body = y + FORM_TOP;
@@ -258,14 +283,18 @@ impl<'a> Prompt<'a> {
         }
         rule(f, x, line + 6);
         let footer = line + 15;
+        let ready = app.can_decide(key, row);
+        let handoff = return_request(row).is_some();
         if approval {
-            if skip_request(row).is_some() {
-                f.button(
+            if handoff {
+                decision(
+                    f,
                     Area(x + 16, footer, 145, 32),
                     "交回原客户端",
                     SKY,
                     TILE,
-                    Cmd::Skip(key.clone()),
+                    Cmd::ReturnNative(key.clone()),
+                    ready,
                 );
             } else {
                 f.text(Area(x + 19, footer, 154, 32), "仅对本次请求生效", 12, FAINT);
@@ -277,32 +306,37 @@ impl<'a> Prompt<'a> {
                 TILE,
                 Cmd::Fold,
             );
-            f.button(
+            decision(
+                f,
                 Area(x + 272, footer, 79, 32),
                 "拒绝",
                 RED,
                 0x311a1e,
                 Cmd::Approve(key.clone(), false),
+                ready,
             );
-            f.button(
+            decision(
+                f,
                 Area(x + 360, footer, 108, 32),
                 "允许本次",
                 BASE,
                 MINT,
                 Cmd::Approve(key.clone(), true),
+                ready,
             );
             return;
         }
-        if self.labels.len() > GROUP {
+        let more = self.labels.len() > GROUP;
+        if more {
             let pages = self.labels.len().div_ceil(GROUP);
             f.button(
-                Area(x + GUTTER, footer, 130, 32),
-                format!("选项 {}/{}   下一组", self.top / GROUP + 1, pages),
+                Area(x + GUTTER, footer, 101, 32),
+                format!("下组选项 {}/{}", self.top / GROUP + 1, pages),
                 SKY,
                 TILE,
                 Cmd::More,
             );
-        } else {
+        } else if !handoff {
             let hint = if self.input_height > 0 && self.labels.is_empty() && app.choice.is_none() {
                 "Ctrl + Enter 提交文本"
             } else {
@@ -310,26 +344,42 @@ impl<'a> Prompt<'a> {
             };
             f.text(Area(x + 20, footer, 183, 32), hint, 12, MUTED);
         }
+        if handoff {
+            decision(
+                f,
+                Area(x + if more { 124 } else { GUTTER }, footer, 98, 32),
+                "交回原客户端",
+                SKY,
+                TILE,
+                Cmd::ReturnNative(key.clone()),
+                ready,
+            );
+        }
         let skip = skip_request(row).is_some();
-        let hide = Area(x + if skip { 207 } else { 281 }, footer, 67, 32);
+        let hide = Area(x + if skip { 226 } else { 292 }, footer, 51, 32);
         f.center(hide, "收起", 13, FAINT);
         f.hit(hide, Cmd::Fold);
         if skip {
-            f.button(
+            decision(
+                f,
                 Area(x + 283, footer, 67, 32),
                 "跳过",
                 WHITE,
                 BTN,
                 Cmd::Skip(key.clone()),
+                ready,
             );
         }
         let submit = Area(x + 359, footer, 109, 32);
-        if app.choice.is_some() || self.input_height > 0 {
-            f.button(submit, "提交回答", BASE, MINT, Cmd::Send(app.page.clone()));
-        } else {
-            f.fill(submit, 13, BTN);
-            f.center(submit, "提交回答", 13, FAINT);
-        }
+        decision(
+            f,
+            submit,
+            "提交回答",
+            BASE,
+            MINT,
+            Cmd::Send(app.page.clone()),
+            ready && (app.choice.is_some() || self.input_height > 0),
+        );
     }
 }
 

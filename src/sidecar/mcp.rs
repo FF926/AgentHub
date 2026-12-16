@@ -129,23 +129,31 @@ fn answer(event: &Value) -> Option<Value> {
         reserve(ticket, None);
         return None;
     }
-    let initial = card(&event["arguments"])?;
+    let mut initial = card(&event["arguments"])?;
     if !review_installed() {
         return None;
     }
     // A dedicated connection has no writable desktop source or replay route.
+    let until = Instant::now() + WAIT;
+    initial["deadlineMs"] = json!(bridge::deadline_ms(WAIT));
     let (conn, expected) = bridge::connect("Antigravity", "", "agenthub_ask · MCP", initial);
     if expected.is_empty() {
         return None;
     }
     let action = if reserve(ticket, Some(&conn.id)) {
-        let received = conn.rx.recv_timeout(WAIT).ok();
+        let received = conn
+            .rx
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .ok();
         let current = CALLS
             .lock()
             .ok()
             .and_then(|mut slots| slots.get_mut(ticket)?.id.take());
         received.filter(|_| {
-            current.as_ref() == Some(&conn.id) && bridge::can_receive() && review_installed()
+            current.as_ref() == Some(&conn.id)
+                && bridge::can_receive()
+                && review_installed()
+                && Instant::now() < until
         })
     } else {
         None

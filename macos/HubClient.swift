@@ -43,7 +43,9 @@ struct Session: Decodable, Identifiable {
     let optionDescriptions: [String]?
     let questionHeader: String?
     let questionIndex, questionCount: Int?
-    let canSkip: Bool?
+    let canSkip, canReturn: Bool?
+    let queueOrder, deadlineMs: UInt64?
+    let approvalTarget, skipHint: String?
     let canText, canReply, readonly: Bool
     let step, total: Int
     let tokens: UInt64
@@ -55,8 +57,21 @@ struct Session: Decodable, Identifiable {
     var interactive: Bool {
         guard pending, !readonly, !request.isEmpty, !id.isEmpty, !channelBusy,
               !needsConfirmation, !summary.isEmpty else { return false }
-        if status == "approval" { return !detail.isEmpty }
-        return !options.isEmpty || canText || canSkip == true
+        if status == "approval" { return detail.contains { !$0.isWhitespace } }
+        return !options.isEmpty || canText || canSkipQuestion || canReturn == true
+    }
+    var canSkipQuestion: Bool { status == "question" && canSkip == true }
+    var skipExplanation: String {
+        guard canSkipQuestion else { return "" }
+        if let hint = skipHint, !hint.isEmpty { return hint }
+        return "向原请求提交跳过"
+    }
+    // Wall time is only a UI limit. The originating adapter must independently
+    // check identity and its monotonic deadline before accepting any decision.
+    func remainingSeconds(at now: Date = Date()) -> Int? {
+        guard let deadlineMs else { return nil }
+        let deadline = Date(timeIntervalSince1970: Double(deadlineMs) / 1_000)
+        return max(0, Int(ceil(deadline.timeIntervalSince(now))))
     }
     var answerCount: Int { options.count + (canText ? 1 : 0) }
     func explanation(_ index: Int) -> String {
@@ -340,6 +355,16 @@ struct AgentInfo: Decodable, Identifiable {
     }
 }
 
+/// Stable core projection. It contains no task text or message history.
+struct PetStatus: Decodable, Equatable {
+    let pose: UInt8
+    let cue: String
+    let count, running: Int
+    let theme, mode, name: String
+    let revision: UInt64
+    let hasCustom: Bool
+}
+
 struct Snapshot: Decodable {
     struct Desktop: Decodable {
         let agyInstalled, agyConnected, zcodeConnected: Bool
@@ -357,15 +382,17 @@ struct Snapshot: Decodable {
     var refreshingAgent: String?
     var refreshingAll: Bool?
     var desktop: Desktop?
+    var pet: PetStatus?
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
     var pending: Int { sessions.filter(\.pending).count }
-    // Oldest unanswered request first. A new alert may join the queue but
-    // never replace whichever request is already under the pointer.
+    // Use the same arrival order as Windows. Stable sorting keeps the core's
+    // order for an older snapshot with missing or tied sequence numbers.
+    private func earlierRequest(_ a: Session, _ b: Session) -> Bool {
+        (a.queueOrder ?? .max) < (b.queueOrder ?? .max)
+    }
     var requests: [Session] {
-        sessions.filter(\.interactive).sorted {
-            $0.updated == $1.updated ? $0.id < $1.id : $0.updated < $1.updated
-        }
+        sessions.filter(\.interactive).sorted(by: earlierRequest)
     }
     var running: Int { sessions.filter { $0.status == "running" }.count }
     var sorted: [Session] {
@@ -376,7 +403,7 @@ struct Snapshot: Decodable {
         return sessions.sorted { a, b in
             let left = rank(a), right = rank(b)
             if left != right { return left < right }
-            if left == 0 && a.updated != b.updated { return a.updated < b.updated }
+            if left == 0 { return earlierRequest(a, b) }
             if a.updated != b.updated { return a.updated > b.updated }
             return a.id < b.id
         }
@@ -390,8 +417,8 @@ struct Snapshot: Decodable {
         let waiting: Bool
     }
     var companionBadge: Badge {
-        let due = pending
-        return Badge(count: due > 0 ? due : running, waiting: due > 0)
+        let due = pet?.count ?? requests.count
+        return Badge(count: due, waiting: due > 0)
     }
     var refreshTitle: String? {
         guard refreshing == true else { return nil }

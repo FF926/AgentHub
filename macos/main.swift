@@ -57,6 +57,10 @@ private func signalChange() { changes.add(data: 1) }
                                                           name: NSWorkspace.screensDidSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOn(_:)),
                                                           name: NSWorkspace.screensDidWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(motionChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(motionChanged(_:)),
+            name: .NSProcessInfoPowerStateDidChange, object: nil)
         changes.setEventHandler { [weak self] in
             guard let self, !self.scheduled else { return }
             self.scheduled = true
@@ -127,10 +131,15 @@ private func signalChange() { changes.add(data: 1) }
     @objc private func settings() { hub.open(.settings) }
     @objc private func togglePet() { hub.pet.toggle() }
     @objc private func usage() { hub.open(.usage) }
+    @objc private func motionChanged(_ note: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.windows?.place() }
+    }
     @objc private func displayOff(_ note: Notification) { windows?.sleep(true) }
     @objc private func displayOn(_ note: Notification) { windows?.sleep(false) }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) { windows?.screensChanged() }
+    func applicationDidHide(_ notification: Notification) { windows?.visibilityChanged() }
+    func applicationDidUnhide(_ notification: Notification) { windows?.visibilityChanged() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showList()
         return true
@@ -177,9 +186,11 @@ private func signalChange() { changes.add(data: 1) }
         guard var fields = rows.first(where: { $0["status"] as? String == "question" }) else { throw fail }
         fields["relay"] = "interaction"
         fields["agent"] = "ZCode"
+        fields["skipHint"] = "全部跳过将拒绝本次提问。"
         let encoded = try JSONSerialization.data(withJSONObject: fields)
         let interactive = try JSONDecoder().decode(Session.self, from: encoded)
         guard interactive.interactive, !interactive.originalDesktop,
+              interactive.canSkipQuestion, interactive.skipExplanation == "全部跳过将拒绝本次提问。",
               interactive.editable, !interactive.needsConfirmation else { throw fail }
         fields["detail"] = interactive.summary + "\n可多选" + interactive.options.indices.map {
             "\n" + interactive.options[$0] + "  " + interactive.explanation($0)
@@ -192,7 +203,7 @@ private func signalChange() { changes.add(data: 1) }
         let passive = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
         let mixed = Snapshot(sessions: [passive, interactive], notice: "", revision: 1, demo: true, watching: false)
         guard !passive.interactive, mixed.sorted.first?.key == interactive.key,
-              mixed.companionBadge == Snapshot.Badge(count: 2, waiting: true) else { throw fail }
+              mixed.companionBadge == Snapshot.Badge(count: 1, waiting: true) else { throw fail }
         let probe = HubState(muted: true)
         probe.receive(mixed, alert: false)
         probe.focusPending()
@@ -248,9 +259,76 @@ private func signalChange() { changes.add(data: 1) }
         return probe
     }
 
+    private func checkDecisionQueue() throws -> Session {
+        let fail = HubClient.Failure(message: "待办顺序、审批参数或截止校验失败。")
+        let data = try HubClient.call("snapshot")
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["sessions"] as? [[String: Any]],
+              var fields = rows.first(where: { $0["status"] as? String == "approval" }) else { throw fail }
+        func sample() throws -> Session {
+            try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        func fixture(_ rows: [Session]) -> Snapshot {
+            Snapshot(sessions: rows, notice: "", revision: 1, demo: true, watching: false)
+        }
+        fields["queueOrder"] = 1
+        fields["updated"] = 120
+        fields["deadlineMs"] = 1_700_000_000_500
+        let first = try sample()
+        let cutoff = Date(timeIntervalSince1970: 1_700_000_000.5)
+        guard first.remainingSeconds(at: cutoff.addingTimeInterval(-0.001)) == 1,
+              first.remainingSeconds(at: cutoff) == 0, first.remainingSeconds(at: cutoff.addingTimeInterval(1)) == 0,
+              first.canReturn == true, !first.canSkipQuestion else { throw fail }
+        let probe = HubState(muted: false)
+        probe.receive(fixture([]), alert: false)
+        probe.receive(fixture([first]), alert: true)
+        probe.submit(first.key, allow: true)
+        guard probe.message.contains("截止") else { throw fail }
+        probe.message = ""
+        probe.returnNative(first.key)
+        guard probe.message.contains("截止"), (try HubClient.snapshot()).pending == 2 else { throw fail }
+
+        fields["deadlineMs"] = nil
+        fields["updated"] = 180
+        fields["approvalTarget"] = "编辑 · 资料/坐标系.json"
+        let parameters = String(repeating: "配置项=值\n", count: 682) + "末尾参数"
+        fields["detail"] = parameters
+        let updated = try sample()
+        fields["queueOrder"] = 2
+        fields["updated"] = 120
+        fields["request"] = "another-request"
+        let second = try sample()
+        fields["queueOrder"] = 0
+        fields["request"] = "no-details"
+        fields["detail"] = "  \n"
+        let incomplete = try sample()
+        let queue = fixture([incomplete, second, updated])
+        let expected = [first.key, second.key]
+        guard !incomplete.interactive, updated.key == first.key, updated.remainingSeconds() == nil,
+              updated.interactionTarget == "编辑 · 资料/坐标系.json", updated.interactionNote.count == 4096,
+              updated.interactionNote == parameters,
+              fixture([second, first]).requests.map(\.key) == expected, queue.requests.map(\.key) == expected,
+              Array(queue.sorted.prefix(2)).map(\.key) == expected else { throw fail }
+        probe.collapse()
+        probe.receive(fixture([]), alert: false)
+        probe.receive(queue, alert: true)
+        guard probe.page == .interaction(updated.key) else { throw fail }
+        probe.turnInteraction(updated.key, delta: 1)
+        probe.receive(queue, alert: true)
+        probe.focusPending()
+        guard probe.page == .interaction(second.key) else { throw fail }
+        probe.collapse()
+        probe.focusPending()
+        guard probe.page == .interaction(updated.key) else { throw fail }
+        print("AgentHub macOS arrival order, request rotation, expiry and unabridged parameters passed")
+        return updated
+    }
+
     private func checkInteractions(panel: NSPanel, question: Session, approval: Session) throws {
         let failure = HubClient.Failure(message: "提问弹窗、键盘选择或待办身份核对失败。")
         guard question.interactive, approval.interactive, question.options.count >= 2,
+              question.queueOrder != nil, approval.queueOrder != nil, approval.canReturn == true,
+              approval.approvalTarget?.isEmpty == false, (approval.remainingSeconds() ?? 0) > 0,
               question.canSkip == true, !question.explanation(0).isEmpty,
               question.questionHeader?.isEmpty == false else { throw failure }
 
@@ -297,9 +375,16 @@ private func signalChange() { changes.add(data: 1) }
         try render(question)
         probe.turnInteraction(question.key, delta: 1)
         guard probe.page == .interaction(approval.key),
+              probe.interactionKey(code: 49, number: nil, editing: false, repeated: true),
+              probe.interactionKey(code: 36, number: nil, editing: true, repeated: true),
               !probe.interactionKey(code: 36, number: nil, editing: false, repeated: false) else { throw failure }
         try render(approval)
+        probe.panelAsleep = true
+        probe.submit(approval.key, allow: true)
+        probe.panelAsleep = false
+        probe.skip(approval.key)
         probe.turnInteraction(approval.key, delta: -1)
+        probe.returnNative(approval.key)
         guard probe.page == .interaction(question.key),
               probe.interactionKey(code: 53, number: nil, editing: false, repeated: false),
               !probe.expanded, probe.snapshot.pending == 2,
@@ -314,7 +399,94 @@ private func signalChange() { changes.add(data: 1) }
         probe.receive(fixture([]), alert: false)
         probe.receive(two, alert: true)
         guard probe.page == .start else { throw failure }
+        let longRequest = try checkDecisionQueue()
+        probe.receive(fixture([longRequest]), alert: false)
+        probe.open(.interaction(longRequest.key))
+        try render(longRequest)
+        guard probe.cardHeight == 540 else { throw failure }
         print("AgentHub macOS automatic question, mute, keyboard, drafts, queue and stale actions passed")
+    }
+
+    // In demo mode the Rust bridge keeps all changes to the skin in memory.
+    private func checkPet(panel: FloatingPanel) throws {
+        let fail = HubClient.Failure(message: "水獭图层、待办提醒、动效或皮肤校验失败。")
+        guard hub.snapshot.demo, let status = hub.snapshot.pet, status.pose == 4,
+              status.cue == hub.snapshot.requests.first?.request, !status.cue.isEmpty,
+              status.count == hub.snapshot.requests.count, status.running == hub.snapshot.running
+        else { throw fail }
+        let resting = PetArtwork.pixels(0, 0)
+        guard resting.count == 96 * 96 * 4, resting[3] == 0, resting.contains(255),
+              PetArtwork.pixels(4, 0) != resting, PetArtwork.pixels(4, 2) != PetArtwork.pixels(4, 6)
+        else { throw fail }
+        let player = PetPlayer()
+        defer { player.stop() }
+        func sample(_ pose: UInt8, _ cue: String = "") -> PetStatus {
+            PetStatus(pose: pose, cue: cue, count: cue.isEmpty ? 0 : status.count,
+                      running: Int(pose), theme: status.theme, mode: status.mode,
+                      name: status.name, revision: status.revision, hasCustom: status.hasCustom)
+        }
+        for pose in UInt8(1)...3 {
+            player.update(sample(pose), policy: .normal, muted: false)
+            guard player.scheduled else { throw fail }
+        }
+        let idle = PetPlayback(sample(0), policy: .economical, muted: false)
+        let complete = idle.clip(after: PetPlayback(sample(3), policy: .normal, muted: false))
+        guard complete.pose == 5, complete.frames == [2, 6, 10], idle.clip(after: idle).frames.isEmpty
+        else { throw fail }
+        player.update(sample(0), policy: .economical, muted: false)
+        player.rest()
+        guard player.sleeping, !player.scheduled else { throw fail }
+        player.update(status, policy: .normal, muted: false)
+        let draws = player.rendered
+        for _ in 0..<100 { player.update(status, policy: .normal, muted: false) }
+        guard player.rendered == draws, !player.sleeping, player.scheduled,
+              player.badge == hub.snapshot.companionBadge, player.image?.isValid == true else { throw fail }
+        player.update(sample(4, status.cue + "-new"), policy: .normal, muted: false)
+        guard player.rendered == draws + 1, player.scheduled else { throw fail }
+        player.update(status, policy: .still, muted: false)
+        guard !player.scheduled, player.badge.count == status.count,
+              MotionPolicy.resolve(mode: "eco", reduced: true, lowPower: false) == .still,
+              MotionPolicy.resolve(mode: "auto", reduced: false, lowPower: true) == .economical
+        else { throw fail }
+        let pet = NSHostingView(rootView: Companion(hub: hub, player: player))
+        pet.sizingOptions = []
+        panel.contentView = pet
+        panel.setContentSize(NSSize(width: 102, height: 102))
+        pet.layoutSubtreeIfNeeded()
+        guard pet.bounds.width > 0, pet.bounds.height > 0 else { throw fail }
+        let motion = PanelMotion()
+        motion.settle(false)
+        motion.update(expanded: true, animated: true) {}
+        guard motion.moving, !motion.holdingFrame else { throw fail }
+        motion.update(expanded: false, animated: true) {}
+        guard motion.holdingFrame else { throw fail }
+        motion.update(expanded: true, animated: false) {}
+        guard !motion.moving, motion.revealed else { throw fail }
+        print("AgentHub macOS pet frames, cues, idle and motion policy passed")
+
+        guard hub.perform("petSettings", ["reset": true]) else { throw fail }
+        let classic = PetArtwork.pixels(0, 0)
+        guard hub.perform("petSettings", ["theme": "ocean"]), hub.snapshot.pet?.theme == "ocean",
+              PetArtwork.pixels(0, 0) != classic,
+              hub.perform("petSettings", ["mode": "eco"]), hub.snapshot.pet?.mode == "eco",
+              !hub.perform("petSettings", ["theme": "invalid"]), hub.snapshot.pet?.theme == "ocean"
+        else { throw fail }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        let pack: [String: Any] = [
+            "version": 1, "name": "测试皮肤", "fur": "#CDAB86", "cream": "#F7E8C8",
+            "accent": "#93EBDF", "laptop": "#C3D5F6", "badge": [1, 2, 4, 8, 16]
+        ]
+        try JSONSerialization.data(withJSONObject: pack).write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard hub.perform("petSettings", ["importPath": file.path]), hub.snapshot.pet?.theme == "custom",
+              hub.snapshot.pet?.name == "测试皮肤", hub.snapshot.pet?.hasCustom == true else { throw fail }
+        let imported = PetArtwork.pixels(0, 0)
+        try Data("{}".utf8).write(to: file)
+        guard !hub.perform("petSettings", ["importPath": file.path]), PetArtwork.pixels(0, 0) == imported,
+              hub.perform("petSettings", ["reset": true]), hub.snapshot.pet?.theme == "classic",
+              hub.snapshot.pet?.mode == "auto", hub.snapshot.pet?.hasCustom == true,
+              PetArtwork.pixels(0, 0) == classic, imported != classic else { throw fail }
+        print("AgentHub macOS pet theme, import, invalid update and reset passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
@@ -338,6 +510,7 @@ private func signalChange() { changes.add(data: 1) }
         hub.prompts.removeAll()
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
+        try checkPet(panel: panel)
         let quotaProbe = try checkUsage()
         let quotaView = NSHostingView(rootView: HUD(hub: quotaProbe))
         quotaView.sizingOptions = []
@@ -406,6 +579,9 @@ private func signalChange() { changes.add(data: 1) }
             guard host.bounds.width > 0 && host.bounds.height > 0 else { throw fail }
         }
         try checkInteractions(panel: panel, question: question, approval: approval)
+        hub.open(.detail(approval.key))
+        hub.submit(approval.key, allow: true)
+        guard (try HubClient.snapshot()).pending == 2 else { throw fail }
         hub.open(.interaction(question.key))
         hub.selectInteraction(question.key, choice: question.options.count)
         hub.drafts[question.key] = "仅供本地验证"
@@ -413,7 +589,8 @@ private func signalChange() { changes.add(data: 1) }
               hub.snapshot.find(question.key) == nil, hub.snapshot.find(approval.key) != nil,
               hub.page == .interaction(approval.key) else { throw fail }
         hub.submit(approval.key, allow: false)
-        guard hub.snapshot.pending == 0 && hub.message.isEmpty && !hub.expanded else { throw fail }
+        guard hub.snapshot.pending == 0 && hub.message.isEmpty && !hub.expanded,
+              hub.snapshot.sessions.contains(where: { $0.id == approval.id && $0.summary.contains("拒绝") }) else { throw fail }
         try HubClient.call("demo", ["enabled": false])
         try HubClient.call("demo", ["enabled": true])
         hub.refresh(alert: false)
@@ -423,8 +600,21 @@ private func signalChange() { changes.add(data: 1) }
         guard (try HubClient.snapshot()).find(another.key) != nil else { throw fail }
         hub.open(.interaction(another.key))
         hub.skip(another.key)
-        guard hub.snapshot.find(another.key) == nil, hub.snapshot.pending == 1 else { throw fail }
-        print("AgentHub macOS original request answer, decline, collapse and skip passed")
+        guard hub.snapshot.find(another.key) == nil, hub.snapshot.pending == 1,
+              let native = hub.snapshot.requests.first, hub.page == .interaction(native.key),
+              hub.snapshot.sessions.contains(where: { $0.id == another.id && $0.summary.contains("跳过") }) else { throw fail }
+        hub.returnNative(native.key)
+        guard hub.snapshot.pending == 0, !hub.expanded,
+              hub.snapshot.sessions.contains(where: { $0.id == native.id && $0.summary.contains("交回") }) else { throw fail }
+        try HubClient.call("demo", ["enabled": false])
+        try HubClient.call("demo", ["enabled": true])
+        hub.refresh(alert: false)
+        guard let allowed = hub.snapshot.requests.first(where: { $0.status == "approval" }) else { throw fail }
+        hub.open(.interaction(allowed.key))
+        hub.submit(allowed.key, allow: true)
+        guard hub.snapshot.pending == 1,
+              hub.snapshot.sessions.contains(where: { $0.id == allowed.id && $0.summary.contains("允许") }) else { throw fail }
+        print("AgentHub macOS original request answer, allow, decline, collapse, skip and return passed")
         try HubClient.call("demo", ["enabled": false])
     }
 }

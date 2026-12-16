@@ -145,6 +145,25 @@ fn decision(expected: &str, action: Action) -> Option<Value> {
 pub fn review(input: Value) -> Value {
     handle(&input).unwrap_or_else(|| json!({"decision":"allow"}))
 }
+fn approval_card(event: &Value) -> Option<Value> {
+    let sid = event["conversationId"].as_str()?;
+    let cwd = event["cwd"].as_str()?;
+    let tool = &event["toolCall"];
+    let id = tool["id"].as_str()?;
+    let command = tool["args"]["CommandLine"].as_str()?;
+    let args = serde_json::to_string_pretty(&tool["args"]).ok()?;
+    let detail=format!("Antigravity · {sid}\n工作目录  {cwd}\nrun_command · {id}\n{args}\n\n仅允许本次调用。交回或超时后沿用原客户端权限规则。");
+    if !crate::claude::approval_detail(&detail) {
+        return None;
+    }
+    Some(json!({
+        "status":"approval","summary":"是否允许反重力执行这条命令？","detail":detail,
+        "approvalTarget":crate::claude::approval_target("执行命令",command),
+        "sourceId":format!("antigravity:{sid}"),"liveHook":true,"watchBound":true,
+        "canReturn":true,"canText":false,"canReply":false
+    }))
+}
+
 fn handle(input: &Value) -> Option<Value> {
     let event = review_input(input)?;
     let sid = event["conversationId"].as_str()?;
@@ -169,31 +188,21 @@ fn handle(input: &Value) -> Option<Value> {
         );
         return None;
     }
-    let args = serde_json::to_string_pretty(&tool["args"]).ok()?;
-    let detail=format!("Antigravity · {sid}\n工作目录  {cwd}\nrun_command · {id}\n{args}\n\n允许仅用于本次调用。跳过或超时交回原客户端，原有权限规则继续生效。");
-    if detail.encode_utf16().count() > 4096 {
-        return None;
-    }
-    let (conn, key) = bridge::connect(
-        "Antigravity",
-        cwd,
-        project,
-        json!({
-            "status":"approval","summary":"是否允许反重力执行这条命令？","detail":detail,
-            "sourceId":source,"liveHook":true,"watchBound":true,"canSkip":true,"canText":false,"canReply":false
-        }),
-    );
+    let mut card = approval_card(&event)?;
+    let until = Instant::now() + WAIT;
+    card["deadlineMs"] = json!(bridge::deadline_ms(WAIT));
+    let (conn, key) = bridge::connect("Antigravity", cwd, project, card);
     if key.is_empty() {
         return None;
     }
-    let outcome = conn
+    let received = conn
         .rx
-        .recv_timeout(WAIT)
-        .ok()
-        .filter(|_| super::review_installed() && bridge::can_receive())
-        .and_then(|action| decision(&key, action));
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok();
     bridge::closed(&conn.id);
-    outcome
+    received
+        .filter(|_| super::review_installed() && bridge::can_receive() && Instant::now() < until)
+        .and_then(|action| decision(&key, action))
 }
 
 #[cfg(test)]
@@ -218,6 +227,15 @@ mod tests {
     fn whitelist_and_minimize_hook_fields() {
         let safe = review_input(&example()).unwrap();
         assert_eq!(review_input(&safe).unwrap(), safe);
+        let card = approval_card(&safe).unwrap();
+        assert_eq!(card["approvalTarget"], "执行命令 · npm test");
+        assert_eq!(card["canReturn"], true);
+        assert_ne!(card["canSkip"], true);
+        assert!(card["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&serde_json::to_string_pretty(&safe["toolCall"]["args"]).unwrap()));
+        assert!(!card.to_string().contains("PRIVATE"));
         assert!(!safe.to_string().contains("PRIVATE"));
         for args in [
             json!({"CommandLine":"printenv API_TOKEN"}),
@@ -254,6 +272,20 @@ mod tests {
             request: "first".into(),
         };
         assert!(decision("second", action(true)).is_none());
+        assert!(decision(
+            "first",
+            Action::ReturnNative {
+                request: "first".into()
+            }
+        )
+        .is_none());
+        assert!(decision(
+            "first",
+            Action::Skip {
+                request: "first".into()
+            }
+        )
+        .is_none());
         assert_eq!(
             decision("first", action(true)).unwrap(),
             json!({"decision":"auto_approve"})

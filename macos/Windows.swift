@@ -81,19 +81,65 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     return NSRect(x: x, y: y, width: rect.width, height: rect.height)
 }
 
+/// Only transform the card, leaving the pill and its drag handle fixed.
+/// Hold the old window while collapsing and commit geometry once at the end.
+@MainActor final class PanelMotion: ObservableObject {
+    @Published private(set) var moving = false
+    @Published private(set) var revealed = true
+    private var target: Bool?
+    private var movement: Task<Void, Never>?
+    var holdingFrame: Bool { moving && target == false }
+
+    func settle(_ expanded: Bool) {
+        movement?.cancel()
+        movement = nil
+        target = expanded
+        if moving { moving = false }
+        if revealed != expanded { revealed = expanded }
+    }
+
+    func update(expanded: Bool, animated: Bool, onSettled: @escaping () -> Void) {
+        guard animated, target != nil else { settle(expanded); return }
+        guard expanded != target else { return }
+        movement?.cancel()
+        target = expanded
+        moving = true
+        movement = Task { @MainActor [weak self] in
+            // Let the hosting view mount the hidden card in the new frame.
+            if expanded {
+                do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let curve: Animation = expanded
+                ? .spring(response: 0.23, dampingFraction: 0.76, blendDuration: 0)
+                : .easeOut(duration: 0.14)
+            withAnimation(curve) { self?.revealed = expanded }
+            do { try await Task.sleep(nanoseconds: expanded ? 265_000_000 : 145_000_000) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.moving = false
+            self.movement = nil
+            onSettled()
+        }
+    }
+}
+
 @MainActor final class Windows {
     private let hub: HubState
     private let panel = FloatingPanel(name: "AgentHub")
+    private let motion = PanelMotion()
+    private let player = PetPlayer()
     private var companion: FloatingPanel?
     private var preferredScreen: NSScreen?
     private var freeTopCenter: NSPoint?
     private var petPosition: NSPoint?
-    private var asleep = false
+    private var displayAsleep = false
+    private var asleep: Bool { displayAsleep || NSApp.isHidden }
     var onChange: () -> Void = {}
 
     init(_ hub: HubState) {
         self.hub = hub
-        let view = NSHostingView(rootView: HUD(hub: hub))
+        let view = NSHostingView(rootView: HUD(hub: hub, motion: motion))
         view.sizingOptions = []
         panel.contentView = view
         hub.layout = { [weak self] in self?.place() }
@@ -108,6 +154,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
             guard let self, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
             let editor = self.panel.firstResponder as? NSTextView
             guard editor?.hasMarkedText() != true else { return false }
+            if self.motion.moving && editor?.isEditable != true { return true }
             let number = Int(event.charactersIgnoringModifiers ?? "")
             return self.hub.interactionKey(code: event.keyCode, number: number,
                                            editing: editor?.isEditable == true, repeated: event.isARepeat)
@@ -124,6 +171,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? panel.screen ?? NSScreen.main
         guard let screen else { return }
         preferredScreen = screen
+        motion.settle(hub.expanded)
         let bounds = screen.visibleFrame
         freeTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
         if mouse.y > bounds.maxY - 20 { hub.setPlacement(.top) }
@@ -133,12 +181,20 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     }
 
     func screensChanged() {
+        motion.settle(hub.expanded)
         preferredScreen = panel.screen ?? NSScreen.main
         place()
     }
     func sleep(_ value: Bool) {
-        asleep = value
-        if value {
+        displayAsleep = value
+        visibilityChanged()
+    }
+
+    func visibilityChanged() {
+        hub.panelAsleep = asleep
+        if asleep {
+            motion.settle(hub.expanded)
+            player.stop()
             panel.orderOut(nil)
             companion?.orderOut(nil)
         } else { screensChanged() }
@@ -203,27 +259,31 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         }
         let level: NSWindow.Level = .floating
         if panel.level != level { panel.level = level }
-        if panel.frame != target.integral { panel.setFrame(target.integral, display: true) }
+        motion.update(expanded: hub.expanded,
+                      animated: panel.isVisible && MotionPolicy.current(hub.snapshot.pet) == .normal) {
+            [weak self] in self?.place()
+        }
+        if !motion.holdingFrame && panel.frame != target.integral {
+            panel.setFrame(target.integral, display: true)
+        }
         if !panel.isVisible { panel.orderFrontRegardless() }
         placePet()
     }
 
     private func placePet() {
-        guard hub.pet && !asleep else {
+        guard hub.pet && !asleep, let status = hub.snapshot.pet else {
+            player.stop()
             companion?.orderOut(nil)
             companion = nil
             return
         }
-        let badge = hub.snapshot.companionBadge
+        player.update(status, policy: .current(status), muted: hub.muted)
         if companion == nil {
             let pet = FloatingPanel(name: "AgentHub 桌宠")
-            let view = NSHostingView(rootView: Companion(hub: hub, badge: badge))
+            let view = NSHostingView(rootView: Companion(hub: hub, player: player))
             view.sizingOptions = []
             pet.contentView = view
             companion = pet
-        } else if let view = companion?.contentView as? NSHostingView<Companion>,
-                  view.rootView.badge != badge {
-            view.rootView = Companion(hub: hub, badge: badge)
         }
         guard let pet = companion else { return }
         let chosen = petPosition.flatMap { point in NSScreen.screens.first { $0.frame.contains(point) } }

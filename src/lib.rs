@@ -11,6 +11,7 @@ pub mod sidecar;
 pub use markdown::markdown;
 mod ipc;
 mod observe;
+pub mod pet;
 mod providers;
 mod signals;
 mod usage;
@@ -43,7 +44,7 @@ fn dispatch(mut data: Value, connected: impl Fn() -> bool) -> Value {
     match data["provider"].as_str() {
         Some("antigravity-quota") => usage::antigravity::notify(),
         Some("claude") => process_hook(event),
-        Some("codex") => codex::external::hook(event),
+        Some("codex") => codex::external::hook(event, connected),
         Some("antigravity-review") => sidecar::review(event),
         Some("agenthub-ask") => sidecar::ask(event),
         Some(p @ ("zcode-review" | "zcode-native")) => {

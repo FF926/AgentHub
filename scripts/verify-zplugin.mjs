@@ -407,6 +407,11 @@ async function mockQuestions() {
     host.update(null);
     assert.equal((await answer(first, { text: '保持现状' })).status, 'rejected');
     const next = await prompt(approve);
+    assert.equal(next.approvalTarget, 'Read · README.md');
+    assert.ok(next.detail.includes('"file_path": "README.md"'));
+    assert.equal(next.canReturn, undefined);
+    assert.equal(next.deadlineMs, undefined);
+    assert.equal((await answer(next, { returnNative: true, allow: true })).status, 'rejected');
     assert.equal((await answer(next, { text: 'yes' })).status, 'rejected');
     assert.equal((await answer(next, { allow: true })).status, 'accepted');
     assert.deepEqual(host.accepted[0].answer, { optionId: 'one' });
@@ -445,6 +450,10 @@ async function mockQuestions() {
         { ...barrier.payload, questions: [{ ...decisionQ, options: [{ label: 'A', isSecret: true }] }] },
         { ...approve.payload, detail: { file_path: 'private', isSecret: true } },
         { ...approve.payload, detail: { nested: [{ token: 'abc' }] } },
+        { ...approve.payload, detail: { nested: [{ accessToken: 'abc' }] } },
+        { ...approve.payload, detail: '{"cookie": "abc"}' },
+        { ...approve.payload, detail: { command: '{"secret": "abc"}' } },
+        { ...approve.payload, detail: { file_path: '文'.repeat(4096) } },
         { ...approve.payload, options: [approve.payload.options[0], approve.payload.options[2]] },
         { ...approve.payload, detail: { file_path: 'private', token: 'Bearer secret' } }]) {
         assert.equal(await prompt({ kind: payload.kind, payload, interactionId:'perm_blocked' }), undefined);
@@ -475,6 +484,23 @@ async function mockQuestions() {
         hookEventName: 'PermissionRequest', decision: { behavior:'allow',
             updatedInput: { ...original.toolInput, answers: { [decisionQ.question]: '自定义选择' } } } } });
     assert.equal((await run(input, { skip: true })).hookSpecificOutput.decision.behavior, 'deny');
+    assert.deepEqual(await run(input, { returnNative: true }), {});
+    assert.deepEqual(await run(input, { returnNative: true, skip: true }), {});
+    let page = 0;
+    assert.deepEqual(await review(hookInput(process.cwd(), multiple), async () => async ({ event }) => ({
+        ok: true, requestId: event.requestId, ...(page++ ? { returnNative: true } : { text: '手动处理' }),
+    })), {});
+    assert.equal(page, 2, 'later handoff must discard earlier answers');
+    const read = { ...hookInput(process.cwd(), approve), reason: '核对配置' };
+    assert.deepEqual(await run(read, { returnNative: true, allow: true }), {});
+    assert.equal(frame.at(-1).event.interaction.approvalTarget, 'Read · README.md');
+    assert.ok(frame.at(-1).event.interaction.detail.includes(read.reason));
+    const command = 'echo ' + '参数 '.repeat(1280) + '最后一项';
+    assert.deepEqual(await run({ ...read, toolName: 'Bash',
+        toolInput: { command, file_path: '无关项' } }, { returnNative: true }), {});
+    const full = frame.at(-1).event.interaction;
+    assert.ok(full.approvalTarget.startsWith('Bash · echo'));
+    assert.ok(full.detail.includes(command) && full.detail.includes('无关项'));
     for (const [allow, expected] of [[false, 'deny'], [true, 'allow']]) {
         const decision = (await run(hookInput(process.cwd(), approve), { allow })).hookSpecificOutput.decision;
         assert.equal(decision.behavior, expected);
@@ -486,7 +512,8 @@ async function mockQuestions() {
     const bash = { ...input, toolName: 'Bash', toolInput: { command: 'echo demo' } };
     empty.push({ ...bash, isSecret: true });
     for (const part of [{ isSecret: true }, { sensitive: true }, { nested: [{ token: 'abc' }] },
-        { command: 'sk-abcdefghij' }, { longId: 'a'.repeat(49) }]) {
+        { command: 'sk-abcdefghij' }, { command: 'echo ' + '长'.repeat(4096) },
+        { nested: { privateKey: 'abc' } }, { command: '{"cookie": "abc"}' }, { longId: 'a'.repeat(49) }]) {
         empty.push({ ...bash, toolInput: { ...bash.toolInput, ...part } });
     }
     const before = frame.length;
@@ -712,6 +739,9 @@ async function integrated(hub) {
         assert.equal(q.id, target.id);
         assert.equal(q.relay, 'interaction');
         assert.equal(q.canSkip, true);
+        assert.match(q.skipHint, /全部跳过将拒绝/);
+        assert.ok(!q.canReturn && !q.deadlineMs);
+        await call('returnNative', { id: q.id, request: q.request }, false);
         assert.equal(q.questionHeader, decisionQ.header);
         assert.deepEqual(q.options, decisionQ.options.map(o => o.label));
         assert.deepEqual(q.optionDescriptions, decisionQ.options.map(o => o.description));
@@ -730,6 +760,9 @@ async function integrated(hub) {
         const approval = await wait(row => row.status === 'approval' && !row.readonly, 'live ZCode permission');
         assert.equal(approval.id, target.id);
         assert.notEqual(approval.request, q.request);
+        assert.equal(approval.approvalTarget, 'Read · README.md');
+        assert.ok(!approval.canSkip && !approval.canReturn && !approval.deadlineMs);
+        await call('returnNative', { id: approval.id, request: approval.request }, false);
         await call('approve', { id: approval.id, request: approval.request, allow: false });
         await wait(row => host.accepted.length === 2 && row.relay === 'desktop' && row.canReply, 'permission answered');
         assert.equal(host.accepted[1].interactionId, approve.interactionId);
@@ -753,6 +786,11 @@ async function integrated(hub) {
             const card = await wait(row => row.status === 'question' && !row.readonly && row.liveHook,
                 'exported JS process hook');
             assert.deepEqual(card.options, decisionQ.options.map(o => o.label));
+            assert.ok(card.canReturn && card.canSkip);
+            assert.match(card.skipHint, /全部跳过将拒绝/);
+            assert.ok(card.deadlineMs > Date.now() && card.deadlineMs <= Date.now() + 75000);
+            const again = await wait(row => row.request === card.request, 'same JS hook page');
+            assert.equal(again.deadlineMs, card.deadlineMs);
             await call('send', { id: card.id, request: card.request, text: '自定义回复' });
             assert.equal(await stopped, 0);
             const decision = JSON.parse(raw).hookSpecificOutput.decision;

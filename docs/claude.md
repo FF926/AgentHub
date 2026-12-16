@@ -38,7 +38,7 @@ claude --settings "$HOME/claude-hooks.json"
 
 | 来源 | 可以做什么 | 何时交还原客户端 |
 |---|---|---|
-| PreToolUse，工具 AskUserQuestion | 对 1 至 4 题、每题 2 至 4 个不同选项的请求逐题作答，允许自填。最后回传整组答案 | 跳过整组、多选、图文预览、不唯一的选项或已含答案的请求 |
+| PreToolUse，工具 AskUserQuestion | 对 1 至 4 题、每题 2 至 4 个不同选项的请求逐题作答，允许自填。最后回传整组答案 | 交回整组、多选、图文预览、不唯一的选项或已含答案的请求 |
 | PermissionRequest | 在详情页核对工作目录、会话、工具与完整 JSON 入参，对 Read、Edit、Write、Bash、PowerShell 允许一次或拒绝 | 用户没有明确决定，工具不在范围内，参数缺失，可能有敏感信息或完整详情超过 4096 个 UTF-16 单元 |
 | Notification | 提醒用户处理空闲输入或补充信息 | 回原客户端处理。该通知没有可回写的答题通道 |
 | Stop / StopFailure | 提醒本轮结束或因错误停止 | 回原客户端查看输出或发起下一轮。本轮停止不等同于任务验收通过 |

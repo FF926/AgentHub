@@ -79,10 +79,14 @@ fn serve(io: &local::Socket, epoch: u64) -> Option<()> {
             }
             io.send(msg)?;
         }
-        let delay = if connection.requests.is_empty() {
-            Duration::from_secs(1)
-        } else {
+        let delay = if connection
+            .requests
+            .iter()
+            .any(|r| matches!(r.state, Delivery::Pending(_)))
+        {
             Duration::from_millis(70)
+        } else {
+            Duration::from_secs(1)
         };
         match io.rx.recv_timeout(delay) {
             Ok(wire::Frame::Json(v)) => connection.receive(&v)?,
@@ -125,14 +129,23 @@ struct Live {
     thread: String,
     turn: String,
     item: String,
-    prompt: Prompt,
+    rpc: Value,
     conn: bridge::Connection,
-    sent: Option<Instant>,
+    state: Delivery,
+}
+
+enum Delivery {
+    Pending(Box<Prompt>),
+    Sent(Instant),
+    // Keep the id until resolution so a replay cannot reopen this request.
+    Returned,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        bridge::closed(&self.conn.id)
+        if !matches!(self.state, Delivery::Returned) {
+            bridge::closed(&self.conn.id)
+        }
     }
 }
 
@@ -248,27 +261,36 @@ impl Connection {
             self.call(Call::Read(id));
         }
         for r in &mut self.requests {
-            if let Some(at) = r.sent {
-                if at.elapsed() > Duration::from_secs(25) {
-                    return None;
-                }
-                continue;
-            }
+            let prompt = match &mut r.state {
+                Delivery::Sent(at) if at.elapsed() > Duration::from_secs(25) => return None,
+                Delivery::Sent(_) | Delivery::Returned => continue,
+                Delivery::Pending(prompt) => prompt,
+            };
             let action = match r.conn.rx.try_recv() {
                 Ok(v) => v,
                 Err(mpsc::TryRecvError::Empty) => continue,
                 Err(_) => return None,
             };
-            match r.prompt.answer(&action)? {
+            if let bridge::Action::ReturnNative { request } = &action {
+                // The original client owns the outstanding RPC. Never send
+                // a decline, a skip, or a partially filled questionnaire.
+                if !request.is_empty() && request == &prompt.token {
+                    bridge::closed(&r.conn.id);
+                    r.state = Delivery::Returned;
+                }
+                continue;
+            }
+            match prompt.answer(&action)? {
                 Step::Next => {
-                    r.prompt.token = bridge::update(&r.conn.id, r.prompt.card.clone());
-                    if r.prompt.token.is_empty() {
+                    prompt.card["canReturn"] = json!(true);
+                    prompt.token = bridge::update(&r.conn.id, prompt.card.clone());
+                    if prompt.token.is_empty() {
                         return None;
                     }
                 }
                 Step::Reply(v) => {
                     self.out.push_back(v);
-                    r.sent = Some(Instant::now());
+                    r.state = Delivery::Sent(Instant::now());
                 }
             }
         }
@@ -386,7 +408,7 @@ impl Connection {
             "thread/status/changed" | "thread/closed" | "turn/completed" => self.forget(sid),
             "serverRequest/resolved" => self
                 .requests
-                .retain(|r| r.thread != sid || r.prompt.rpc != p["requestId"]),
+                .retain(|r| r.thread != sid || r.rpc != p["requestId"]),
             "item/started" | "item/completed" => {
                 if let (Some(bound), Some(turn), Some(item)) = (
                     self.bound.get_mut(sid),
@@ -428,7 +450,7 @@ impl Connection {
             || !identifier(item)
             || self.requests.len() >= BOUND
             || self.requests.iter().any(|r| {
-                r.prompt.rpc == msg["id"] || (r.thread == sid && r.turn == turn && r.item == item)
+                r.rpc == msg["id"] || (r.thread == sid && r.turn == turn && r.item == item)
             })
         {
             return;
@@ -443,6 +465,7 @@ impl Connection {
         prompt.card["sourceId"] = json!(format!("codex:{}", sid.to_ascii_lowercase()));
         prompt.card["turnId"] = json!(turn);
         prompt.card["liveHook"] = json!(true);
+        prompt.card["canReturn"] = json!(true);
         prompt.card["watchBound"] = json!(true);
         let (conn, token) = bridge::connect(
             "Codex",
@@ -459,9 +482,9 @@ impl Connection {
             thread: sid.into(),
             turn: turn.into(),
             item: item.into(),
-            prompt,
+            rpc: prompt.rpc.clone(),
             conn,
-            sent: None,
+            state: Delivery::Pending(Box::new(prompt)),
         });
     }
 }
@@ -521,6 +544,65 @@ mod tests {
         c.response(fresh, &active(id)).unwrap();
         c.response(stale, &active(id)).unwrap();
         assert!(c.bound.contains_key(id) && c.out.is_empty());
+    }
+
+    #[test]
+    fn returning_a_subscription_sends_no_reply_and_blocks_replay_until_resolution() {
+        let id = "019ba001-0101-7011-8888-afaafbfcfdfe";
+        for (method, params) in [
+            (
+                "item/commandExecution/requestApproval",
+                json!({"command":"echo hi","cwd":"/example"}),
+            ),
+            (
+                "item/tool/requestUserInput",
+                json!({"questions":[{"id":"q","question":"选择？"}]}),
+            ),
+        ] {
+            let msg = json!({"id":17,"method":method,"params":params});
+            let mut prompt = Prompt::parse(&msg, &HashMap::new()).unwrap();
+            prompt.token = "original".into();
+            let (tx, rx) = mpsc::channel();
+            let mut c = Connection {
+                ready: true,
+                ..Default::default()
+            };
+            c.requests.push(Live {
+                thread: id.into(),
+                turn: "turn".into(),
+                item: "item".into(),
+                rpc: prompt.rpc.clone(),
+                conn: bridge::Connection {
+                    id: "test-only".into(),
+                    rx,
+                },
+                state: Delivery::Pending(Box::new(prompt)),
+            });
+            let send = |req: &str| {
+                tx.send(bridge::Action::ReturnNative {
+                    request: req.into(),
+                })
+                .unwrap()
+            };
+            send("stale");
+            c.advance().unwrap();
+            assert!(matches!(c.requests[0].state, Delivery::Pending(_)));
+            send("original");
+            c.advance().unwrap();
+            assert!(matches!(c.requests[0].state, Delivery::Returned));
+            tx.send(bridge::Action::Approve {
+                request: "original".into(),
+                allow: true,
+            })
+            .unwrap();
+            c.advance().unwrap();
+            assert!(c.out.is_empty() && c.requests.len() == 1);
+            c.receive(
+                &json!({"method":"serverRequest/resolved","params":{"threadId":id,"requestId":17}}),
+            )
+            .unwrap();
+            assert!(c.requests.is_empty() && c.out.is_empty());
+        }
     }
 
     #[test]

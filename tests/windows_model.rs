@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../src/windows/kinetics.rs"]
+mod kinetics;
 #[path = "../src/windows/model.rs"]
 mod model;
 use model::*;
@@ -604,12 +606,25 @@ fn question_choices_never_submit_a_hidden_draft() {
 #[test]
 fn handoff_is_a_capability_and_desktop_questions_use_the_original_request() {
     let mut a = json!({"agent":"Antigravity","status":"approval","detail":"执行本次命令","id":"a","request":"ag-original","readonly":false,"canSkip":true});
+    // A legacy "skip" bit on a permission must never enable either action.
+    assert!(skip_request(&a).is_none() && return_request(&a).is_none());
+    a["canReturn"] = true.into();
     assert_eq!(
-        skip_request(&a),
-        Some(json!({"op":"skip","id":"a","request":"ag-original"}))
+        return_request(&a),
+        Some(json!({"op":"returnNative","id":"a","request":"ag-original"}))
     );
-    a["canSkip"] = false.into();
     assert!(skip_request(&a).is_none());
+    for (field, value) in [
+        ("canReturn", json!(false)),
+        ("readonly", json!(true)),
+        ("delivery", json!("pending")),
+        ("request", json!("")),
+        ("detail", json!("")),
+    ] {
+        let mut stale = a.clone();
+        stale[field] = value;
+        assert!(return_request(&stale).is_none());
+    }
     let mut z = json!({"agent":"ZCode","relay":"interaction","status":"question","summary":"继续吗？","id":"z","request":"z-native","options":["继续","取消"],"canText":false,"readonly":false});
     assert!(actionable(&z));
     assert_eq!(
@@ -617,6 +632,14 @@ fn handoff_is_a_capability_and_desktop_questions_use_the_original_request() {
         Some(json!({"op":"send","id":"z","request":"z-native","text":"继续"}))
     );
     assert!(submitted(&z, "任意消息").is_none());
+    z["canReturn"] = true.into();
+    z["skipHint"] = json!("跳过会留空此题");
+    assert!(!prompt_body(&z).contains("留空"));
+    assert!(skip_request(&z).is_none());
+    z["canSkip"] = true.into();
+    assert!(prompt_body(&z).ends_with("\r\n跳过会留空此题"));
+    assert_eq!(return_request(&z).unwrap()["op"], "returnNative");
+    assert_eq!(skip_request(&z).unwrap()["op"], "skip");
     z["canText"] = true.into();
     assert!(submitted(&z, "先保存").is_some());
     z["readonly"] = true.into();
@@ -626,4 +649,99 @@ fn handoff_is_a_capability_and_desktop_questions_use_the_original_request() {
     let mut z = c;
     z["detail"] = json!("哪一个？\n可多选\nA  说明 1\nB  说明 2");
     assert_eq!(prompt_body(&z), "哪一个？\r\n可多选");
+}
+
+#[test]
+fn prompt_queue_order_survives_same_second_updates_and_read_only_rows() {
+    let a = json!({"id":"same","request":"a","status":"approval","readonly":false,
+        "detail":"运行单元测试","updated":42,"queueOrder":3});
+    let b = json!({"id":"same","request":"b","status":"question","readonly":false,
+        "options":["稍后"],"updated":42,"queueOrder":4});
+    let hint = json!({"id":"log","request":"hint","status":"approval","readonly":true,
+        "detail":"只读","queueOrder":1});
+    let mut snapshot = json!({"sessions":[hint, b, a]});
+    let expected = vec![target(&a), target(&b)];
+    for now in [42, 99] {
+        snapshot["sessions"][2]["updated"] = now.into();
+        assert_eq!(prompt_queue(&snapshot), expected);
+        assert_eq!(new_prompt(&snapshot, &json!({})), Some(target(&a)));
+        assert_eq!(first_pending(&snapshot), Some(target(&a)));
+        assert_eq!(next_prompt(&snapshot, &target(&a)), Some(target(&b)));
+        assert_eq!(next_prompt(&snapshot, &target(&b)), Some(target(&a)));
+        for tab in [0, 1] {
+            let rows = filtered(&snapshot, tab);
+            assert_eq!(
+                rows.iter().map(|r| target(r)).collect::<Vec<_>>(),
+                vec![target(&a), target(&b), target(&hint)]
+            );
+        }
+    }
+    let prior = json!({"sessions":[a]});
+    assert_eq!(new_prompt(&snapshot, &prior), Some(target(&b)));
+    assert_eq!(new_prompt(&snapshot, &snapshot), None);
+}
+
+#[test]
+fn decision_delay_tracks_visible_request_and_cannot_be_bypassed_by_a_stale_timer() {
+    use std::time::{Duration, Instant};
+    let a = target(&json!({"id":"same","request":"A"}));
+    let b = target(&json!({"id":"same","request":"B"}));
+    let start = Instant::now();
+    let mut gate = PromptGate::default();
+    assert!(!gate.ready(&a, start));
+    gate.show(Some(&a), start);
+    let last_tick = start + Duration::from_millis(359);
+    assert!(!gate.ready(&a, last_tick));
+    // Repainting, typing and countdown ticks must not restart the delay.
+    gate.show(Some(&a), last_tick);
+    let ready = start + Duration::from_millis(360);
+    assert!(gate.ready(&a, ready));
+    gate.show(Some(&b), ready);
+    assert!(!gate.ready(&a, ready + PROMPT_DELAY));
+    assert!(!gate.ready(&b, ready));
+    assert!(!gate.ready(&b, ready + Duration::from_millis(359)));
+    assert!(gate.ready(&b, ready + PROMPT_DELAY));
+    gate.show(None, ready + PROMPT_DELAY);
+    assert!(!gate.ready(&b, ready + PROMPT_DELAY));
+    gate.show(Some(&b), ready + PROMPT_DELAY);
+    assert!(!gate.ready(&b, ready + PROMPT_DELAY));
+}
+
+#[test]
+fn native_approval_disclosure_preserves_target_and_complete_parameters() {
+    let mut row = json!({"id":"a","request":"one","status":"approval","readonly":false,
+        "cwd":"D:\\项目\\地图","summary":"请求编辑","approvalTarget":"编辑 · 地图.ts",
+        "detail":format!("{{\n    \"内容\": \"{}\"\n}}", "参".repeat(4075))});
+    let full = prompt_body(&row);
+    assert!(full.contains("操作对象　编辑 · 地图.ts"));
+    assert!(full.contains("工作目录　D:\\项目\\地图"));
+    assert!(full.ends_with(&s(&row, "detail").replace('\n', "\r\n")));
+    row["detail"] = json!("范围　仅允许本次执行\n目录　D:\\项目\\地图\n参数\n一\r\n二\u{0000}三");
+    let codex = prompt_body(&row);
+    assert_eq!(codex.matches("D:\\项目\\地图").count(), 1);
+    assert!(codex.ends_with("参数\r\n一\r\n二␀三"));
+    row["approvalTarget"] = json!(null);
+    assert!(prompt_body(&row).contains("操作对象　请求编辑"));
+}
+
+#[test]
+fn deadline_display_rounds_up_and_only_ticks_when_needed() {
+    use std::time::Duration;
+    let row = json!({"deadlineMs": 5001});
+    assert_eq!(
+        deadline_label(deadline_left(&json!({}), 4000)),
+        "以原端为准"
+    );
+    assert_eq!(deadline_label(deadline_left(&row, 4000)), "剩余 2 秒");
+    assert_eq!(deadline_label(deadline_left(&row, 4001)), "剩余 1 秒");
+    assert_eq!(deadline_label(deadline_left(&row, 5000)), "剩余 1 秒");
+    assert_eq!(deadline_label(deadline_left(&row, 5001)), "已到期");
+    assert_eq!(deadline_label(deadline_left(&row, 9999)), "已到期");
+    assert_eq!(prompt_tick(PROMPT_DELAY, Some(9000)), Some(360));
+    assert_eq!(prompt_tick(PROMPT_DELAY, Some(1095)), Some(95));
+    assert_eq!(prompt_tick(Duration::ZERO, Some(9000)), Some(1000));
+    assert_eq!(prompt_tick(Duration::ZERO, Some(1)), Some(10));
+    assert_eq!(prompt_tick(Duration::ZERO, Some(0)), None);
+    assert_eq!(prompt_tick(PROMPT_DELAY, Some(0)), None);
+    assert_eq!(prompt_tick(Duration::ZERO, None), None);
 }

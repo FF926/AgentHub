@@ -92,7 +92,7 @@ impl<'a> Form<'a> {
         json!({"status":"question","summary":q.title,"detail":q.detail,"options":q.labels,
             "optionDescriptions":q.descriptions,"questionHeader":q.header,
             "questionIndex":i+1,"questionCount":self.fields.len(),
-            "canSkip":self.hook,"canText":true,"canReply":false})
+            "canSkip":false,"canReturn":self.hook,"canText":true,"canReply":false})
     }
     // A synchronous hook has already published the first question. The CLI
     // publishes all questions here. The deadline covers the whole RPC.
@@ -102,22 +102,44 @@ impl<'a> Form<'a> {
         first: Option<&str>,
         timeout: Duration,
     ) -> Option<Value> {
-        let until = Instant::now() + timeout;
+        self.ask_until(
+            conn,
+            first,
+            Instant::now() + timeout,
+            bridge::deadline_ms(timeout),
+        )
+    }
+    pub(super) fn ask_until(
+        &self,
+        conn: &Connection,
+        first: Option<&str>,
+        until: Instant,
+        deadline_ms: u64,
+    ) -> Option<Value> {
         self.collect(|i| {
+            if Instant::now() >= until {
+                return None;
+            }
             let q = &self.fields[i];
             if !self.hook {
                 bridge::chat_ephemeral(&conn.id, "assistant", q.title);
             }
-            let expected = first
-                .filter(|_| i == 0)
-                .map_or_else(|| bridge::update(&conn.id, self.page(i)), str::to_owned);
+            let expected = first.filter(|_| i == 0).map_or_else(
+                || {
+                    let mut page = self.page(i);
+                    page["deadlineMs"] = json!(deadline_ms);
+                    bridge::update(&conn.id, page)
+                },
+                str::to_owned,
+            );
             if expected.is_empty() {
                 return None;
             }
             let action = conn
                 .rx
                 .recv_timeout(until.checked_duration_since(Instant::now())?)
-                .ok()?;
+                .ok()
+                .filter(|_| Instant::now() < until)?;
             if !self.hook {
                 if let Action::Send { text, request } = &action {
                     if request == &expected {
@@ -147,7 +169,7 @@ impl<'a> Form<'a> {
                 }
                 // Only hooks can relinquish a question to the original
                 // client. This is not a deny, allow, or fabricated answer.
-                Action::Skip { request }
+                Action::ReturnNative { request }
                     if self.hook && !expected.is_empty() && request == expected =>
                 {
                     return Some(Value::Null)
@@ -203,21 +225,24 @@ mod tests {
         );
         assert_eq!(res["metadata"], raw["metadata"]);
         assert!(q.collect(|i| Some((i.to_string(), answer(0)))).is_none());
-        let skip = |i: usize| {
+        let hand_back = |i: usize| {
             Some((
                 i.to_string(),
                 if i == 0 {
                     answer(i)
                 } else {
-                    Action::Skip {
+                    Action::ReturnNative {
                         request: "1".into(),
                     }
                 },
             ))
         };
-        assert_eq!(q.collect(skip), Some(Value::Null));
+        assert_eq!(q.collect(hand_back), Some(Value::Null));
         let cli = Form::parse(&raw, None).unwrap();
         assert_eq!(cli.page(1)["canSkip"], false);
-        assert!(cli.collect(skip).is_none());
+        assert_eq!(cli.page(1)["canReturn"], false);
+        assert_eq!(q.page(1)["canReturn"], true);
+        assert_eq!(q.page(1)["canSkip"], false);
+        assert!(cli.collect(hand_back).is_none());
     }
 }

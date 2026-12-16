@@ -1,5 +1,6 @@
 //! One concrete server request, scoped to one turn. Never grant a session-wide policy.
 use super::{Action, Failure};
+use crate::claude::{approval_detail, approval_target};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -131,11 +132,14 @@ impl Prompt {
             return Err(UNSUPPORTED);
         }
         let p = &msg["params"];
-        let reason = p["reason"].as_str().unwrap_or("");
+        if !p["reason"].is_null() && !p["reason"].is_string() {
+            return Err(UNSUPPORTED);
+        }
         let (card, kind) = match msg["method"].as_str().unwrap_or_default() {
             "item/tool/requestUserInput" => questions(&p["questions"])?,
             "item/commandExecution/requestApproval" => {
-                if !matches!(p["kind"].as_str(), Some("command" | "humanCommand") | None)
+                if (!p["kind"].is_null()
+                    && !matches!(p["kind"].as_str(), Some("command" | "humanCommand")))
                     || !p["additionalPermissions"].is_null()
                     || !p["networkApprovalContext"].is_null()
                     || (!p["environmentId"].is_null() && p["environmentId"] != "local")
@@ -165,9 +169,17 @@ impl Prompt {
                 };
                 let command = text(&p["command"])?;
                 let cwd = text(&p["cwd"])?;
-                let detail=format!("范围　本次命令，可能在沙箱外执行\n目录　{cwd}\n说明　{reason}\n命令\n{command}");
+                if !approval_detail(command) || !approval_detail(cwd) || cwd.contains('\n') {
+                    return Err(UNSUPPORTED);
+                }
+                // startedAtMs is an opening timestamp, not a client deadline.
+                let params = serde_json::to_string_pretty(p).map_err(|_| UNSUPPORTED)?;
+                let detail = format!(
+                    "范围　仅执行本次命令，可能在沙箱外执行，不修改权限规则\n参数\n{params}"
+                );
                 (
-                    json!({"status":"approval","summary":summary,"detail":detail}),
+                    json!({"status":"approval","summary":summary,"detail":detail,
+                        "approvalTarget":approval_target("执行命令",command)}),
                     Kind::Approval { refusal },
                 )
             }
@@ -176,16 +188,40 @@ impl Prompt {
                     return Err(UNSUPPORTED);
                 }
                 let change = changes.get(text(&p["itemId"])?).ok_or(UNSUPPORTED)?;
-                let detail = format!("范围　本次文件修改\n说明　{reason}\n变更\n{change}");
+                let files: Value = serde_json::from_str(change).map_err(|_| UNSUPPORTED)?;
+                let files = files
+                    .as_array()
+                    .filter(|f| !f.is_empty())
+                    .ok_or(UNSUPPORTED)?;
+                for file in files {
+                    let path = text(&file["path"])?;
+                    if !approval_detail(path)
+                        || path.contains('\n')
+                        || !file["diff"].is_string()
+                        || !matches!(
+                            file["kind"]["type"].as_str(),
+                            Some("add" | "update" | "delete")
+                        )
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                }
+                let first = text(&files[0]["path"])?;
+                let target = approval_target(&format!("修改 {} 个文件", files.len()), first);
+                let params = serde_json::to_string_pretty(p).map_err(|_| UNSUPPORTED)?;
+                let detail = format!("范围　本次文件修改\n参数\n{params}\n变更\n{change}");
                 (
-                    json!({"status":"approval","summary":"请求修改文件","detail":detail}),
+                    json!({"status":"approval","summary":"请求修改文件","detail":detail,"approvalTarget":target}),
                     Kind::Approval { refusal: "decline" },
                 )
             }
             _ => return Err(UNSUPPORTED),
         };
         let details = text(&card["detail"])?;
-        if details.encode_utf16().count() > 4096 || !safe(details) {
+        if details.encode_utf16().count() > 4096
+            || !safe(details)
+            || (matches!(kind, Kind::Approval { .. }) && !approval_detail(details))
+        {
             return Err(UNSUPPORTED);
         }
         Ok(Self {
@@ -249,8 +285,28 @@ mod tests {
     }
     #[test]
     fn approval_is_scoped() {
-        let mut p = Prompt::parse(&command(), &HashMap::new()).unwrap();
+        let mut cmd = command();
+        cmd["params"]["startedAtMs"] = json!(123);
+        cmd["params"]["reason"] = json!("仅运行一次");
+        let mut p = Prompt::parse(&cmd, &HashMap::new()).unwrap();
+        assert_eq!(p.card["approvalTarget"], "执行命令 · echo hi");
+        assert!(p.card["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with(&serde_json::to_string_pretty(&cmd["params"]).unwrap()));
+        assert!(p.card["deadlineMs"].is_null());
+        assert_ne!(p.card["canReturn"], true);
         p.token = "bound".into();
+        assert!(p
+            .answer(&Action::ReturnNative {
+                request: "bound".into()
+            })
+            .is_none());
+        assert!(p
+            .answer(&Action::Skip {
+                request: "bound".into()
+            })
+            .is_none());
         for allow in [true, false] {
             let answer = p
                 .answer(&Action::Approve {
@@ -305,6 +361,10 @@ mod tests {
     fn unrenderable_or_broad_requests_fail_closed() {
         for (field, value) in [
             ("kind", json!("writeStdin")),
+            ("kind", json!(false)),
+            ("reason", json!(123)),
+            ("command", json!("cat .env")),
+            ("command", json!("printenv API_KEY")),
             ("availableDecisions", json!(["acceptForSession", "decline"])),
             ("command", json!("x".repeat(4096))),
             ("command", json!("x\u{202e}foo")),
@@ -318,9 +378,25 @@ mod tests {
     #[test]
     fn require_preview_of_same_file_change() {
         let mut m = json!({"id":"fc","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}});
-        let changes = HashMap::from([("patch".to_string(), "+ example".to_string())]);
+        let raw = json!([{"path":"地图.ts","kind":{"type":"update"},"diff":"+ example"},
+                         {"path":"a.txt","kind":{"type":"add"},"diff":"+ 内容"}]);
+        let changes = HashMap::from([("patch".to_string(), raw.to_string())]);
         assert!(Prompt::parse(&m, &HashMap::new()).is_err());
-        assert!(Prompt::parse(&m, &changes).is_ok());
+        let card = Prompt::parse(&m, &changes).unwrap().card;
+        assert_eq!(card["approvalTarget"], "修改 2 个文件 · 地图.ts");
+        assert!(card["detail"].as_str().unwrap().ends_with(&raw.to_string()));
+        for malformed in [
+            json!([]),
+            json!([{"path":"地图.ts"}]),
+            json!([{"path":".env","kind":{"type":"delete"},"diff":"- x"}]),
+            json!("+ example"),
+        ] {
+            assert!(Prompt::parse(
+                &m,
+                &HashMap::from([("patch".into(), malformed.to_string())])
+            )
+            .is_err());
+        }
         m["params"]["grantRoot"] = json!("/work");
         assert!(Prompt::parse(&m, &changes).is_err());
     }

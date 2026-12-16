@@ -25,6 +25,7 @@ enum Page: Equatable {
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false
+    @Published var panelAsleep = false
     @Published private(set) var pinned = false
     @Published var filter = 0
     @Published var message = ""
@@ -35,7 +36,7 @@ enum Page: Equatable {
         didSet { UserDefaults.standard.set(pet, forKey: "pet"); layout() }
     }
     @Published var muted: Bool {
-        didSet { UserDefaults.standard.set(muted, forKey: "muted") }
+        didSet { UserDefaults.standard.set(muted, forKey: "muted"); layout() }
     }
     init(muted: Bool = UserDefaults.standard.bool(forKey: "muted")) {
         _muted = Published(wrappedValue: muted)
@@ -135,7 +136,10 @@ enum Page: Equatable {
         // Showing an alert only repositions the non-activating panel. A
         // keyboard focus change requires an explicit click in the panel.
         if notify && (!expanded || (page == .list && !hovering)) {
-            if let first = next.requests.first(where: { prior.find($0.key)?.interactive != true }) {
+            if let first = next.requests.first(where: { row in
+                guard let old = prior.find(row.key) else { return true }
+                return !old.interactive || old.status != row.status
+            }) {
                 open(.interaction(first.key))
                 return
             }
@@ -508,15 +512,27 @@ enum Page: Equatable {
         return text
     }
 
+    private func canDecide(_ row: Session, fromDetail: Bool = false) -> Bool {
+        guard expanded, !panelAsleep, row.interactive,
+              page == .interaction(row.key) || (fromDetail && page == .detail(row.key)) else { return false }
+        // Respect the user's double-click interval even if it exceeds the
+        // initial delay on the new card. Only mouse events carry clickCount.
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown || event.type == .leftMouseUp,
+           event.clickCount > 1 { return false }
+        guard row.remainingSeconds() != 0 else {
+            message = "请求已截止，请回到原客户端核对。"
+            return false
+        }
+        return true
+    }
+
     func submit(_ key: RequestKey, allow: Bool? = nil, confirmedText: String? = nil) {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         guard let item = snapshot.find(key), !item.readonly, !key.request.isEmpty, item.relay != "queued" else {
             message = "请求已失效，请返回会话列表重新核对。"
             return
         }
-        if item.pending {
-            guard expanded, item.interactive, page == .interaction(key) || page == .detail(key) else { return }
-        }
+        if item.pending && !canDecide(item, fromDetail: item.status == "question") { return }
         var fields: [String: Any] = ["id": key.id, "request": key.request]
         let op: String
         if let allow {
@@ -548,9 +564,15 @@ enum Page: Equatable {
     }
 
     func skip(_ key: RequestKey) {
-        guard expanded, page == .interaction(key), let row = snapshot.find(key),
-              row.interactive, row.canSkip == true else { return }
+        guard let row = snapshot.find(key), row.canSkipQuestion, canDecide(row) else { return }
         if perform("skip", ["id": key.id, "request": key.request]) {
+            finishResponse(key, interactive: true)
+        }
+    }
+
+    func returnNative(_ key: RequestKey) {
+        guard let row = snapshot.find(key), row.canReturn == true, canDecide(row) else { return }
+        if perform("returnNative", ["id": key.id, "request": key.request]) {
             finishResponse(key, interactive: true)
         }
     }
@@ -560,8 +582,7 @@ enum Page: Equatable {
         choices.removeValue(forKey: key)
         filter = 0
         if interactive {
-            let pending = snapshot.requests.filter { $0.key != key }
-            if let next = pending.first(where: { $0.id == key.id }) ?? pending.first {
+            if let next = snapshot.requests.first(where: { $0.key != key }) {
                 open(.interaction(next.key))
                 return
             }

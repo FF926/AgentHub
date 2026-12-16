@@ -1,0 +1,278 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// The core selects the pose. Only the native window knows when the user
+/// interacted with it, whether it is visible and what motion is appropriate.
+enum MotionPolicy: Equatable {
+    case normal, economical, still
+
+    static func resolve(mode: String, reduced: Bool, lowPower: Bool) -> Self {
+        if reduced || mode == "reduced" { return .still }
+        return lowPower || mode == "eco" ? .economical : .normal
+    }
+
+    @MainActor static func current(_ pet: PetStatus?) -> Self {
+        resolve(mode: pet?.mode ?? "auto",
+                reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
+
+    var period: UInt64 { self == .economical ? 160_000_000 : 80_000_000 }
+
+    func frames(pose: UInt8) -> [UInt8] {
+        switch self {
+        case .normal: return Array(1...12)
+        case .economical: return pose == 4 || pose == 5 ? [2, 6, 10] : []
+        case .still: return []
+        }
+    }
+}
+
+/// A badge-only change does not restart the animation. Switching to another
+/// pending request with the same badge count does, even in the same session.
+struct PetPlayback: Equatable {
+    let pose: UInt8
+    let cue: String
+    let revision: UInt64
+    let policy: MotionPolicy
+    let muted: Bool
+
+    init(_ pet: PetStatus, policy: MotionPolicy, muted: Bool) {
+        pose = pet.pose
+        cue = pet.cue
+        revision = pet.revision
+        self.policy = policy
+        self.muted = muted
+    }
+
+    func clip(after old: Self?) -> (pose: UInt8, frames: [UInt8]) {
+        let completed = pose == 0 && (1...3).contains(old?.pose ?? 0)
+        let gesture: UInt8 = completed ? 5 : pose
+        let changed = pose != old?.pose || cue != old?.cue
+        let quiet = muted && (gesture == 4 || gesture == 5)
+        let actionable = gesture != 0 && (gesture != 4 || !cue.isEmpty)
+        return (gesture, changed && !quiet && actionable ? policy.frames(pose: gesture) : [])
+    }
+}
+
+@MainActor
+enum PetArtwork {
+    static let side = 96
+
+    static func pixels(_ pose: UInt8, _ frame: UInt8) -> Data {
+        var data = Data(count: side * side * 4)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            guard let rgba = bytes.bindMemory(to: UInt8.self).baseAddress else { return }
+            hub_pet(pose, frame, rgba)
+        }
+        return data
+    }
+
+    static func image(_ pose: UInt8, _ frame: UInt8) -> NSImage? {
+        let data = pixels(pose, frame)
+        guard let source = CGDataProvider(data: data as CFData),
+              let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                               bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                               provider: source, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: 96, height: 96))
+    }
+}
+
+/// A burst owns one cancellable task. Idle owns only a one-shot sleep timer.
+/// All frames are local to this small window; no hub reads or main HUD redraws.
+@MainActor final class PetPlayer: ObservableObject {
+    @Published private(set) var image: NSImage?
+    @Published private(set) var badge = Snapshot.Badge(count: 0, waiting: false)
+    @Published private(set) var policy: MotionPolicy = .normal
+    private var playback: PetPlayback?
+    private var active = false
+    private var animation: Task<Void, Never>?
+    private var sleep: Task<Void, Never>?
+    private(set) var sleeping = false
+    private(set) var rendered = 0
+    var scheduled: Bool { animation != nil || sleep != nil }
+
+    func stop() {
+        animation?.cancel()
+        sleep?.cancel()
+        animation = nil
+        sleep = nil
+        active = false
+        sleeping = false
+    }
+
+    private func paint(_ pose: UInt8, _ frame: UInt8 = 0) {
+        image = PetArtwork.image(pose, frame)
+        rendered &+= 1
+    }
+
+    func update(_ status: PetStatus, policy: MotionPolicy, muted: Bool) {
+        let badge = Snapshot.Badge(count: status.count, waiting: status.count > 0)
+        if self.badge != badge { self.badge = badge }
+        let next = PetPlayback(status, policy: policy, muted: muted)
+        guard !active || next != playback else { return }
+        let clip = next.clip(after: playback)
+        let wasResting = sleeping
+        stop()
+        playback = next
+        active = true
+        if self.policy != policy { self.policy = policy }
+        if wasResting && next.pose == 0 { rest(); return }
+        play(clip.pose, frames: clip.frames, returningTo: next.pose)
+        if next.pose == 0 { armSleep() }
+    }
+
+    private func play(_ pose: UInt8, frames: [UInt8], returningTo base: UInt8) {
+        guard let first = frames.first else { paint(base); return }
+        paint(pose, first)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let period = policy.period
+        animation = Task { @MainActor [weak self] in
+            // A delayed frame never causes a backlog on the main thread.
+            var painted = 0
+            while !Task.isCancelled {
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                let index = Int(elapsed / period)
+                if index >= frames.count { break }
+                if index > painted {
+                    self?.paint(pose, frames[index])
+                    painted = index
+                }
+                do { try await Task.sleep(nanoseconds: period - elapsed % period) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            self?.paint(base)
+            self?.animation = nil
+        }
+    }
+
+    private func armSleep() {
+        sleep?.cancel()
+        sleep = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 45_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.rest()
+        }
+    }
+
+    func rest() {
+        guard active, playback?.pose == 0, !sleeping else { return }
+        animation?.cancel()
+        animation = nil
+        sleep?.cancel()
+        sleep = nil
+        sleeping = true
+        paint(6)
+    }
+
+    func wake() {
+        guard active, playback?.pose == 0 else { return }
+        if sleeping { sleeping = false; paint(0) }
+        armSleep()
+    }
+}
+
+@MainActor
+struct Companion: View {
+    let hub: HubState
+    @ObservedObject var player: PetPlayer
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @State private var lifted = false
+
+    private func open() {
+        player.wake()
+        hub.focusPending()
+    }
+
+    var body: some View {
+        let badge = player.badge
+        let animate = !reducedMotion && player.policy == .normal
+        let hint = badge.waiting ? "查看 \(badge.count) 项待答请求" : "查看会话"
+        return ZStack(alignment: .topTrailing) {
+            Image(nsImage: player.image ?? hub.icon).resizable().interpolation(.none).scaledToFit()
+                .frame(width: 96, height: 96)
+                .offset(y: lifted && animate ? -4 : 0)
+                .animation(animate ? .easeOut(duration: 0.15) : nil, value: lifted)
+            if badge.count > 0 {
+                Text(badge.count > 99 ? "99+" : String(badge.count))
+                    .font(.system(size: 12, weight: .bold)).monospacedDigit()
+                    .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
+                    .background(Color.honey, in: Capsule())
+            }
+        }
+        .frame(width: 102, height: 102)
+        .overlay(DragSurface(click: open, moved: { player.wake(); hub.moveHUD(true) }))
+        .onHover { inside in
+            lifted = inside
+            if inside { player.wake() }
+        }
+        .help("点击\(hint)，拖动可移动桌宠")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(hint))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { open() }
+    }
+}
+
+@MainActor
+struct PetPreferences: View {
+    @ObservedObject var hub: HubState
+    @State private var preview: NSImage?
+
+    private func importSkin() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "导入 AgentHub 桌宠皮肤"
+        panel.prompt = "导入"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        if panel.runModal() == .OK, let url = panel.url, url.isFileURL {
+            _ = hub.perform("petSettings", ["importPath": url.path])
+        }
+    }
+
+    var body: some View {
+        if let pet = hub.snapshot.pet {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("动效", selection: Binding(get: { pet.mode }, set: { value in
+                    _ = hub.perform("petSettings", ["mode": value])
+                })) {
+                    Text("自动").tag("auto")
+                    Text("低功耗").tag("eco")
+                    Text("减少动态").tag("reduced")
+                }.pickerStyle(.segmented)
+                Picker("主题", selection: Binding(get: { pet.theme }, set: { value in
+                    _ = hub.perform("petSettings", ["theme": value])
+                })) {
+                    Text("经典").tag("classic")
+                    Text("海洋").tag("ocean")
+                    Text("莓果").tag("berry")
+                    if pet.hasCustom { Text("自定义").tag("custom") }
+                }.pickerStyle(.segmented)
+                HStack(spacing: 8) {
+                    Image(nsImage: preview ?? hub.icon)
+                        .resizable().interpolation(.none).frame(width: 40, height: 40)
+                        .task(id: pet.revision) { preview = PetArtwork.image(0, 0) }
+                    Text(pet.name).lineLimit(1).help(pet.name)
+                    Spacer(minLength: 0)
+                    Button("导入皮肤…") { importSkin() }.buttonStyle(Chip(fg: .sky))
+                    Button("恢复默认") { _ = hub.perform("petSettings", ["reset": true]) }
+                        .buttonStyle(Chip())
+                        .help("恢复经典主题和自动动效，保留导入的皮肤")
+                }
+                Text("闲置 45 秒后休息。低功耗模式只短暂提醒待答与完成，系统减少动态效果优先。")
+                    .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+                if hub.snapshot.demo {
+                    Text("演示模式仅预览主题和动效，退出演示后还原。")
+                        .font(.callout).foregroundColor(.honey)
+                }
+            }
+        }
+    }
+}

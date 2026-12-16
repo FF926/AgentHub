@@ -219,10 +219,16 @@ fn parse<'a>(p: &'a Value, agent: &str) -> Option<Vec<Field<'a>>> {
         pair_other(&mut fields, schema);
     }
     let count = fields.len();
+    let optional = fields.iter().all(|field| !field.required);
     for (index, field) in fields.iter_mut().enumerate() {
         field.card["questionIndex"] = json!(index + 1);
         field.card["questionCount"] = json!(count);
         field.card["canSkip"] = json!(!field.required || count == 1);
+        if count == 1 {
+            field.card["skipHint"] = json!("跳过将取消本次问卷");
+        } else if optional {
+            field.card["skipHint"] = json!("全部跳过将取消本次问卷");
+        }
     }
     Some(fields)
 }
@@ -233,11 +239,14 @@ pub(super) fn answer(c: &Connection, p: &Value, agent: &str) -> Value {
     };
     let cancel = json!({"action":"cancel"});
     let mut content = serde_json::Map::new();
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let limit = Duration::from_secs(180);
+    let deadline = Instant::now() + limit;
+    let deadline_ms = bridge::deadline_ms(limit);
     for mut item in fields {
         if let Some(title) = item.card["summary"].as_str() {
             bridge::chat_ephemeral(&c.id, "assistant", title);
         }
+        item.card["deadlineMs"] = json!(deadline_ms);
         let req = bridge::update(&c.id, item.card.take());
         if req.is_empty() || Instant::now() >= deadline {
             return cancel;
@@ -246,6 +255,7 @@ pub(super) fn answer(c: &Connection, p: &Value, agent: &str) -> Value {
             .rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
+            _ if Instant::now() >= deadline => return cancel,
             Ok(Action::Send { request, text }) if request == req && !text.trim().is_empty() => {
                 let Some((key, value)) = item.value(&text) else {
                     return cancel;

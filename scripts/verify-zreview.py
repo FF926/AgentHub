@@ -97,6 +97,10 @@ def check(bin_path, root, offline):
             p = event('AskUserQuestion', 2, packet)
             row = wait('question')
             assert row['questionCount'] == 3 and row['questionIndex'] == 1
+            assert row['canReturn'] and row['canSkip'] and '全部跳过将拒绝' in row['skipHint']
+            now_ms = int(time.time() * 1000)
+            assert now_ms < row['deadlineMs'] <= now_ms + 75000
+            assert wait('question')['deadlineMs'] == row['deadlineMs']
             assert row['optionDescriptions'][0] == '保留当前版本' and row['questionHeader'] == q['header']
             act(row, 'approve', False, allow=True)
             act(row, 'send', text=row['options'][0])
@@ -113,10 +117,31 @@ def check(bin_path, root, offline):
                 p = event('Bash', rid, dict(command='echo demo'))
                 row = wait('approval')
                 assert 'echo demo' in row['detail']
+                assert row['approvalTarget'] == 'Bash · echo demo'
+                assert row['canReturn'] and not row['canSkip']
+                act(row, 'skip', False)
                 act(row, 'send', False, text='yes')
                 act(row, 'approve', allow=allow)
                 d = response(p)['hookSpecificOutput']['decision']
                 assert d['behavior'] == ('allow' if allow else 'deny') and 'updatedPermissions' not in d
+            read = dict(file_path='文档/说明.md', limit=120, offset=8)
+            p = event('Read', 6, read, reason='核对配置')
+            approval = wait('approval')
+            assert approval['approvalTarget'] == 'Read · 文档/说明.md'
+            assert '核对配置' in approval['detail'] and json.loads(approval['detail'].split('\n', 2)[2]) == read
+            act(approval, 'returnNative', False, allow=True)
+            act(approval, 'returnNative')
+            assert response(p) == {}
+            act(approval, 'approve', False, allow=True)
+            assert response(event('Read', 6, read, reason='核对配置')) == {}
+            p = event('AskUserQuestion', 7, packet)
+            act(wait('question'), 'send', text='保持现状')
+            act(wait('question'), 'returnNative')
+            assert response(p) == {}
+            p = event('AskUserQuestion', 8, dict(questions=[q]))
+            act(wait('question'), 'skip')
+            assert response(p)['hookSpecificOutput']['decision']['behavior'] == 'deny'
+            assert response(event('Bash', 9, dict(command='echo ' + '长' * 4096))) == {}
             p = event('AskUserQuestion', 5, dict(questions=[q]))
             row = wait('question')
             request('watch', enabled=False)

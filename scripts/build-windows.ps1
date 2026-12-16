@@ -41,7 +41,7 @@ try {
     $exe = Join-Path $staging 'AgentHub.exe'
     Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
     $screenshot = Join-Path $dist 'agenthub-windows.bmp'
-    $views = @('windows', 'detail', 'usage', 'pill', 'question') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
+    $views = @('windows', 'detail', 'usage', 'pill', 'question', 'approval', 'pet') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
     foreach ($view in $views) {
         if (Test-Path -LiteralPath $view) { Remove-Item -LiteralPath $view -Force }
     }
@@ -56,7 +56,12 @@ try {
 
     $name = 'AgentHub-Windows-x64.zip'
     $zip = Join-Path $dist $name
-    Compress-Archive -LiteralPath @($exe, (Join-Path $root 'THIRD_PARTY_NOTICES.txt')) -DestinationPath $zip -CompressionLevel Optimal -Force
+    Compress-Archive -LiteralPath @(
+        $exe
+        (Join-Path $root 'THIRD_PARTY_NOTICES.txt')
+        (Join-Path $root 'examples/otter-apricot.json')
+        (Join-Path $root 'examples/otter-mint.json')
+    ) -DestinationPath $zip -CompressionLevel Optimal -Force
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
     Write-Host "$hash  $zip"

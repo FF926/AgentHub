@@ -131,6 +131,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
         Page::Tasks => panel_height(count, offset),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
+        Page::Appearance => 494,
         Page::Connections => 506,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
@@ -222,7 +223,7 @@ impl App {
                 } else {
                     0
                 },
-                0,
+                if open { (ph - extent).max(0) / 2 } else { 0 },
                 SIDE,
                 extent,
             )
@@ -288,7 +289,7 @@ impl App {
         };
         let mut f = Frame::with_size(d, width, height, strip, panel);
         f.hit(strip, Cmd::Toggle);
-        let mut pos = if side { 8 } else { strip.0 + 7 };
+        let mut pos = if side { strip.1 + 8 } else { strip.0 + 7 };
         for (name, label, p, span) in slots {
             let color = if p.is_none() && !label.is_empty() {
                 AMBER
@@ -334,7 +335,7 @@ impl App {
             }
         }
         let bubble = if side {
-            Area(strip.0, extent - SIDE, SIDE, SIDE)
+            Area(strip.0, strip.1 + extent - SIDE, SIDE, SIDE)
         } else {
             Area(strip.0 + extent - H, 0, H, H)
         };
@@ -386,6 +387,7 @@ impl App {
             Page::Detail(key) => self.detail(&mut f, x, y, ph, key),
             Page::Start(agent) | Page::Project(agent, ..) => self.start(&mut f, x, y, agent),
             Page::Settings => self.settings(&mut f, x, y),
+            Page::Appearance => self.appearance(&mut f, x, y),
             Page::Connections => self.connections(&mut f, x, y),
         }
         self.footer(&mut f, x, y + ph - FOOT, rows.len());
@@ -484,6 +486,7 @@ impl App {
             let title = match &self.page {
                 Page::Usage => "用量与接入",
                 Page::Settings => "悬浮窗设置",
+                Page::Appearance => "水獭与动效",
                 Page::Connections => "问答接入",
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
                 Page::Project(..) => "独立新会话",
@@ -939,7 +942,19 @@ impl App {
                 10,
                 WHITE,
             );
-            f.hit(Area(x + 15, a + 3, W - 30, 35), cmd);
+            if cmd == Cmd::Pet {
+                f.hit(Area(x + 15, a + 3, 135, 35), Cmd::Pet);
+                f.hit(Area(x + 355, a + 3, 114, 35), Cmd::Pet);
+                f.button(
+                    Area(x + 169, a + 6, 137, 28),
+                    "主题与动效  ›",
+                    SKY,
+                    TILE,
+                    Cmd::Appearance,
+                );
+            } else {
+                f.hit(Area(x + 15, a + 3, W - 30, 35), cmd);
+            }
         }
         rule(f, x, y + 270);
         let desk = &self.snapshot["desktop"];
@@ -1075,6 +1090,113 @@ impl App {
         );
     }
 
+    fn appearance(&self, f: &mut Frame, x: i32, y: i32) {
+        let pet = &self.snapshot["pet"];
+        let pose = n(pet, "pose").min(4) as u8;
+        let label = match pose {
+            1 => "工作中",
+            2 => "两项任务并行",
+            3 => "多项任务并行",
+            4 => "等待答复",
+            _ => "待机",
+        };
+        f.fill(Area(x + 20, y + 64, W - 40, 118), 18, TILE);
+        f.sprite(Area(x + 36, y + 75, 96, 96), pose, 0);
+        f.text(
+            Area(x + 150, y + 77, 297, 26),
+            format!("{}  ·  {}", s(pet, "name"), label),
+            -16,
+            WHITE,
+        );
+        f.text(
+            Area(x + 150, y + 104, 297, 23),
+            "拖动可移位，点击可查看待办。",
+            13,
+            FAINT,
+        );
+        f.button(
+            Area(x + 150, y + 136, 117, 30),
+            if self.pet_on {
+                "隐藏桌宠"
+            } else {
+                "显示桌宠"
+            },
+            MINT,
+            BTN,
+            Cmd::Pet,
+        );
+
+        f.text(Area(x + 20, y + 201, 70, 32), "主题", -14, WHITE);
+        f.fill(Area(x + 108, y + 200, 358, 34), 17, TILE);
+        for (i, (name, title)) in [
+            ("classic", "经典"),
+            ("ocean", "海洋"),
+            ("berry", "莓果"),
+            ("custom", "自定义"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = Area(x + 110 + 89 * i as i32, y + 202, 87, 30);
+            let active = s(pet, "theme") == name;
+            if active {
+                f.fill(a, 15, BTN);
+            }
+            f.center(a, title, 13, if active { MINT } else { FAINT });
+            f.hit(
+                a,
+                if name == "custom" && pet["hasCustom"] != true {
+                    Cmd::ImportSkin
+                } else {
+                    Cmd::PetTheme(name)
+                },
+            );
+        }
+        let hint = if pet["hasCustom"] == true {
+            "导入新文件将替换已有的自定义主题。"
+        } else {
+            "从本机导入 JSON 主题文件。"
+        };
+        f.text(Area(x + 20, y + 246, 302, 32), hint, 13, FAINT);
+        f.button(
+            Area(x + 336, y + 246, 128, 32),
+            "导入主题…",
+            SKY,
+            TILE,
+            Cmd::ImportSkin,
+        );
+        rule(f, x, y + 294);
+        f.text(Area(x + 20, y + 311, 70, 32), "动效", -14, WHITE);
+        f.fill(Area(x + 108, y + 310, 358, 34), 17, TILE);
+        for (i, (mode, title)) in [("auto", "自动"), ("eco", "低功耗"), ("reduced", "减少动态")]
+            .into_iter()
+            .enumerate()
+        {
+            let a = Area(x + 110 + 118 * i as i32, y + 312, 116, 30);
+            let active = s(pet, "mode") == mode;
+            if active {
+                f.fill(a, 15, BTN);
+            }
+            f.center(a, title, 13, if active { MINT } else { FAINT });
+            f.hit(a, Cmd::PetMode(mode));
+        }
+        let hint = match s(pet, "mode") {
+            _ if self.motion.system_reduced => "Windows 已关闭动画，桌宠与悬浮窗保持静止。",
+            "reduced" => "关闭动画，仍会显示任务状态和待办角标。",
+            _ if self.motion.system_eco => "Windows 已启用节电，仅保留简短的提醒和完成动作。",
+            "eco" => "仅保留简短的提醒和完成动作，悬浮窗直接展开或收起。",
+            _ => "状态变化时播放动作，空闲 45 秒后休眠。跟随系统节电设置。",
+        };
+        f.text(Area(x + 20, y + 352, W - 40, 25), hint, 13, FAINT);
+        f.button(
+            Area(x + 336, y + 399, 128, 32),
+            "恢复默认",
+            WHITE,
+            TILE,
+            Cmd::ResetSkin,
+        );
+    }
+
     fn start(&self, f: &mut Frame, x: i32, y: i32, agent: &'static str) {
         let info = provider(&self.snapshot, agent);
         let hint = provider_hint(info, self.watching());
@@ -1189,7 +1311,7 @@ impl App {
             x + 10,
             y + 6,
             "gear",
-            if self.page == Page::Settings {
+            if matches!(self.page, Page::Settings | Page::Appearance) {
                 MINT
             } else {
                 FAINT
@@ -1250,6 +1372,8 @@ impl App {
                 Page::Tasks => "本机观察已开启",
                 Page::Usage => "显示剩余额度，点击每一行查看来源与重置时间。",
                 Page::Settings => "Ctrl + U  查看用量     Ctrl + N  新建会话",
+                Page::Appearance if self.demo() => "演示仅供预览，退出后恢复原有外观。",
+                Page::Appearance => "恢复默认会保留已导入的主题。",
                 Page::Connections => "问答与审批仅响应你明确提交的请求。",
                 _ => "Ctrl + Enter  发送",
             };

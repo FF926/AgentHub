@@ -1,3 +1,34 @@
+# 0.8.0 Alpha 审批、动效与皮肤
+
+[实施前的逐项计划](plan-0.8.0.md) · [桌面流水线](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml) · [皮肤格式](skins.md)
+
+下表记录本机可复现的验证。原生窗口、跨进程通信和打包以相同提交的 GitHub Actions 记录为准。每行的用例名称可作为 Rust 测试筛选词，Swift 测试在 macOS 应用的 `--smoke-test` 中运行。
+
+| 步骤 | 测试与观察 | 本机结果 |
+|---|---|---|
+| 01 顺序 | `bridge::review`、`prompt_queue_order`、Swift `checkDecisionQueue`。同秒反序、标题刷新、同源多请求和只读记录 | 通过。首条处理后下一条使用自己的令牌，后台更新时间不改序 |
+| 02 截止 | `codex::external::permission`。检查等待时长及截止前 1 纳秒、到期、迟到、断线、错误令牌 | 通过。75 秒为钩子上限，最后一次等待不越界。到期和失联均无决定 |
+| 03 连点 | `decision_delay`。同会话换请求、旧定时器、359 和 360 毫秒。Win32 原生测试另发连续点击和长按键 | 模型通过。旧回调不能提前解除保护 |
+| 04 操作语义 | `reject_ambiguous`、`handoff_is_a_capability`、Claude 钩子、ZCode 多题、ACP 表单及 Codex 订阅 | 通过。缺选择或混合操作拒绝，收起无回传，明确交回不提交部分答案，跳过按客户端规则提示 |
+| 05 审批核对 | `native_approval_disclosure`、`deadline_display`、Swift `checkInteractions`。中文路径、长内容、敏感参数、缺失期限 | 通过。保留可安全核对的参数，超长或不适合展示时不提供盲批。未知期限不显示虚构秒数 |
+| 06 分层渲染 | `pet::tests`。逐像素比对原生桥和 Rust 返回的 7 × 13 个画面，检查透明边界以及手、眼、脚、电脑和标记的独立变化 | 通过。七种静态姿态可区分，缓冲区两端哨兵未变 |
+| 07 并发 | `pet_counts_only`。0、1、2、3、4 个主任务，含副本和隐藏子任务 | 通过。按合并后的会话计数，3 项以上共享忙碌姿态 |
+| 08 提醒 | `one_burst_per_pose`、Swift `checkPet`。重复通知、计数变化、同数量换令牌、点击定位 | 通过。首个待办变更才重新提醒，静态角标保留 |
+| 09 悬浮窗 | `clipped_panel_reverses` 与 Swift 过渡调度。展开途中收起再反向、立即停止 | 通过。模拟 144 组缩放、停靠与边缘坐标均未越界，终态停止计时。Windows 采用 240/150 毫秒的裁剪过渡，Mac 使用原生弹簧与缓出 |
+| 10 低功耗 | `sleep_wake_and_power_policy`、`interaction_wakes_idle` 与 Swift 调度。重复事件、45 秒休眠、唤醒及系统策略变化 | 通过。Swift 计时实测约 45 秒后只重绘一次睡姿，收到待办立即唤醒。普通动作最多 12 帧，节电仅保留提醒和完成的 3 帧，减少动态时无逐帧播放 |
+| 11 皮肤 | `pet::skin`、`--test pet_profiles`。两份示例、导入后删除源文件、非法字段、写入失败、重启和演示隔离 | 通过。仅保存验证后的数据，错误不覆盖，恢复默认保留自定义包 |
+
+## 如何复验
+
+- `cargo test --locked` 覆盖 Rust 核心、Windows 交互模型、渲染和子进程配置。单独运行 `cargo test --locked --test native_ipc -- --ignored` 需要允许本机套接字。
+- `cargo clippy --locked --all-targets -- -D warnings` 用于本机，附加 `--target x86_64-pc-windows-gnu` 检查 Windows 代码。Windows GNU 交叉编译检查了可执行文件格式。发布包由原生运行器另行构建。
+- 真实 Codex CLI 对接本地合成模型，覆盖两线程、四题、自填、排队取消、原线程恢复。ZCode、Claude、Antigravity 使用隔离的宿主或协议样例。Linux 上 Swift 时序与状态测试以替代显示类型连接真实 Rust 静态库，不计作 AppKit 窗口通过。
+- 运行工作流中的 `scripts/verify-*`，再分别运行 Windows 两种冒烟测试和两种 Mac 架构冒烟测试。核对最终 ZIP 的可执行文件、权限、版本、示例和 SHA-256。
+
+## 验收边界
+
+本机沙箱禁止建立 Unix 监听套接字，完整 IPC 由原生运行器复验。没有使用个人登录账号发起真实授权。仍需在日常设备实测多显示器、不同缩放、系统电源切换、手感、内存和实际耗电。未知截止、原生客户端抢先处理及宿主不公开的审批通道不能用本地倒计时保证。交回会恢复原客户端策略，已有权限可能允许操作继续执行。
+
 # 0.7.0 Alpha 按需刷新与交互恢复
 
 [审阅的源码](references.md) · [实施前方案](optimization-0.7.0.md) · [按提交查看桌面构建](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml)

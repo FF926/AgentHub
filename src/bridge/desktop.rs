@@ -246,20 +246,23 @@ fn token(h: &Hub, id: &str, p: &Peer, identity: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let r = &h.items[id].row;
     let mut hash = DefaultHasher::new();
+    let live = p.sessions.get(
+        string(r, "sourceId")
+            .strip_prefix("zcode:")
+            .unwrap_or_default(),
+    );
+    let offer = live.map(|s| (&s["interaction"], &s["needsAttention"], &s["queueOrder"]));
+    // A chat preview changing behind an open form must not stale its
+    // answers. A new offer, target, workspace or connection must do so.
+    let activity = (!live.is_some_and(|s| s["interaction"].is_object()))
+        .then_some((&r["status"], &r["updated"]));
     (
         id,
         identity,
         &r["sourceId"],
         &r["cwd"],
-        &r["status"],
-        &r["updated"],
-        p.sessions
-            .get(
-                string(r, "sourceId")
-                    .strip_prefix("zcode:")
-                    .unwrap_or_default(),
-            )
-            .map(|s| (&s["interaction"], &s["needsAttention"])),
+        activity,
+        offer,
         h.desktop.receipts.get(id).map(|v| &v.request),
     )
         .hash(&mut hash);
@@ -308,6 +311,14 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
             r["replyHint"] = json!(note);
         }
         let prompt = interactions::decorate(h, &id, r);
+        if prompt {
+            if let Some(order) = d
+                .live_zcode(string(r, "sourceId"))
+                .and_then(|info| info["queueOrder"].as_u64())
+            {
+                r["queueOrder"] = json!(order);
+            }
+        }
         if let Some(rec) = d.receipts.get(&id).filter(|_| !prompt) {
             r["delivery"] = json!(rec.status);
             r["deliveryHint"] = json!(rec.hint);
@@ -327,21 +338,6 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
                 r["title"] = json!(short(title.trim(), 44));
             }
         }
-    }
-    // Preserve the original priority groups, but move a recently accepted turn
-    // above older conversations as soon as the original app acknowledges it.
-    if !d.receipts.is_empty() || rows.iter().any(waiting) {
-        rows.sort_by_key(|r| {
-            (
-                match status(r) {
-                    "question" | "approval" => 0,
-                    "error" => 1,
-                    "running" => 2,
-                    _ => 3,
-                },
-                std::cmp::Reverse(r["updated"].as_u64().unwrap_or(0)),
-            )
-        });
     }
 }
 fn make_job(
@@ -375,6 +371,9 @@ pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
     let (p, _, _, identity) = target(h, id).ok_or("原客户端已断开或目标发生变化，消息未发送。")?;
     if j["request"] != token(h, id, p, identity) || h.desktop.pending(id) || !h.visible(id) {
         return Err("请求已处理或会话已更新，请核对后再发送。".into());
+    }
+    if let Some(info) = h.desktop.live_zcode(string(&h.items[id].row, "sourceId")) {
+        super::review::check(&info["interaction"], j)?;
     }
     let answer = interactions::answer(h, id, j)?;
     let text = if answer.is_some() {
@@ -560,6 +559,9 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
             json!("已连接原会话")
         };
         interactions::read(src, &mut row);
+        if row["interaction"].is_object() {
+            row["batchOrder"] = json!(seen.len());
+        }
         out.insert(sid.to_string(), row);
     }
     Some(out)
@@ -603,7 +605,7 @@ fn register(
     h: &mut Hub,
     agent: &str,
     client: &str,
-    sessions: HashMap<String, Value>,
+    mut sessions: HashMap<String, Value>,
 ) -> Option<Receiver<()>> {
     if !permitted(h) {
         return None;
@@ -628,6 +630,9 @@ fn register(
         h.changed();
     }
     let peer = h.desktop.peers.get_mut(agent)?;
+    // A desktop task may predate its permission prompt by days. The first
+    // observation of the offer, not the task timestamp, defines queue order.
+    super::review::stamp_offers(&mut h.seq, &peer.sessions, &mut sessions);
     let changed = peer.sessions != sessions;
     peer.seen = Instant::now();
     peer.signal = Some(tx.clone());

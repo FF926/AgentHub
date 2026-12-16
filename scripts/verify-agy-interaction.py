@@ -126,10 +126,14 @@ def verify(exe, root, config_only):
                 process = event('run_command', i)
                 row = wait(lambda rows: next((r for r in rows if r['status'] == 'approval'), None))
                 assert row['sourceId'] == 'antigravity:' + sid and 'npm test' in row['detail']
+                assert 'npm test' in row['approvalTarget'] and row['canReturn'] and not row.get('canSkip')
+                assert 0 < row['deadlineMs'] - time.time() * 1000 <= 76000
+                answer(row, 'skip', False)
                 target = dict(id=row['id'], request='not-current', allow=True)
                 call('approve', False, **target)
                 if choice is None:
-                    answer(row, 'skip')
+                    answer(row, 'returnNative')
+                    answer(row, 'returnNative', False)
                     assert receive(process) == {'decision': 'allow'}
                 else:
                     answer(row, 'approve', allow=choice)
@@ -142,6 +146,9 @@ def verify(exe, root, config_only):
             a = select('选择底图')
             b = select('日期范围')
             assert a['optionDescriptions'][0] == '卫星影像'
+            assert 0 < a['deadlineMs'] - time.time() * 1000 <= 76000
+            assert a['canSkip'] and not a.get('canReturn')
+            answer(a, 'returnNative', False)
             assert a['id'] != b['id'] and a['request'] != b['request']
             call('send', False, id=b['id'], request=a['request'], text='矢量')
             answer(b, 'send', text='**12月**\n第二周')

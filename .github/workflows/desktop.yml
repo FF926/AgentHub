@@ -121,6 +121,8 @@ jobs:
             dist/agenthub-detail.bmp
             dist/agenthub-usage.bmp
             dist/agenthub-question.bmp
+            dist/agenthub-approval.bmp
+            dist/agenthub-pet.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true

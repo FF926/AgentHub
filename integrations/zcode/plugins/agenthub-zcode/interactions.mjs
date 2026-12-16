@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 const hidden = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
-const privateText = /bearer |authorization:|cookie:|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|token[=:]|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|\bsk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
+const privateText = /bearer |(?:authorization|cookie|token|secret|access_?key|private_?key)[\\'"\s]*[=:]|api[_-]?key|passw(?:or)?d|access_token|refresh_token|client_secret|private key-----|ghp_|github_pat_|sk-proj-|sk-ant-|xoxb-|\bsk-[a-z0-9_-]{10}|[a-z0-9_-]{49}|密钥|私钥|密码|验证码/i;
 const plain = (value, max) => typeof value === 'string' && value.trim().length > 0 &&
     value.length <= max && !hidden.test(value) && !privateText.test(value);
 const identifier = s => typeof s === 'string' && s.length > 0 && s.length <= 200 && !/[\s\u0000-\u001f]/.test(s);
@@ -18,7 +18,7 @@ export function sensitive(value, depth = 0) {
     if (depth > 16) return true;
     return Object.entries(value).some(([key, child]) =>
         /^(?:sensitive|isSecret)$/i.test(key) && child != null && child !== false ||
-        /^(?:authorization|cookie|token|secret|api[_-]?key|password|passwd|access_token|refresh_token|client_secret)$/i.test(key) ||
+        /^(?:authorization|cookie|token|secret|api[_-]?key|password|passwd|access_?token|refresh_?token|client_?secret|access_?key|private_?key)$/i.test(key) ||
         sensitive(child, depth + 1));
 }
 
@@ -34,11 +34,18 @@ export function cardsFor(sessionId, requestId, toolCallId, payload) {
             !record(payload.detail) && typeof payload.detail !== 'string') return;
         const args = typeof payload.detail === 'string' ? payload.detail :
             JSON.stringify(payload.detail, null, 2);
-        // Never truncate a command before offering to approve it.
-        if (!plain(args, 3500)) return;
-        const detail = [payload.toolName, payload.summary, args].join('\n\n');
-        if (detail.length > 4000) return;
+        // Only the target caption may be abbreviated, by the receiving UI.
+        // Keep the exact parameters together or leave the decision in ZCode.
+        if (!plain(args, 4096)) return;
+        const reason = payload.reason;
+        if (reason != null && reason !== '' && !plain(reason, 4096)) return;
+        const detail = [payload.toolName, payload.summary, reason, args].filter(Boolean).join('\n\n');
+        if (detail.length > 4096) return;
+        const field = /^(Bash|PowerShell)$/i.test(payload.toolName) ? 'command' : 'file_path';
+        const object = payload.detail[field];
+        const target = typeof object === 'string' && object.trim() ? object : payload.summary;
         return [{ id: id(1), kind: 'approval', summary: payload.summary, detail,
+            approvalTarget: payload.toolName + ' · ' + target,
             questionHeader: payload.toolName, options: [], optionDescriptions: [],
             canText: false, canSkip: false, questionIndex: 1, questionCount: 1 }];
     }
@@ -90,6 +97,9 @@ export function contentFor(questions, answers) {
 }
 
 export function answerFor(card, reply) {
+    // Only the process hook can hand off ({}). resolveInteraction must
+    // never receive a command, even from a mixed or stale response.
+    if (Object.hasOwn(reply, 'returnNative')) return;
     if (card.kind === 'approval') {
         if (typeof reply.allow !== 'boolean' || reply.skip || reply.text) return;
         return reply.allow;

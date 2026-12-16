@@ -197,7 +197,10 @@ def run(hub, root):
         check(not op("approve", id=cards["ZCode"]["id"], request=cards["Antigravity"]["request"],
                      allow=True)["ok"], "Cross-agent authorization accepted")
         for card in cards.values():
-            check("map.txt" in card["detail"], "Permission request lost its parameters")
+            check(json.loads(card["detail"])["rawInput"] == {"path": "map.txt"}, "Incomplete tool arguments")
+            check("map.txt" in card["approvalTarget"], "Missing approval object")
+            check(0 < card["deadlineMs"] - time.time() * 1000 <= 121000, "Wrong ACP deadline")
+            check(not act("skip", card) and not act("returnNative", card), "Unsupported ACP decision accepted")
             check(act("approve", card, allow=False), "Denial not submitted")
             check(not act("approve", card, allow=True), "Stale approval accepted")
         forms, _ = wait("question")
@@ -206,11 +209,14 @@ def run(hub, root):
         check(not act("send", forms["Antigravity"], text="未列出的选项"), "Invalid form choice accepted")
         for agent, row in forms.items():
             check(act("send", row, text=ANSWERS[agent]), "Form submission failed")
+        deadlines = {}
         for i, field_title in enumerate(["类型", "备注", "显示"], 1):
             rows, _ = wait("question")
             for agent, row in rows.items():
                 check(row["questionIndex"] == i and row["questionCount"] == 3 and row["questionHeader"] == field_title
                       and row["sourceId"] == forms[agent]["sourceId"], "Changed form or wrong field")
+                check(deadlines.setdefault(agent, row["deadlineMs"]) == row["deadlineMs"],
+                      "Form deadline reset on page turn")
                 if i == 1:
                     check(row["optionDescriptions"] == ["计算植被指数", "计算水体指数"], "Descriptions missing")
                     check(not act("skip", row), "Required field skipped")
@@ -229,12 +235,13 @@ def run(hub, root):
             check(not act("send", row, text="late"), "Answered the same question twice")
         rows, _ = wait("question")
         for row in rows.values():
-            check(row["canSkip"] and act("skip", row), "Standalone skip failed")
+            check(row["canSkip"] and "取消" in row["skipHint"] and act("skip", row), "Standalone skip failed")
         for turn in (1, 2):
             rows, providers = wait("done")
             for agent, row in rows.items():
                 check(row["id"] == cards[agent]["id"] and row["canReply"] and row["request"],
                       "Lost follow-up capability on the original card")
+                check(not row.get("approvalTarget") and not row.get("deadlineMs"), "Stale approval metadata")
                 check(row["detail"] == reply(agent, turn), f"{agent} lost streamed text")
                 check(providers[agent]["costUsd"] == 0.13, f"{agent} lost or duplicated USD usage")
                 if turn == 1:

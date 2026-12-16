@@ -1,0 +1,381 @@
+//! Only the main loop changes timers or UI state. The window procedure can
+//! repaint the immutable display lists even while a file picker is open.
+use super::*;
+use kinetics::{Mode, Panel, PetClock};
+use std::time::Instant;
+use windows_sys::Win32::System::{
+    Power::{
+        GetSystemPowerStatus, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+        HPOWERNOTIFY, SYSTEM_POWER_STATUS,
+    },
+    SystemServices::GUID_POWER_SAVING_STATUS,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+
+pub(super) struct Motion {
+    pub panel: Panel,
+    pub system_reduced: bool,
+    pub system_eco: bool,
+    power_notify: HPOWERNOTIFY,
+    smoke: bool,
+    pet: PetClock,
+    sprite: (u8, u8),
+}
+
+impl Drop for Motion {
+    fn drop(&mut self) {
+        if self.power_notify != 0 {
+            unsafe {
+                UnregisterPowerSettingNotification(self.power_notify);
+            }
+        }
+    }
+}
+
+impl Motion {
+    pub unsafe fn new(hwnd: HWND, smoke: bool) -> Self {
+        let mut state = Self {
+            panel: Panel::new(),
+            system_reduced: false,
+            system_eco: false,
+            power_notify: RegisterPowerSettingNotification(
+                hwnd,
+                &GUID_POWER_SAVING_STATUS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            ),
+            smoke,
+            pet: PetClock::default(),
+            sprite: (0, 0),
+        };
+        state.system_settings();
+        state
+    }
+
+    pub unsafe fn system_settings(&mut self) {
+        let mut power = SYSTEM_POWER_STATUS::default();
+        self.system_eco = GetSystemPowerStatus(&mut power) != 0 && power.SystemStatusFlag == 1;
+        let mut enabled = 0i32;
+        self.system_reduced = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) == 0
+            || enabled == 0;
+    }
+}
+
+impl App {
+    fn mode(&self) -> Mode {
+        match s(&self.snapshot["pet"], "mode") {
+            _ if self.motion.system_reduced => Mode::Reduced,
+            "reduced" => Mode::Reduced,
+            _ if self.motion.system_eco => Mode::Eco,
+            "eco" => Mode::Eco,
+            _ => Mode::Auto,
+        }
+    }
+
+    // Never submit a prompt while its disclosure is clipped or while its
+    // hit map is about to disappear. The strip still toggles or drags.
+    pub(super) unsafe fn block_during_motion(&mut self, m: &MSG) -> bool {
+        if m.hwnd == self.pet {
+            return false;
+        }
+        match m.message {
+            WM_KEYDOWN => {
+                let key = m.wParam as u16;
+                key != VK_ESCAPE
+                    && (m.hwnd != self.input
+                        || !self.expanded
+                        || (key == VK_RETURN && GetKeyState(VK_CONTROL as i32) < 0))
+            }
+            WM_LBUTTONDOWN => {
+                m.hwnd != self.hwnd
+                    || VIEW.with(|v| {
+                        let frame = v.borrow();
+                        let r = frame.strip.scaled(frame.dpi);
+                        PtInRect(
+                            &r,
+                            POINT {
+                                x: m.lParam as i16 as i32,
+                                y: (m.lParam >> 16) as i16 as i32,
+                            },
+                        ) == 0
+                    })
+            }
+            WM_LBUTTONUP if self.press.as_ref().is_some_and(|p| !p.draggable) => {
+                self.press = None;
+                ReleaseCapture();
+                true
+            }
+            WM_MOUSEHOVER | WM_MOUSEWHEEL => true,
+            _ => false,
+        }
+    }
+
+    /// During collapse keep the existing window and draft until the final
+    /// frame. During reveal use the target layout from the start. Neither
+    /// direction resizes child controls or re-reads the model on each tick.
+    pub(super) unsafe fn panel_position(&mut self) -> Option<(f32, bool)> {
+        let now = Instant::now();
+        let open = self.expanded && !self.hidden;
+        let animate = !self.hidden && !self.motion.smoke && self.mode() == Mode::Auto;
+        let panel = &mut self.motion.panel;
+        let moving = panel.moving();
+        panel.target(now, open, animate);
+        if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 16, None) == 0 {
+            panel.target(now, open, false);
+        }
+        let amount = panel.position(now);
+        if panel.moving() && !open {
+            VIEW.with(|v| v.borrow_mut().cache_transition(true));
+            return None;
+        }
+        if moving && !panel.moving() {
+            KillTimer(self.hwnd, PANEL_ANIM);
+        }
+        // Tooltips are independent of the expandable panel.
+        Some((if open { amount } else { 1. }, moving || panel.moving()))
+    }
+
+    pub(super) unsafe fn panel_tick(&mut self) {
+        let panel = &mut self.motion.panel;
+        if !panel.moving() {
+            return;
+        }
+        let amount = panel.position(Instant::now());
+        if !panel.moving() {
+            KillTimer(self.hwnd, PANEL_ANIM);
+            if !panel.open {
+                self.refresh();
+                return;
+            }
+            VIEW.with(|v| v.borrow_mut().cache_transition(false));
+        }
+        VIEW.with(|v| v.borrow().region(self.hwnd, amount));
+        invalidate(self.hwnd);
+    }
+
+    pub(super) unsafe fn wake_pet(&mut self) {
+        if self.pet_on && !self.hidden && self.motion.pet.wake(Instant::now()) {
+            self.draw_pet(true);
+        }
+    }
+
+    pub(super) unsafe fn draw_pet(&mut self, tick: bool) -> bool {
+        if !self.pet_on || self.hidden {
+            if self.pet_frame.take().is_some() || tick {
+                KillTimer(self.hwnd, PET_ANIM);
+                ShowWindow(self.pet, SW_HIDE);
+            }
+            return false;
+        }
+        let pet = &self.snapshot["pet"];
+        let pose = n(pet, "pose").min(4) as u8;
+        let mode = if self.quiet && (pose == 4 || pose == 0) {
+            Mode::Reduced
+        } else {
+            self.mode()
+        };
+        let now = Instant::now();
+        let changed = self.motion.pet.observe(now, pose, s(pet, "cue"), mode);
+        if tick || changed || self.pet_frame.is_none() {
+            KillTimer(self.hwnd, PET_ANIM);
+            let (pose, frame, delay) = self.motion.pet.sample(now);
+            self.motion.sprite = (pose, frame);
+            if let Some(ms) = delay {
+                if SetTimer(self.hwnd, PET_ANIM, ms, None) == 0 {
+                    self.motion.sprite = (n(pet, "pose") as u8, 0);
+                }
+            }
+        }
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|p| p.hwnd == self.pet && p.drag)
+        {
+            return false;
+        }
+        let d = GetDpiForWindow(self.pet).clamp(72, 480) as i32;
+        let count = n(pet, "count");
+        let r = work(self.pet_pos);
+        let (w, h) = (px(d, 108), px(d, 112));
+        let key = PetFrame {
+            dpi: d,
+            x: clamp(self.pet_pos.x, r.left, r.right - w),
+            y: clamp(self.pet_pos.y, r.top, r.bottom - h),
+            count,
+            sprite: self.motion.sprite,
+            revision: n(pet, "revision"),
+        };
+        if self.pet_frame == Some(key) {
+            return false;
+        }
+        let mut frame = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
+        frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
+        if count != 0 {
+            let label = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            let area = Area(76, 4, 29, 27);
+            frame.fill(area, 13, AMBER);
+            frame.center(area, label, -13, BASE);
+        }
+        PET_VIEW.with(|view| view.replace(frame));
+        let placed = self
+            .pet_frame
+            .is_some_and(|prev| (prev.dpi, prev.x, prev.y) == (d, key.x, key.y));
+        if !placed
+            && SetWindowPos(
+                self.pet,
+                HWND_TOPMOST,
+                key.x,
+                key.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) == 0
+        {
+            self.pet_frame = None;
+            KillTimer(self.hwnd, PET_ANIM);
+            ShowWindow(self.pet, SW_HIDE);
+            return false;
+        }
+        self.pet_frame = Some(key);
+        invalidate(self.pet);
+        true
+    }
+
+    pub(super) unsafe fn import_skin(&mut self) {
+        let title = wide("导入水獭主题");
+        let filter = wide("AgentHub 主题 (*.json)\0*.json\0");
+        let mut file = vec![0u16; 32768];
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrTitle: title.as_ptr(),
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as u32,
+            Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            if CommDlgExtendedError() != 0 {
+                self.error = "无法打开主题选择窗口。".into();
+            }
+            return;
+        }
+        let Some(path) = file
+            .iter()
+            .position(|&c| c == 0)
+            .and_then(|end| String::from_utf16(&file[..end]).ok())
+        else {
+            self.error = "无法读取文件名。".into();
+            return;
+        };
+        self.operation(json!({"op":"petSettings","importPath":path}));
+    }
+}
+
+impl App {
+    /// The test process runs an isolated demo with no message pump. Verify
+    /// native drawing and hit regions here, timing in kinetics' clock tests.
+    pub(super) unsafe fn smoke_pet(&mut self) -> bool {
+        self.pet_on = true;
+        self.snapshot["pet"] = json!({"pose":1,"count":0,"revision":1,"mode":"reduced"});
+        if !self.draw_pet(false) || self.pet_frame.is_none() {
+            return false;
+        }
+        self.draw_pet(false); // settle a per-monitor DPI change
+        if (0..100).any(|_| self.draw_pet(false)) || !PET_VIEW.with(|v| v.borrow().smoke_sprite()) {
+            return false;
+        }
+        for pose in [2, 3, 4] {
+            self.snapshot["pet"]["pose"] = json!(pose);
+            if !self.draw_pet(false) || self.pet_frame.is_none_or(|f| f.sprite != (pose, 0)) {
+                return false;
+            }
+        }
+        self.snapshot["pet"]["count"] = json!(2);
+        if !self.draw_pet(false) || self.draw_pet(false) {
+            return false;
+        }
+        self.snapshot["pet"]["revision"] = json!(2);
+        if !self.draw_pet(false) {
+            return false;
+        }
+        self.pet_frame.as_mut().unwrap().dpi += 1;
+        if !self.draw_pet(false) {
+            return false;
+        }
+        self.hidden = true;
+        self.draw_pet(false);
+        if self.pet_frame.is_some() || IsWindowVisible(self.pet) != 0 {
+            return false;
+        }
+        self.hidden = false;
+        self.snapshot();
+        self.act(Cmd::Settings);
+        if !self
+            .layout(96)
+            .hits
+            .iter()
+            .any(|(_, cmd)| *cmd == Cmd::Appearance)
+        {
+            return false;
+        }
+        self.act(Cmd::Appearance);
+        self.act(Cmd::PetTheme("ocean"));
+        self.act(Cmd::PetMode("eco"));
+        if self.snapshot["pet"]["theme"] != "ocean"
+            || self.snapshot["pet"]["mode"] != "eco"
+            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pet.bmp"))
+        {
+            return false;
+        }
+        let old = self.dock;
+        for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
+            self.dock = dock;
+            for dpi in [96, 144, 192] {
+                let f = self.layout(dpi);
+                if !f.smoke_reveal() {
+                    return false;
+                }
+                for target in [
+                    Cmd::Pet,
+                    Cmd::PetTheme("ocean"),
+                    Cmd::PetMode("reduced"),
+                    Cmd::ImportSkin,
+                    Cmd::ResetSkin,
+                ] {
+                    let Some((area, _)) = f.hits.iter().find(|(_, c)| *c == target) else {
+                        return false;
+                    };
+                    let hit = f.at(px(dpi, area.0 + area.2 / 2), px(dpi, area.1 + area.3 / 2));
+                    if hit.is_none_or(|i| f.hits[i].1 != target) {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.dock = old;
+        self.act(Cmd::ResetSkin);
+        if self.snapshot["pet"]["theme"] != "classic" || self.snapshot["pet"]["mode"] != "auto" {
+            return false;
+        }
+        self.act(Cmd::Pet);
+        self.act(Cmd::Back);
+        if self.page != Page::Settings || self.pet_frame.is_some() {
+            return false;
+        }
+        self.act(Cmd::Back);
+        self.page == Page::Tasks
+    }
+}

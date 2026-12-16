@@ -41,7 +41,11 @@ impl Entry {
         };
         (
             rank,
-            if rank == 0 { updated } else { 0 },
+            if rank == 0 {
+                self.row["queueOrder"].as_u64().unwrap_or(updated)
+            } else {
+                0
+            },
             Reverse(updated),
             text(&self.row, "id"),
         )

@@ -867,27 +867,31 @@ private struct Detail: View {
                 Button("取消排队") { hub.cancelQueue(key) }.buttonStyle(Chip(fg: .coral))
             }
         } else if !row.readonly && row.status == "approval" {
-            if row.detail.isEmpty {
-                Text("缺少完整操作说明，请在原客户端核对。").foregroundColor(.honey)
-            } else {
+            if row.interactive {
                 HStack {
-                    Button("拒绝") { hub.submit(key, allow: false) }.buttonStyle(Chip(fg: .coral))
+                    Text("请先核对操作对象、参数和期限。").foregroundColor(.honey)
                     Spacer()
-                    Button("仅允许本次") { hub.submit(key, allow: true) }
+                    Button("核对并审批") { hub.openSession(row) }
                         .buttonStyle(Chip(fg: .black, bg: .sky))
                 }
+            } else {
+                Text("审批信息不完整，请在原客户端核对。").foregroundColor(.honey)
             }
-        } else if row.status == "question" && !row.readonly && !row.options.isEmpty &&
-                    (!row.editable || hub.choices[key] != nil) {
-            HStack {
-                if hub.choices[key] != nil && hub.drafts[key]?.isEmpty == false {
-                    Text("取消选项可恢复草稿。").foregroundColor(.dim)
+        } else if row.status == "question" && row.interactive {
+            HStack(alignment: .bottom) {
+                Button("查看问卷") { hub.openSession(row) }.buttonStyle(Chip()).fixedSize()
+                if row.editable && hub.choices[key] == nil {
+                    compose(row)
+                } else if !row.options.isEmpty {
+                    if hub.choices[key] != nil && hub.drafts[key]?.isEmpty == false {
+                        Text("取消选项可恢复草稿。").foregroundColor(.dim)
+                    }
+                    Spacer()
+                    Button("提交回答") { hub.submit(key) }
+                        .buttonStyle(Chip(fg: .black, bg: .running))
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(hub.answer(for: row) == nil)
                 }
-                Spacer()
-                Button("提交回答") { hub.submit(key) }
-                    .buttonStyle(Chip(fg: .black, bg: .running))
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(hub.answer(for: row) == nil)
             }
         } else if row.relay == "sending" || row.relay == "delivered" {
             HStack {
@@ -1366,6 +1370,7 @@ private struct Preferences: View {
                     ForEach(Placement.allCases, id: \.self) { place in Text(place.rawValue).tag(place) }
                 }.pickerStyle(.segmented)
                 Toggle("显示桌面宠物", isOn: $hub.pet)
+                PetPreferences(hub: hub)
                 Toggle("专注模式，仅保留待办计数", isOn: $hub.muted)
                 Divider()
                 Toggle("观察本机会话", isOn: Binding(
@@ -1581,13 +1586,34 @@ private struct Cards: View {
 struct HUD: View {
     @ObservedObject var hub: HubState
 
+    @ObservedObject var motion: PanelMotion
+
+    init(hub: HubState, motion: PanelMotion? = nil) {
+        self.hub = hub
+        self.motion = motion ?? PanelMotion()
+    }
+
+    private var origin: UnitPoint {
+        switch hub.placement {
+        case .left: return .leading
+        case .right: return .trailing
+        case .top, .floating: return .top
+        }
+    }
+
     @ViewBuilder private var attached: some View {
-        if hub.expanded {
-            if case .interaction(let key) = hub.page, let row = hub.snapshot.find(key), row.interactive {
-                InteractionCard(hub: hub, row: row).id(key)
-            } else {
-                Cards(hub: hub)
+        if hub.expanded || motion.moving {
+            Group {
+                if case .interaction(let key) = hub.page, let row = hub.snapshot.find(key), row.interactive {
+                    InteractionCard(hub: hub, row: row).id(key)
+                } else {
+                    Cards(hub: hub)
+                }
             }
+            .scaleEffect(motion.revealed ? 1 : 0.91, anchor: origin)
+            .opacity(motion.revealed ? 1 : 0)
+            .allowsHitTesting(hub.expanded && !motion.moving)
+            .accessibilityHidden(!hub.expanded || motion.moving)
         } else if let item = hub.preview { Peek(item: item).frame(width: 276) }
     }
 
@@ -1615,34 +1641,5 @@ struct HUD: View {
             default: hub.open(.list)
             }
         }
-    }
-}
-
-@MainActor
-struct Companion: View {
-    // Only badge changes invalidate this hosting view. History pages, quota
-    // snapshots and draft edits belong to the main panel.
-    let hub: HubState
-    let badge: Snapshot.Badge
-    @Environment(\.accessibilityReduceMotion) private var reducedMotion
-    @State private var lifted = false
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Image(nsImage: hub.icon).resizable().interpolation(.none).scaledToFit()
-                .frame(width: 89, height: 89)
-                .offset(y: lifted && !reducedMotion ? -5 : 0)
-                .animation(.easeOut(duration: 0.15), value: lifted)
-            if badge.count > 0 {
-                Text(badge.count > 99 ? "99+" : String(badge.count))
-                    .font(.system(size: 12, weight: .bold)).monospacedDigit()
-                    .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
-                    .background(badge.waiting ? Color.honey : Color.running, in: Capsule())
-            }
-        }
-        .frame(width: 102, height: 102)
-        .overlay(DragSurface(click: { hub.focusPending() }, moved: { hub.moveHUD(true) }))
-        .onHover { lifted = $0 }
-        .help(badge.waiting ? "点击查看待处理请求，拖动可移动桌宠" : "点击查看会话，拖动可移动桌宠")
     }
 }

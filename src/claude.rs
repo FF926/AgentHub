@@ -4,7 +4,7 @@ pub(crate) mod questions;
 use crate::bridge::{self, Action};
 use questions::Form;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(75);
 const DETAIL_LIMIT: usize = 4096;
@@ -16,6 +16,7 @@ struct Card<'a> {
     cwd: &'a str,
     summary: String,
     detail: String,
+    target: Option<String>,
     status: &'static str,
     form: Option<Form<'a>>,
 }
@@ -74,6 +75,54 @@ fn displayable(s: &str) -> bool {
     .any(|pattern| low.contains(pattern))
 }
 
+// Shared by all native permission adapters. Never truncate the proposed action.
+// Use UTF-16 to fit both the core bound and the Windows controls.
+pub(crate) fn approval_detail(s: &str) -> bool {
+    if s.trim().is_empty() || !displayable(s) || s.encode_utf16().count() > DETAIL_LIMIT {
+        return false;
+    }
+    // Catch obvious credentials even when embedded in serialized arguments.
+    let compact: String = s
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\n' | '"' | '\'' | '\\' | '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    ![
+        "token:",
+        "token=",
+        "apitoken",
+        "accesstoken",
+        "cookie:",
+        "cookie=",
+        "accesskey",
+        "sensitive:true",
+        "privatekey",
+        "密码",
+        "口令",
+        "密钥",
+        "私钥",
+        "验证码",
+    ]
+    .iter()
+    .any(|key| compact.contains(key))
+}
+
+// Only this one-line summary may abbreviate a long object. The complete,
+// validated operation must always accompany it in detail.
+pub(crate) fn approval_target(operation: &str, object: &str) -> String {
+    let mut out = format!("{operation} · ");
+    let mut length = out.encode_utf16().count();
+    for ch in object.trim().chars() {
+        length += ch.len_utf16();
+        if ch.is_control() || invisible(ch) || length >= 120 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn valid_tool(tool: &str, params: &Value) -> bool {
     let Some(obj) = params.as_object() else {
         return false;
@@ -118,6 +167,7 @@ impl<'a> Card<'a> {
             cwd,
             summary: String::new(),
             detail: format!("Claude Code · {session}\n工作目录  {cwd}"),
+            target: None,
             status: "done",
             form: None,
         };
@@ -152,12 +202,18 @@ impl<'a> Card<'a> {
                     }
                     card.status = "approval";
                     card.summary = format!("{tool} 请求本次授权");
+                    let key = if matches!(tool, "Bash" | "PowerShell") {
+                        "command"
+                    } else {
+                        "file_path"
+                    };
+                    card.target = Some(approval_target(tool, card.input[key].as_str()?));
                     let params = serde_json::to_string_pretty(card.input).ok()?;
                     card.detail.push_str(&format!(
                         "\n\n请核对以下完整参数。仅决定本次请求，不修改权限规则。\n工具  {tool}\n{params}"
                     ));
                 }
-                if !displayable(&card.detail) {
+                if !approval_detail(&card.detail) {
                     return None;
                 }
             }
@@ -182,6 +238,10 @@ impl<'a> Card<'a> {
             },
             |form| form.page(0),
         );
+        if let Some(target) = &self.target {
+            delta["canReturn"] = json!(true);
+            delta["approvalTarget"] = json!(target);
+        }
         delta["sourceId"] = json!(source);
         delta["liveHook"] = json!(true);
         delta
@@ -190,6 +250,9 @@ impl<'a> Card<'a> {
     fn answer(&self, expected: &str, action: Action) -> Option<Value> {
         if expected.is_empty() || self.status != "approval" {
             return None;
+        }
+        if let Action::ReturnNative { request } = &action {
+            return (request == expected).then(|| json!({}));
         }
         let Action::Approve { request, allow } = action else {
             return None;
@@ -246,21 +309,27 @@ pub fn handle(input: Value) -> Value {
         bridge::notify("Claude Code", card.cwd, project, card.delta());
         return json!({});
     }
-    let (conn, token) = bridge::connect("Claude Code", card.cwd, project, card.delta());
+    let until = Instant::now() + DEADLINE;
+    let deadline_ms = bridge::deadline_ms(DEADLINE);
+    let mut delta = card.delta();
+    delta["deadlineMs"] = json!(deadline_ms);
+    let (conn, token) = bridge::connect("Claude Code", card.cwd, project, delta);
     let id = &conn.id;
     let mut response = json!({});
     if !token.is_empty() {
+        let remaining = until.saturating_duration_since(Instant::now());
         let reply = if let Some(form) = &card.form {
-            form.ask(&conn, Some(&token), DEADLINE)
+            form.ask_until(&conn, Some(&token), until, deadline_ms)
                 .map(|v| card.answer_form(v))
         } else {
             conn.rx
-                .recv_timeout(DEADLINE)
+                .recv_timeout(remaining)
                 .ok()
                 .and_then(|a| card.answer(&token, a))
-        };
+        }
+        .filter(|_| Instant::now() < until);
         let (status, summary) = if reply.as_ref() == Some(&json!({})) {
-            ("stale", "已跳过，问题交回 Claude Code 处理")
+            ("stale", "已交回 Claude Code 处理")
         } else if let Some(value) = reply {
             response = value;
             ("done", "已生成本次答复，处理结果以 Claude Code 为准")
@@ -276,6 +345,9 @@ pub fn handle(input: Value) -> Value {
         );
     }
     bridge::closed(id);
+    if Instant::now() >= until {
+        return json!({});
+    }
     response
 }
 
@@ -323,11 +395,20 @@ mod tests {
         let mut data = ask();
         data["hook_event_name"] = json!("PreToolUse");
         let c = Card::parse(&data).unwrap();
-        assert_eq!(c.delta()["canSkip"], true);
+        assert_eq!(c.delta()["canSkip"], false);
+        assert_eq!(c.delta()["canReturn"], true);
+        assert!(c
+            .single(
+                "ok",
+                Action::Skip {
+                    request: "ok".into()
+                }
+            )
+            .is_none());
         assert_eq!(
             c.single(
                 "ok",
-                Action::Skip {
+                Action::ReturnNative {
                     request: "ok".into()
                 }
             ),
@@ -374,6 +455,22 @@ mod tests {
         assert!(c
             .detail
             .ends_with(&serde_json::to_string_pretty(&data["tool_input"]).unwrap()));
+        assert_eq!(c.delta()["approvalTarget"], "Edit · 地图.ts");
+        assert_eq!(c.delta()["canReturn"], true);
+        assert_ne!(c.delta()["canSkip"], true);
+        let hand_back = Action::ReturnNative {
+            request: "ok".into(),
+        };
+        assert!(c.answer("old", hand_back.clone()).is_none());
+        assert_eq!(c.answer("ok", hand_back), Some(json!({})));
+        assert!(c
+            .answer(
+                "ok",
+                Action::Skip {
+                    request: "ok".into()
+                }
+            )
+            .is_none());
         assert!(c.answer("old", approved("ok", true)).is_none());
         assert!(c.answer("", approved("", true)).is_none());
         assert!(c.answer("ok", send("yes")).is_none());
@@ -387,9 +484,26 @@ mod tests {
     }
 
     #[test]
+    fn target_is_bounded_but_multiline_parameters_are_complete() {
+        let command = format!("echo {}\necho 全文", "😀".repeat(80));
+        let data = event("Bash", json!({"command":command}));
+        let c = Card::parse(&data).unwrap();
+        let preview = c.target.unwrap();
+        assert!(preview.ends_with('…') && preview.encode_utf16().count() <= 120);
+        assert!(c.detail.contains(r"\necho 全文"));
+        assert!(approval_detail(&"😀".repeat(2048)));
+        assert!(!approval_detail(&"😀".repeat(2049)));
+    }
+
+    #[test]
     fn unsafe_unsupported_and_oversize_payloads_fall_through() {
         for d in [
             event("Bash", json!({"command":"echo $API_KEY"})),
+            event("Bash", json!({"command":"echo $API_TOKEN"})),
+            event("Bash", json!({"command":"echo token = abc"})),
+            event("Bash", json!({"command":"echo 密钥"})),
+            event("Bash", json!({"command":"echo test", "token":"redacted"})),
+            event("Bash", json!({"command":"echo test", "sensitive":true})),
             event("Bash", json!({"command":"echo \u{202e}hello"})),
             event("Read", json!({})),
             event("ExitPlanMode", json!({"plan":"test"})),

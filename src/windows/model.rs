@@ -1,10 +1,37 @@
 //! Pure presentation policy. No OS handles or assumptions about provider order.
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub id: String,
     pub request: String,
+}
+
+pub const PROMPT_DELAY: Duration = Duration::from_millis(360);
+
+/// The guard belongs to the displayed nonce, independently of the server's
+/// expiry. A timer can wake the UI but can never authorize a stale command.
+#[derive(Default)]
+pub struct PromptGate {
+    current: Option<(Target, Instant)>,
+}
+
+impl PromptGate {
+    pub fn show(&mut self, key: Option<&Target>, now: Instant) {
+        if self.current.as_ref().map(|(k, _)| k) != key {
+            self.current = key.map(|k| (k.clone(), now));
+        }
+    }
+
+    pub fn remaining(&self, key: &Target, now: Instant) -> Option<Duration> {
+        let (current, since) = self.current.as_ref()?;
+        (current == key).then(|| PROMPT_DELAY.saturating_sub(now.saturating_duration_since(*since)))
+    }
+
+    pub fn ready(&self, key: &Target, now: Instant) -> bool {
+        self.remaining(key, now) == Some(Duration::ZERO)
+    }
 }
 
 pub fn s<'a>(t: &'a Value, key: &str) -> &'a str {
@@ -225,7 +252,7 @@ pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
             _ => true,
         })
         .collect();
-    rows.sort_by_key(|t| priority(t));
+    rows.sort_by_key(|t| queue_key(t));
     rows
 }
 
@@ -240,11 +267,23 @@ pub fn priority(t: &Value) -> u8 {
     }
 }
 
+// Use the core's arrival order even when timestamps tie or providers update
+// rows in place. Stable sorting retains the order of older snapshots.
+pub fn queue_key(row: &Value) -> (u8, u64) {
+    let group = priority(row);
+    let order = if group == 0 {
+        row["queueOrder"].as_u64().unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+    (group, order)
+}
+
 pub fn first_pending(snapshot: &Value) -> Option<Target> {
     sessions(snapshot)
         .iter()
         .filter(|row| pending(row))
-        .min_by_key(|row| priority(row))
+        .min_by_key(|row| queue_key(row))
         .map(target)
 }
 pub fn submitted(t: &Value, text: &str) -> Option<Value> {
@@ -396,10 +435,7 @@ pub fn disclosure(t: &Value) -> String {
         out.push_str(&format!("\n\n{}. {}", i + 1, x));
     }
     // Win32 EDIT expects CRLF and terminates at NUL. Make embedded NUL visible.
-    out.replace('\0', "␀")
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n")
+    edit_text(&out)
 }
 
 pub const AGENTS: [&str; 4] = ["Codex", "Claude Code", "ZCode", "Antigravity"];
@@ -646,14 +682,21 @@ pub fn actionable(row: &Value) -> bool {
         && row["delivery"] != "pending"
         && match s(row, "status") {
             "approval" => !s(row, "detail").trim().is_empty(),
-            "question" => can_edit(row) || !choices(row).is_empty() || row["canSkip"] == true,
+            "question" => {
+                can_edit(row)
+                    || row["canSkip"] == true
+                    || row["canReturn"] == true
+                    || row["options"]
+                        .as_array()
+                        .is_some_and(|options| options.iter().any(Value::is_string))
+            }
             _ => false,
         }
 }
 
 pub fn new_prompt(snapshot: &Value, previous: &Value) -> Option<Target> {
-    sessions(snapshot)
-        .iter()
+    filtered(snapshot, 1)
+        .into_iter()
         .find(|r| {
             actionable(r)
                 && resolve(previous, &target(r))
@@ -663,8 +706,8 @@ pub fn new_prompt(snapshot: &Value, previous: &Value) -> Option<Target> {
 }
 
 pub fn prompt_queue(snapshot: &Value) -> Vec<Target> {
-    sessions(snapshot)
-        .iter()
+    filtered(snapshot, 1)
+        .into_iter()
         .filter(|r| actionable(r))
         .map(target)
         .collect()
@@ -677,13 +720,77 @@ pub fn next_prompt(snapshot: &Value, current: &Target) -> Option<Target> {
 }
 
 pub fn skip_request(row: &Value) -> Option<Value> {
-    (actionable(row) && row["canSkip"] == true)
+    (actionable(row) && row["status"] == "question" && row["canSkip"] == true)
         .then(|| json!({"op":"skip","id":row["id"],"request":row["request"]}))
+}
+
+pub fn return_request(row: &Value) -> Option<Value> {
+    (actionable(row) && row["canReturn"] == true)
+        .then(|| json!({"op":"returnNative","id":row["id"],"request":row["request"]}))
+}
+
+pub fn wall_ms() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn deadline_left(row: &Value, now_ms: u64) -> Option<u64> {
+    row["deadlineMs"]
+        .as_u64()
+        .map(|end| end.saturating_sub(now_ms))
+}
+
+pub fn deadline_label(left: Option<u64>) -> String {
+    match left {
+        None => "以原端为准".into(),
+        Some(0) => "已到期".into(),
+        Some(ms) => format!("剩余 {} 秒", ms.div_ceil(1000)),
+    }
+}
+
+/// Redraw at the next visible second boundary or the end of the click guard.
+/// No timer is necessary for an expired card or one with no known timeout.
+pub fn prompt_tick(delay: Duration, left: Option<u64>) -> Option<u32> {
+    if left == Some(0) {
+        return None;
+    }
+    let guard = (!delay.is_zero()).then(|| delay.as_micros().div_ceil(1000) as u32);
+    let clock = left.map(|ms| ((ms - 1) % 1000 + 1) as u32);
+    guard.into_iter().chain(clock).min().map(|ms| ms.max(10))
 }
 
 /// Keep complete text available in the native read-only control when one
 /// of the option rows is too long to show in full at the current density.
 pub fn prompt_body(row: &Value) -> String {
+    if row["status"] == "approval" {
+        let (summary, detail) = (s(row, "summary"), s(row, "detail"));
+        let target = match s(row, "approvalTarget") {
+            "" => summary,
+            title => title,
+        };
+        let mut body = String::new();
+        if !target.is_empty() {
+            body.push_str(&format!("操作对象　{target}\n"));
+        }
+        if !summary.is_empty() && summary != target && summary != detail {
+            body.push_str(&format!("{summary}\n"));
+        }
+        let cwd = s(row, "cwd");
+        if !cwd.is_empty()
+            && !detail
+                .lines()
+                .any(|s| s.strip_prefix("目录　") == Some(cwd))
+        {
+            body.push_str(&format!("工作目录　{cwd}\n"));
+        }
+        if !detail.contains("\n参数\n") {
+            body.push_str("完整参数\n");
+        }
+        body.push_str(detail);
+        return edit_text(&body);
+    }
     if row["status"] != "question" {
         return disclosure(row);
     }
@@ -735,6 +842,15 @@ pub fn prompt_body(row: &Value) -> String {
     if verbose {
         body.push_str(&expanded);
     }
+    let hint = s(row, "skipHint").trim();
+    if row["canSkip"] == true && !hint.is_empty() {
+        body.push('\n');
+        body.push_str(hint);
+    }
+    edit_text(&body)
+}
+
+fn edit_text(body: &str) -> String {
     body.replace('\0', "␀")
         .replace("\r\n", "\n")
         .replace('\r', "\n")

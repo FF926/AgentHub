@@ -81,7 +81,7 @@ def mock_control(listener, call, wait, root):
         emit(dict(id=95, method="item/tool/requestUserInput", params=event))
         row = wait("question")
         assert row["options"] == ["当前"] and row["sourceId"] == "codex:" + SID
-        assert row["questionHeader"] == "范围" and row["canSkip"]
+        assert row["questionHeader"] == "范围" and row["canSkip"] and row["canReturn"]
         send = dict(id=row["id"], request=row["request"], text="原问题")
         call("send", **send)
         call("send", ok=False, **send)
@@ -92,6 +92,19 @@ def mock_control(listener, call, wait, root):
         emit(dict(method="serverRequest/resolved", params=dict(threadId=SID, requestId=96)))
         wait(None)
         call("send", ok=False, id=row["id"], request=row["request"], text="失效")
+        # Returning a subscribed approval leaves the native server request
+        # open. Any synthesized permission reply would precede unsubscribe.
+        approval = dict(id=97, method="item/commandExecution/requestApproval",
+                        params=dict(threadId=SID, turnId="turn", itemId="cmd", command="echo ok", cwd=str(root)))
+        emit(approval)
+        row = wait("approval")
+        assert row["canReturn"] and not row.get("canSkip") and not row.get("deadlineMs")
+        assert "echo ok" in row["approvalTarget"]
+        call("returnNative", id=row["id"], request=row["request"])
+        wait(None)
+        emit(approval)
+        emit(dict(method="serverRequest/resolved", params=dict(threadId=SID, requestId=97)))
+        call("approve", ok=False, id=row["id"], request=row["request"], allow=True)
         emit(dict(method="thread/status/changed", params=dict(threadId=SID, status=dict(type="idle"))))
         assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=SID)
         print("PASS Codex late subscription cleanup, pending replay, exact reply, duplicate/child/stale suppression.")
@@ -144,23 +157,31 @@ def check(hub, root):
             event = dict(hook_event_name="PermissionRequest", session_id=SID, turn_id="t1",
                          tool_name="Bash", tool_input={"command": "echo hello"}, cwd=str(root))
             wait(None)
-            for allow in (True, False, None):
+            for allow in (True, False, "native", None):
                 with subprocess.Popen([hub, "hook", "codex"], env=env, cwd=root,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as cli:
                     try:
                         cli.stdin.write(json.dumps(event).encode())
                         cli.stdin.close()
                         row = wait("approval")
-                        assert "echo hello" in row["detail"]
+                        assert "echo hello" in row["detail"] and "echo hello" in row["approvalTarget"]
+                        assert row["canReturn"] and not row.get("canSkip")
+                        assert 0 < row["deadlineMs"] - time.time() * 1000 <= 76000
+                        fields = dict(id=row["id"], request=row["request"])
+                        call("skip", ok=False, **fields)
                         if allow is None:
                             call("watch", enabled=False)
+                        elif allow == "native":
+                            call("returnNative", **fields)
+                            call("returnNative", ok=False, **fields)
+                            call("approve", ok=False, allow=True, **fields)
                         else:
                             fields = dict(id=row["id"], request=row["request"], allow=allow)
                             call("approve", **fields)
                             call("approve", ok=False, **fields)
                         assert cli.wait(timeout=8) == 0
                         response = json.loads(cli.stdout.read())
-                        if allow is None:
+                        if allow is None or allow == "native":
                             assert response == {}
                         else:
                             decision = response["hookSpecificOutput"]["decision"]
@@ -169,7 +190,7 @@ def check(hub, root):
                     finally:
                         if cli.poll() is None:
                             cli.kill()
-            print("PASS Codex native hook exactly-once allow/deny, watch stop falls through.")
+            print("PASS Codex native hook allow/deny/return, skip rejected, deadline and fall-through verified.")
             call("shutdown")
         finally:
             if proc.poll() is None:

@@ -79,6 +79,8 @@ codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 bundle="AgentHub-macOS-$arch.zip"
 ditto -c -k --keepParent "$app" "$stage/$bundle"
+# Keep editable examples outside the signed app.
+/usr/bin/zip -q -j "$stage/$bundle" examples/otter-apricot.json examples/otter-mint.json
 if [[ -e "$dist/AgentHub.app" ]]; then mv "$dist/AgentHub.app" "$stage/previous.app"; fi
 mv "$app" "$dist/AgentHub.app"
 mv "$stage/$bundle" "$dist/$bundle"

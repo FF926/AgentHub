@@ -15,7 +15,8 @@ pub(super) fn sensitive(v: &Value, depth: usize) -> bool {
                         "sensitive" | "issecret" => !child.is_null() && child != false,
                         "authorization" | "cookie" | "token" | "secret" | "api_key" | "api-key"
                         | "apikey" | "password" | "passwd" | "access_token" | "refresh_token"
-                        | "client_secret" => true,
+                        | "client_secret" | "accesstoken" | "refreshtoken" | "clientsecret"
+                        | "accesskey" | "access_key" | "privatekey" | "private_key" => true,
                         _ => sensitive(child, depth + 1),
                     })
         }
@@ -49,10 +50,32 @@ pub(super) fn plain(s: &str, max: usize) -> bool {
     }) {
         return false;
     }
+    // Opaque host details sometimes contain a serialized JSON document or
+    // key/value pairs inside command text rather than structured fields.
+    let compact: String = low
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\n' | '"' | '\'' | '\\'))
+        .collect();
+    if [
+        "token",
+        "secret",
+        "cookie",
+        "authorization",
+        "accesskey",
+        "access_key",
+        "privatekey",
+        "private_key",
+    ]
+    .iter()
+    .any(|key| {
+        compact
+            .match_indices(key)
+            .any(|(i, _)| matches!(compact.as_bytes().get(i + key.len()), Some(b':' | b'=')))
+    }) {
+        return false;
+    }
     ![
         "bearer ",
-        "authorization:",
-        "cookie:",
         "password",
         "passwd",
         "api_key",
@@ -61,8 +84,6 @@ pub(super) fn plain(s: &str, max: usize) -> bool {
         "access_token",
         "refresh_token",
         "client_secret",
-        "token=",
-        "token:",
         "private key-----",
         "ghp_",
         "github_pat_",
@@ -124,12 +145,31 @@ pub(super) fn card(v: &Value) -> Option<Value> {
     {
         return None;
     }
-    Some(
-        json!({"interactionId":id,"offerId":offer,"status":kind,"summary":summary,"detail":detail,
+    // The adapter supplies only the target. Protocol capabilities and any
+    // deadline belong to the receiving channel, never to a plugin snapshot.
+    let mut card = json!({"interactionId":id,"offerId":offer,"status":kind,"summary":summary,"detail":detail,
         "questionHeader":header,"questionIndex":index,"questionCount":count,
         "options":labels,"optionDescriptions":descriptions,"canText":kind=="question"&&v["canText"]==true,
-        "canSkip":kind=="question"&&v["canSkip"]==true,"readonly":false,"canReply":false}),
-    )
+        "canSkip":kind=="question"&&v["canSkip"]==true,"readonly":false,"canReply":false});
+    if card["canSkip"] == true {
+        card["skipHint"] = json!("全部跳过将拒绝本次提问。");
+    }
+    if kind == "approval" {
+        let target = match v.get("approvalTarget") {
+            Some(value) => value.as_str()?,
+            None => summary, // older plugins have the full parameters in detail
+        };
+        if !plain(target, 4096) {
+            return None;
+        }
+        let mut target = target.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((end, _)) = target.char_indices().nth(95) {
+            target.truncate(end);
+            target.push('…');
+        }
+        card["approvalTarget"] = json!(target);
+    }
+    Some(card)
 }
 pub(super) fn read(src: &Value, dest: &mut Value) {
     if let Some(valid) = card(&src["interaction"]) {
