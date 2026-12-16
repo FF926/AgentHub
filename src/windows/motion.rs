@@ -223,8 +223,9 @@ impl App {
             } else {
                 count.to_string()
             };
-            let area = Area(76, 4, 29, 27);
-            frame.fill(area, 13, AMBER);
+            // The animated exclamation mark lives in the upper-right.
+            let area = Area(2, 1, if count < 10 { 23 } else { 30 }, 23);
+            frame.fill(area, 11, AMBER);
             frame.center(area, label, -13, BASE);
         }
         PET_VIEW.with(|view| view.replace(frame));

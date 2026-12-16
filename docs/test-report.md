@@ -18,6 +18,16 @@
 | 10 低功耗 | `sleep_wake_and_power_policy`、`interaction_wakes_idle` 与 Swift 调度。重复事件、45 秒休眠、唤醒及系统策略变化 | 通过。Swift 计时实测约 45 秒后只重绘一次睡姿，收到待办立即唤醒。普通动作最多 12 帧，节电仅保留提醒和完成的 3 帧，减少动态时无逐帧播放 |
 | 11 皮肤 | `pet::skin`、`--test pet_profiles`。两份示例、导入后删除源文件、非法字段、写入失败、重启和演示隔离 | 通过。仅保存验证后的数据，错误不覆盖，恢复默认保留自定义包 |
 
+## 原生运行与复查
+
+[第 12 次桌面构建](https://github.com/FF926/AgentHub/actions/runs/49739813330) 针对 [4af76a1](https://github.com/FF926/AgentHub/commit/4af76a1c2f19d9dc19c717efaaf2a0a83d3f5898) 完成。Windows x64、Apple Silicon、Intel Mac、Linux 核心与分发包校验全部通过。该次为 main 推送，未执行标签发布。Windows 原生生成的问卷、审批与外观截图已经逐张复核。Mac 两端均运行了打包应用的冒烟测试，包含真实窗口的布局和请求回传。协议测试使用隔离的模拟宿主。
+
+复查发现原桌宠右上角的数字会与举手提醒的感叹号重叠。两端将数字放在左上角，感叹号保持在右侧。修正后复跑模型、共享渲染、CLI、静态检查与桌面流水线。分发时按最终提交核对 ZIP，不混用首轮产物。
+
+## 绘制成本
+
+在 Linux x86-64 上运行 `cargo run --release --locked --example otter-bench`，预热 910 帧，轮换七种姿态和十三个帧号。三轮各 9,100 帧，平均每帧分别为 25.59、25.38、23.90 微秒。每次分配的 96 × 96 RGBA 缓冲区为 36 KiB。仅测共享 Rust 绘图和缓冲区创建，不含界面合成、消息循环、外部进程或整机能耗。实际软件按事件播放短动作，静止时不连续绘制。
+
 ## 如何复验
 
 - `cargo test --locked` 覆盖 Rust 核心、Windows 交互模型、渲染和子进程配置。单独运行 `cargo test --locked --test native_ipc -- --ignored` 需要允许本机套接字。

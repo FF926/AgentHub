@@ -217,7 +217,7 @@ impl Sprite<'_> {
                         self.bar(37 + i, y + 2 - i, 2, 2, INK);
                     }
                 }
-                if lift == 1 {
+                if lift == 1 && p == 5 {
                     self.star(5, 11, color);
                 }
             }

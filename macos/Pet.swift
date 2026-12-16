@@ -191,7 +191,8 @@ struct Companion: View {
         let badge = player.badge
         let animate = !reducedMotion && player.policy == .normal
         let hint = badge.waiting ? "查看 \(badge.count) 项待答请求" : "查看会话"
-        return ZStack(alignment: .topTrailing) {
+        // Leave the upper-right signal visible while the count changes.
+        return ZStack(alignment: .topLeading) {
             Image(nsImage: player.image ?? hub.icon).resizable().interpolation(.none).scaledToFit()
                 .frame(width: 96, height: 96)
                 .offset(y: lifted && animate ? -4 : 0)
