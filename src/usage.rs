@@ -1,5 +1,8 @@
 //! Read plan windows through each CLI's own account channel. No model turn,
 //! credential files, API keys, project files or user prompts are needed.
+pub(crate) mod antigravity;
+mod zcode;
+
 use crate::{
     bridge,
     codex::transport::{Event, Transport},
@@ -314,132 +317,23 @@ fn claude() -> Reading {
     }
 }
 
-const AGY_FAILURE: &str = "未获取到 Antigravity CLI 的 Gemini 额度，请检查 agy 版本与登录";
-
-fn gemini_buckets(v: &Value, at: u64) -> Reading {
-    if v["status"] != "SUCCESS"
-        || v["command"]["name"] != "usage"
-        || v["num_turns"].as_u64().is_some_and(|n| n != 0)
-    {
-        return Err(AGY_FAILURE);
-    }
-    let mut data = json!({});
-    let groups = v["command"]["data"]["groups"]
-        .as_array()
-        .ok_or(AGY_FAILURE)?;
-    for group in groups {
-        let Some(buckets) = group["buckets"].as_array() else {
-            continue;
-        };
-        for bucket in buckets {
-            let index = match (bucket["id"].as_str(), bucket["window"].as_str()) {
-                (Some("gemini-5h"), None | Some("5h")) => 0,
-                (Some("gemini-weekly"), None | Some("weekly")) => 1,
-                _ => continue,
-            };
-            if data[WINDOWS[index].0].is_number() {
-                return Err(AGY_FAILURE);
-            }
-            let fraction = bucket["remaining_fraction"]
-                .as_f64()
-                .filter(|v| (0.0..=1.0).contains(v));
-            window(
-                &mut data,
-                index,
-                at,
-                fraction.map(|v| 100.0 * (1.0 - v)),
-                &bucket["reset_time"],
-            );
-        }
-    }
-    if data == json!({}) {
-        return Err(AGY_FAILURE);
-    }
-    data["usageError"] = json!("");
-    data["source"] = json!("Gemini · agy");
-    Ok(data)
-}
-
-fn agy_query(path: &std::path::Path) -> Reading {
-    let expected = if cfg!(windows) { "agy.exe" } else { "agy" };
-    if !path.is_absolute()
-        || !path.is_file()
-        || !path
-            .file_name()
-            .is_some_and(|s| s.eq_ignore_ascii_case(expected))
-    {
-        return Err(AGY_FAILURE);
-    }
-    let mut cli = Command::new(path);
-    cli.current_dir(work_dir()?)
-        .args(["-p", "/usage", "--output-format", "json"])
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cli.creation_flags(0x0800_0000);
-    }
-    let mut child = cli.spawn().map_err(|_| AGY_FAILURE)?;
-    let result = (|| {
-        let output = child.stdout.take().ok_or(AGY_FAILURE)?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("agy-usage".into())
-            .spawn(move || {
-                let mut bytes = Vec::new();
-                let res = output.take(512 * 1024 + 1).read_to_end(&mut bytes);
-                if res.is_ok() && bytes.len() <= 512 * 1024 {
-                    let _ = tx.send(bytes);
-                }
-            })
-            .map_err(|_| AGY_FAILURE)?;
-        let until = Instant::now() + TIMEOUT;
-        let data = rx.recv_timeout(TIMEOUT).map_err(|_| AGY_FAILURE)?;
-        loop {
-            match child.try_wait() {
-                Ok(Some(s)) if s.success() => break,
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
-                _ => return Err(AGY_FAILURE),
-            }
-        }
-        gemini_buckets(
-            &serde_json::from_slice(&data).map_err(|_| AGY_FAILURE)?,
-            bridge::now(),
-        )
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
-}
-
-/// Manual refresh only. The caller checks that this is the CLI, not the GUI launcher.
-pub(crate) fn refresh_agy(path: &std::path::Path) {
-    if bridge::can_receive() {
-        let data = agy_query(path).unwrap_or_else(|e| json!({"usageError":e}));
-        bridge::account("Antigravity", data);
-    }
-}
-
-/// The bridge runs this off the UI thread, with one refresh in flight at a
-/// time. Start only one short-lived CLI at once to bound peak working set.
-pub(crate) fn refresh() {
-    for (agent, query) in [("Codex", codex as fn() -> Reading), ("Claude Code", claude)] {
+// Cache reads are local. A user's explicit refresh may also ask the
+// installed clients to update their account snapshots. No prompt is sent.
+pub(crate) fn refresh(manual: bool) {
+    for agent in ["ZCode", "Antigravity", "Codex", "Claude Code"] {
         if !bridge::can_receive() {
             return;
         }
-        let data = match query() {
-            Ok(mut value) => {
-                if value.get("usageError").is_none() {
-                    value["usageError"] = json!("");
-                }
-                value
-            }
-            Err(reason) => json!({"usageError":reason}),
+        let reading = match agent {
+            "Antigravity" => antigravity::query(manual),
+            "ZCode" => zcode::query(manual),
+            "Codex" => codex(),
+            _ => claude(),
         };
-        bridge::account(agent, data);
+        let value = reading.unwrap_or_else(|reason| json!({"usageError":reason, "manual":manual}));
+        if bridge::can_receive() {
+            bridge::account(agent, value);
+        }
     }
 }
 
@@ -487,6 +381,7 @@ pub(crate) fn event_time(s: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::antigravity::gemini_buckets;
     use super::*;
 
     #[test]

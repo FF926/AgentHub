@@ -36,6 +36,78 @@ fn codex_log(id: &str, event: &str) -> String {
 }
 
 #[test]
+fn delegated_codex_sources_and_later_segments_never_create_cards() {
+    for marker in [
+        json!({"thread_source":"subagent"}),
+        json!({"source":{"subagent":"review"}}),
+        json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","depth":1}}}}),
+        json!({"parent_thread_id":"root"}),
+        json!({"agent_nickname":"worker"}),
+        json!({"agent_path":"/root/research"}),
+    ] {
+        let mut record = Record::default();
+        let mut meta = header("child");
+        meta["payload"]
+            .as_object_mut()
+            .unwrap()
+            .extend(marker.as_object().unwrap().clone());
+        feed(
+            &mut record,
+            Source::Codex,
+            &[meta, codex_event("task_started")],
+        );
+        assert!(record.snapshot(Source::Codex, 0).is_none());
+        let mut reader = Reader::default();
+        reader.files.insert(
+            "older".into(),
+            (
+                Source::Codex,
+                Cursor {
+                    record,
+                    ..Cursor::default()
+                },
+            ),
+        );
+        let mut newer = Cursor::default();
+        feed(
+            &mut newer.record,
+            Source::Codex,
+            &[header("child"), codex_event("task_complete")],
+        );
+        reader.files.insert("newer".into(), (Source::Codex, newer));
+        reader.emit(0, |_, _| panic!("child segment published"));
+    }
+    let mut visible = Record::default();
+    feed(
+        &mut visible,
+        Source::Codex,
+        &[
+            json!({"type":"session_meta","payload":{"id":"fork","forked_from_id":"root","thread_source":"user","agent_path":"/root"}}),
+            json!({"type":"session_meta","payload":{"id":"inherited","parent_thread_id":"root"}}),
+            codex_event("task_started"),
+        ],
+    );
+    assert_eq!(visible.snapshot(Source::Codex, 0).unwrap().0, "codex:fork");
+}
+
+#[test]
+fn claude_subagents_do_not_replace_a_shared_root_preview() {
+    let mut record = Record::default();
+    let root = json!({"sessionId":"main","agent_type":"named","type":"user","message":{"content":"primary"}});
+    feed(&mut record, Source::Claude, &[root]);
+    for key in ["agentId", "agent_id"] {
+        let mut child = json!({"sessionId":"main","type":"user","message":{"content":"child"}});
+        child[key] = json!("agent-1");
+        assert!(preview::visible(Source::Claude, &child).is_none());
+        feed(&mut record, Source::Claude, &[child]);
+    }
+    assert_eq!(
+        record.snapshot(Source::Claude, 0).unwrap().1["lastUser"],
+        "primary"
+    );
+}
+
+#[test]
 fn codex_cumulative_usage_plans_and_recent_quota() {
     let mut r = Record::default();
     let counter = json!({"type":"event_msg","timestamp":"2024-02-29T00:00:00.001Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40,"cached_input_tokens":20,"output_tokens":30,"reasoning_output_tokens":10}},"rate_limits":{"primary":{"window_minutes":300,"used_percent":25,"resets_at":1709164850}}}});

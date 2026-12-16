@@ -35,12 +35,12 @@ pub(super) fn channel(r: &Value) -> &'static str {
 pub(super) fn reason(row: &Value) -> &'static str {
     match row["agyOrigin"].as_str() {
         Some("app") => "请在设置中启用 Antigravity 直连并重启原应用。未连接时可复制草稿。",
-        Some("ide") => "IDE 会话需在原窗口发送。可复制草稿，或带上下文新建。",
+        Some("ide") => "独立 IDE 未开放此会话的发送接口。请复制草稿到原窗口。",
         Some("conflict") => "多个客户端有相同编号，已停止读取和发送。",
         Some("cli") if status(row) == "running" => {
             "原任务仍在运行，结束后可以连接。现在可以写草稿。"
         }
-        Some("cli") => "原任务状态未确认。可复制草稿或新建独立会话。",
+        Some("cli") => "原任务状态未确认。请复制草稿到原窗口。",
         _ => "暂时无法确认会话来源。可复制草稿，回原窗口发送。",
     }
 }

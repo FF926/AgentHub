@@ -56,6 +56,68 @@ fn bodies(page: &Page) -> Vec<(&str, &str)> {
         .collect()
 }
 #[test]
+fn codex_mirrors_use_native_newlines_and_keep_repeated_submissions() {
+    let t = Temp::new();
+    let segment = t.codex("", 1, &[
+        user("继续"), user("继续"),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"继续"}]}}),
+        assistant("第一段\n第二段"),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"第一段\r\n第二段"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"第一段\n第二段"}]}}}),
+    ]);
+    let page = read(&t.0, Source::Codex, ID, vec![segment], 32).unwrap();
+    assert_eq!(
+        bodies(&page),
+        vec![
+            ("user", "继续"),
+            ("user", "继续"),
+            ("assistant", "第一段\n第二段")
+        ]
+    );
+}
+#[test]
+fn copied_codex_turns_keep_their_order_and_legitimate_repeated_prompts() {
+    let t = Temp::new();
+    let turn = |id: &str| {
+        vec![
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+            user("继续"),
+            user("继续"),
+            assistant("完成"),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}}),
+        ]
+    };
+    let first = t.codex("", 1, &turn(ID));
+    let second = t.codex(&format!("_{OTHER}"), 2, &[turn(ID), turn(OTHER)].concat());
+    let page = read(&t.0, Source::Codex, ID, vec![first, second], 32).unwrap();
+    assert_eq!(
+        bodies(&page),
+        [("user", "继续"), ("user", "继续"), ("assistant", "完成")].repeat(2)
+    );
+}
+#[test]
+fn claude_replayed_uuid_keeps_only_the_newest_visible_revision() {
+    let t = Temp::new();
+    let dir = t.0.join("project");
+    fs::create_dir(&dir).unwrap();
+    let reply = |id: &str, s: &str| json!({"type":"assistant","uuid":id,"sessionId":ID,"message":{"content":[{"type":"text","text":s}]}});
+    let segment = t.write(
+        dir.join(format!("{ID}.jsonl")),
+        1,
+        &[
+            reply("x", "第一"),
+            reply("x", "第一段"),
+            reply("y", "第一段"),
+        ],
+    );
+    let page = read(&t.0, Source::Claude, ID, vec![segment], 32).unwrap();
+    assert_eq!(
+        bodies(&page),
+        vec![("assistant", "第一段"), ("assistant", "第一段")]
+    );
+}
+
+#[test]
 fn segmented_codex_prefers_visible_text_and_excludes_other_accounts() {
     let t = Temp::new();
     let mut foreign = t.codex(&format!("_{ID}"), 0, &[user("another account")]);
@@ -157,7 +219,16 @@ fn reject_wrong_source_after_rollout_replacement() {
             user("wrong"),
         ],
     );
-    assert!(read(&t.0, Source::Codex, ID, vec![swapped], 32).is_none());
+    assert!(read(&t.0, Source::Codex, ID, vec![swapped.clone()], 32).is_none());
+    let child = t.write(
+        swapped.path,
+        3,
+        &[
+            json!({"type":"session_meta","payload":{"id":ID,"thread_source":"subagent"}}),
+            user("delegated work"),
+        ],
+    );
+    assert!(read(&t.0, Source::Codex, ID, vec![child], 32).is_none());
 }
 #[cfg(unix)]
 #[test]

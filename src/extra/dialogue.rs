@@ -102,15 +102,18 @@ pub(super) fn authored(v: &Value) -> Option<(&'static str, &str)> {
     Some((role, visible_text(role, v["content"].as_str()?)?))
 }
 
+pub(super) fn step_index(v: &Value) -> Option<u64> {
+    [&v["step_index"], &v["stepIndex"]]
+        .into_iter()
+        .find_map(|n| n.as_u64().or_else(|| n.as_str()?.parse::<u64>().ok()))
+}
+
 fn line_message(v: &Value, seen: &mut HashSet<(&'static str, u64)>) -> Option<Value> {
     let (role, content) = authored(v)?;
     // A model step can be emitted repeatedly as it streams. Read backwards
     // and keep its latest non-empty revision. Repeated prompts in distinct
     // steps remain distinct even if their text happens to be identical.
-    if v["step_index"]
-        .as_u64()
-        .is_some_and(|step| !seen.insert((role, step)))
-    {
+    if step_index(v).is_some_and(|n| !seen.insert((role, n))) {
         return None;
     }
     message(role, content, event_time(v))

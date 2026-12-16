@@ -73,7 +73,11 @@ fn launch(
     }
     let lease = target.as_deref().map(resume::Lease::claim).transpose()?;
     let project = dir.file_name().and_then(|n| n.to_str()).unwrap_or(&cwd);
-    let Connection { id, rx } = bridge::connect("Codex", &cwd, project);
+    let initial = target.as_ref().map_or(
+        Value::Null,
+        |sid| json!({"sourceId":format!("codex:{sid}"),"summary":"正在核对原会话…"}),
+    );
+    let (Connection { id, rx }, _) = bridge::connect("Codex", &cwd, project, initial);
     if id.is_empty()
         || matches!(
             rx.try_recv(),
@@ -81,12 +85,6 @@ fn launch(
         )
     {
         return Err("无法建立新的 Codex 会话。".into());
-    }
-    if let Some(ref target) = target {
-        bridge::update(
-            &id,
-            json!({"sourceId":format!("codex:{target}"),"summary":"正在核对原会话…"}),
-        );
     }
     let key = id.clone();
     thread::Builder::new()
@@ -429,7 +427,7 @@ impl<'a> Driver<'a> {
                 self.lease = Some(resume::Lease::claim(&self.thread_id)?);
                 bridge::update(
                     self.id,
-                    json!({"sourceId":format!("codex:{}",self.thread_id)}),
+                    json!({"sourceId":format!("codex:{}",self.thread_id.to_ascii_lowercase())}),
                 );
                 let text = std::mem::take(&mut self.pending_text);
                 self.turn(text)

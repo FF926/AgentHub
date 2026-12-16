@@ -3,7 +3,7 @@
 use super::{Component, Path, Source};
 use serde_json::{json, Value};
 
-pub(super) fn uuid(id: &str) -> bool {
+pub(crate) fn uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {

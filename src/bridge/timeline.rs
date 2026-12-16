@@ -16,6 +16,9 @@ pub(super) struct State {
     worker: bool,
 }
 impl State {
+    pub(super) fn focused_id(&self) -> Option<&str> {
+        self.focus.as_ref().map(|f| f.id.as_str())
+    }
     pub(super) fn close(&mut self, id: Option<&str>) {
         if self
             .focus
@@ -133,7 +136,7 @@ pub(super) fn handle(j: &Value) -> Result<(), String> {
             }
             h.timeline.close(Some(id));
         } else {
-            if h.stopping || !h.shown().contains_key(id) {
+            if h.stopping || !h.visible(id) {
                 return Err("会话已经关闭。".into());
             }
             let limit = j["limit"]
@@ -158,6 +161,44 @@ struct Read {
     preview: Vec<Value>,
     conflict: bool,
 }
+// Once a managed CLI exits, the original log card can replace it. Carry over
+// ephemeral answers only within the exact same local conversation. A ZCode
+// desktop workspace or Antigravity App is not identified by a CLI id alone.
+fn closed_history<'a>(h: &'a Hub, entry: &Entry, key: &str) -> Option<&'a VecDeque<Value>> {
+    let r = &entry.row;
+    let (kind, sid) = key.split_once(':')?;
+    let compatible = match (kind, r["agent"].as_str()?) {
+        ("codex", "Codex") | ("claude", "Claude Code") => is_uuid(sid) && r["sessionId"] == sid,
+        ("antigravity", "Antigravity") => r["agyOrigin"] == "cli" && !sid.is_empty(),
+        _ => false,
+    };
+    if !compatible
+        || entry.key.as_deref() != Some(key)
+        || r["sourceId"] != key
+        || r["liveHook"] == true
+        || r["cwd"].as_str()?.is_empty()
+    {
+        return None;
+    }
+    h.items
+        .iter()
+        .filter_map(|(id, e)| {
+            let old = &e.row;
+            if e.key.is_some()
+                || e.sender.is_some()
+                || old["liveHook"] == true
+                || old["sourceId"] != key
+                || old["cwd"] != r["cwd"]
+                || old["agent"] != r["agent"]
+            {
+                return None;
+            }
+            let log = h.timeline.live.get(id)?;
+            Some((log.back()?["at"].as_u64()?, id, log))
+        })
+        .max_by_key(|(at, id, _)| (*at, *id))
+        .map(|(_, _, log)| log)
+}
 fn pending(h: &Hub) -> Option<Read> {
     let f = h.timeline.focus.as_ref().filter(|v| v.loading)?;
     let e = h.shown().get(&f.id)?;
@@ -178,6 +219,7 @@ fn pending(h: &Hub) -> Option<Read> {
         h.timeline
             .live
             .get(&f.id)
+            .or_else(|| closed_history(h, e, key.as_deref()?))
             .map_or_else(Vec::new, |log| log.iter().cloned().collect())
     };
     let preview = [("user", "lastUser"), ("assistant", "lastAssistant")]
@@ -196,47 +238,96 @@ fn pending(h: &Hub) -> Option<Read> {
         conflict,
     })
 }
-fn identical(a: &Value, b: &Value) -> bool {
-    a["role"] == b["role"] && a["text"] == b["text"]
-}
-// Disk transcripts often omit form prompts and answers (stored as tools).
-// Match the contiguous boundary twice: first verbatim, then ignoring just
-// those known forms. Keep the richer live block and any newer disk entries.
+// A log page can start midway through the live stream, omit individual tool
+// questions, contain extra status messages and continue in the original app.
+// Align the two bounded sequences one-to-one, never deduplicate within one
+// source. Both windows have at most 256 rows, and only the open chat pays
+// for this temporary alignment table.
 fn append_live(log: &mut Vec<Value>, live: &[Value]) {
     if live.is_empty() {
         return;
     }
-    let mut best = (0, 0);
-    for skip_forms in [false, true] {
-        let stream: Vec<_> = live
-            .iter()
-            .filter(|m| !skip_forms || m["form"] != true)
-            .collect();
-        if stream.is_empty() || (skip_forms && stream.len() == live.len()) {
-            continue;
-        }
-        for tail in 0..=log.len().min(2) {
-            let end = log.len() - tail;
-            let n = stream.len().min(end);
-            // If disk has already advanced, require a complete live match.
-            let lower = if tail == 0 { 1 } else { stream.len() };
-            let overlap = (lower..=n)
-                .rev()
-                .find(|&count| {
-                    log[end - count..end]
-                        .iter()
-                        .zip(&stream)
-                        .all(|(a, b)| identical(a, b))
-                })
-                .unwrap_or(0);
-            if overlap > best.0 {
-                best = (overlap, tail);
+    if log.is_empty() {
+        log.extend_from_slice(live);
+        return;
+    }
+    // Intern each message once instead of comparing long Markdown repeatedly.
+    let mut labels = HashMap::new();
+    let indexed: Vec<_> = log
+        .iter()
+        .chain(live)
+        .map(|m| {
+            let id = labels.len();
+            let label = labels
+                .entry((m["role"].as_str(), m["text"].as_str()))
+                .or_insert(id);
+            (*label, m["at"].as_u64().unwrap_or_default())
+        })
+        .collect();
+    let (disk, memory) = indexed.split_at(log.len());
+    #[derive(Clone, Copy)]
+    enum Step {
+        Paired,
+        Disk,
+        Live,
+    }
+    let width = live.len();
+    let mut steps = vec![Step::Disk; log.len() * width];
+    let mut lengths = vec![0u16; width + 1];
+    // A client may timestamp an answer at the start of generation, the
+    // bridge at completion. Allow that gap only after a matching prompt.
+    let follows_prompt = |i: usize, j: usize| {
+        i > 0
+            && j > 0
+            && live[j]["role"] == "assistant"
+            && live[j - 1]["role"] == "user"
+            && disk[i - 1].0 == memory[j - 1].0
+            && disk[i - 1].1.abs_diff(memory[j - 1].1) <= 30
+    };
+    // Longest common subsequence with one row of scores. Do not match an
+    // old "continue" against a new one. A zero clock means no timestamp.
+    for (i, &(a, t)) in disk.iter().enumerate().rev() {
+        let mut diagonal = 0;
+        for (j, &(b, u)) in memory.iter().enumerate().rev() {
+            let below = lengths[j];
+            let right = lengths[j + 1];
+            let step = &mut steps[i * width + j];
+            if a == b
+                && (t == 0 || u == 0 || t.abs_diff(u) <= 30 || follows_prompt(i, j))
+                && diagonal + 1 >= below.max(right)
+            {
+                *step = Step::Paired;
+                lengths[j] = diagonal + 1;
+            } else if right > below || (right == below && u != 0 && u < t) {
+                *step = Step::Live;
+                lengths[j] = right;
             }
+            diagonal = below;
         }
     }
-    let (overlap, tail) = best;
-    let end = log.len() - tail;
-    log.splice(end - overlap..end, live.iter().cloned());
+    let stored = std::mem::take(log);
+    log.reserve(disk.len() + width - lengths[0] as usize);
+    let mut j = 0;
+    for (i, message) in stored.into_iter().enumerate() {
+        let step = |j: usize| {
+            if j < width {
+                steps[i * width + j]
+            } else {
+                Step::Disk
+            }
+        };
+        while matches!(step(j), Step::Live) {
+            log.push(live[j].clone());
+            j += 1;
+        }
+        if matches!(step(j), Step::Paired) {
+            log.push(live[j].clone());
+            j += 1;
+        } else {
+            log.push(message);
+        }
+    }
+    log.extend_from_slice(&live[j..]);
 }
 fn load(task: &Read) -> Page {
     let mut page = task
@@ -469,6 +560,85 @@ mod tests {
             log,
             vec![sample(0), sample(1), sample(2), sample(2), sample(3)]
         );
+    }
+    #[test]
+    fn reconcile_page_boundaries_non_chat_gaps_and_later_external_turns() {
+        let messages = |range: std::ops::Range<usize>| range.map(sample).collect::<Vec<_>>();
+        // The log only returned its latest page. Never replay the beginning of
+        // the live conversation after that page.
+        let mut page = messages(32..64);
+        append_live(&mut page, &messages(0..64));
+        assert_eq!(page, messages(0..64));
+        // The CLI wrote a status update and continued past our last response.
+        let mut log = messages(0..10);
+        append_live(&mut log, &[sample(2), sample(3), sample(4), sample(6)]);
+        assert_eq!(log, messages(0..10));
+        let mut log = messages(20..24);
+        append_live(&mut log, &messages(0..4));
+        assert_eq!(log[log.len() - 4..], messages(20..24));
+    }
+    #[test]
+    fn reconcile_mixed_persisted_and_ephemeral_answers() {
+        let mut live = (0..6).map(sample).collect::<Vec<_>>();
+        live[1]["form"] = json!(true);
+        live[2]["form"] = json!(true);
+        let mut log = vec![sample(0), sample(1), sample(3), sample(4)];
+        append_live(&mut log, &live);
+        assert_eq!(log, live);
+    }
+    #[test]
+    fn do_not_match_an_old_prompt_or_a_different_speaker() {
+        let old = message("user", "继续", 10).unwrap();
+        let next = message("user", "继续", 900).unwrap();
+        let answer = message("assistant", "继续", 900).unwrap();
+        let mut log = vec![old.clone()];
+        append_live(&mut log, &[next.clone(), answer.clone()]);
+        assert_eq!(log, vec![old, next, answer]);
+    }
+    #[test]
+    fn streamed_answer_may_finish_minutes_after_its_record_is_created() {
+        let mut log = vec![sample(0), sample(1)];
+        let mut live = log.clone();
+        live[1]["at"] = json!(180);
+        append_live(&mut log, &live);
+        assert_eq!(log, live);
+    }
+    #[test]
+    fn replacing_a_closed_card_preserves_only_its_own_live_chat() {
+        let mut h = Hub::default();
+        let sid = "01a0fdc1-6ed0-7cf0-a598-909c75581085";
+        let key = format!("codex:{sid}");
+        let row = json!({"agent":"Codex","sourceId":key,"sessionId":sid,"cwd":"project"});
+        for (id, n) in [("first", 0), ("second", 1)] {
+            h.items.insert(
+                id.into(),
+                Entry {
+                    row: row.clone(),
+                    sender: None,
+                    key: None,
+                },
+            );
+            h.timeline
+                .live
+                .insert(id.into(), VecDeque::from([sample(n)]));
+        }
+        let mut e = Entry {
+            row,
+            sender: None,
+            key: Some(key.clone()),
+        };
+        assert_eq!(closed_history(&h, &e, &key).unwrap()[0], sample(1));
+        for (field, value) in [
+            ("liveHook", json!(true)),
+            ("sessionId", json!("")),
+            ("agent", json!("Other")),
+            ("cwd", json!("elsewhere")),
+        ] {
+            let original = e.row[field].take();
+            e.row[field] = value;
+            assert!(closed_history(&h, &e, &key).is_none());
+            e.row[field] = original;
+        }
     }
     #[test]
     fn switching_or_closing_does_not_return_previous_transcript() {

@@ -174,8 +174,8 @@ impl App {
                     0
                 } else if label.contains('$') {
                     (label.len() as i32 * 8 + 5).clamp(42, 62)
-                } else if label.contains('周') {
-                    53
+                } else if label.contains(' ') {
+                    65
                 } else {
                     42
                 };
@@ -373,10 +373,18 @@ impl App {
             );
             return;
         }
-        for (dx, caption, q) in [(44, "5h", short), (135, "周", weekly)] {
-            f.text(Area(x + dx, y + 5, 26, 34), caption, 13, FAINT);
+        for (dx, caption, q) in [
+            (42, period(v, false), short),
+            (133, period(v, true), weekly),
+        ] {
+            let caption = match caption {
+                "5 小时" => "5h",
+                "本周" | "每周" => "周",
+                other => other,
+            };
+            f.text(Area(x + dx, y + 5, 41, 34), caption, 12, FAINT);
             f.text(
-                Area(x + dx + 26, y + 5, 55, 34),
+                Area(x + dx + 42, y + 5, 45, 34),
                 quota_label(q),
                 -14,
                 quota_color(q),
@@ -451,10 +459,12 @@ impl App {
                 f.text(Area(x + 364, top, 38, 32), "新建", -13, MINT);
                 f.hit(Area(x + 337, top, 66, 32), Cmd::New);
             } else if let Page::Detail(k) = &self.page {
-                let cmd = if resolve(&self.snapshot, k).is_some_and(external_agy) {
-                    Cmd::Project(k.clone())
-                } else {
-                    Cmd::New
+                // A separate conversation is only accessible via the explicit
+                // plus action. The reply editor must never start a session.
+                let cmd = match resolve(&self.snapshot, k) {
+                    Some(t) if can_copy_context(&self.snapshot, t) => Cmd::WithContext(k.clone()),
+                    Some(t) if project_agent(t).is_some() => Cmd::Project(k.clone()),
+                    _ => Cmd::New,
                 };
                 tool(f, x + 371, top, "plus", MINT, cmd);
             }
@@ -642,6 +652,8 @@ impl App {
                 ("演示", AMBER)
             } else if v["canStart"] == true {
                 ("已接入", MINT)
+            } else if p.is_some() {
+                ("已读额度", MINT)
             } else if v["detected"] == true {
                 ("已发现", SKY)
             } else {
@@ -658,7 +670,7 @@ impl App {
             let amount = cost.as_deref().unwrap_or("—");
             let numbers = format!("{} tokens", token_text(n(v, "tokens")));
             if short.is_some() || weekly.is_some() {
-                for (j, label, q) in [(0, "5 小时", short), (1, "本周", weekly)] {
+                for (j, label, q) in [(0, period(v, false), short), (1, period(v, true), weekly)] {
                     let dy = top + 9 + j * 23;
                     let fill = quota_color(q);
                     f.text(Area(x + 164, dy, 50, 20), label, 12, FAINT);
@@ -725,8 +737,27 @@ impl App {
                 12,
                 if err.is_empty() { FAINT } else { AMBER },
             );
-            let desc=format!("{agent}   ·   {state}\r\n{hint}\r\n\r\n5 小时剩余 {}   ·   {}\r\n本周剩余 {}   ·   {}\r\n会话 Token {}\r\n已上报费用 {amount}\r\n\r\n{source}  {freshness}\r\n{err}",
-                quota_label(short),until(n(v,"resetAt"),now),quota_label(weekly),until(n(v,"weeklyResetAt"),now),token_text(n(v,"tokens")));
+            let mut desc = format!("{agent}   ·   {state}\r\n{hint}\r\n\r\n");
+            for (label, value, at) in [
+                (period(v, false), short, "resetAt"),
+                (period(v, true), weekly, "weeklyResetAt"),
+            ] {
+                if value.is_some() {
+                    desc.push_str(&format!(
+                        "{label}剩余 {}   ·   {}\r\n",
+                        quota_label(value),
+                        until(n(v, at), now)
+                    ));
+                }
+            }
+            if p.is_some() && !s(v, "usageDetail").is_empty() {
+                desc.push_str(s(v, "usageDetail"));
+                desc.push_str("\r\n");
+            }
+            desc.push_str(&format!(
+                "会话 Token {}\r\n已上报费用 {amount}\r\n\r\n{source}  {freshness}\r\n{err}",
+                token_text(n(v, "tokens"))
+            ));
             f.hit(
                 Area(x + 10, top + 3, W - 20, USAGE_ROW - 6),
                 Cmd::Notice(desc),
@@ -1115,11 +1146,11 @@ impl App {
             && !self.demo()
             && provider(&self.snapshot, "Antigravity")["canStart"] != true
         {
-            "此会话需在原窗口发送。可复制草稿，或在新会话中选择其他客户端。"
+            "此会话需在原窗口发送。请复制草稿到原窗口。"
         } else if !s(t, "replyHint").is_empty() {
             s(t, "replyHint")
         } else {
-            "本地草稿，可复制到原窗口，或另开新会话。"
+            "未连接原会话。草稿已保留，可复制到原窗口。"
         };
         f.fill(
             Area(x + 17, y, W - 34, 126),
@@ -1153,7 +1184,6 @@ impl App {
         }
         f.input = Some(Area(x + 29, y + 44, W - 58, 37));
         let row = y + 86;
-        let context = can_copy_context(&self.snapshot, t);
         f.button(
             Area(x + 25, row, 92, 31),
             if self.feedback == Some(Feedback::Draft) {
@@ -1169,44 +1199,21 @@ impl App {
             BTN,
             Cmd::CopyDraft(k.clone()),
         );
-        if zcode {
-            if project_agent(t).is_some() && !self.demo() {
-                f.center(Area(x + 126, row, 106, 31), "同项目新建  ›", 13, SKY);
-                f.hit(Area(x + 126, row, 106, 31), Cmd::Project(k.clone()));
+        if zcode || (t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported") {
+            if !self.demo() {
+                f.button(
+                    Area(x + 326, row, 128, 32),
+                    "设置接入",
+                    BASE,
+                    MINT,
+                    Cmd::Settings,
+                );
             }
-            f.button(
-                Area(x + 326, row, 128, 32),
-                "设置接入",
-                BASE,
-                MINT,
-                Cmd::Settings,
-            );
             return;
-        }
-        if !self.demo() && t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported" {
-            f.center(Area(x + 122, row, 105, 31), "设置接入  ›", 13, SKY);
-            f.hit(Area(x + 122, row, 105, 31), Cmd::Settings);
         }
         if t["relay"] == "agyChecking" {
             f.center(Area(x + 322, row, 130, 31), "正在连接…", 13, FAINT);
             return;
-        }
-        if t["relay"] == "agyUnsupported" && !context {
-            f.button(
-                Area(x + 326, row, 128, 32),
-                "新建会话",
-                BASE,
-                MINT,
-                Cmd::Project(k.clone()),
-            );
-        } else {
-            let left = if t["agyOrigin"] == "app" && !self.demo() {
-                x + 231
-            } else {
-                x + 127
-            };
-            f.center(Area(left, row, 76, 31), "新建  ›", 13, SKY);
-            f.hit(Area(left, row, 76, 31), Cmd::Project(k.clone()));
         }
         if t["relay"] == "agyCheck" {
             f.button(
@@ -1215,14 +1222,6 @@ impl App {
                 BASE,
                 MINT,
                 Cmd::Verify(k.clone()),
-            );
-        } else if context {
-            f.button(
-                Area(x + 309, row, 145, 32),
-                "带上下文新建",
-                BASE,
-                MINT,
-                Cmd::WithContext(k.clone()),
             );
         } else if verified {
             send_button(f, x + 326, row, "继续原会话", Cmd::Send(self.page.clone()));
@@ -1501,10 +1500,6 @@ impl App {
             );
             return;
         }
-        let project = !self.demo()
-            && project_agent(t).is_some()
-            && t["readonly"] == true
-            && !matches!(relay, "verifying" | "delivered" | "sending");
         let hint = if !s(t, "deliveryHint").is_empty() {
             s(t, "deliveryHint")
         } else if !s(t, "replyHint").is_empty() {
@@ -1547,10 +1542,7 @@ impl App {
 
             f.input = Some(Area(x + 29, form + 31, W - 58, 34));
             let button_y = form + 68;
-            if project {
-                f.text(Area(x + 30, button_y, 153, 31), "同项目新会话  ›", 12, SKY);
-                f.hit(Area(x + 27, button_y, 105, 31), Cmd::Project(key.clone()));
-            } else if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
+            if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
                 f.text(Area(x + 30, button_y, 175, 31), "连接原会话  ›", 12, SKY);
                 f.hit(Area(x + 27, button_y, 110, 31), Cmd::Verify(key.clone()));
             } else {
@@ -1574,7 +1566,7 @@ impl App {
             } else {
                 let title = match relay {
                     "enqueue" | "desktop" => "发到原会话",
-                    "resume" => "继续会话",
+                    "resume" => "继续原会话",
                     "queue" => "排队回复",
                     "steer" => "追加指令",
                     _ if t["status"] == "done" => "发送下一条",
@@ -1586,11 +1578,7 @@ impl App {
             let hint_area = Area(
                 x + 20,
                 form + 8,
-                if project || !opt.is_empty() {
-                    298
-                } else {
-                    W - 40
-                },
+                if !opt.is_empty() { 298 } else { W - 40 },
                 34,
             );
             f.text(hint_area, hint, 12, hint_color);
@@ -1602,14 +1590,6 @@ impl App {
                     form + 9,
                     "提交回答",
                     Cmd::Send(self.page.clone()),
-                );
-            } else if project {
-                f.button(
-                    Area(x + 323, form + 9, 144, 34),
-                    "同项目新会话",
-                    WHITE,
-                    BTN,
-                    Cmd::Project(key.clone()),
                 );
             }
         }

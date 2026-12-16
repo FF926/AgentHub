@@ -95,6 +95,9 @@ fn valid_tool(tool: &str, params: &Value) -> bool {
 
 impl<'a> Card<'a> {
     fn parse(data: &'a Value) -> Option<Self> {
+        if crate::observe::children::claude(data) {
+            return None;
+        }
         let event = data["hook_event_name"].as_str()?;
         let cwd = data["cwd"].as_str()?;
         let session = data["session_id"].as_str()?;
@@ -209,8 +212,12 @@ impl<'a> Card<'a> {
 
     fn delta(&self) -> Value {
         let ask = self.question.is_some();
+        let mut source = format!("claude:{}", self.session);
+        if crate::codex::is_thread_id(self.session) {
+            source.make_ascii_lowercase();
+        }
         json!({
-            "sourceId": format!("claude:{}",self.session),"liveHook":true,
+            "sourceId": source,"liveHook":true,
             "status":self.status, "detail":self.detail, "summary":self.summary,
             "options":self.options, "canText":ask, "canReply":false,
             "readonly": !ask && self.status != "approval"
@@ -262,11 +269,14 @@ pub fn handle(input: Value) -> Value {
         .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or("Claude");
-    let conn = bridge::connect("Claude Code", card.cwd, project);
+    if !matches!(card.status, "question" | "approval") {
+        bridge::notify("Claude Code", card.cwd, project, card.delta());
+        return json!({});
+    }
+    let (conn, token) = bridge::connect("Claude Code", card.cwd, project, card.delta());
     let id = &conn.id;
-    let token = bridge::update(id, card.delta());
     let mut response = json!({});
-    if !token.is_empty() && matches!(card.status, "question" | "approval") {
+    if !token.is_empty() {
         let reply = conn
             .rx
             .recv_timeout(DEADLINE)
@@ -317,6 +327,16 @@ mod tests {
             request: "ok".into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn child_hooks_fall_through_but_named_main_agent_stays_visible() {
+        let mut data = ask();
+        data["agent_type"] = json!("reviewer");
+        assert!(Card::parse(&data).is_some());
+        data["agent_id"] = json!("agent-72");
+        assert!(Card::parse(&data).is_none());
+        assert_eq!(handle(data), json!({}));
     }
 
     #[test]

@@ -41,7 +41,8 @@ impl<'a> Signal<'a> {
                 if input["hook_event_name"] == "Stop" && input.get("hookEventName").is_none() =>
             {
                 let id = input["session_id"].as_str()?;
-                if !(1..=128).contains(&id.len())
+                if crate::observe::children::zcode(input, id)
+                    || !(1..=128).contains(&id.len())
                     || !id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -63,6 +64,9 @@ impl<'a> Signal<'a> {
                 if input["hookEventName"] == "Stop" && input.get("hook_event_name").is_none() =>
             {
                 let id = input["conversationId"].as_str().filter(|s| uuid(s))?;
+                if crate::observe::children::antigravity(input, id) {
+                    return None;
+                }
                 let reason = input["terminationReason"].as_str()?;
                 let idle = input["fullyIdle"].as_bool()?;
                 let (status, summary) = match reason {
@@ -125,12 +129,15 @@ pub fn sanitize(provider: &str, input: &Value) -> Option<Value> {
     Signal::parse(provider, input).map(|event| event.wire)
 }
 
-/// Revalidate on receipt. Every accepted event is a new advisory card with no response path.
+/// Revalidate on receipt. A Stop updates a read-only notice, never a response channel.
 pub fn handle(provider: &str, input: Value) -> Value {
     if let Some(event) = Signal::parse(provider, &input) {
-        let c = bridge::connect(event.agent, event.cwd, event.project());
-        bridge::update(&c.id, event.patch(provider));
-        bridge::closed(&c.id);
+        bridge::notify(
+            event.agent,
+            event.cwd,
+            event.project(),
+            event.patch(provider),
+        );
     }
     json!({})
 }
@@ -142,6 +149,18 @@ mod tests {
         json!({"hookEventName":"Stop","conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
             "cwd":"/workspace/地图","terminationReason":"NO_TOOL_CALL","fullyIdle":true,
             "lastUserInput":"private","error":"private","transcriptPath":"private","modelName":"private"})
+    }
+
+    #[test]
+    fn stop_notifications_drop_descendants_before_ipc() {
+        let mut v = agy();
+        v["rootConversationId"] = v["conversationId"].clone();
+        assert!(sanitize("antigravity", &v).is_some());
+        v["rootConversationId"] = json!("1ab200c0-7867-443c-bff4-da4af5f355e7");
+        assert!(sanitize("antigravity", &v).is_none());
+        let v = json!({"hook_event_name":"Stop","session_id":"s-7","cwd":"/project",
+            "parent_session_id":"s-4"});
+        assert!(sanitize("zcode", &v).is_none());
     }
 
     #[test]

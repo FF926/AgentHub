@@ -22,13 +22,27 @@ function display(raw, max) {
     return chars.length <= max ? s : chars.slice(0, max - 1).join('') + '…';
 }
 
+// The current App session catalog normally contains only top-level tasks.
+// If a host also exposes descendants, check ancestry on both the list and
+// the fresh summary used immediately before dispatch. Forks are independent.
+function delegated(item, id, task) {
+    if (item.isSubagent || item.isSubAgent || item.is_subagent) return true;
+    if (['subagent_child', 'workflow_child', 'nested_workflow_child', 'selection_side_chat'].includes(task)) return true;
+    if (['fork', 'interactive', 'workflow_parent'].includes(task)) return false;
+    return ['parentId', 'parentID', 'parent_id', 'parentSessionId', 'parentSessionID',
+        'parent_session_id', 'rootSessionId', 'rootSessionID', 'root_session_id']
+        .some(k => typeof item[k] === 'string' && item[k].trim() && item[k] !== id);
+}
+
 function usable(row) {
     const ref = row?.session;
+    const task = row?.taskType ?? row?.task_type ?? ref?.taskType ?? ref?.task_type;
     return ref?.kind === 'app' && typeof ref.sessionId === 'string' &&
         ref.sessionId.length <= 128 && SID.test(ref.sessionId) &&
         typeof ref.workspacePath === 'string' && ref.workspacePath.length <= 4096 &&
         !/[\0-\x1f\u202a-\u202e\u2066-\u2069]/.test(ref.workspacePath) &&
         (posix.isAbsolute(ref.workspacePath) || win32.isAbsolute(ref.workspacePath)) &&
+        !delegated(row, ref.sessionId, task) && !delegated(ref, ref.sessionId, task) &&
         !row.archived && Array.isArray(row.availableActions) &&
         row.availableActions.includes('readSession') && row.availableActions.includes('sendToSession');
 }

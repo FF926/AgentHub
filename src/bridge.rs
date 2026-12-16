@@ -1,9 +1,11 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
 mod antigravity;
+mod cards;
 pub(crate) mod desktop;
 mod original;
 mod timeline;
 use crate::codex::is_thread_id as is_uuid;
+pub(crate) use cards::notify;
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
@@ -50,6 +52,7 @@ struct Hub {
     timeline: timeline::State,
     desktop: desktop::State,
     queued: HashMap<String, PendingReply>,
+    hidden_children: HashMap<String, u64>,
     refreshing: bool,
     initialized: bool,
 
@@ -82,6 +85,9 @@ fn mutate<T>(f: impl FnOnce(&mut Hub) -> T) -> T {
         let mut h = guard();
         let before = h.revision;
         let r = f(&mut h);
+        if before != h.revision && h.timeline.focused_id().is_some_and(|id| !h.visible(id)) {
+            h.timeline.close(None);
+        }
         (r, before != h.revision, h.timeline.activate())
     };
     if reader {
@@ -275,17 +281,7 @@ impl Hub {
         }
     }
     fn snapshot(&self) -> Value {
-        let rows = self.shown();
-        let mut visible: Vec<&Value> = rows
-            .values()
-            .filter(|e| {
-                !e.key.as_ref().is_some_and(|k| {
-                    rows.values()
-                        .any(|r| r.sender.is_some() && r.row["sourceId"] == k.as_str())
-                })
-            })
-            .map(|e| &e.row)
-            .collect();
+        let mut visible = self.cards();
         visible.sort_by_key(|r| {
             (
                 match status(r) {
@@ -298,10 +294,14 @@ impl Hub {
                 r["id"].to_string(),
             )
         });
-        let providers = self
-            .inventory
-            .render(&visible, self.testing, self.watch.is_some(), now());
-        let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()});
+        let providers = self.inventory.render(
+            &visible.iter().collect::<Vec<_>>(),
+            self.testing,
+            self.watch.is_some(),
+            now(),
+        );
+        let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"demo":self.testing,"watching":self.watch.is_some()});
+        result["sessions"] = Value::Array(visible);
         desktop::decorate(self, &mut result);
         self.timeline.decorate(&mut result);
         result
@@ -331,8 +331,8 @@ impl Hub {
             for (i,patch) in [
      json!({"agent":"Codex","project":"MindGIS","title":"底图加载与超时重试","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
      json!({"agent":"Claude Code","project":"MindGIS","title":"统一地图投影","lastUser":"把默认投影改成 Web Mercator。","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
-     json!({"agent":"ZCode","project":"标准地图","title":"图幅编号质量检查","lastUser":"检查全省图幅，列出重号和漏号。","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"readonly":true}),
-     json!({"agent":"Antigravity","project":"海洋预警","title":"近岸异常周报","lastUser":"把高优先级的记录单列一页。","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"readonly":true})
+     json!({"agent":"ZCode","project":"标准地图","title":"图幅编号质量检查","lastUser":"检查全省图幅，列出重号和漏号。","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"quota":72,"weekly":58,"resetAt":now()+9500,"weeklyResetAt":now()+378000,"readonly":true}),
+     json!({"agent":"Antigravity","project":"海洋预警","title":"近岸异常周报","lastUser":"把高优先级的记录单列一页。","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"quota":84,"weekly":67,"resetAt":now()+8900,"weeklyResetAt":now()+204000,"readonly":true})
     ].into_iter().enumerate(){
       let id=format!("demo-{}",i+1);let mut row=empty(&id);merge(&mut row,&patch,self.token(),false);row["updated"]=json!(now().saturating_sub([120,300,720,1560][i]));
       if i==3{set_route(&mut row,"agyUnsupported",self.token());}
@@ -351,6 +351,7 @@ impl Hub {
             w.join.thread().unpark();
         }
         self.items.retain(|_, v| v.key.is_none());
+        self.hidden_children.clear();
         self.queued.clear();
         self.refresh_id += 1;
         self.refreshing = false;
@@ -401,21 +402,15 @@ impl Hub {
     fn apply(&mut self, j: &Value) -> Result<(), String> {
         let id = j["id"].as_str().ok_or("缺少会话")?;
         let op = j["op"].as_str().unwrap_or_default();
+        if !self.visible(id) {
+            return Err("会话已变化，请重新选择。".into());
+        }
+        if op == "dismiss" {
+            return self.dismiss_card(id);
+        }
         let token = self.token();
         let demo = self.testing;
-        let delivery_pending = self.desktop.pending(id);
         let e = self.visible_mut().get_mut(id).ok_or("会话已结束")?;
-        if op == "dismiss" {
-            if updatable(&e.row) || original::busy(&e.row) || delivery_pending {
-                return Err("请先完成或拒绝当前请求".into());
-            }
-            let removed = e.row.clone();
-            self.timeline.forget(id);
-            self.desktop.dismiss(id, &removed);
-            self.visible_mut().remove(id);
-            self.changed();
-            return Ok(());
-        }
         let r = &mut e.row;
         let request = j["request"].as_str().unwrap_or_default().to_string();
         if request.is_empty() || r["request"] != request || r["readonly"] == true {
@@ -481,11 +476,14 @@ impl Hub {
         Ok(())
     }
 }
-pub fn connect(agent: &str, cwd: &str, project: &str) -> Connection {
+// Bind a known source before publishing. A separate update would briefly
+// render a second, unnamed card when resuming an observed conversation.
+pub fn connect(agent: &str, cwd: &str, project: &str, initial: Value) -> (Connection, String) {
     mutate(|h| {
         let id = h.token();
         let (tx, rx) = mpsc::channel();
-        if !h.testing && !h.stopping {
+        let mut request = String::new();
+        if !h.testing && !h.stopping && !h.hidden(&initial) {
             let mut row = empty(&id);
             merge(
                 &mut row,
@@ -493,6 +491,8 @@ pub fn connect(agent: &str, cwd: &str, project: &str) -> Connection {
                 String::new(),
                 false,
             );
+            merge(&mut row, &initial, h.token(), false);
+            request = row["request"].as_str().unwrap_or_default().to_owned();
             h.prune(false, 47);
             h.items.insert(
                 id.clone(),
@@ -504,7 +504,7 @@ pub fn connect(agent: &str, cwd: &str, project: &str) -> Connection {
             );
             h.changed()
         }
-        Connection { id, rx }
+        (Connection { id, rx }, request)
     })
 }
 pub fn update(id: &str, delta: Value) -> String {
@@ -626,6 +626,7 @@ fn launch(c: Continuation) -> Result<(), String> {
 }
 fn claim(r: &mut Value, id: &str, text: String) -> Continuation {
     invalidate(r);
+    r["verifyError"] = json!("");
     r["readonly"] = json!(true);
     r["summary"] = json!("正在核对原始会话…");
     Continuation {
@@ -723,6 +724,14 @@ pub fn observed(key: &str, delta: Value) {
         if h.watch.is_none() || h.epoch != WATCH_EPOCH.get() || key.is_empty() {
             return None;
         }
+        if delta["hiddenChild"] == true {
+            h.hide_child(key);
+            return None;
+        }
+        if h.hidden_children.contains_key(key) || h.desktop.suppressed(key, &delta) {
+            return None;
+        }
+        let delta = h.desktop.prefer_live(key, delta);
         let id = h
             .items
             .iter()
@@ -861,7 +870,15 @@ pub fn closed(id: &str) {
 }
 impl Hub {
     fn close_connection(&mut self, id: &str) {
+        if self.items.get(id).is_some_and(|e| self.hidden(&e.row)) {
+            self.timeline.forget(id);
+            self.items.remove(id);
+            self.changed();
+            return;
+        }
         if let Some(e) = self.items.get_mut(id) {
+            let failure =
+                (status(&e.row) == "error" && e.row["liveHook"] != true).then(|| e.row.clone());
             let source = e
                 .sender
                 .take()
@@ -892,6 +909,18 @@ impl Hub {
                         set_route(row, "resume", token);
                         row["summary"] = json!("连接已结束，请确认原客户端的会话状态后再继续。");
                     }
+                    // A failed resume used to be a second card. Keep its
+                    // diagnostic on the reconnectable row, never its authority.
+                    if let Some(failed) = failure.filter(|r| {
+                        r["agent"] == row["agent"]
+                            && row["agyOrigin"] != "conflict"
+                            && (row["cwd"] == r["cwd"] || row["cwd"] == "")
+                            && row["updated"].as_u64() <= r["updated"].as_u64()
+                    }) {
+                        row["verifyError"] = failed["summary"].clone();
+                        row["replyHint"] = failed["summary"].clone();
+                        row["summary"] = failed["summary"].clone();
+                    }
                 }
             }
             self.changed();
@@ -910,6 +939,17 @@ pub fn account(agent: &str, data: Value) {
         }
         h.inventory.account(agent, data);
         h.changed();
+    });
+}
+
+// Status line IPC carries only an invalidation event. Its payload is never
+// used as account data. Stop observation before accepting any further samples.
+pub(crate) fn agy_status(data: Value) {
+    mutate(|h| {
+        if h.watch.is_some() && !h.stopping && !h.testing {
+            h.inventory.account("Antigravity", data);
+            h.changed();
+        }
     });
 }
 
@@ -949,12 +989,7 @@ fn refresh(manual: bool) -> Result<(), String> {
                 if guard().refresh_id != id {
                     return;
                 }
-                crate::usage::refresh();
-                if manual && guard().refresh_id == id {
-                    if let Some(path) = crate::acp::executable("Antigravity") {
-                        crate::usage::refresh_agy(&path);
-                    }
-                }
+                crate::usage::refresh(manual);
             });
             end();
         })

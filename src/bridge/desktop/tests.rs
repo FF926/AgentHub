@@ -114,3 +114,72 @@ fn connection_cannot_send_to_ide_or_ambiguous_transcript() {
         assert!(target(&h, "obs").is_none());
     }
 }
+
+#[test]
+fn stale_db_does_not_replace_a_verified_zcode_task_or_its_reply_target() {
+    let mut h = fixture();
+    let command = send(&h);
+    let id = string(&command, "id");
+    let initial = &h.items[id].row;
+    let key = string(initial, "sourceId");
+    let stale = json!({
+        "agent": ZC, "sourceId": key, "cwd": initial["cwd"],
+        "updated": now() - 660, "status": "stale", "readonly": true,
+        "summary": "近期会话", "title": "旧标题", "lastUser": "旧提问",
+        "tokens": 143, "costUsd": 0.35, "detail": "请在原客户端回复。"
+    });
+    let live = h.desktop.prefer_live(key, stale);
+    assert_eq!(live["status"], "running");
+    assert_eq!(live["lastUser"], "第一条");
+    assert_eq!(live["title"], "地图任务");
+    assert_eq!(live["updated"], initial["updated"]);
+    assert!(live.get("targetKey").is_none());
+    let row = &mut h.items.get_mut(id).unwrap().row;
+    merge(row, &live, String::new(), true);
+    set_route(row, "", String::new());
+    let card = &h.snapshot()["sessions"][0];
+    assert_eq!(card["tokens"], 143);
+    assert_eq!(card["costUsd"], 0.35);
+    assert_eq!(card["detail"], "");
+    assert_eq!(card["relay"], "desktop");
+    assert_eq!(card["request"], command["request"]);
+    h.submit(&command).unwrap();
+    assert_eq!(take(&mut h, ZC, CLIENT)["job"]["sessionId"], ID);
+}
+
+#[test]
+fn zcode_workspace_conflicts_and_expired_peers_cannot_authorize_a_reply() {
+    let mut h = fixture();
+    let key = format!("zcode:{ID}");
+    let stale = json!({"status":"stale", "sourceId":key, "cwd":"other-project"});
+    assert_eq!(h.desktop.prefer_live(&key, stale.clone()), stale);
+    let incomplete = h
+        .desktop
+        .prefer_live(&key, json!({"status":"stale", "sourceId":key, "cwd":""}));
+    assert!(incomplete.get("cwd").is_none());
+    let command = send(&h);
+    h.desktop.peers.get_mut(ZC).unwrap().seen = Instant::now() - LEASE;
+    let stale = json!({"status":"stale", "sourceId":key, "cwd":""});
+    assert_eq!(h.desktop.prefer_live(&key, stale.clone()), stale);
+    assert!(h.submit(&command).is_err());
+}
+
+#[test]
+fn closed_or_child_rows_are_not_reintroduced_by_the_same_desktop_sample() {
+    let mut h = fixture();
+    let rows = h.desktop.peers[ZC].sessions.clone();
+    let key = format!("zcode:{ID}");
+    let second = "zcode:sess_z02";
+    h.hidden_children.insert(key, now());
+    h.desktop.dismiss("unrelated", &rows["sess_z02"]);
+    h.items.clear();
+    sync_rows(&mut h, &rows);
+    assert!(h.items.is_empty());
+    assert!(!h.desktop.suppressed(second, &json!({"updated":now()})));
+    for key in ["antigravity:source", "opencode:source"] {
+        h.desktop
+            .dismiss("id", &json!({"sourceId":key,"updated":10}));
+        assert!(h.desktop.suppressed(key, &json!({"updated":10})));
+        assert!(!h.desktop.suppressed(key, &json!({"updated":11})));
+    }
+}

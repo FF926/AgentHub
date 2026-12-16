@@ -1,7 +1,9 @@
 //! Opt-in, local-only observer. Native change notifications are hints, not a ledger.
 //! A periodic, bounded reconciliation covers startup, missed events and clock changes.
+pub(crate) mod children;
 #[path = "observe/identity.rs"]
 mod identity;
+pub(crate) use identity::uuid as is_uuid;
 #[path = "observe/preview.rs"]
 mod preview;
 pub(crate) use preview::{sensitive, snippet};
@@ -256,7 +258,10 @@ impl Cursor {
                     let early = (len - TAIL)
                         .saturating_sub(head.len() as u64)
                         .min(64 * 1024);
-                    if early > 0 && self.record.title.text().is_empty() {
+                    if early > 0
+                        && self.record.child_id().is_none()
+                        && self.record.title.text().is_empty()
+                    {
                         file.seek(SeekFrom::Start(head.len() as u64))?;
                         let mut start = vec![0; early as usize];
                         file.read_exact(&mut start)?;
@@ -270,6 +275,13 @@ impl Cursor {
                 file.read_exact(&mut byte)?;
                 self.skip = byte[0] != b'\n';
             }
+        }
+        if self.record.child_id().is_some() {
+            self.len = len;
+            self.offset = len;
+            self.modified = Some(modified);
+            self.fingerprint = fingerprint;
+            return Ok(());
         }
         let mut bytes = Vec::new();
         file.seek(SeekFrom::Start(self.offset))?;
@@ -376,8 +388,23 @@ impl Reader {
         type RankedRow<'a> = ((u64, Option<SystemTime>, &'a Path), Option<u64>, Value);
         let mut rows: HashMap<String, RankedRow> = HashMap::new();
         let mut index = transcript::Index::new();
+        // A continuation segment may omit the source, and may be newer
+        // than the original segment. Never index it as a separate root.
+        let children: HashSet<_> = self
+            .files
+            .values()
+            .filter_map(|(_, c)| c.record.child_id().map(|id| format!("codex:{id}")))
+            .collect();
+        for key in &children {
+            if self.sent.remove(key).is_some() {
+                send(key, serde_json::json!({"hiddenChild":true}));
+            }
+        }
         for (path, (src, c)) in &self.files {
             if let Some((id, mut v)) = c.record.snapshot(*src, now) {
+                if children.contains(&id) {
+                    continue;
+                }
                 index
                     .entry(id.clone())
                     .or_default()
@@ -552,6 +579,7 @@ pub fn run(stop: Receiver<()>) {
     let mut last_check = Instant::now();
     let mut extras_at = Instant::now();
     let mut extras_live = HashSet::<String>::new();
+    let mut excluded = HashSet::<String>::new();
     while !stopped(&stop) {
         let now = Instant::now();
         let tick = now >= reconcile;
@@ -637,8 +665,16 @@ pub fn run(stop: Receiver<()>) {
                 return;
             }
             let mut live = HashSet::new();
+            let mut hidden = HashSet::new();
             for (id, v) in rows {
                 extras_live.remove(&id);
+                if v["hiddenChild"] == true {
+                    if !excluded.contains(&id) {
+                        bridge::observed(&id, v);
+                    }
+                    hidden.insert(id);
+                    continue;
+                }
                 if v["status"] == "running" {
                     live.insert(id.clone());
                 }
@@ -651,6 +687,7 @@ pub fn run(stop: Receiver<()>) {
                 );
             }
             extras_live = live;
+            excluded = hidden;
             extras_at =
                 Instant::now() + Duration::from_secs(if extras_live.is_empty() { 15 } else { 5 });
         }

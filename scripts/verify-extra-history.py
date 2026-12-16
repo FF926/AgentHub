@@ -40,6 +40,15 @@ def fixture(root):
             records.extend([answer, answer])
         (logs / "transcript.jsonl").write_bytes(
             "".join(json.dumps(r, ensure_ascii=False)+"\r\n" for r in records).encode("utf8"))
+    brain = root / ".gemini" / "antigravity" / "brain"
+    subagents = brain / "app" / ".system_generated" / "subagents"
+    subagents.mkdir()
+    (subagents / "child.json").write_text('{"conversationId":"child","subagentDescriptor":{}}', encoding="utf8")
+    for ident, meta in (("child", {}), ("nested", {"rootConversationId": "app"})):
+        logs = brain / ident / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
+            json.dumps(dict(type="USER_INPUT", content="HIDDEN", **meta))+"\n", encoding="utf8")
     for agent, file in (("zcode", ".zcode/cli/db/db.sqlite"), ("opencode", ".local/share/opencode/opencode.db")):
         path = root / file
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,6 +60,8 @@ def fixture(root):
                 CREATE TABLE part(message_id TEXT, session_id TEXT, data TEXT, sequence INT);
             """)
             db.execute("INSERT INTO session VALUES(?,?,?,?)", ("test", str(root / "海洋工程"), now, agent+"巡检"))
+            db.execute("ALTER TABLE session ADD COLUMN parent_id TEXT")
+            db.execute("INSERT INTO session VALUES(?,?,?,?,?)", ("child", str(root), now, "HIDDEN", "test"))
             for n, role in enumerate(("user", "assistant")):
                 mid = "mid_" + str(n)
                 data = dict(role=role, finish="stop", time=dict(created=now, completed=now))

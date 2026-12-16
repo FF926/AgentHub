@@ -429,3 +429,16 @@ fn disconnected_desktop_composer_can_copy_but_cannot_send() {
         assert!(submitted(&offline, "never send this").is_none());
     }
 }
+
+#[test]
+fn show_the_reported_period_and_hide_expired_or_duplicate_labels() {
+    let trial =
+        json!({"agent":"ZCode","quota":0,"quotaLabel":"体验","expiresAt":1024,"costUsd":2.34});
+    assert_eq!(period(&trial, false), "体验");
+    assert_eq!(pill_value(&trial, 1023), "0%");
+    assert_eq!(pill_value(&trial, 1024), "$2.34");
+    let month = json!({"agent":"Antigravity","weeklyLabel":"每月","weekly":54});
+    assert_eq!(pill_value(&month, 1023), "每月 54%");
+    let same = json!({"agent":"Codex","project":"卫星","title":"开始处理","lastUser":"开始处理"});
+    assert_ne!(headline(&same), "开始处理");
+}

@@ -78,10 +78,13 @@ jobs:
           "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub
           node scripts/verify-zplugin.mjs --hub target/debug/agenthub
           "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub
+          "$python_bin" scripts/verify-zcode-quota.py --hub target/debug/agenthub
+          "$python_bin" scripts/verify-agy-quota.py --hub target/debug/agenthub --live
       - name: Test quota windows and concurrent ACP sessions with local fixtures
         if: runner.os == 'Linux'
         run: |
           python3 scripts/verify-usage.py --hub target/debug/agenthub
+          python3 scripts/verify-claude-resume.py --hub target/debug/agenthub
           python3 scripts/verify-acp.py --hub target/debug/agenthub
           python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
       - name: Check the native IPC bridge

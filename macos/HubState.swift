@@ -401,28 +401,6 @@ enum Page: Equatable {
         }
     }
 
-    func canStartAlongside(_ row: Session) -> Bool {
-        guard !snapshot.demo && row.cwd.hasPrefix("/") && !row.cwd.hasPrefix("//"),
-              !row.channelBusy && !row.pending else { return false }
-        return snapshot.agents.contains { $0.agent == row.agent && $0.canStart == true }
-    }
-
-    func launchAlongside(_ original: Session, text: String) {
-        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-        guard let row = snapshot.find(original.key), canStartAlongside(row),
-              row.agent == original.agent, row.cwd == original.cwd, row.sourceId == original.sourceId,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              drafts[row.key] == text else {
-            message = "会话或草稿已更新，请重新核对。"
-            return
-        }
-        if perform("start", ["agent": row.agent, "cwd": row.cwd, "text": text]) {
-            drafts.removeValue(forKey: row.key)
-            filter = 0
-            open(.list)
-        }
-    }
-
     func demonstration(_ enable: Bool) {
         if perform("demo", ["enabled": enable]) {
             drafts.removeAll()

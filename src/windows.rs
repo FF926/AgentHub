@@ -389,7 +389,9 @@ impl App {
                 }
                 let last = sessions(&before).iter().find(|v| v["id"] == t["id"]);
                 last.map_or(incoming || pending(t), |v| {
-                    v["status"] != t["status"] || (pending(t) && v["request"] != t["request"])
+                    v["status"] != t["status"]
+                        || (pending(t) && v["request"] != t["request"])
+                        || (incoming && n(t, "hookAt") > n(v, "hookAt"))
                 })
             });
             if let Some(t) = event {
@@ -1309,12 +1311,18 @@ impl App {
         }
         self.chat.bottom();
         let actions = self.layout(self.dpi);
-        for action in ["copy", "context", "latest", "earlier"] {
+        if actions
+            .hits
+            .iter()
+            .any(|(_, c)| matches!(c, Cmd::New | Cmd::Project(_) | Cmd::WithContext(_)))
+        {
+            return false;
+        }
+        for action in ["copy", "latest", "earlier"] {
             let exists = actions.hits.iter().any(|(_, cmd)| {
                 matches!(
                     (action, cmd),
                     ("copy", Cmd::CopyDraft(_))
-                        | ("context", Cmd::WithContext(_))
                         | ("latest", Cmd::Latest(_))
                         | ("earlier", Cmd::LoadEarlier(_))
                 )
@@ -1711,7 +1719,7 @@ impl App {
                             return true;
                         }
                         if local_composer(t) && !can_edit(t) {
-                            self.error = "可复制草稿到原窗口，或选择新建独立会话。".into();
+                            self.error = "原会话未连接。草稿已保留，可复制到原窗口。".into();
                             self.refresh();
                             return true;
                         }

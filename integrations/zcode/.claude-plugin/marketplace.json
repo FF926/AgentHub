@@ -5,7 +5,7 @@
     {
       "name": "agenthub-zcode",
       "description": "授权后同步近期项目、会话和对话，向所选 ZCode 桌面会话发送消息。",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "category": "productivity",
       "source": "./plugins/agenthub-zcode"
     }

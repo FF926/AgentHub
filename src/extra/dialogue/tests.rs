@@ -66,6 +66,31 @@ fn agy_history_orders_filtered_steps_and_strips_private_context() {
     );
     assert!(!json!(p.messages).to_string().contains("internal"));
 }
+#[test]
+fn agy_matches_replayed_step_numbers_but_keeps_identical_new_prompts() {
+    let tmp = Fixture::new();
+    let path = tmp.log("antigravity", "test");
+    let mut f = File::create(&path).unwrap();
+    for e in [
+        json!({"type":"USER_INPUT","step_index":0,"content":"继续"}),
+        json!({"type":"USER_INPUT","stepIndex":"0","content":"继续"}),
+        json!({"type":"USER_INPUT","stepIndex":"1","content":"继续"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":"2","content":"收到"}),
+        json!({"type":"PLANNER_RESPONSE","step_index":2,"content":"收到，已完成"}),
+    ] {
+        writeln!(f, "{e}").unwrap();
+    }
+    drop(f);
+    let p = transcript_history(&path, "test", 3).unwrap();
+    assert!(!p.more);
+    assert_eq!(
+        p.messages
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["继续", "继续", "收到，已完成"]
+    );
+}
 
 #[test]
 fn agy_handles_window_boundaries_and_ambiguous_ids() {

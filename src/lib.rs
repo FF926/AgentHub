@@ -18,6 +18,7 @@ pub use bridge::set_waker;
 pub use ipc::listen;
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
+pub use usage::antigravity::status_line as antigravity_status_line;
 pub fn request(input: Value) -> Value {
     bridge::execute(input).unwrap_or_else(|e| json!({"ok":false,"error":e}))
 }
@@ -38,6 +39,7 @@ fn dispatch(mut data: Value) -> Value {
     }
     let event = data["event"].take();
     match data["provider"].as_str() {
+        Some("antigravity-quota") => usage::antigravity::notify(),
         Some("claude") => process_hook(event),
         Some(p @ ("zcode" | "antigravity")) => signals::handle(p, event),
         _ => json!({}),

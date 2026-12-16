@@ -50,6 +50,69 @@ pub(super) fn matches_session(record: &Value, id: &str) -> bool {
     ["conversationId", "conversation_id"]
         .iter()
         .all(|key| record.get(*key).is_none_or(|actual| actual == id))
+        && !crate::observe::children::antigravity(record, id)
+}
+
+// Native descriptors are written inside the *parent's* generated folder.
+// Never inspect project names or the prompt to determine ancestry.
+pub(super) fn descendants(root: &Path, parent: &str, children: &mut HashSet<String>) {
+    if children.len() >= 512 {
+        return;
+    }
+    let Some(dir) = child(root, &[parent, ".system_generated", "subagents"]) else {
+        return;
+    };
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for entry in files.take(512 - children.len()).flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        if id != parent && plain(&path).is_some_and(|meta| meta.is_file()) {
+            children.insert(id.to_owned());
+        }
+    }
+}
+
+// Earlier CLI transcripts encode the delegating agent as the sender of
+// step zero. Completion messages from a child later in a root must not
+// misclassify the root itself. Never inspect arbitrary user/tool text.
+pub(super) fn delegated_start(record: &Value, id: &str) -> bool {
+    if record["source"] != "SYSTEM"
+        || record["type"] != "SYSTEM_MESSAGE"
+        || dialogue::step_index(record).is_some_and(|n| n != 0)
+    {
+        return false;
+    }
+    let Some(header) = record["content"].as_str().and_then(|s| s.lines().next()) else {
+        return false;
+    };
+    let header = header.trim_start();
+    if !header.starts_with("[Message]")
+        && !header.starts_with("sender=")
+        && !header.starts_with("sender:")
+    {
+        return false;
+    }
+    let Some((_, raw)) = header
+        .split_once("sender=")
+        .or_else(|| header.split_once("sender:"))
+    else {
+        return false;
+    };
+    let sender = raw
+        .trim_start()
+        .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+        .next()
+        .unwrap_or("");
+    crate::observe::is_uuid(sender) && !sender.eq_ignore_ascii_case(id)
 }
 
 pub(crate) fn agy_cli_idle(session: &str) -> bool {

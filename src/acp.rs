@@ -60,15 +60,73 @@ fn find(name: &str) -> Option<PathBuf> {
         .map(|d| d.join(format!("{}{}", name, env::consts::EXE_SUFFIX)))
         .find(|p| valid(p))
 }
+
+// The IDE also installs a launcher named agy. Reject that candidate and
+// continue searching: shortcuts started from Finder/Explorer often don't
+// inherit the PATH that points to the actual CLI.
+fn agy_cli(p: &Path, explicit: bool) -> bool {
+    if !valid(p) {
+        return false;
+    }
+    let Ok(real) = fs::canonicalize(p) else {
+        return false;
+    };
+    if real.components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "antigravity.app" | "antigravity ide.app" | "resources" | "antigravity ide"
+            )
+        })
+    }) {
+        return false;
+    }
+    // Allow a user-selected wrapper. For implicit discoveries, a shell
+    // launcher must be Homebrew's antigravity-cli wrapper.
+    if cfg!(unix) && !explicit {
+        let mut bytes = [0; 4096];
+        let Ok(n) = fs::File::open(real).and_then(|mut f| f.read(&mut bytes)) else {
+            return false;
+        };
+        if bytes.starts_with(b"#!") {
+            let script = String::from_utf8_lossy(&bytes[..n]);
+            return script.contains("/Caskroom/antigravity-cli/") && script.contains("exec ");
+        }
+    }
+    true
+}
+fn find_agy() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("AGENTHUB_AGY").map(PathBuf::from) {
+        return agy_cli(&p, true).then_some(p);
+    }
+    let mut paths = dirs();
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        paths.push(PathBuf::from(local).join("agy/bin"));
+    }
+    // https://antigravity.google/docs/ide/extensions/vscode/
+    // The extension may already have installed the shared agy backend.
+    if let Some(base) = env::var_os("GEMINI_CLI_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|p| PathBuf::from(p).join(".gemini"))
+        })
+    {
+        paths.push(base.join("bin"));
+    }
+    paths
+        .into_iter()
+        .map(|dir| dir.join(if cfg!(windows) { "agy.exe" } else { "agy" }))
+        .find(|p| agy_cli(p, false))
+}
 fn js(path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("js") || s.eq_ignore_ascii_case("mjs"))
 }
 pub fn executable(agent: &str) -> Option<PathBuf> {
     let path = match agent {
-        "Antigravity" => env::var_os("AGENTHUB_AGY")
-            .map(PathBuf::from)
-            .or_else(|| find("agy"))?,
+        "Antigravity" => return find_agy(),
         "ZCode" => env::var_os("AGENTHUB_ZCODE_ACP")
             .map(PathBuf::from)
             .or_else(|| find("zcode-acp"))
@@ -80,20 +138,6 @@ pub fn executable(agent: &str) -> Option<PathBuf> {
             })?,
         _ => return None,
     };
-    if agent == "Antigravity" {
-        // IDE launch shims cannot service ACP or a /usage request.
-        let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if real.components().any(|c| {
-            c.as_os_str().to_str().is_some_and(|s| {
-                matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "antigravity.app" | "antigravity ide.app" | "resources" | "antigravity ide"
-                )
-            })
-        }) {
-            return None;
-        }
-    }
     if agent == "ZCode" && js(&path) {
         return (path.is_absolute() && path.is_file() && find("node").is_some()).then_some(path);
     }
@@ -446,20 +490,18 @@ fn launch(
     message: String,
     target: Option<(String, restore::Lease)>,
 ) -> Result<(), String> {
-    let c = bridge::connect(
+    let initial = target.as_ref().map_or(Value::Null, |(sid, _)| {
+        json!({"sourceId":format!("antigravity:{sid}"), "status":"running","summary":"正在重新核对 Antigravity 原会话…"})
+    });
+    let (c, _) = bridge::connect(
         agent,
         &cwd,
         Path::new(&cwd)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&cwd),
+        initial,
     );
-    if let Some((sid, _)) = &target {
-        bridge::update(
-            &c.id,
-            json!({"sourceId":format!("antigravity:{sid}"), "status":"running","summary":"正在重新核对 Antigravity 原会话…"}),
-        );
-    }
     let id = c.id.clone();
     let agent = agent.to_owned();
     thread::Builder::new()

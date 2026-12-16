@@ -87,6 +87,7 @@ fn main() {
                 )
             }
         }
+        Some("--antigravity-statusline") => agenthub::antigravity_status_line(),
         Some("--antigravity-sidecar") => agenthub::sidecar::run(),
         Some(action @ ("--install-antigravity" | "--remove-antigravity" | "--export-zcode")) => {
             let op = match action {

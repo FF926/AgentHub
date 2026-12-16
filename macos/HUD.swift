@@ -153,8 +153,8 @@ private struct Peek: View {
     var body: some View {
         HStack(spacing: 11) {
             Text(item.agent).fontWeight(.semibold)
-            amount("5h", item.primary)
-            amount("周", item.secondary)
+            amount(item.shortCaption, item.primary)
+            amount(item.longCaption, item.secondary)
             if let price = item.price { Text(price).foregroundColor(.honey) }
         }
         .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
@@ -610,7 +610,6 @@ private struct AgyComposer: View {
     @ObservedObject var hub: HubState
     let row: Session
     @Binding var draft: String
-    @Binding var create: AgyDraft?
     @Binding var confirm: String?
     @State private var copied = false
 
@@ -629,12 +628,6 @@ private struct AgyComposer: View {
         copied = hub.copyAgyDraft(row.key)
     }
 
-    private func prepare(_ withContext: Bool) {
-        guard let directory = hub.chooseAgyFolder(row),
-              let proposed = hub.previewAgy(row, withContext: withContext) else { return }
-        create = AgyDraft(directory: directory, text: proposed, withContext: withContext)
-    }
-
     private var actions: some View {
         HStack(spacing: 10) {
             if !copyOnly {
@@ -646,17 +639,7 @@ private struct AgyComposer: View {
                 Button("查看接入") { hub.usageAnchor = row.agent; hub.open(.usage) }
             }
             Spacer(minLength: 2)
-            if row.relay == "agyUnsupported" && row.history?.isEmpty == false && hub.canCreateAgy(row) && row.historyLoading != true {
-                Menu("新建会话") {
-                    Button("独立新会话…") { prepare(false) }
-                    Button("带上下文新建…") { prepare(true) }
-                }.menuStyle(.borderlessButton).fixedSize()
-            } else {
-                Button("新建会话…") {
-                    if hub.canCreateAgy(row) { prepare(false) }
-                    else { hub.selectedAgent = row.agent; hub.open(.start) }
-                }.disabled(row.verifying || hub.snapshot.demo)
-            }
+
         }
         .buttonStyle(.plain).foregroundColor(.sky).font(.system(size: 12, weight: .medium))
         .frame(minHeight: 25)
@@ -688,7 +671,6 @@ private struct Detail: View {
     @ObservedObject var hub: HubState
     let key: RequestKey
     @State private var draftToConfirm: String?
-    @State private var separate = false
     @State private var showIdentity = false
     @State private var agyDraft: AgyDraft?
     @State private var showEarlierTurns = false
@@ -724,6 +706,13 @@ private struct Detail: View {
         }.padding(.horizontal, 7).padding(.vertical, 11)
     }
 
+    private func prepareIndependent(_ row: Session) {
+        guard let directory = hub.chooseAgyFolder(row),
+              let text = hub.previewAgy(row, withContext: true) else { return }
+        showIdentity = false
+        agyDraft = AgyDraft(directory: directory, text: text, withContext: true)
+    }
+
     private func metadata(_ row: Session) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("会话来源").font(.headline)
@@ -737,6 +726,10 @@ private struct Detail: View {
                 Button("在访达中显示目录") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.cwd)])
                 }
+            }
+            if row.externalAgy && row.relay == "agyUnsupported" && row.history?.isEmpty == false
+                && hub.canCreateAgy(row) && row.historyLoading != true {
+                Button("带上下文另建独立会话…") { prepareIndependent(row) }
             }
             if row.removable {
                 Button("移出列表") { showIdentity = false; hub.remove(row) }
@@ -795,8 +788,7 @@ private struct Detail: View {
 
     private func confirmation(_ row: Session, _ text: String) -> some View {
         let note: String
-        if separate { note = "将在同一目录创建独立会话，不继承原会话记录。" }
-        else if row.originalDesktop {
+        if row.originalDesktop {
             note = row.delivery == "unknown" ?
                 "上次发送结果未知。请确认原会话未收到消息，再决定是否发送。" :
                 "发到 \(row.agent) 桌面的当前会话。沿用原会话的上下文和权限，可能消耗额度。"
@@ -806,7 +798,7 @@ private struct Detail: View {
         else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
         else { note = "本机 CLI 将立即继续此会话，可能消耗额度。" }
         return VStack(alignment: .leading, spacing: 8) {
-            Text(separate ? "新建 \(row.agent) 会话" : "\(row.agent)  ·  #\(row.threadTag)")
+            Text("\(row.agent)  ·  #\(row.threadTag)")
                 .font(.headline)
             if row.originalDesktop {
                 Text(row.conversationTitle).lineLimit(1).help(row.conversationTitle).foregroundColor(.dim)
@@ -821,28 +813,24 @@ private struct Detail: View {
             HStack {
                 Button("返回编辑") { draftToConfirm = nil }.buttonStyle(Chip())
                 Spacer()
-                Button(separate ? "新建并发送" : (row.relay == "queue" ? "确认排队" : "确认发送")) {
+                Button(row.relay == "queue" ? "确认排队" : "确认发送") {
                     draftToConfirm = nil
-                    if separate { hub.launchAlongside(row, text: text) }
-                    else { hub.submit(key, confirmedText: text) }
+                    hub.submit(key, confirmedText: text)
                 }.buttonStyle(Chip(fg: .black, bg: .running))
-                    .disabled(separate ? draft.wrappedValue != text : hub.answer(for: row) != text)
+                    .disabled(hub.answer(for: row) != text)
             }
         }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
     }
 
     private func compose(_ row: Session) -> some View {
         let verify = row.relay == "verify" || row.verifying
-        let ready = !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let eligible = separate ? ready && hub.canStartAlongside(row) :
-            (verify ? row.canVerify : hub.answer(for: row) != nil)
-        let label = separate ? "同项目新会话" : (row.status == "question" ? "提交回答" : row.replyTitle)
-        let prompt = separate ? "发送到同项目的新会话…" : (verify ? "先写消息，连接后再确认发送…" : "回复 \(row.agent)…")
+        let eligible = verify ? row.canVerify : hub.answer(for: row) != nil
+        let label = row.status == "question" ? "提交回答" : row.replyTitle
+        let prompt = verify ? "先写消息，连接后再确认发送…" : "回复 \(row.agent)…"
         return ReplyEditor(hub: hub, text: draft, label: label, valid: eligible,
                            placeholder: prompt, busy: row.verifying) {
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-            if separate { draftToConfirm = draft.wrappedValue }
-            else if verify { hub.verify(key) }
+            if verify { hub.verify(key) }
             else if row.needsConfirmation { draftToConfirm = hub.answer(for: row) }
             else { hub.submit(key) }
         }
@@ -858,7 +846,7 @@ private struct Detail: View {
         } else if let draftToConfirm {
             confirmation(row, draftToConfirm)
         } else if row.externalAgy {
-            AgyComposer(hub: hub, row: row, draft: draft, create: $agyDraft, confirm: $draftToConfirm)
+            AgyComposer(hub: hub, row: row, draft: draft, confirm: $draftToConfirm)
         } else if row.relay == "queued" {
             HStack {
                 Label(row.guidance, systemImage: "clock").foregroundColor(.honey)
@@ -896,37 +884,29 @@ private struct Detail: View {
                 Spacer()
             }
         } else {
-            let fallback = hub.canStartAlongside(row) && (row.readonly || row.canVerify)
-            if !row.guidance.isEmpty && !separate && row.guidance != hub.message {
+            if !row.guidance.isEmpty && row.guidance != hub.message {
                 Text(row.guidance).font(.system(size: 12))
                     .foregroundColor(row.delivery == "accepted" ? .running :
                         (row.verifyError?.isEmpty == false || row.delivery == "unknown" || row.delivery == "rejected" ? .honey : .dim))
                     .lineLimit(3).help(row.guidance).textSelection(.enabled)
             }
-            if fallback || (row.canVerify && row.relay != "verify") || (row.readonly && !row.verifying) {
+            if (row.canVerify && row.relay != "verify") || (row.readonly && !row.verifying) {
                 HStack(spacing: 12) {
-                    if separate {
-                        Text("新会话不会继承上文").foregroundColor(.honey)
-                        Spacer()
-                        Button("返回原会话") { separate = false }
-                    } else {
-                        if row.canVerify && row.relay != "verify" {
-                            Button("连接原会话") { hub.verify(key) }
-                        }
-                        if row.readonly && row.agent == "ZCode" && !hub.snapshot.demo {
-                            Button("设置原会话回复") { hub.open(.settings) }
-                        } else if row.readonly {
-                            Button("检查接入状态") {
-                                hub.usageAnchor = row.agent
-                                hub.open(.usage)
-                            }
-                        }
-                        Spacer()
-                        if fallback { Button("同项目新会话") { separate = true } }
+                    if row.canVerify && row.relay != "verify" {
+                        Button("连接原会话") { hub.verify(key) }
                     }
+                    if row.readonly && row.agent == "ZCode" && !hub.snapshot.demo {
+                        Button("设置原会话回复") { hub.open(.settings) }
+                    } else if row.readonly {
+                        Button("检查接入状态") {
+                            hub.usageAnchor = row.agent
+                            hub.open(.usage)
+                        }
+                    }
+                    Spacer()
                 }.buttonStyle(.plain).foregroundColor(.sky).font(.system(size: 12)).frame(minHeight: 26)
             }
-            if separate || row.editable || row.verifying || row.relay == "verify" {
+            if row.editable || row.verifying || row.relay == "verify" {
                 compose(row)
             }
         }
@@ -975,13 +955,11 @@ private struct Detail: View {
         }
         .onChange(of: key) { _ in
             draftToConfirm = nil
-            separate = false
             showEarlierTurns = false
             showIdentity = false
         }
         .onChange(of: hub.snapshot.find(key)?.relay) { _ in
             draftToConfirm = nil
-            separate = false
         }
     }
 }
@@ -1046,8 +1024,8 @@ private struct AgentUsage: View {
         VStack(alignment: .leading, spacing: 5) {
             heading
             if item.primary != nil || item.secondary != nil {
-                PeriodMeter(title: "5 小时", value: item.primary, reset: item.resetAt)
-                PeriodMeter(title: "每周", value: item.secondary, reset: item.weeklyResetAt)
+                PeriodMeter(title: item.shortPeriod, value: item.primary, reset: item.resetAt)
+                PeriodMeter(title: item.longPeriod, value: item.secondary, reset: item.weeklyResetAt)
             }
             HStack(spacing: 7) {
                 if let source = item.source, !source.isEmpty { Text(source) }
@@ -1059,6 +1037,10 @@ private struct AgentUsage: View {
                     Text("\(tokens.formatted()) tokens").monospacedDigit()
                 }
             }.font(.system(size: 11)).foregroundColor(.dim)
+            if more, item.leadingPercent != nil, let detail = item.usageDetail, !detail.isEmpty {
+                Text(detail).foregroundColor(.white).font(.system(size: 12)).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let error = item.usageError, !error.isEmpty {
                 Text(error).foregroundColor(.honey).font(.system(size: 12))
                     .fixedSize(horizontal: false, vertical: true)

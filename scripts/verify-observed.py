@@ -61,6 +61,11 @@ def fixture(root):
         # Keep CRLF and actual UTF-8 bytes constant across hosts.
         path.write_bytes("".join(json.dumps(r, ensure_ascii=False) + "\r\n" for r in records).encode("utf8"))
         threads[thread] = (turn, user, assistant, expected)
+        child = str(uuid.uuid4())
+        header.update(id=child, session_id=thread, source=dict(subagent=dict(thread_spawn=dict(
+            parent_thread_id=thread, depth=1))))
+        path = logs / f"rollout-2026-12-15T11-31-5{i}-{child}.jsonl"
+        path.write_bytes("".join(json.dumps(r) + "\n" for r in records[:2]).encode("utf8"))
     return project, threads
 
 

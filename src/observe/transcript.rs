@@ -131,6 +131,7 @@ fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -
         .filter(|s| identity::uuid(s))
         .peekable();
     if value["type"] != "session_meta"
+        || children::codex(p)
         || ids.peek().is_none()
         || !ids.all(|s| s.eq_ignore_ascii_case(id))
         || p["creator_account_id"].as_str().map(|s| hash(&s)) != account
@@ -144,7 +145,9 @@ fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -
 struct Chat {
     items: Vec<Value>,
     seen: HashSet<u64>,
-    previous: Option<(u64, u64)>,
+    turn: Option<u64>,
+    occurrences: HashMap<u64, usize>,
+    previous: Option<(u64, u8)>,
     partial: bool,
 }
 
@@ -173,14 +176,26 @@ impl Chat {
             {
                 return;
             }
-            if v["type"] == "event_msg"
-                && matches!(p["type"].as_str(), Some("task_started" | "turn_started"))
-            {
+            if v["type"] == "event_msg" {
+                // The reader visits a completed turn from its end to its start.
+                self.turn = match p["type"].as_str() {
+                    Some("task_started" | "turn_started") => None,
+                    Some("task_complete" | "turn_complete" | "turn_completed") => p["turn_id"]
+                        .as_str()
+                        .filter(|id| identity::uuid(id))
+                        .map(|id| hash(&id.to_ascii_lowercase())),
+                    _ => return self.add_visible(source, &v),
+                };
+                self.occurrences.clear();
                 self.previous = None;
                 return;
             }
         }
-        let Some((role, text)) = preview::visible(source, &v) else {
+        self.add_visible(source, &v);
+    }
+    fn add_visible(&mut self, source: Source, v: &Value) {
+        let p = &v["payload"];
+        let Some((role, text)) = preview::visible(source, v) else {
             return;
         };
         let role = match role {
@@ -191,30 +206,64 @@ impl Chat {
             .as_str()
             .and_then(crate::usage::event_time)
             .unwrap_or_default();
-        // One Codex message often appears as response_item, event_msg and
-        // item_completed. Collapse mirrors without merging separate turns.
-        let fingerprint = hash(&(role, text.trim()));
-        let projection = hash(&(v["type"].as_str(), p["type"].as_str()));
-        if source == Source::Codex
-            && self
-                .previous
-                .is_some_and(|(fp, kind)| fp == fingerprint && kind != projection)
-        {
-            return;
-        }
-        self.previous = Some((fingerprint, projection));
-        let uid = match source {
-            Source::Claude => v["uuid"].as_str().or_else(|| v["message"]["id"].as_str()),
-            Source::Codex => p["item"]["id"].as_str().or_else(|| p["id"].as_str()),
+        // Windows can represent the same input with CRLF in one projection
+        // and LF in another. Compare unredacted content before masking.
+        let fingerprint = if text.contains('\r') {
+            hash(&(role, text.trim().replace("\r\n", "\n").as_str()))
+        } else {
+            hash(&(role, text.trim()))
         };
-        if (uid.is_some() || v["timestamp"].is_string())
-            && !self.seen.insert(hash(&(
-                role,
-                fingerprint,
-                uid,
-                uid.is_none().then_some(v["timestamp"].as_str()),
-            )))
-        {
+        if source == Source::Codex {
+            // Each message may appear once per projection. Seeing the same
+            // projection again starts a distinct message, even for "继续".
+            let projection = match p["type"].as_str() {
+                Some("message") => 1,
+                Some("item_completed") => 2,
+                _ => 4,
+            };
+            if let Some((fp, kinds)) = &mut self.previous {
+                if *fp == fingerprint && *kinds & projection == 0 {
+                    *kinds |= projection;
+                    return;
+                }
+            }
+            self.previous = Some((fingerprint, projection));
+            if let Some(turn) = self.turn {
+                // A newer rollout segment can replay complete earlier turns
+                // with different timestamps. Preserve repeated text *within*
+                // each turn by counting occurrences, not just distinct bodies.
+                let ordinal = self.occurrences.entry(fingerprint).or_default();
+                *ordinal += 1;
+                if !self.seen.insert(hash(&(turn, fingerprint, *ordinal))) {
+                    return;
+                }
+            }
+        }
+        // Claude can revise the same UUID as it streams. Distinct UUIDs
+        // with the same content are independent messages.
+        let key = match source {
+            Source::Claude => v["uuid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|uid| hash(&(role, uid)))
+                .or_else(|| {
+                    v["message"]["id"]
+                        .as_str()
+                        .map(|uid| hash(&(fingerprint, uid)))
+                }),
+            Source::Codex => p["item"]["id"]
+                .as_str()
+                .or_else(|| p["id"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|uid| hash(&(fingerprint, uid))),
+        }
+        .or_else(|| {
+            if self.turn.is_some() {
+                return None;
+            }
+            v["timestamp"].as_str().map(|at| hash(&(fingerprint, at)))
+        });
+        if key.is_some_and(|k| !self.seen.insert(k)) {
             return;
         }
         if let Some(row) = message(role, &text, at) {
@@ -232,6 +281,8 @@ impl Chat {
         limit: usize,
         budget: &mut u64,
     ) -> io::Result<()> {
+        self.turn = None;
+        self.previous = None;
         let mut end = file.metadata()?.len();
         while end > start && self.items.len() <= limit && *budget > 0 {
             let bytes = (end - start).min(CHUNK).min(*budget);

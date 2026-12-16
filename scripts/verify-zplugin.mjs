@@ -131,6 +131,15 @@ async function mockApi() {
     await notSent({ ...message('bad-key'), targetKey: '0'.repeat(32) });
     await notSent({ ...message('action'), kind: 'approve' });
     await notSent(message('blank', ' '));
+    control.summary.parentSessionId = 'sess_root';
+    await notSent(message('child'));
+    assert.deepEqual(await bridge.snapshot(), []);
+    delete control.summary.parentSessionId;
+    control.visible.push({ ...control.summary, session: { ...control.ref, sessionId: 'sess_work', rootSessionId: sessionId } });
+    control.summary.forkedFromSessionId = 'sess_previous';
+    control.summary.rootSessionId = sessionId;
+    assert.deepEqual((await bridge.snapshot()).map(s => s.sessionId), [sessionId]);
+    control.visible.pop();
     control.summary.archived = true;
     await notSent(message('archived'));
     control.summary.archived = false;

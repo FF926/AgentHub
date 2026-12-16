@@ -137,15 +137,16 @@ pub fn start(cwd: String, session: Option<String>, text: String) -> Result<(), S
         None => new_id()?,
     };
     let project = dir.file_name().and_then(|s| s.to_str()).unwrap_or(&cwd);
-    let conn = bridge::connect(AGENT, &cwd, project);
+    let (conn, _) = bridge::connect(
+        AGENT,
+        &cwd,
+        project,
+        json!({"sourceId":format!("claude:{sid}"),"summary":"正在启动 Claude Code…"}),
+    );
     if conn.id.is_empty() || matches!(conn.rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
         return Err("建立 Claude Code 会话失败，请退出演示后重试。".into());
     }
     let id = conn.id.clone();
-    bridge::update(
-        &id,
-        json!({"sourceId":format!("claude:{sid}"),"summary":"正在启动 Claude Code…"}),
-    );
     thread::Builder::new()
         .name("claude-conversation".into())
         .spawn(move || {

@@ -20,7 +20,7 @@ pub(super) struct Record {
     turn_id: String,
     preview: Preview,
     pub(super) title: Title,
-    identity_hint: &'static str,
+    child: bool,
     pub(super) account: Option<u64>,
     cwd: String,
     status: &'static str,
@@ -43,7 +43,14 @@ fn identifier(id: &str) -> bool {
 }
 
 impl Record {
+    pub(super) fn child_id(&self) -> Option<&str> {
+        (self.child && !self.id.is_empty()).then_some(&self.id)
+    }
+
     pub fn line(&mut self, source: Source, line: &[u8], mtime: u64, header_only: bool) {
+        if self.child {
+            return;
+        }
         let line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             self.partial = true;
@@ -61,18 +68,16 @@ impl Record {
                 // A fork can include its parent's header later in the transcript.
                 if self.id.is_empty() {
                     self.account = payload["creator_account_id"].as_str().map(|s| hash(&s));
-                    if payload["parent_thread_id"].is_string()
-                        || payload["source"]["subagent"].is_object()
-                    {
-                        self.identity_hint = "这是子智能体会话，请从主会话发送消息。";
-                    }
+                    self.child = super::children::codex(payload);
                 }
                 Some((id, &payload["cwd"]))
             }
             Source::Codex if ty == "turn_context" && self.cwd.is_empty() => {
                 Some((&Value::Null, &payload["cwd"]))
             }
-            Source::Claude if v["isSidechain"] == true || ty.starts_with("api-request") => return,
+            Source::Claude if super::children::claude(&v) || ty.starts_with("api-request") => {
+                return
+            }
             Source::Claude => Some((&v["sessionId"], &v["cwd"])),
             _ => None,
         };
@@ -91,6 +96,9 @@ impl Record {
                         id.to_owned()
                     };
                 }
+            }
+            if self.child {
+                return;
             }
             if let Some(cwd) = cwd.as_str().filter(|cwd| {
                 !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
@@ -170,7 +178,7 @@ impl Record {
     // Sample just the beginning of a large file for the title. Never let early
     // content affect the newest turn's identity, quota, status or progress.
     pub fn leading(&mut self, source: Source, bytes: &[u8]) {
-        if self.id.is_empty() {
+        if self.child || self.id.is_empty() {
             return;
         }
         for line in bytes.split_inclusive(|b| *b == b'\n') {
@@ -182,7 +190,7 @@ impl Record {
             };
             match source {
                 Source::Claude
-                    if v["isSidechain"] == true
+                    if super::children::claude(&v)
                         || v["sessionId"]
                             .as_str()
                             .is_none_or(|id| !self.id.eq_ignore_ascii_case(id)) =>
@@ -438,7 +446,7 @@ impl Record {
     }
 
     pub fn snapshot(&self, source: Source, now: u64) -> Option<(String, Value)> {
-        if self.status.is_empty() || self.id.is_empty() {
+        if self.child || self.status.is_empty() || self.id.is_empty() {
             return None;
         }
         let (prefix, agent) = match source {
@@ -475,7 +483,6 @@ impl Record {
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
         row["title"] = json!(self.title.text());
         row["turnId"] = json!(self.turn_id);
-        row["identityHint"] = json!(self.identity_hint);
         row["lastUser"] = json!(self.preview.user);
         row["lastAssistant"] = json!(self.preview.assistant);
         if let Some(total) = self.cost {

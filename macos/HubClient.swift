@@ -34,6 +34,7 @@ struct Session: Decodable, Identifiable {
     let title, delivery, deliveryHint: String?
     let verified: Bool?
     let agyOrigin: String?
+    let hookAt: UInt64?
     let history: [HistoryMessage]?
     let historyMore, historyLoading: Bool?
     let historyLimit: Int?
@@ -51,7 +52,7 @@ struct Session: Decodable, Identifiable {
     }
     var sendingDesktop: Bool { delivery == "pending" }
     var conversationTitle: String {
-        if let name = title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        if let name = title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, name != promptPreview, name != project { return name }
         return agent + " · #" + threadTag
     }
     var promptPreview: String {
@@ -209,6 +210,7 @@ struct Session: Decodable, Identifiable {
         guard pending || status == "done" || status == "error" || (status == "stale" && liveHook == true) else { return false }
         if let previous {
             return previous.status != status || (pending && previous.request != request)
+                || (liveHook == true && (hookAt ?? 0) > (previous.hookAt ?? 0))
         }
         return pending || liveHook == true || (!readonly && status == "error")
     }
@@ -226,15 +228,27 @@ struct AgentInfo: Decodable, Identifiable {
     var quotaAt, weeklyAt, resetAt, weeklyResetAt: Double?
     var tokens: UInt64?
     var usageError, hint, source: String?
+    var quotaLabel, weeklyLabel, usageDetail: String?
+    var expiresAt: Double?
+    var shortPeriod: String { quotaLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "5 小时" }
+    var longPeriod: String { weeklyLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "每周" }
+    var shortCaption: String { shortPeriod == "5 小时" ? "5h" : shortPeriod }
+    var longCaption: String { ["每周", "本周"].contains(longPeriod) ? "周" : longPeriod }
+    private func current(_ value: Double?, _ reset: Double?) -> Int? {
+        let now = Date().timeIntervalSince1970
+        if let end = expiresAt, end > 0, end <= now { return nil }
+        if let end = reset, end > 0, end <= now { return nil }
+        return Self.percent(value)
+    }
 
     var id: String { agent }
     var iconName: String { agent == "Claude Code" ? "claude" : agent.lowercased() }
-    var primary: Int? { Self.percent(quota) }
-    var secondary: Int? { Self.percent(weekly) }
+    var primary: Int? { current(quota, resetAt) }
+    var secondary: Int? { current(weekly, weeklyResetAt) }
     var leadingPercent: Int? { primary ?? secondary }
     var stripValue: String? {
         if let primary { return "\(primary)%" }
-        if let secondary { return "周 \(secondary)%" }
+        if let secondary { return "\(longCaption) \(secondary)%" }
         return price
     }
     var stripWidth: CGFloat {
@@ -247,12 +261,13 @@ struct AgentInfo: Decodable, Identifiable {
     }
     var subtitle: String {
         if available == true { return canStart == true ? "可新建" : "已检测到 CLI" }
+        if leadingPercent != nil { return "已读额度" }
         return detected == true ? "已发现记录" : "未检测到"
     }
     var summary: String {
         var labels = [agent]
-        if let primary { labels.append("5 小时剩余 \(primary)%") }
-        if let secondary { labels.append("周额度剩余 \(secondary)%") }
+        if let primary { labels.append("\(shortPeriod)剩余 \(primary)%") }
+        if let secondary { labels.append("\(longPeriod)剩余 \(secondary)%") }
         if let price { labels.append("费用 \(price)") }
         if labels.count == 1 { labels.append("暂无额度或费用") }
         return labels.joined(separator: " · ")

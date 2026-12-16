@@ -360,7 +360,12 @@ type Sessions = HashMap<String, Session>;
 // Only project a bounded name and a visible user prompt for each card.
 // Do not retain any raw message JSON, assistant text or tool arguments.
 // Rowid windows avoid scanning the whole database even on long-lived accounts.
+#[cfg(test)]
 fn database(db: &Db, zcode: bool) -> Sessions {
+    database_rows(db, zcode, &mut HashSet::new())
+}
+
+fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions {
     let mut sessions = Sessions::new();
     let mut selected = HashSet::new();
     for (st, mt) in [("session_v2", "session_message"), ("session", "message")] {
@@ -387,17 +392,58 @@ fn database(db: &Db, zcode: bool) -> Sessions {
             .find(|key| cols.contains(*key))
             .unwrap_or("NULL");
         let mut cond = String::new();
-        for name in ["time_archived", "time_deleted", "parent_id"] {
+        for name in ["time_archived", "time_deleted"] {
             if cols.contains(name) {
                 cond.push_str(&format!(" AND {name} IS NULL"))
             }
         }
+        // ZCode stores user forks in parent_id too. Its task_type and
+        // task-link table identify actual delegated agents and workflow
+        // nodes. OpenCode/legacy databases only provide the parent field.
+        let mut delegated = Vec::new();
+        if zcode && st == "session" && db.columns("session_task_link").contains("child_session_id")
+        {
+            delegated.push(
+                "EXISTS (SELECT 1 FROM session_task_link lk WHERE lk.child_session_id=session.id)"
+                    .to_owned(),
+            );
+        }
+        let typed = zcode && cols.contains("task_type");
+        if typed {
+            delegated.push("task_type IN ('selection_side_chat','subagent_child','workflow_child','nested_workflow_child')".to_owned());
+        }
+        for field in ["parent_id", "parent_session_id"] {
+            if cols.contains(field) {
+                let fallback = if typed {
+                    " AND coalesce(task_type,'') NOT IN ('fork','interactive','workflow_parent')"
+                } else {
+                    ""
+                };
+                delegated.push(format!(
+                    "(coalesce({field},'')<>'' AND {field}<>id{fallback})"
+                ));
+            }
+        }
+        let delegated = if delegated.is_empty() {
+            "0".to_owned()
+        } else {
+            delegated.join(" OR ")
+        };
         let sql = format!(
-            "SELECT id,{dir},{updated},{title} FROM {st}
+            "SELECT id,{dir},{updated},{title},CASE WHEN {delegated} THEN 1 ELSE 0 END FROM {st}
                            WHERE 1{cond} ORDER BY rowid DESC LIMIT 256"
         );
         db.query(&sql, |s| {
             if valid_id(s.text(0)) {
+                if s.n(4) == 1 {
+                    if !sessions.contains_key(s.text(0)) {
+                        hidden.insert(s.text(0).to_owned());
+                    }
+                    return;
+                }
+                if hidden.contains(s.text(0)) {
+                    return;
+                }
                 let cwd = s.text(1);
                 sessions
                     .entry(s.text(0).to_owned())
@@ -517,7 +563,27 @@ fn database(db: &Db, zcode: bool) -> Sessions {
 }
 
 fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
+    transcript_row(path, time, id, &mut HashSet::new())
+}
+
+fn transcript_row(
+    path: &Path,
+    time: u64,
+    id: &str,
+    hidden: &mut HashSet<String>,
+) -> Option<Session> {
     let mut file = antigravity::read_log(path)?;
+    let mut initial = true;
+    let mut valid = |v: &Value, starts_at_head: bool| {
+        if (initial && starts_at_head && antigravity::delegated_start(v, id))
+            || crate::observe::children::antigravity(v, id)
+        {
+            hidden.insert(id.to_owned());
+            return false;
+        }
+        initial = false;
+        antigravity::matches_session(v, id)
+    };
     let len = file.metadata().ok()?.len();
     let offset = len.saturating_sub(TRANSCRIPT_BYTES);
     let mut row = Session {
@@ -527,14 +593,14 @@ fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
     if offset > 0 {
         // Large logs usually put the first prompt and project before the
         // tail window. Read a small head only, never count these tokens twice.
-        let mut start = vec![0; offset.min(64 * 1024) as usize];
+        let mut start = vec![0; len.min(64 * 1024) as usize];
         file.read_exact(&mut start).ok()?;
         for line in start.split_inclusive(|b| *b == b'\n') {
             if !line.ends_with(b"\n") {
                 break;
             }
             if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                if !antigravity::matches_session(&v, id) {
+                if !valid(&v, true) {
                     return None;
                 }
                 row.antigravity_card(&v);
@@ -557,7 +623,7 @@ fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
             row.status = "stale";
             continue;
         };
-        if !antigravity::matches_session(&v, id) {
+        if !valid(&v, offset == 0) {
             return None;
         }
         row.antigravity_card(&v);
@@ -581,7 +647,7 @@ fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
                 .into_iter()
                 .filter_map(|k| v[k].as_u64())
                 .fold(0u64, u64::saturating_add);
-                if let Some(step) = v["step_index"].as_u64() {
+                if let Some(step) = dialogue::step_index(&v) {
                     let existing = counters.entry(step).or_insert(0u64);
                     *existing = (*existing).max(count);
                 } else {
@@ -608,6 +674,7 @@ struct Cached {
     stamp: Stamp,
     wal: Option<Stamp>,
     data: Sessions,
+    hidden: HashSet<String>,
 }
 thread_local! {
     // Each opt-in observation thread owns its cache. Quitting observation drops all entries.
@@ -618,6 +685,7 @@ pub fn scan() -> Vec<(String, Value)> {
     let now = timestamp(SystemTime::now());
     let mut targets = Vec::new();
     let mut logs = Vec::new();
+    let mut children = HashSet::new();
     let roots = locations();
     for (agent, root) in roots.iter().cloned() {
         if agent != "Antigravity" {
@@ -640,40 +708,61 @@ pub fn scan() -> Vec<(String, Value)> {
             else {
                 continue;
             };
+            antigravity::descendants(&root, &id, &mut children);
             if let Some((file, st)) = antigravity::recent(&root, &id, now) {
                 logs.push((agent, file, st, None, Some(id)));
             }
         }
     }
+    logs.retain(|s| s.4.as_ref().is_none_or(|id| !children.contains(id)));
     logs.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 .1));
     targets.extend(logs.into_iter().take(12));
     CACHE.with_borrow_mut(|c| {
         c.retain(|path, _| targets.iter().any(|r| &r.1 == path));
         let mut rows = Vec::new();
+        let mut hidden: HashSet<_> = children
+            .into_iter()
+            .map(|id| format!("antigravity:{id}"))
+            .collect();
         for (agent, path, stamp, wal, id) in targets {
             if !c
                 .get(&path)
                 .is_some_and(|v| v.stamp == stamp && v.wal == wal)
             {
+                let mut child_ids = HashSet::new();
                 let data = if let Some(id) = id {
-                    let Some(session) = transcript(&path, timestamp(stamp.1), &id) else {
-                        continue;
-                    };
-                    HashMap::from([(id, session)])
+                    match transcript_row(&path, timestamp(stamp.1), &id, &mut child_ids) {
+                        Some(session) => HashMap::from([(id, session)]),
+                        None if !child_ids.is_empty() => HashMap::new(),
+                        None => continue,
+                    }
                 } else {
                     let Some(db) = Db::open(&path) else {
                         continue;
                     };
-                    let mut data = database(&db, agent == "ZCode");
-                    if data.is_empty() {
+                    let mut data = database_rows(&db, agent == "ZCode", &mut child_ids);
+                    if data.is_empty() && child_ids.is_empty() {
                         continue;
                     }
                     data.retain(|_, v| now.saturating_sub(v.time) <= WEEK);
                     data
                 };
-                c.insert(path.clone(), Cached { stamp, wal, data });
+                c.insert(
+                    path.clone(),
+                    Cached {
+                        stamp,
+                        wal,
+                        data,
+                        hidden: child_ids,
+                    },
+                );
             }
             if let Some(db) = c.get(&path) {
+                hidden.extend(
+                    db.hidden
+                        .iter()
+                        .map(|id| format!("{}:{id}", agent.to_ascii_lowercase())),
+                );
                 let mut entries: Vec<_> = db.data.iter().collect();
                 entries.sort_unstable_by_key(|(id, s)| (std::cmp::Reverse(s.time), *id));
                 rows.extend(
@@ -701,6 +790,12 @@ pub fn scan() -> Vec<(String, Value)> {
                 }
             }
         }
+        rows.retain(|(key, _)| !hidden.contains(key));
+        rows.extend(
+            hidden
+                .into_iter()
+                .map(|id| (id, json!({"hiddenChild":true}))),
+        );
         rows
     })
 }
@@ -715,6 +810,38 @@ mod tests {
         }
         db
     }
+    #[test]
+    fn zcode_filters_delegated_tasks_but_keeps_regular_forks() {
+        let db = memory(&[
+            "CREATE TABLE session(id TEXT,parent_id TEXT,task_type TEXT)",
+            "INSERT INTO session VALUES('main',NULL,'interactive'),('fork','main','fork'),('worker',NULL,'subagent_child'),
+                ('planner','main','workflow_child'),('nested','planner','nested_workflow_child'),('linked',NULL,'interactive')",
+            "CREATE TABLE session_task_link(child_session_id TEXT UNIQUE)",
+            "INSERT INTO session_task_link VALUES('linked')",
+        ]);
+        let mut hidden = HashSet::new();
+        let rows = database_rows(&db, true, &mut hidden);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key("main") && rows.contains_key("fork"));
+        for id in ["worker", "planner", "nested", "linked"] {
+            assert!(hidden.contains(id));
+        }
+    }
+
+    #[test]
+    fn antigravity_first_sender_and_later_reports_are_different() {
+        let file = env::temp_dir().join(format!("agenthub-delegated-{}.jsonl", std::process::id()));
+        let parent = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let msg = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":format!("[Message] sender={parent} time=now")});
+        let user = json!({"type":"USER_INPUT","source":"USER","content":"root"});
+        let done = json!({"type":"PLANNER_RESPONSE","status":"DONE"});
+        fs::write(&file, format!("{msg}\n{done}\n")).unwrap();
+        assert!(transcript(&file, 1, "child").is_none());
+        fs::write(&file, format!("{user}\n{msg}\n{done}\n")).unwrap();
+        assert!(transcript(&file, 1, "main").is_some());
+        fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn zcode_session_filter_totals_and_cost() {
         let db=memory(&[

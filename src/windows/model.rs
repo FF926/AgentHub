@@ -260,7 +260,7 @@ pub fn latest_reply(t: &Value) -> Option<&str> {
 
 pub fn headline(t: &Value) -> &str {
     let title = s(t, "title").trim();
-    if !title.is_empty() {
+    if !title.is_empty() && title != s(t, "lastUser").trim() {
         return title;
     }
     if !s(t, "project").is_empty() {
@@ -415,7 +415,22 @@ pub fn start_command(snapshot: &Value, agent: &str, dir: &str, text: &str) -> Op
     Some(json!({"op":"start", "agent":agent, "cwd":dir, "text":text}))
 }
 
+pub fn period(v: &Value, weekly: bool) -> &str {
+    let title = s(v, if weekly { "weeklyLabel" } else { "quotaLabel" });
+    if !title.is_empty() {
+        title
+    } else if weekly {
+        "本周"
+    } else {
+        "5 小时"
+    }
+}
+
 pub fn remaining(v: &Value, weekly: bool, now: u64) -> Option<i32> {
+    let expires = n(v, "expiresAt");
+    if expires != 0 && now >= expires {
+        return None;
+    }
     let (key, deadline) = if weekly {
         ("weekly", "weeklyResetAt")
     } else {
@@ -498,7 +513,11 @@ pub fn pill_value(v: &Value, now: u64) -> String {
         return format!("{q}%");
     }
     if let Some(q) = remaining(v, true, now) {
-        return format!("周 {q}%");
+        let label = match period(v, true) {
+            "本周" | "每周" => "周",
+            alt => alt,
+        };
+        return format!("{label} {q}%");
     }
     if let Some(c) = cost(v) {
         return c;

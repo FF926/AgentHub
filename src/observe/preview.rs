@@ -98,7 +98,7 @@ pub(super) fn visible(source: Source, v: &Value) -> Option<(Role, Cow<'_, str>)>
             _ => return None,
         },
         Source::Claude
-            if v["isSidechain"] != true
+            if !super::children::claude(v)
                 && v["isMeta"] != true
                 && v["isCompactSummary"] != true
                 && v["isApiErrorMessage"] != true

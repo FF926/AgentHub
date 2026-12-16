@@ -65,16 +65,78 @@ impl State {
     pub(super) fn forget(&mut self, id: &str) {
         self.receipts.remove(id);
     }
+    pub(super) fn suppressed(&self, key: &str, src: &Value) -> bool {
+        self.suppressed
+            .get(key)
+            .is_some_and(|seen| *seen >= src["updated"].as_u64().unwrap_or(0))
+    }
     pub(super) fn dismiss(&mut self, id: &str, row: &Value) {
         let key = string(row, "sourceId");
-        if key.starts_with("zcode:") {
+        if matches!(key.split_once(':'), Some(("zcode" | "antigravity" | "opencode", sid)) if valid(sid))
+        {
             if self.suppressed.len() >= 256 {
                 self.suppressed.clear();
             }
+            let remote = self.live_zcode(key).and_then(|v| v["updated"].as_u64());
+            let latest = row["updated"]
+                .as_u64()
+                .unwrap_or(0)
+                .max(remote.unwrap_or(0));
             self.suppressed
-                .insert(key.to_owned(), row["updated"].as_u64().unwrap_or(0));
+                .entry(key.to_owned())
+                .and_modify(|last| *last = (*last).max(latest))
+                .or_insert(latest);
         }
         self.forget(id);
+    }
+    fn live_zcode(&self, key: &str) -> Option<&Value> {
+        let sid = key.strip_prefix("zcode:")?;
+        self.online(ZC)?.sessions.get(sid)
+    }
+    // The periodic DB sample can lack a completion marker, even when an
+    // authenticated, writable ZCode task is still available. Its cached status
+    // must not disconnect the reply box or replace a live conversation title.
+    // Keep the DB accounting fields, and never use the host to mask a conflict.
+    pub(super) fn prefer_live(&self, key: &str, mut delta: Value) -> Value {
+        let Some(live) = self.live_zcode(key) else {
+            return delta;
+        };
+        if delta.get("agent").is_some_and(|agent| agent != ZC)
+            || delta.get("sourceId").is_some_and(|id| id != key)
+            || (!string(&delta, "cwd").is_empty() && delta["cwd"] != live["cwd"])
+            || delta["hiddenChild"] == true
+        {
+            return delta;
+        }
+        let newer = delta["updated"].as_u64() > live["updated"].as_u64();
+        for field in [
+            "status",
+            "summary",
+            "sessionId",
+            "title",
+            "project",
+            "lastUser",
+            "lastAssistant",
+            "updated",
+        ] {
+            if newer
+                && matches!(field, "updated" | "lastUser" | "lastAssistant")
+                && (field == "updated" || !string(&delta, field).is_empty())
+            {
+                continue;
+            }
+            if let Some(value) = live.get(field) {
+                delta[field] = value.clone();
+            }
+        }
+        // A sparse DB sample cannot clear an already recorded folder (and
+        // thereby bypass target()'s workspace mismatch check).
+        if string(&delta, "cwd").is_empty() {
+            if let Some(fields) = delta.as_object_mut() {
+                fields.remove("cwd");
+            }
+        }
+        delta
     }
     pub(super) fn disconnect(&mut self) {
         self.peers.clear();
@@ -181,6 +243,9 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
         let id = string(r, "id").to_owned();
         if let Some((peer, agent, sid, identity)) = target(h, &id) {
             let pending = d.pending(&id);
+            // The passive DB row can include "请在原客户端回复". This is no
+            // longer the right instruction once a verified host is attached.
+            r["detail"] = json!("");
             r["relay"] = json!("desktop");
             r["sessionId"] = json!(sid);
             r["verified"] = json!(true);
@@ -429,11 +494,7 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
 fn sync_rows(h: &mut Hub, rows: &HashMap<String, Value>) {
     for src in rows.values() {
         let key = string(src, "sourceId");
-        if h.desktop
-            .suppressed
-            .get(key)
-            .is_some_and(|s| *s >= src["updated"].as_u64().unwrap_or(0))
-        {
+        if h.hidden_children.contains_key(key) || h.desktop.suppressed(key, src) {
             continue;
         }
         let id = h

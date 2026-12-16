@@ -1,4 +1,32 @@
-# AgentHub 0.5.0 Alpha 接入指南
+# AgentHub 0.5.1 Alpha 接入指南
+
+## 套餐额度
+
+在智能体图标打开「用量与接入」，点「刷新用量」。百分比表示对应时段或套餐剩余量。0% 表示已用完，横线表示未取得读数。Windows 点击用量行查看详情，Mac 点击信息图标。短周期、周额度、单次会话费用各自独立。客户端数据缺失、过期或当前账号不明确时，不根据对话内容、Token 或金额推测百分比。
+
+### ZCode
+
+1. 在 ZCode 打开「使用统计 → 个人套餐」并等待套餐数据加载。回到 AgentHub 点「刷新用量」。无需给聊天插件任何新增权限。
+2. 本机优先从 ZCode 桌面应用最新的 Local Storage 写入日志中读取有效的[套餐缓存](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/usageEntitlementCache.ts)。缓存期限为 10 分钟。如果原应用已压缩该日志或缓存过期，请重新打开套餐页。多份有效套餐无法区分时，AgentHub 暂停展示。Coding Plan 使用[官方额度定义](https://github.com/zai-org/ZCode/blob/main/docs/coding-plan-quota-remaining-api.md)。Start Plan 按客户端提供的模型额度分开显示。
+3. 若没有可用的 ZCode 快照，自动检查使用 Magpie 近期的 ZCode 用量卡。手动刷新时也可调用已安装、已授权的本机 `magpie quota refresh zcode --json`。如找不到程序，可将 `AGENTHUB_MAGPIE` 指向原生 magpie 可执行文件的绝对路径。请核对用量详情标出的来源，两个客户端可能登录不同账号。
+
+### Antigravity
+
+手动刷新时，登录过的 [agy CLI](https://antigravity.google/docs/cli/commands/usage/) 1.5.22 及以上使用 `agy usage --json`，旧版使用 `agy -p /usage --output-format json`。API 密钥模式可能没有套餐额度。客户端可能返回多个模型组，主条只显示同一组的余量，其余读数在详情中。手动读数最多使用 30 分钟，过了重置时间即失效。App 的 Sidecar 只负责发送，授权回复不代表能读取套餐。
+
+自动刷新仅读取最近 15 分钟内的本机状态行、Magpie 或 Agent HUD 快照。若要从交互式 agy 更新，在 `~/.gemini/antigravity-cli/settings.json` 中按[官方说明](https://antigravity.google/docs/cli/statusline/)合并以下设置。已有自定义状态行时请保留原设置，使用手动刷新即可。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "C:/AgentHub/AgentHub.exe --antigravity-statusline",
+    "stack_with_default": true
+  }
+}
+```
+
+按实际安装位置调整命令。macOS 示例为 `/Applications/AgentHub.app/Contents/MacOS/agenthub-cli --antigravity-statusline`。重启交互式 CLI 后，状态行只保存额度组、采样时间和重置时间，不保存原始输入、邮箱或对话路径。开启本机观察后，桌面程序收到更新通知时读取该快照。
 
 ## 桌面原会话
 
@@ -37,7 +65,7 @@
 | 收到原会话入队确认 | 消息已交给 Codex 队列，原客户端决定何时执行，沿用其权限、模型和额度。退出 AgentHub 不会撤回消息。如果没有完整回执，请先检查原会话和队列，避免重复提交 |
 | 本机续聊时提示占用 | 本机 CLI 续聊需等原客户端释放会话。确认需要在 AgentHub 继续后，再关闭原会话。此步骤最多等待 30 秒，与「排队回复」等待当前轮结束的 30 分钟分开计算 |
 
-AgentHub 不会按同名项目猜测目标。若仍无法连接，且无需保留上下文，可选「同项目新会话」。检查目录和草稿，确认后再点「创建并发送」（Mac 为「新建并发送」）。原窗口正在等待的提问或授权仍需在原客户端处理。
+AgentHub 只向核对过的会话发送。原会话无法连接时不会自动创建副本。请恢复原客户端连接或回到原窗口继续。
 
 Claude Code 的本机 CLI、`AGENTHUB_CLAUDE` 和可选实时问答钩子见[Claude Code 接入](claude.md)。
 
@@ -63,11 +91,11 @@ Claude Code 的本机 CLI、`AGENTHUB_CLAUDE` 和可选实时问答钩子见[Cla
 | --- | --- | --- |
 | CLI | 加载近期记录，连接已结束的原会话，继续追问 | 先检查 `session/list` 中的完整编号及工作目录，发送时再次核对。支持 `session/resume` 或 `session/load` 才可恢复。忙碌、目录变化、身份冲突或客户端拒绝时停止 |
 | App | 通过已启用的侧边进程向原会话发送 | 需要客户端运行、提供 agentapi、有明确归属的本地日志 |
-| 独立 IDE 或未接入的 App | 查看历史，编辑草稿，复制到原窗口，或带上下文新建 | [官方 ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)说明这两类原会话不会出现在 CLI 可恢复列表中。新会话不与原窗口同步 |
+| 独立 IDE 或未接入的 App | 查看历史，编辑草稿，复制到原窗口 | [官方 ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)说明这两类原会话不会出现在 CLI 可恢复列表中。新会话不与原窗口同步 |
 
 如需使用 App 的较完整历史，可在已登录的 Antigravity CLI 输入 `/resume`，按 Tab 切到 Other，选中对话后按 Enter，再按 Y 确认导入副本。参见[官方说明](https://antigravity.google/docs/search/)。此操作由用户在 CLI 中完成。AgentHub 不替换数据目录，不自动导入会话。
 
-「带上下文新建」从当前展开的对话中取最近最多 8 条正文，按角色引用，只生成可编辑草稿。请先检查草稿中是否有敏感信息。明确确认新建并发送后，所选客户端才会收到草稿。
+回复栏只用于原会话。独立的「带上下文新建」是可选操作，Windows 从未接入会话的顶部加号进入，Mac 从会话来源面板进入。它取最近最多 8 条已加载的正文生成可编辑草稿，需要明确确认。
 
 ### 通过 ACP 新建托管会话与追问
 
@@ -83,7 +111,7 @@ AgentHub 可在自己创建的 ACP 会话和经核实、明确恢复的 Antigrav
 
 **Antigravity 接入前请先检查现有扩展。** 仅在允许用户配置 Stop 且没有其他处理器要求继续执行的环境中启用。收到 Stop 时，命令行会输出 `{"decision":"stop"}`，保持默认停止语义。这可能与其他扩展的 `continue` 意图冲突。受管工作区未明确支持用户钩子时，保持关闭。此功能不会代替或修改组织管理的规则。
 
-Stop 钩子在悬浮窗中生成一张只读通知，显示来源、项目、会话短号与停止原因。此入口不读取历史记录、账号凭据、Token 或额度。
+Stop 钩子按会话标识复用已有卡片，仅有钩子时显示一张只读通知，显示来源、项目、会话短号与停止原因。此入口不读取历史记录、账号凭据、Token 或额度。
 
 启动 AgentHub 并退出演示模式。只给希望接入的客户端配置 **Stop**。它们会为每次回调启动一次 AgentHub 命令行入口，无需打开“本机观察”。如果应用尚未运行，通知不会排队补发。每张卡对应一次停止事件，同一会话在多个回合、多个停止检查点或重复注册时可能有多张卡。
 
