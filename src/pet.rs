@@ -1,8 +1,17 @@
 //! Small shared rasters for both native surfaces. No desktop handles or timers.
 mod art;
 pub(crate) mod skin;
-const LEN: usize = 96 * 96 * 4;
 
+/// Width and height of the RGBA frame, in pixels.
+pub const SIDE: usize = 96;
+/// Pose indices 0–7. See docs/pet-contract.md before extending this range.
+pub const POSE_COUNT: u8 = 8;
+/// One still followed by 12 motion samples.
+pub const FRAME_COUNT: u8 = 13;
+const LEN: usize = SIDE * SIDE * 4;
+
+/// Return straight RGBA bytes. Frame 0 is the reduced-motion still.
+/// Unknown poses use idle, and an unknown frame selects the still.
 pub fn render(pose: u8, frame: u8) -> Vec<u8> {
     let mut rgba = vec![0; LEN];
     draw(&mut rgba, pose, frame);
@@ -46,9 +55,9 @@ mod tests {
     fn all_poses_have_distinct_stills_and_valid_pixels_on_both_surfaces() {
         let mut seen = HashSet::new();
         let mut native = vec![255; LEN + 2];
-        for pose in 0..=6 {
+        for pose in 0..POSE_COUNT {
             assert!(seen.insert(render(pose, 0)));
-            for frame in 0..=12 {
+            for frame in 0..FRAME_COUNT {
                 let pixels = render(pose, frame);
                 assert_eq!(pixels.len(), LEN);
                 assert!(pixels
@@ -75,7 +84,46 @@ mod tests {
                 assert_eq!((native[0], native[LEN + 1]), (255, 255));
             }
         }
-        assert_eq!(render(255, 255), render(0, 0));
+    }
+    #[test]
+    fn unknown_poses_and_frames_fall_back_to_a_still() {
+        for pose in [POSE_COUNT, 255] {
+            for frame in [0, 4, FRAME_COUNT, 255] {
+                assert_eq!(render(pose, frame), render(0, 0));
+            }
+        }
+        for pose in 0..POSE_COUNT {
+            for frame in [FRAME_COUNT, 255] {
+                assert_eq!(render(pose, frame), render(pose, 0));
+            }
+        }
+    }
+    #[test]
+    fn task_signals_are_distinct_even_in_still_and_power_saving_frames() {
+        for frame in [0, 2, 6, 10] {
+            let mut shapes = HashSet::new();
+            for (pose, color) in [
+                (4, [0x7B, 0xC3, 0xFF, 255]),
+                (5, [0x52, 0xE5, 0xAD, 255]),
+                (7, [0xFF, 0xC0, 0x56, 255]),
+            ] {
+                let pixels = render(pose, frame);
+                // The entire status mark fits opposite the native count badge.
+                let mask: Vec<bool> = region(&pixels, 64, 2, 30, 36)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| *p == color)
+                    .collect();
+                assert!(mask.iter().filter(|&&v| v).count() >= 240);
+                assert!(shapes.insert(mask));
+                let raised = region(&pixels, 2, 50, 17, 14);
+                assert_ne!(raised, region(&render(0, 0), 2, 50, 17, 14));
+            }
+        }
+        for frame in 0..FRAME_COUNT {
+            assert_eq!(render(6, frame), render(6, 0));
+        }
     }
     #[test]
     fn paws_blink_and_alert_move_independently_of_laptop_and_feet() {

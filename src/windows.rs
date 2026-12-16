@@ -202,6 +202,7 @@ struct App {
     dock: Dock,
     tab: u8,
     preview: Option<&'static str>,
+    hover_exit: kinetics::HoverExit,
     expanded: bool,
     pinned: bool,
     offset: usize,
@@ -633,7 +634,7 @@ impl App {
         if focus {
             SetFocus(self.hwnd);
         }
-        KillTimer(self.hwnd, AUTO_CLOSE);
+        self.cancel_exit();
     }
     // The core keeps only one history window alive. Changes in the rest of
     // the HUD must not cause file reads or reset an in-progress scroll.
@@ -814,12 +815,15 @@ impl App {
         let reveal = IsWindowVisible(self.hwnd) == 0;
         let resize = old.right - old.left != w || old.bottom - old.top != h;
         let present_now = reveal || reflow || animate || resize;
+        if !reveal && !self.hidden {
+            VIEW.with(|v| f.inherit_hover(&v.borrow(), old.left - x, old.top - y));
+        }
         // Prepare the first bitmap while the old surface is still on screen,
         // including when power/accessibility settings suppress the animation.
         f.cache_transition(!self.hidden && present_now);
         // Install the new display list BEFORE changing the visible region or
         // window bounds. Both calls can synchronously dispatch WM_PAINT.
-        VIEW.with(|v| v.replace(f));
+        let previous = VIEW.with(|v| v.replace(f));
         if self.hidden {
             return;
         }
@@ -847,7 +851,7 @@ impl App {
                 VIEW.with(|v| v.borrow_mut().cache_transition(false));
             }
         } else {
-            invalidate(self.hwnd);
+            VIEW.with(|v| v.borrow().invalidate_changes(self.hwnd, &previous));
         }
     }
     fn operation(&mut self, j: Value) -> bool {
@@ -1483,7 +1487,7 @@ impl App {
             Cmd::Pin => {
                 self.pinned = !self.pinned;
                 if self.pinned {
-                    KillTimer(self.hwnd, AUTO_CLOSE);
+                    self.cancel_exit();
                 }
             }
             Cmd::Pet => self.pet_on = !self.pet_on,
@@ -1604,6 +1608,7 @@ impl App {
             return crate::windows::smoke_failure();
         }
         let keys = [
+            "island",
             "sound",
             "popupWaiting",
             "popupDone",
@@ -1633,7 +1638,9 @@ impl App {
         }
         self.dock = prev;
         let original = self.snapshot["notifications"].clone();
-        if keys.map(|key| original[key].as_bool()) != [true, true, false, true, true].map(Some) {
+        if keys.map(|key| original[key].as_bool())
+            != [true, true, true, false, true, true].map(Some)
+        {
             return crate::windows::smoke_failure();
         }
         let full = self.layout(96).strip.2;
@@ -1689,6 +1696,7 @@ impl App {
         });
         let key = target(&form);
         self.snapshot["sessions"] = json!([form]);
+        self.snapshot["pet"] = json!({"state":"question","id":form["id"],"request":form["request"],"pose":4,"count":1});
         self.snapshot["notifications"]["popupWaiting"] = json!(false);
         self.reveal_prompt(&original);
         if self.page != Page::Tasks {
@@ -1702,12 +1710,15 @@ impl App {
         // A previously opened read-only preview should become an answerable
         // form in place even when a second notification is suppressed.
         self.snapshot["sessions"] = json!([preview]);
+        self.snapshot["pet"] =
+            json!({"state":"question","id":preview["id"],"request":"","pose":4,"count":1});
         self.page = Page::Detail(target(&preview));
-        if self.layout(96).input.is_some() {
+        if self.layout(96).input.is_some() || island_row(&self.snapshot) != Some(&preview) {
             return crate::windows::smoke_failure();
         }
         let hint = self.snapshot.clone();
         self.snapshot["sessions"] = json!([form]);
+        self.snapshot["pet"] = json!({"state":"question","id":form["id"],"request":form["request"],"pose":4,"count":1});
         self.quiet = true;
         self.present_alert(&hint, false, None);
         self.quiet = false;
@@ -1716,7 +1727,8 @@ impl App {
         }
         self.refresh();
         self.smoke_ready();
-        let rendered = self.bound.as_ref() == Some(&self.page)
+        let rendered = island_row(&self.snapshot) == Some(&form)
+            && self.bound.as_ref() == Some(&self.page)
             && read_text(self.detail).contains("哪个更好笑")
             && VIEW.with(|v| {
                 let f = v.borrow();
@@ -1896,6 +1908,72 @@ impl App {
         self.page == Page::Detail(a.clone())
     }
 
+    /// Run against the actual top-level window with a visible RichEdit and
+    /// unsent draft. Inspect native invalidation, not just the view model.
+    unsafe fn smoke_hover(&mut self) -> bool {
+        let Some((meter, slot, text)) = VIEW.with(|v| {
+            let f = v.borrow();
+            let (i, (a, _)) = f
+                .hits
+                .iter()
+                .enumerate()
+                .find(|(_, (_, c))| matches!(c, Cmd::Meter(_)))?;
+            Some((a.scaled(f.dpi), i, f.chat?.scaled(f.dpi)))
+        }) else {
+            return smoke_failure();
+        };
+        let center = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let (x, y) = center(meter);
+        let (tx, ty) = center(text);
+        let mouse = MSG {
+            hwnd: self.hwnd,
+            message: WM_MOUSEMOVE,
+            lParam: (x | (y << 16)) as isize,
+            ..MSG::default()
+        };
+        let dwell = MSG {
+            message: WM_MOUSEHOVER,
+            ..mouse
+        };
+        let unchanged = || VIEW.with(|v| v.borrow().hover == Some(slot));
+        let isolated = || {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.is_null() {
+                return false;
+            }
+            let ok =
+                GetUpdateRgn(mouse.hwnd, region, 0) != RGN_ERROR && PtInRegion(region, tx, ty) == 0;
+            DeleteObject(region);
+            ok
+        };
+        redraw_panel(self.hwnd);
+        if !self.mouse(&mouse) || !unchanged() || !isolated() {
+            return smoke_failure();
+        }
+        UpdateWindow(self.hwnd);
+        for _ in 0..24 {
+            self.mouse(&mouse);
+        }
+        if GetUpdateRect(self.hwnd, null_mut(), 0) != 0 {
+            return smoke_failure();
+        }
+        self.mouse(&dwell);
+        self.refresh();
+        if self.preview.is_none() || !unchanged() || !isolated() {
+            return smoke_failure();
+        }
+        self.pointer_left(POINT::default(), self.chat.hwnd);
+        self.mouse(&dwell); // previously queued hover, now stale
+        if self.preview.is_some()
+            || !self.expanded
+            || !isolated()
+            || VIEW.with(|v| v.borrow().hover.is_some())
+        {
+            return smoke_failure();
+        }
+        true
+    }
+
     // CI exercises the actual native controls against isolated data, including
     // two equal project names, a hidden draft, readback, and a single approval.
     unsafe fn smoke_actions(&mut self) -> bool {
@@ -1916,7 +1994,9 @@ impl App {
             return crate::windows::smoke_failure();
         };
         self.act(Cmd::Fold);
-        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp")) {
+        if !self.smoke_island()
+            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp"))
+        {
             return crate::windows::smoke_failure();
         }
         // Validate input-free, nonactivating hover previews on each docking edge.
@@ -1925,7 +2005,21 @@ impl App {
         for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
             self.dock = dock;
             let tip = self.layout(144);
-            if tip.panel.is_none()
+            let Some(a) = tip.panel else {
+                return smoke_failure();
+            };
+            let gap = if tip.strip.3 > tip.strip.2 {
+                POINT {
+                    x: px(144, tip.strip.0.max(a.0) - 4),
+                    y: px(144, a.1 + a.3 / 2),
+                }
+            } else {
+                POINT {
+                    x: px(144, a.0 + a.2 / 2),
+                    y: px(144, a.1 - 4),
+                }
+            };
+            if !tip.crossing(gap)
                 || tip.input.is_some()
                 || tip.detail.is_some()
                 || tip.hits.iter().any(|(a, _)| {
@@ -1999,7 +2093,7 @@ impl App {
             return crate::windows::smoke_failure();
         }
         self.refresh();
-        if self.chat.first() != earlier || read_text(self.input) != example {
+        if !self.smoke_hover() || self.chat.first() != earlier || read_text(self.input) != example {
             return crate::windows::smoke_failure();
         }
         self.chat.bottom();
@@ -2352,6 +2446,10 @@ impl App {
         }
         let key =
             inbox_target(&self.snapshot, &self.alerts).or_else(|| first_pending(&self.snapshot));
+        self.open_inbox(key);
+    }
+
+    unsafe fn open_inbox(&mut self, key: Option<Target>) {
         // A passive log view should not hide a real request when the pet
         // is clicked. Preserve an explicitly selected card or an editor.
         let live = key
@@ -2379,6 +2477,49 @@ impl App {
         }
         SetForegroundWindow(self.hwnd);
     }
+    unsafe fn cancel_exit(&mut self) {
+        if self.hover_exit.cancel() {
+            KillTimer(self.hwnd, AUTO_CLOSE);
+        }
+    }
+
+    unsafe fn track_pointer(&self) {
+        let mut tm = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE | TME_HOVER,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 210,
+        };
+        TrackMouseEvent(&mut tm);
+    }
+
+    unsafe fn pointer_left(&mut self, mut pt: POINT, dest: HWND) {
+        if dest == self.hwnd {
+            // A resize or transparent corner can queue LEAVE *after* re-entry.
+            self.cancel_exit();
+            self.track_pointer();
+            return;
+        }
+        VIEW.with(|v| v.borrow_mut().set_hover(self.hwnd, None));
+        if dest == self.input || dest == self.detail || dest == self.chat.hwnd {
+            // Moving from the panel into a native child isn't leaving the HUD.
+            self.cancel_exit();
+            if self.expanded && self.preview.take().is_some() {
+                self.refresh();
+            }
+            return;
+        }
+        if self.press.is_some() || (self.preview.is_none() && !self.can_auto_fold()) {
+            return;
+        }
+        ScreenToClient(self.hwnd, &mut pt);
+        let crossing = VIEW.with(|v| v.borrow().crossing(pt));
+        let delay = self.hover_exit.arm(std::time::Instant::now(), crossing);
+        SetTimer(self.hwnd, AUTO_CLOSE, delay, None);
+    }
+    fn can_auto_fold(&self) -> bool {
+        self.expanded && !self.pinned && matches!(self.page, Page::Tasks | Page::Usage)
+    }
     unsafe fn mouse(&mut self, m: &MSG) -> bool {
         let (x, y) = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
         let pet = m.hwnd == self.pet;
@@ -2392,7 +2533,9 @@ impl App {
             WM_LBUTTONDOWN => {
                 let c = if pet {
                     self.wake_pet();
-                    Cmd::Toggle
+                    activity_row(&self.snapshot)
+                        .map(|row| Cmd::Open(target(row)))
+                        .unwrap_or(Cmd::Toggle)
                 } else if let Some(c) = hit() {
                     c
                 } else {
@@ -2440,21 +2583,17 @@ impl App {
                         }
                     }
                 } else if !pet {
-                    KillTimer(self.hwnd, AUTO_CLOSE);
-                    let mut tm = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE | TME_HOVER,
-                        hwndTrack: self.hwnd,
-                        dwHoverTime: 210,
-                    };
-                    TrackMouseEvent(&mut tm);
+                    self.cancel_exit();
+                    self.track_pointer();
                     if self.preview.is_some() {
                         match hit() {
                             Some(Cmd::Meter(name)) if self.preview != Some(name) => {
                                 self.preview = Some(name);
                                 self.refresh();
                             }
-                            Some(Cmd::Meter(_)) => {}
+                            // The two-pixel padding between meters belongs
+                            // to the strip, not to the panel footer.
+                            Some(Cmd::Meter(_) | Cmd::Toggle) => {}
                             _ if self.expanded => {
                                 self.preview = None;
                                 self.refresh();
@@ -2465,10 +2604,7 @@ impl App {
                     VIEW.with(|v| {
                         let mut frame = v.borrow_mut();
                         let h = frame.at(x, y);
-                        if h != frame.hover {
-                            frame.hover = h;
-                            invalidate(self.hwnd);
-                        }
+                        frame.set_hover(self.hwnd, h);
                     });
                 }
             }
@@ -2505,12 +2641,28 @@ impl App {
                     self.preview = None;
                     self.refresh();
                 } else if pet {
-                    self.alert_open(false)
+                    // Matching both edges of the press prevents a new review
+                    // arriving under the pointer from taking the old click.
+                    let live = activity_row(&self.snapshot).map(target);
+                    match (p.cmd, live) {
+                        (Cmd::Open(key), Some(current)) if key == current => {
+                            self.open_inbox(Some(key));
+                        }
+                        (Cmd::Toggle, None) => self.alert_open(false),
+                        _ => self.refresh(),
+                    }
                 } else if hit() == Some(p.cmd.clone()) {
                     self.act(p.cmd);
                 }
             }
             WM_MOUSEHOVER if !pet && self.press.is_none() => {
+                // Ignore an old hover timer fired after leaving/reflow.
+                if !VIEW.with(|v| {
+                    let f = v.borrow();
+                    f.hover.is_some() && f.hover == f.at(x, y)
+                }) {
+                    return true;
+                }
                 // Hover does not grab focus or expose a previous draft.
                 if let Some(Cmd::Meter(name)) = hit() {
                     if self.preview != Some(name) {
@@ -2528,20 +2680,8 @@ impl App {
                 }
             }
             WM_MOUSELEAVE if !pet => {
-                VIEW.with(|v| v.borrow_mut().hover = None);
-                invalidate(self.hwnd);
-                if self.preview.is_some() && self.expanded {
-                    self.preview = None;
-                    self.refresh();
-                }
-                if self.press.is_none()
-                    && (self.preview.is_some()
-                        || (self.expanded
-                            && !self.pinned
-                            && matches!(self.page, Page::Tasks | Page::Usage)))
-                {
-                    SetTimer(self.hwnd, AUTO_CLOSE, 340, None);
-                }
+                let pt = cursor();
+                self.pointer_left(pt, WindowFromPoint(pt));
             }
             WM_MOUSEWHEEL if !pet && self.page == Page::Tasks => {
                 self.act(Cmd::Scroll(((m.wParam >> 16) as i16) < 0));
@@ -2777,23 +2917,21 @@ impl App {
                 }
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == AUTO_CLOSE => {
-                KillTimer(self.hwnd, AUTO_CLOSE);
-                let mut at = cursor();
-                ScreenToClient(self.hwnd, &mut at);
-                let inside = VIEW.with(|v| {
-                    let f = v.borrow();
-                    let strip = f.strip.scaled(f.dpi);
-                    let panel = f.panel.map(|a| a.scaled(f.dpi));
-                    PtInRect(&strip, at) != 0 || panel.is_some_and(|r| PtInRect(&r, at) != 0)
-                });
-                if self.press.is_none()
-                    && !inside
-                    && (self.preview.is_some()
-                        || (!self.pinned && matches!(self.page, Page::Tasks | Page::Usage)))
-                {
-                    self.preview = None;
-                    self.expanded = false;
-                    self.refresh();
+                // KillTimer doesn't retract a WM_TIMER already in the queue.
+                if !self.hover_exit.expired(std::time::Instant::now()) {
+                    return true;
+                }
+                self.cancel_exit();
+                let at = WindowFromPoint(cursor());
+                if self.press.is_none() && at != self.hwnd && IsChild(self.hwnd, at) == 0 {
+                    let hide_tip = self.preview.take().is_some();
+                    let fold = self.can_auto_fold();
+                    if fold {
+                        self.expanded = false;
+                    }
+                    if fold || hide_tip {
+                        self.refresh();
+                    }
                 }
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
@@ -2983,6 +3121,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         dock: Dock::Free,
         tab: 0,
         preview: None,
+        hover_exit: kinetics::HoverExit::default(),
         expanded: true,
         pinned: true,
         offset: 0,

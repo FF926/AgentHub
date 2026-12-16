@@ -602,7 +602,12 @@ impl<'a> Driver<'a> {
                     bridge::update(self.id, patch);
                 }
             }
-            "item/started" | "item/completed" => self.item(&p["item"], m == "item/completed")?,
+            "item/started" | "item/completed"
+                if !crate::history::compaction_output(msg)
+                    && !crate::history::compaction_output(p) =>
+            {
+                self.item(&p["item"], m == "item/completed")?
+            }
             _ => {}
         }
         Ok(())
@@ -611,10 +616,11 @@ impl<'a> Driver<'a> {
         let show = self.prompts.is_empty();
         let summary = match item["type"].as_str().unwrap_or_default() {
             "agentMessage" if done => {
-                if let Some(text) = item["text"].as_str() {
-                    bridge::chat(self.id, "assistant", text);
-                    self.output = text.chars().take(4096).collect();
-                }
+                let Some(text) = displayed_answer(item) else {
+                    return Ok(());
+                };
+                bridge::chat(self.id, "assistant", text);
+                self.output = text.chars().take(4096).collect();
                 self.output.lines().next().unwrap_or("Codex 返回了消息")
             }
             "commandExecution" if !done => "正在运行命令…",
@@ -678,9 +684,24 @@ impl<'a> Driver<'a> {
     }
 }
 
+fn displayed_answer(item: &Value) -> Option<&str> {
+    if crate::history::compaction_output(item) {
+        return None;
+    }
+    item["text"].as_str().filter(|s| !s.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_context_is_not_live_chat_or_the_last_answer() {
+        let text = "## Active task\n界面检查";
+        let mut item = json!({"type":"agentMessage","text":text});
+        assert_eq!(displayed_answer(&item), Some(text));
+        item["metadata"] = json!({"compactionOutput":true});
+        assert_eq!(displayed_answer(&item), None);
+    }
     #[test]
     fn require_explicit_readonly_and_human_review() {
         let ok = json!({"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request","approvalsReviewer":"user"});

@@ -56,6 +56,41 @@ fn bodies(page: &Page) -> Vec<(&str, &str)> {
         .collect()
 }
 #[test]
+fn only_confirmed_compaction_is_hidden_from_history_and_preview() {
+    let t = Temp::new();
+    let heading = "## Active task\nFix two visual issues";
+    let checkpoint = |text: &str| {
+        json!({"type":"compacted","payload":{"message":
+        format!("Another language model started to solve this problem…\n{text}")}})
+    };
+    let mut generated = assistant("交接用的摘要，不依赖英文标题");
+    generated["metadata"] = json!({"compaction_output":true});
+    let records = [
+        user(heading),
+        assistant(heading),
+        checkpoint("unrelated"),
+        generated,
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"internal"}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["compaction.summary"]}}}),
+        assistant("older checkpoint"),
+        json!({"type":"event_msg","payload":{"type":"token_count"}}),
+        checkpoint("older checkpoint"),
+    ];
+    let segment = t.codex("", 1, &records);
+    let page = read(&t.0, Source::Codex, ID, vec![segment], 32).unwrap();
+    assert_eq!(
+        bodies(&page),
+        vec![("user", heading), ("assistant", heading)]
+    );
+    let mut p = preview::Preview::default();
+    for event in &records {
+        p.update(Source::Codex, event);
+    }
+    assert_eq!(p.assistant, heading);
+    assert_eq!(p.user, heading);
+}
+
+#[test]
 fn codex_mirrors_use_native_newlines_and_keep_repeated_submissions() {
     let t = Temp::new();
     let segment = t.codex("", 1, &[

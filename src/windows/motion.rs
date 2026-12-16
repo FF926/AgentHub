@@ -157,6 +157,13 @@ impl App {
                 return;
             }
         }
+        // Geometry and children are already final. Only newly uncovered
+        // portions of the frame need painting, not the strip or the editor
+        // on every animation tick. The owner has no non-client borders.
+        let prev = CreateRectRgn(0, 0, 0, 0);
+        let next = CreateRectRgn(0, 0, 0, 0);
+        let known =
+            !prev.is_null() && !next.is_null() && GetWindowRgn(self.hwnd, prev) != RGN_ERROR;
         let pos = bounds(self.hwnd);
         VIEW.with(|v| {
             self.motion
@@ -164,7 +171,24 @@ impl App {
                 .present(&v.borrow(), self.hwnd, amount, pos.left, pos.top)
         });
         self.motion.fringe.show();
-        redraw_panel(self.hwnd);
+        if known
+            && GetWindowRgn(self.hwnd, next) != RGN_ERROR
+            && CombineRgn(next, next, prev, RGN_DIFF) != RGN_ERROR
+        {
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                next,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+            );
+        } else {
+            redraw_panel(self.hwnd);
+        }
+        for region in [prev, next] {
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
         if !panel.moving() {
             VIEW.with(|v| v.borrow_mut().cache_transition(false));
         }
@@ -185,8 +209,11 @@ impl App {
             return false;
         }
         let pet = &self.snapshot["pet"];
-        let pose = n(pet, "pose").min(4) as u8;
-        let mode = if self.quiet && (pose == 4 || pose == 0) {
+        let pose = u8::try_from(n(pet, "pose"))
+            .ok()
+            .filter(|&p| p < agenthub::pet::POSE_COUNT)
+            .unwrap_or(0);
+        let mode = if self.quiet && matches!(pose, 0 | 4 | 5 | 7) {
             Mode::Reduced
         } else {
             self.mode()
@@ -195,11 +222,11 @@ impl App {
         let changed = self.motion.pet.observe(now, pose, s(pet, "cue"), mode);
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
-            let (pose, frame, delay) = self.motion.pet.sample(now);
-            self.motion.sprite = (pose, frame);
+            let (sample, frame, delay) = self.motion.pet.sample(now);
+            self.motion.sprite = (sample, frame);
             if let Some(ms) = delay {
                 if SetTimer(self.hwnd, PET_ANIM, ms, None) == 0 {
-                    self.motion.sprite = (n(pet, "pose") as u8, 0);
+                    self.motion.sprite = (pose, 0);
                 }
             }
         }
@@ -212,6 +239,7 @@ impl App {
         }
         let d = GetDpiForWindow(self.pet).clamp(72, 480) as i32;
         let count = n(pet, "count");
+        let badge_tint = if pose == 4 { SKY } else { AMBER };
         let r = work(self.pet_pos);
         let (w, h) = (px(d, 108), px(d, 112));
         let key = PetFrame {
@@ -229,7 +257,7 @@ impl App {
         let mut frame = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
         frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
         if count != 0 && !key.numbered {
-            frame.fill(Area(8, 7, 10, 10), 5, AMBER);
+            frame.fill(Area(8, 7, 10, 10), 5, badge_tint);
         } else if count != 0 {
             let label = if count > 99 {
                 "99+".to_owned()
@@ -238,7 +266,7 @@ impl App {
             };
             // The animated exclamation mark lives in the upper-right.
             let area = Area(2, 1, if count < 10 { 23 } else { 30 }, 23);
-            frame.fill(area, 11, AMBER);
+            frame.fill(area, 11, badge_tint);
             frame.center(area, label, -13, BASE);
         }
         PET_VIEW.with(|view| view.replace(frame));
@@ -311,7 +339,7 @@ impl App {
         if (0..100).any(|_| self.draw_pet(false)) || !PET_VIEW.with(|v| v.borrow().smoke_sprite()) {
             return crate::windows::smoke_failure();
         }
-        for pose in [2, 3, 4] {
+        for pose in [2, 3, 7, 5, 4] {
             self.snapshot["pet"]["pose"] = json!(pose);
             if !self.draw_pet(false) || self.pet_frame.is_none_or(|f| f.sprite != (pose, 0)) {
                 return crate::windows::smoke_failure();

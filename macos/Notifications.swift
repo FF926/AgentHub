@@ -31,6 +31,7 @@ struct NoticePreferences: View {
                 Toggle("任务完成时展开对话框", isOn: option("popupDone", \.popupDone))
             }.disabled(hub.muted)
             Divider()
+            Toggle("灵动岛显示任务状态和进度", isOn: option("island", \.island))
             Toggle("显示角标数字，关闭后显示圆点", isOn: option("showCounts", \.showCounts))
             Toggle("显示悬浮条用量数字", isOn: option("showUsage", \.showUsage))
             if hub.snapshot.demo {
@@ -52,7 +53,7 @@ struct NoticeView: View {
     @State private var openError = ""
 
     var body: some View {
-        let color: Color = event.waiting ? .honey : .running
+        let color: Color = event.resolve(hub.snapshot)?.tint ?? .running
         let surface = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return Group {
             if let row = event.resolve(hub.snapshot) {

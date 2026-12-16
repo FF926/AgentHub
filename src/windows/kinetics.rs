@@ -27,9 +27,10 @@ impl PetClock {
         }
         // Changing just the preference must not replay the previous alert.
         let action = match pose {
-            0 if (1..=3).contains(&self.base) => Some(5),
+            // Successful completion is explicitly signalled by the core.
+            // A dropout, failure or cancellation must never celebrate.
             1..=3 => Some(pose),
-            4 if !cue.is_empty() => Some(4),
+            4 | 5 | 7 if !cue.is_empty() => Some(pose),
             _ => None,
         };
         self.action =
@@ -83,6 +84,25 @@ impl PetClock {
             0 => (0, 0, Some((45_000 - elapsed) as u32)),
             pose => (pose, 0, None),
         }
+    }
+}
+
+/// The strip and panel have a transparent gap. Keep it click-through, but
+/// allow a deliberate crossing and ignore stale Win32 timer deliveries.
+#[derive(Default)]
+pub(super) struct HoverExit(Option<Instant>);
+
+impl HoverExit {
+    pub fn arm(&mut self, now: Instant, crossing: bool) -> u32 {
+        let delay = if crossing { 680 } else { 340 };
+        self.0 = Some(now + std::time::Duration::from_millis(delay));
+        delay as u32
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        self.0.is_some_and(|deadline| now >= deadline)
+    }
+    pub fn cancel(&mut self) -> bool {
+        self.0.take().is_some()
     }
 }
 
@@ -170,12 +190,13 @@ mod tests {
         let mut pet = PetClock::default();
         pet.observe(start, 1, "", Mode::Eco);
         assert_eq!(pet.sample(start), (1, 0, None));
-        pet.observe(at(1), 0, "", Mode::Eco);
+        pet.observe(at(1), 5, "finished-a", Mode::Eco);
         for (ms, frame) in [(1, 2), (161, 6), (321, 10)] {
             assert_eq!(pet.sample(at(ms)), (5, frame, Some(160)));
         }
-        assert_eq!(pet.sample(at(481)), (0, 0, Some(44_520)));
-        assert_eq!(pet.sample(at(45_001)), (6, 0, None));
+        assert_eq!(pet.sample(at(481)), (5, 0, None));
+        pet.observe(at(500), 0, "", Mode::Eco);
+        assert_eq!(pet.sample(at(45_500)), (6, 0, None));
         pet.observe(at(45_002), 4, "A", Mode::Eco);
         assert_eq!(pet.sample(at(45_002)), (4, 2, Some(160)));
         pet.observe(at(45_003), 4, "A", Mode::Reduced);
@@ -184,6 +205,23 @@ mod tests {
         assert_eq!(pet.sample(at(45_004)), (4, 0, None));
         pet.observe(at(45_005), 4, "B", Mode::Reduced);
         assert_eq!(pet.sample(at(45_005)), (4, 0, None));
+    }
+
+    #[test]
+    fn interrupted_work_never_celebrates_and_approval_is_distinct() {
+        let mut pet = PetClock::default();
+        let start = Instant::now();
+        pet.observe(start, 1, "", Mode::Auto);
+        pet.observe(start, 0, "", Mode::Auto);
+        assert_eq!(pet.sample(start), (0, 0, Some(45000)));
+        for pose in [7, 4, 5] {
+            pet.observe(start, pose, "A", Mode::Auto);
+            assert_eq!(pet.sample(start), (pose, 1, Some(80)));
+            assert!(!pet.observe(start, pose, "A", Mode::Auto));
+            assert_eq!(pet.sample(start + Duration::from_secs(1)), (pose, 0, None));
+            pet.observe(start, pose, "B", Mode::Reduced);
+            assert_eq!(pet.sample(start), (pose, 0, None));
+        }
     }
 
     #[test]
@@ -198,6 +236,22 @@ mod tests {
         pet.observe(later, 4, "A", Mode::Auto);
         assert!(!pet.wake(later + Duration::from_secs(2)));
         assert_eq!(pet.sample(later + Duration::from_secs(2)), (4, 0, None));
+    }
+
+    #[test]
+    fn slow_gap_crossings_and_stale_leave_timers_do_not_fold_a_reentered_panel() {
+        let mut exit = HoverExit::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(exit.arm(start, true), 680);
+        assert!(!exit.expired(at(400)));
+        assert!(exit.cancel());
+        assert!(!exit.expired(at(680)));
+        assert_eq!(exit.arm(at(600), false), 340);
+        assert!(!exit.expired(at(680)));
+        assert!(exit.expired(at(940)));
+        assert!(exit.cancel());
+        assert!(!exit.cancel());
     }
 
     #[test]

@@ -1,0 +1,106 @@
+import Foundation
+
+/// Exercises the same projections and navigation paths as the live bar.
+/// Only --smoke-test calls this, with in-memory demonstration sessions.
+@MainActor
+enum IslandChecks {
+    static func run(_ demo: Snapshot) throws {
+        let fail = HubClient.Failure(message: "灵动岛状态、点击目标或移入预览异常。")
+        guard demo.demo, let question = demo.nextWaiting,
+              let first = IslandActivity(demo), first.phase == .question,
+              first.key == question.key, let initialPet = demo.pet else { throw fail }
+        let probe = HubState(muted: true)
+        let shown = StripMetrics(demo)
+        var disabled = demo
+        disabled.notifications?.island = false
+        let classic = StripMetrics(disabled)
+        guard classic.activity == nil, classic.width < shown.width, shown.width <= 478,
+              classic.railHeight < shown.railHeight, shown.agents.count == 4 else { throw fail }
+
+        for (state, expectedPose) in [("running", 1), ("approval", 7), ("question", 4), ("done", 5)] {
+            guard let row = demo.sessions.first(where: { $0.status == state }) else { throw fail }
+            var data = demo
+            data.pet = PetStatus(pose: UInt8(expectedPose), cue: row.request, count: row.pending ? 1 : 0,
+                                 running: state == "running" ? 1 : 0, theme: initialPet.theme,
+                                 mode: initialPet.mode, name: initialPet.name, revision: initialPet.revision,
+                                 hasCustom: initialPet.hasCustom, state: state, id: row.id, request: row.request)
+            let metrics = StripMetrics(data)
+            guard let activity = metrics.activity, activity.key == row.key,
+                  activity.phase.rawValue == state, activity.agent == row.agent,
+                  metrics.width == shown.width, metrics.railHeight == shown.railHeight else { throw fail }
+            if state == "running" {
+                guard activity.fraction == "3/5", activity.progress == 0.6 else { throw fail }
+            } else if activity.fraction != nil || activity.progress != nil { throw fail }
+            var tiny = data
+            tiny.notifications?.showUsage = false
+            tiny.notifications?.showCounts = false
+            let compact = StripMetrics(tiny)
+            guard compact.width < metrics.width, compact.railWidth < metrics.railWidth,
+                  compact.activity?.fraction == nil, compact.activity?.progress == activity.progress,
+                  compact.agents.count == metrics.agents.count else { throw fail }
+            var stale = data
+            stale.pet?.request = "replaced-request"
+            probe.receive(stale, alert: false)
+            probe.openIsland(activity)
+            guard !probe.expanded, probe.strip.activity == nil else { throw fail }
+            probe.receive(data, alert: false)
+            probe.openIsland(activity)
+            let expected: Page = row.interactive ? .interaction(row.key) : .detail(row.key)
+            guard probe.expanded, probe.page == expected, probe.drafts.isEmpty, probe.choices.isEmpty,
+                  try HubClient.snapshot().pending == demo.pending else { throw fail }
+            probe.collapse()
+        }
+
+        // Older unread completions must not steal a click on a working pet.
+        guard let running = demo.sessions.first(where: { $0.status == "running" }),
+              let done = demo.sessions.first(where: { $0.status == "done" }) else { throw fail }
+        let pet = HubState(muted: true)
+        let event = HubAlert(id: done.id, request: done.request, kind: "done", seq: 1)
+        var sample = Snapshot(sessions: [running, done], notice: "", revision: 1, demo: false,
+                              watching: true, pet: disabled.pet, notifications: disabled.notifications,
+                              alerts: [], alertSeq: 0)
+        sample.pet?.id = running.id
+        sample.pet?.request = running.request
+        sample.pet?.state = running.status
+        pet.receive(sample, alert: false)
+        sample.alerts = [event]
+        sample.alertSeq = 1
+        pet.receive(sample, alert: true)
+        guard pet.unread == [done.key], pet.strip.activity == nil,
+              let activity = IslandActivity(sample) else { throw fail }
+        pet.open(.start)
+        pet.prompts[pet.selectedAgent] = "草稿"
+        pet.openCompanion(activity)
+        guard pet.page == .start, pet.prompt == "草稿" else { throw fail }
+        pet.collapse()
+        pet.openIsland(activity)
+        guard !pet.expanded else { throw fail }
+        pet.openCompanion(activity)
+        guard pet.page == .detail(running.key), pet.prompt == "草稿" else { throw fail }
+        pet.collapse()
+        probe.receive(demo, alert: false)
+        var updates = 0
+        probe.layout = { updates += 1 }
+        let a = shown.agents[0].agent, b = shown.agents[1].agent
+        for _ in 0..<100 {
+            probe.previewQuota(a, inside: true)
+            probe.previewQuota(a, inside: false)
+        }
+        probe.settlePreview()
+        guard updates == 0, probe.preview == nil else { throw fail }
+        probe.previewQuota(a, inside: true)
+        probe.settlePreview()
+        guard updates == 1, probe.preview?.agent == a else { throw fail }
+        for _ in 0..<50 {
+            probe.previewQuota(b, inside: true)
+            probe.previewQuota(a, inside: false)
+            probe.previewQuota(b, inside: false)
+            probe.previewQuota(a, inside: true)
+        }
+        guard updates == 1, probe.preview?.agent == a else { throw fail }
+        probe.previewQuota(a, inside: false)
+        probe.settlePreview()
+        guard updates == 2, probe.preview == nil else { throw fail }
+        print("AgentHub macOS island states, progress, exact click targets and stable quota hover passed")
+    }
+}

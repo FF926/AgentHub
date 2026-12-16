@@ -937,8 +937,44 @@ pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) 
 pub fn notice_option(snapshot: &Value, key: &str) -> bool {
     snapshot["notifications"][key].as_bool().unwrap_or(matches!(
         key,
-        "sound" | "popupWaiting" | "showCounts" | "showUsage"
+        "sound" | "popupWaiting" | "showCounts" | "showUsage" | "island"
     ))
+}
+
+/// Use the core's short-lived projection; a historical done row or a
+/// disconnected process must never manufacture a successful completion.
+pub fn island_row(snapshot: &Value) -> Option<&Value> {
+    if !notice_option(snapshot, "island") {
+        return None;
+    }
+    activity_row(snapshot)
+}
+
+/// Turning the island off does not disable the companion's session target.
+pub fn activity_row(snapshot: &Value) -> Option<&Value> {
+    let pet = &snapshot["pet"];
+    if s(pet, "id").is_empty() {
+        return None;
+    }
+    let row = resolve(snapshot, &target(pet))?;
+    if row["status"] != pet["state"] || row["maintenance"] == true {
+        return None;
+    }
+    match s(row, "status") {
+        "question" | "approval" if waiting_notice(row) => Some(row),
+        "running" | "done" => Some(row),
+        _ => None,
+    }
+}
+
+/// Paint only measured plan progress. Never turn elapsed time or a running
+/// flag into a fabricated percentage, even when the provider lacks totals.
+pub fn island_progress(row: &Value) -> Option<i32> {
+    if row["status"] != "running" {
+        return None;
+    }
+    let (step, total) = (row["step"].as_u64()?, row["total"].as_u64()?);
+    (total != 0 && step <= total).then(|| (u128::from(step) * 100 / u128::from(total)) as i32)
 }
 
 pub fn show_badge(snapshot: &Value) -> bool {

@@ -20,7 +20,7 @@ async function bounded(parent, ms, work) {
     }
 }
 
-const VERSION = '0.9.0';
+const VERSION = '0.10.0';
 const CHANNEL = new Set(['IPC_PROFILE', 'IPC_KEY', 'IPC_CONNECT', 'IPC_AUTH',
     'IPC_TIMEOUT', 'IPC_FRAME', 'IPC_DENIED']);
 const STATES = {

@@ -1,4 +1,5 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
+mod activity;
 mod alerts;
 mod antigravity;
 mod cards;
@@ -51,6 +52,7 @@ struct Watch {
 #[derive(Default)]
 struct Hub {
     alerts: alerts::Stream,
+    completion: activity::Completion,
     items: HashMap<String, Entry>,
     demo: HashMap<String, Entry>,
     testing: bool,
@@ -250,6 +252,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         "canReply",
         "readonly",
         "liveHook",
+        "maintenance",
         "watchBound",
         "identityProbe",
     ] {
@@ -1087,6 +1090,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
         let mut view = h.snapshot();
         let epoch = h.epoch;
         h.alerts.decorate(&mut view, epoch);
+        h.completion.decorate(&mut view);
         navigation::decorate(&mut view);
         view["notifications"] = crate::pet::skin::notifications();
         return Ok(view);

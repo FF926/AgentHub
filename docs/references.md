@@ -4,6 +4,8 @@
 
 按用户要完成的任务选取 21 个公开仓库的实现。原先讨论的 10 个项目、3 个专项工具与 3 个主要参照均已收录。另单列 AgentBar 的 Mac 仓库、Antigravity Remote、Codingns4DSH、Magpie 主程序和社区插件。每节链接指向审阅时的提交和源码范围，便于复查。ZCode 官方源码另作字段语义的证据。这里核对的是相关功能的执行路径，未逐一安装这些产品，也没有用它们的宣传数字推算内存或耗电。
 
+0.10.0 增补[灵动岛与桌宠专项对照](island-references.md)，含状态优先级、移入防闪、并发工作和图集格式。Codex 把供上下文压缩使用的输出标为 [compaction_output](https://github.com/openai/codex/blob/0eefd4e426482a8a534cfeb76a61db53213e6edc/codex-rs/history/src/lib.rs#L212-L214)，见[写入摘要的代码](https://github.com/openai/codex/blob/0eefd4e426482a8a534cfeb76a61db53213e6edc/codex-rs/core/src/compact.rs#L956-L967)。判断时跟随消息元数据，保留正常回复中使用的标题。
+
 ## 先从问题找实现
 
 | 使用中的问题 | 先看哪些实现 | 团队决定 |

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHub 水獭主题 v1",
+  "description": "UTF-8 JSON 文件，最多 16 KiB。请在编辑器中关联本架构，主题文件只包含下列七个字段。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "fur", "cream", "accent", "laptop", "badge"],
+  "properties": {
+    "version": { "const": 1 },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "description": "允许字母、数字、中文、间隔号、中间的空格、短横线和下划线。导入器对非 ASCII 字符进行 Unicode 分类校验。",
+      "pattern": "^(?:[A-Za-z0-9_-]|[^\\x00-\\x9F\\s\\u202A-\\u202E\\u2066-\\u2069])+(?: +(?:[A-Za-z0-9_-]|[^\\x00-\\x9F\\s\\u202A-\\u202E\\u2066-\\u2069])+)*$"
+    },
+    "fur": { "title": "毛色", "$ref": "#/$defs/color" },
+    "cream": { "title": "面颊和腹部", "$ref": "#/$defs/color" },
+    "accent": { "title": "耳机及工作提示", "$ref": "#/$defs/color" },
+    "laptop": { "title": "电脑外壳", "$ref": "#/$defs/color" },
+    "badge": {
+      "type": "array",
+      "description": "电脑上的 7 × 5 白色图案，自上而下逐行。最左列权重为 64，最右列权重为 1。",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": { "type": "integer", "minimum": 0, "maximum": 127 }
+    }
+  },
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$",
+      "maxLength": 7,
+      "not": { "pattern": "^#[fF]{2}00[fF]{2}$" },
+      "description": "六位十六进制 RGB，保留 Windows 透明色 #FF00FF。"
+    }
+  }
+}

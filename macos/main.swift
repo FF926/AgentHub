@@ -460,7 +460,9 @@ private func signalChange() { changes.add(data: 1) }
         else { throw fail }
         let resting = PetArtwork.pixels(0, 0)
         guard resting.count == 96 * 96 * 4, resting[3] == 0, resting.contains(255),
-              PetArtwork.pixels(4, 0) != resting, PetArtwork.pixels(4, 2) != PetArtwork.pixels(4, 6)
+              PetArtwork.pixels(4, 0) != resting, PetArtwork.pixels(4, 2) != PetArtwork.pixels(4, 6),
+              PetArtwork.pixels(7, 0) != resting, PetArtwork.pixels(7, 0) != PetArtwork.pixels(4, 0),
+              PetArtwork.pixels(5, 0) != PetArtwork.pixels(7, 0)
         else { throw fail }
         let player = PetPlayer()
         defer { player.stop() }
@@ -474,9 +476,22 @@ private func signalChange() { changes.add(data: 1) }
             guard player.scheduled else { throw fail }
         }
         let idle = PetPlayback(sample(0), policy: .economical, muted: false)
-        let complete = idle.clip(after: PetPlayback(sample(3), policy: .normal, muted: false))
-        guard complete.pose == 5, complete.frames == [2, 6, 10], idle.clip(after: idle).frames.isEmpty
+        let working = PetPlayback(sample(3), policy: .normal, muted: false)
+        let interrupted = idle.clip(after: working)
+        guard interrupted.pose == 0, interrupted.frames.isEmpty, idle.clip(after: idle).frames.isEmpty
         else { throw fail }
+        for pose: UInt8 in [4, 5, 7] {
+            let action = sample(pose, "event")
+            let normal = PetPlayback(action, policy: .normal, muted: false)
+            let reduced = PetPlayback(action, policy: .still, muted: false)
+            let quiet = PetPlayback(action, policy: .normal, muted: true)
+            let eco = PetPlayback(action, policy: .economical, muted: false).clip(after: working)
+            guard eco.pose == pose, eco.frames == [2, 6, 10],
+                  normal.clip(after: working).frames.count == 12,
+                  normal.clip(after: normal).frames.isEmpty,
+                  reduced.clip(after: working).frames.isEmpty, quiet.clip(after: working).frames.isEmpty
+            else { throw fail }
+        }
         player.update(sample(0), policy: .economical, muted: false)
         player.rest()
         guard player.sleeping, !player.scheduled else { throw fail }
@@ -555,6 +570,7 @@ private func signalChange() { changes.add(data: 1) }
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
         try checkPet(panel: panel)
+        try IslandChecks.run(hub.snapshot)
         let (sampleHub, event) = try NoticeChecks.run()
         let preview = HUDHost(rootView: NoticeView(hub: sampleHub, event: event))
         preview.sizingOptions = []
@@ -579,6 +595,7 @@ private func signalChange() { changes.add(data: 1) }
         guard quotaView.bounds.width > 0 else { throw fail }
         if let provider = hub.snapshot.stripAgents.first {
             hub.previewQuota(provider.agent, inside: true)
+            hub.settlePreview()
             guard hub.preview?.id == provider.id else { throw fail }
             let host = NSHostingView(rootView: HUD(hub: hub))
             host.sizingOptions = []
@@ -587,6 +604,7 @@ private func signalChange() { changes.add(data: 1) }
             host.layoutSubtreeIfNeeded()
             guard host.bounds.width > 0 else { throw fail }
             hub.previewQuota(provider.agent, inside: false)
+            hub.settlePreview()
         }
         // Open and close the in-memory transcript through the same Rust bridge
         // as a real conversation. No live CLI, clipboard or user folder is used.

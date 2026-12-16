@@ -8,6 +8,9 @@ use std::borrow::Cow;
 pub(super) struct Preview {
     pub user: String,
     pub assistant: String,
+    // Older rollouts may identify a summary only in the following checkpoint.
+    // Keep one fingerprint and the previous already-redacted, bounded preview.
+    unconfirmed: Option<(u64, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,6 +22,24 @@ pub(super) enum Role {
 fn context(s: &str) -> bool {
     let s = s.trim_start();
     s.starts_with('<') || s.starts_with("# AGENTS.md") || s.starts_with("[Request interrupted")
+}
+
+pub(super) fn generated(v: &Value) -> bool {
+    use crate::history::compaction_output;
+    let p = &v["payload"];
+    compaction_output(v)
+        || compaction_output(p)
+        || (p["type"] == "item_completed" && compaction_output(&p["item"]))
+}
+
+// Pre-metadata local compaction writes SUMMARY_PREFIX + '\n' + raw output
+// to the checkpoint. Only match the adjacent raw response, byte for byte.
+pub(super) fn checkpoint(v: &Value) -> Option<u64> {
+    let message = v["payload"]["message"].as_str()?;
+    let (prefix, body) = message.split_once('\n')?;
+    (prefix.starts_with("Another language model started to solve this problem")
+        && !body.trim().is_empty())
+    .then(|| super::hash(&body.trim()))
 }
 
 pub(crate) fn sensitive(s: &str) -> bool {
@@ -77,17 +98,18 @@ pub(super) fn visible(source: Source, v: &Value) -> Option<(Role, Cow<'_, str>)>
     let ty = v["type"].as_str()?;
     let mut kinds = None;
     let (role, body, text_type) = match source {
+        Source::Codex if generated(v) => return None,
         Source::Codex => match (ty, p["type"].as_str()?) {
-            ("response_item", "message") => match p["role"].as_str()? {
-                "user" => {
-                    kinds = p["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
-                        .as_array()
-                        .filter(|v| !v.is_empty());
-                    (User, &p["content"], "input_text")
+            ("response_item", "message") => {
+                kinds = p["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+                    .as_array()
+                    .filter(|v| !v.is_empty());
+                match p["role"].as_str()? {
+                    "user" => (User, &p["content"], "input_text"),
+                    "assistant" => (Assistant, &p["content"], "output_text"),
+                    _ => return None,
                 }
-                "assistant" => (Assistant, &p["content"], "output_text"),
-                _ => return None,
-            },
+            }
             ("event_msg", "item_completed") => match p["item"]["type"].as_str()? {
                 "UserMessage" => (User, &p["item"]["content"], "text"),
                 "AgentMessage" => (Assistant, &p["item"]["content"], "Text"),
@@ -123,16 +145,22 @@ pub(super) fn visible(source: Source, v: &Value) -> Option<(Role, Cow<'_, str>)>
         _ => return None,
     };
     let visible = |s: &str| !s.trim().is_empty() && !context(s);
+    let allowed = |index| {
+        let Some(kinds) = kinds else { return true };
+        let kind = kinds.get(index).and_then(Value::as_str);
+        match role {
+            User => kind == Some("user.text"),
+            Assistant => !kind.is_some_and(|k| k.starts_with("compaction.")),
+        }
+    };
     if let Some(text) = body.as_str() {
-        if kinds.is_some_and(|k| k.first().and_then(Value::as_str) != Some("user.text")) {
+        if !allowed(0) {
             return None;
         }
         return visible(text).then_some((role, Cow::Borrowed(text)));
     }
     let mut blocks = body.as_array()?.iter().enumerate().filter_map(|(i, part)| {
-        if part["type"] != text_type
-            || kinds.is_some_and(|k| k.get(i).and_then(Value::as_str) != Some("user.text"))
-        {
+        if part["type"] != text_type || !allowed(i) {
             return None;
         }
         part["text"].as_str().filter(|s| visible(s))
@@ -146,11 +174,33 @@ pub(super) fn visible(source: Source, v: &Value) -> Option<(Role, Cow<'_, str>)>
 }
 
 impl Preview {
+    pub fn confirm(&mut self) {
+        self.unconfirmed = None;
+    }
+    pub fn begin_turn(&mut self) -> String {
+        self.confirm();
+        std::mem::take(&mut self.assistant)
+    }
+
     pub fn update(&mut self, source: Source, v: &Value) -> Option<Role> {
+        if source == Source::Codex && v["type"] == "compacted" {
+            if let Some((id, previous)) = self.unconfirmed.take() {
+                if checkpoint(v) == Some(id) {
+                    self.assistant = previous;
+                }
+            }
+            return None;
+        }
         let (role, text) = visible(source, v)?;
+        self.confirm();
         match role {
             Role::User => self.user = snippet(&text, 240),
-            Role::Assistant => self.assistant = snippet(&text, 500),
+            Role::Assistant => {
+                let prior = std::mem::replace(&mut self.assistant, snippet(&text, 500));
+                if source == Source::Codex && v["type"] == "response_item" {
+                    self.unconfirmed = Some((super::hash(&text.trim()), prior));
+                }
+            }
         }
         Some(role)
     }

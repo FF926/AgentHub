@@ -19,6 +19,10 @@ pub(super) struct Record {
     id: String,
     turn_id: String,
     preview: Preview,
+    // A standalone /compact has its own task_started + task_complete, just
+    // like a normal turn. Keep the last reply until real work is observed.
+    previous_answer: Option<String>,
+    maintenance: bool,
     pub(super) title: Title,
     child: bool,
     pub(super) account: Option<u64>,
@@ -140,19 +144,50 @@ impl Record {
             if !self.track_turn(ty, payload) {
                 return;
             }
+            let generated = super::preview::generated(&v);
+            if generated
+                || ty == "compacted"
+                || (ty == "event_msg"
+                    && (payload["type"] == "context_compacted"
+                        || (payload["type"] == "item_completed"
+                            && payload["item"]["type"] == "ContextCompaction")))
+            {
+                if self.previous_answer.is_some() {
+                    self.maintenance = true;
+                }
+                if generated {
+                    self.preview.confirm();
+                    return;
+                }
+            }
         }
         let said = self.preview.update(source, &v);
         if said == Some(Role::User) {
             self.title.first(&self.preview.user);
         }
         let activity = match source {
-            Source::Codex => self.codex(ty, payload, at).or(match said {
-                Some(Role::User) => Some(("running", "已收到新消息")),
-                Some(Role::Assistant) if !matches!(self.status, "done" | "error") => {
-                    Some(("running", "已收到助手消息"))
+            Source::Codex => {
+                let kind = payload["type"].as_str().unwrap_or_default();
+                let event = self.codex(ty, payload, at);
+                if said.is_some()
+                    || (ty == "response_item" && event.is_some())
+                    || (ty == "event_msg"
+                        && (matches!(kind, "user_message" | "agent_message")
+                            || (kind == "item_completed"
+                                && payload["item"]["type"] == "UserMessage")
+                            || payload["last_agent_message"].is_string()))
+                {
+                    self.maintenance = false;
+                    self.previous_answer = None;
                 }
-                _ => None,
-            }),
+                event.or(match said {
+                    Some(Role::User) => Some(("running", "已收到新消息")),
+                    Some(Role::Assistant) if !matches!(self.status, "done" | "error") => {
+                        Some(("running", "已收到助手消息"))
+                    }
+                    _ => None,
+                })
+            }
             Source::Claude => {
                 if ty == "cost-state" && v["hasUnknownModelCost"] != true {
                     if let Some(total) = v["totalCostUSD"]
@@ -270,11 +305,17 @@ impl Record {
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
                 self.plan = (0, 0);
-                self.preview.assistant.clear();
+                self.maintenance = false;
+                self.previous_answer = Some(self.preview.begin_turn());
                 Some(("running", "已开始新一轮任务"))
             }
             ("event_msg", "user_message") => Some(("running", "已收到新消息")),
             ("event_msg", "task_complete" | "turn_complete" | "turn_completed") => {
+                if let Some(previous) = self.previous_answer.take() {
+                    if self.maintenance {
+                        self.preview.assistant = previous;
+                    }
+                }
                 if (!p["error"].is_null() && p["error"] != "")
                     || matches!(p["status"].as_str(), Some("failed" | "error"))
                 {
@@ -466,6 +507,13 @@ impl Record {
             .collect::<String>();
         let mut status = self.status;
         let mut summary = self.summary;
+        if self.maintenance {
+            summary = match status {
+                "running" => "正在整理上下文",
+                "done" => "已整理上下文",
+                _ => summary,
+            };
+        }
         if status == "running" && now.saturating_sub(self.updated) >= IDLE {
             status = "stale";
             summary = "超过 5 分钟无新活动，状态待确认";
@@ -485,6 +533,9 @@ impl Record {
         row["turnId"] = json!(self.turn_id);
         row["lastUser"] = json!(self.preview.user);
         row["lastAssistant"] = json!(self.preview.assistant);
+        if source == Source::Codex {
+            row["maintenance"] = json!(self.maintenance);
+        }
         if let Some(total) = self.cost {
             row["costUsd"] = json!(total);
         }

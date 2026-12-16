@@ -126,6 +126,10 @@ jobs:
             dist/agenthub-notifications.bmp
             dist/agenthub-edges.bmp
             dist/agenthub-zcode.bmp
+            dist/agenthub-island.bmp
+            dist/agenthub-island-running.bmp
+            dist/agenthub-island-done.bmp
+            dist/agenthub-island-approval.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true

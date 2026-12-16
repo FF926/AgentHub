@@ -1,4 +1,4 @@
-# AgentHub 0.9.0 Alpha 接入指南
+# AgentHub 0.10.0 Alpha 接入指南
 
 ## 套餐额度
 
@@ -44,7 +44,7 @@
 ### ZCode 桌面
 
 1. 在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
-2. 安装或更新 `agenthub-zcode` 到 0.9.0。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
+2. 安装或更新 `agenthub-zcode` 到 0.10.0。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
 3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件每批报告最多 32 条可写任务，优先核对当前打开的完整会话编号。若近期列表未收录它，插件会向宿主查询该编号的摘要。点击「重新核对」只会刷新身份和权限，草稿不会自动发送。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
 4. 通过插件发送普通消息后，排队不意味着已经执行。原生交互要求 ZCode 支持实时问题协议且项目在授权范围内。普通项目优先开启[ZCode 本机问答](zcode-interactions.md)。停用时请在 ZCode 的插件管理关闭或卸载此扩展。
 

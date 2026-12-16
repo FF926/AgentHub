@@ -139,10 +139,7 @@ const EDGE_BLEND: BLENDFUNCTION = BLENDFUNCTION {
 impl Mask {
     fn new(frame: &Frame, amount: f32) -> Self {
         let islands = frame.islands();
-        let mut hues = frame.ops.iter().filter_map(|op| match op {
-            Op::Badge(a, _, c) if islands[0].0.contains(a.0, a.1) && *c != FAINT => Some(*c),
-            _ => None,
-        });
+        let mut hues = frame.meter_hues(islands[0].0);
         let neutral = mix(BASE, 0x9a9aa0, 0.35);
         let caps = if let Some(first) = hues.next() {
             [
@@ -274,6 +271,7 @@ impl Mask {
     }
 }
 
+#[derive(PartialEq)]
 enum Op {
     Fill(Area, i32, u32),
     Text(Area, String, i32, u32, bool),
@@ -283,12 +281,26 @@ enum Op {
     Sprite(Area, Vec<u8>),
     Logo(Area, &'static [u8]),
 }
+impl Op {
+    fn area(&self) -> Area {
+        match self {
+            Self::Fill(a, ..)
+            | Self::Text(a, ..)
+            | Self::Badge(a, ..)
+            | Self::Glyph(a, ..)
+            | Self::Otter(a)
+            | Self::Sprite(a, ..)
+            | Self::Logo(a, ..) => *a,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Frame {
     pub dpi: i32,
     pub width: i32,
     pub height: i32,
     pub strip: Area,
+    pub lead_tint: Option<u32>,
     pub panel: Option<Area>,
     pub input: Option<Area>,
     pub detail: Option<(Area, String)>,
@@ -321,6 +333,119 @@ impl Frame {
             let r = area.scaled(self.dpi);
             (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
         })
+    }
+    pub fn crossing(&self, p: POINT) -> bool {
+        let Some(panel) = self.panel else {
+            return false;
+        };
+        let a = self.strip.scaled(self.dpi);
+        let b = panel.scaled(self.dpi);
+        let overlaps = |v, a0: i32, a1: i32, b0, b1| (a0.max(b0)..a1.min(b1)).contains(&v);
+        if self.strip.3 > self.strip.2 {
+            overlaps(p.y, a.top, a.bottom, b.top, b.bottom)
+                && (a.right.min(b.right)..a.left.max(b.left)).contains(&p.x)
+        } else {
+            overlaps(p.x, a.left, a.right, b.left, b.right) && (a.bottom..b.top).contains(&p.y)
+        }
+    }
+    /// A parent mouse move must never invalidate a native transcript, editor
+    /// or approval control. Keep disjoint hot spots disjoint in the update
+    /// region, even when the pointer skips over most of the panel.
+    unsafe fn damage(&self, hwnd: HWND, area: Area) {
+        RedrawWindow(
+            hwnd,
+            &area.scaled(self.dpi),
+            null_mut(),
+            RDW_INVALIDATE | RDW_NOCHILDREN | RDW_NOERASE,
+        );
+    }
+    fn highlight_area(&self, index: Option<usize>) -> Option<Area> {
+        let (a, cmd) = self.hits.get(index?)?;
+        (!matches!(cmd, Cmd::Toggle)).then_some(*a)
+    }
+
+    pub unsafe fn set_hover(&mut self, hwnd: HWND, next: Option<usize>) {
+        if self.hover == next {
+            return;
+        }
+        let old = self.highlight_area(self.hover);
+        self.hover = next;
+        let new = self.highlight_area(self.hover);
+        if old == new {
+            return;
+        }
+        if self.transition.take().is_some() {
+            self.cache_transition(true);
+        }
+        for area in [old, new].into_iter().flatten() {
+            self.damage(hwnd, area);
+        }
+    }
+
+    /// Preserve the precise action under a stationary pointer on a refresh.
+    /// Do not transfer a highlight to a different task that took its place.
+    pub fn inherit_hover(&mut self, old: &Self, dx: i32, dy: i32) {
+        self.hover = None;
+        if old.dpi != self.dpi {
+            return;
+        }
+        if let Some((area, cmd)) = old.hover.and_then(|idx| old.hits.get(idx)) {
+            let r = area.scaled(self.dpi);
+            self.hover = self.hits.iter().rposition(|(a, c)| {
+                if c != cmd {
+                    return false;
+                }
+                let next = a.scaled(self.dpi);
+                r.left + dx == next.left
+                    && r.top + dy == next.top
+                    && r.right + dx == next.right
+                    && r.bottom + dy == next.bottom
+            });
+        }
+    }
+
+    /// Meter previews change only the footer while the panel is open.
+    /// Compare display operations, including removed items, instead of
+    /// invalidating the full window on a model tick or preview change.
+    pub unsafe fn invalidate_changes(&self, hwnd: HWND, old: &Self) {
+        if self.input != old.input || self.detail != old.detail || self.chat != old.chat {
+            invalidate(hwnd);
+            return;
+        }
+        let common = self
+            .ops
+            .iter()
+            .zip(&old.ops)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (next, prev) = (&self.ops[common..], &old.ops[common..]);
+        let tail = next
+            .iter()
+            .rev()
+            .zip(prev.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let dirty = next[..next.len() - tail]
+            .iter()
+            .chain(&prev[..prev.len() - tail]);
+        if dirty.clone().count() > 32 {
+            invalidate(hwnd);
+            return;
+        }
+        if old.lead_tint != self.lead_tint || dirty.clone().any(|op| matches!(op, Op::Badge(..))) {
+            self.damage(hwnd, self.strip);
+        }
+        for op in dirty {
+            self.damage(hwnd, op.area());
+        }
+        for (a, b) in [(self.hover, old.hover), (self.focus, old.focus)] {
+            let (a, b) = (self.highlight_area(a), old.highlight_area(b));
+            if a != b {
+                for area in [a, b].into_iter().flatten() {
+                    self.damage(hwnd, area);
+                }
+            }
+        }
     }
     pub fn fill(&mut self, r: Area, radius: i32, col: u32) {
         self.ops.push(Op::Fill(r, radius, col))
@@ -366,6 +491,17 @@ impl Frame {
         self.ops
             .push(Op::Sprite(r, agenthub::pet::render(pose, frame)));
     }
+    // Both the solid surface and the fractional edge must sample the
+    // same endpoint colours, including a leading live activity if present.
+    fn meter_hues(&self, area: Area) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        self.lead_tint
+            .into_iter()
+            .chain(self.ops.iter().filter_map(move |op| match op {
+                Op::Badge(a, _, hue) if area.contains(a.0, a.1) && *hue != FAINT => Some(*hue),
+                _ => None,
+            }))
+    }
+
     // The compact meter and the message button are separate islands. The gap
     // must be click-through, even on monitors with fractional scaling.
     fn islands(&self) -> [(Area, i32); 2] {
@@ -444,14 +580,7 @@ impl Frame {
         let mut surf = dst.surface();
         if !pet {
             let [(meter, _), (bubble, _)] = self.islands();
-            let mut hues = Vec::new();
-            for op in &self.ops {
-                if let Op::Badge(a, _, hue) = op {
-                    if meter.contains(a.0, a.1) && *hue != FAINT {
-                        hues.push(*hue);
-                    }
-                }
-            }
+            let hues: Vec<_> = self.meter_hues(meter).collect();
             surf.pill(meter.scaled(d), d, &hues);
             surf.pill(bubble.scaled(d), d, &[]);
             if let Some(a) = self.panel {
@@ -532,11 +661,19 @@ impl Frame {
         let dest = BeginPaint(hwnd, &mut p);
         if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
+            let r = p.rcPaint;
+            let blit = |dst: &Dib| {
+                let (x, y) = (r.left.max(0), r.top.max(0));
+                let (cx, cy) = (r.right.min(w) - x, r.bottom.min(h) - y);
+                if cx > 0 && cy > 0 {
+                    BitBlt(dest, x, y, cx, cy, dst.dc, x, y, SRCCOPY);
+                }
+            };
             if let Some(dst) = &self.transition {
-                BitBlt(dest, 0, 0, w, h, dst.dc, 0, 0, SRCCOPY);
+                blit(dst);
             } else if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
                 self.render(&mut dst, pet);
-                BitBlt(dest, 0, 0, w, h, dst.dc, 0, 0, SRCCOPY);
+                blit(&dst);
             }
         }
         EndPaint(hwnd, &p);
@@ -812,7 +949,7 @@ struct Surface<'a> {
     w: i32,
     h: i32,
 }
-fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
+pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     if alpha <= 0. {
         return bg;
     }
@@ -1150,6 +1287,52 @@ impl Surface<'_> {
                 line(&[(6., 6.), (18., 18.)], 2.05);
                 line(&[(6., 18.), (18., 6.)], 2.05);
             }
+            "shield" => {
+                line(
+                    &[
+                        (12., 2.),
+                        (20., 5.5),
+                        (20., 11.),
+                        (19.5, 14.),
+                        (18., 17.),
+                        (15., 20.),
+                        (12., 22.),
+                        (9., 20.),
+                        (6., 17.),
+                        (4.5, 14.),
+                        (4., 11.),
+                        (4., 5.5),
+                        (12., 2.),
+                    ],
+                    1.95,
+                );
+                line(&[(12., 8.), (12., 12.3)], 2.2);
+                line(&[(12., 15.7), (12., 15.8)], 2.2);
+            }
+            "question" => {
+                line(
+                    &[
+                        (8.5, 9.),
+                        (9.2, 7.5),
+                        (10.5, 6.7),
+                        (12., 6.5),
+                        (14., 7.),
+                        (15.2, 8.2),
+                        (15.5, 9.5),
+                        (15., 11.),
+                        (12.4, 13.),
+                        (12., 14.),
+                    ],
+                    2.,
+                );
+                line(&[(12., 17.3), (12., 17.4)], 2.25);
+                draw(12., 12., 12., 12., 9.6, 1.85);
+            }
+            "pulse" => {
+                for (x, h) in [(3., 2.), (7.5, 6.), (12., 9.), (16.5, 4.), (21., 2.)] {
+                    line(&[(x, 12. - h), (x, 12. + h)], 2.5);
+                }
+            }
             "check" => line(&[(4.5, 12.), (10., 17.5), (20., 6.5)], 2.4),
             "dot" => draw(12., 12., 12., 12., 0., 14.),
             _ => {}
@@ -1160,6 +1343,29 @@ impl Surface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_follows_the_same_command_at_the_same_screen_rect_only() {
+        for dpi in [96, 120, 144, 192] {
+            let mut old = Frame::with_size(dpi, 336, 44, Area(0, 0, 336, 44), None);
+            let meter = Area(12, 4, 56, 36);
+            old.hit(meter, Cmd::Meter("Codex"));
+            old.hover = Some(0);
+
+            // Wider after expansion, but the old strip stays centered.
+            let strip = Area(72, 0, 336, 44);
+            let mut next = Frame::with_size(dpi, 480, 368, strip, Some(Area(0, 52, 480, 316)));
+            next.hit(strip, Cmd::Toggle);
+            next.hit(Area(84, 4, 56, 36), Cmd::Meter("Codex"));
+            next.inherit_hover(&old, px(dpi, 72), 0);
+            assert_eq!(next.hover, Some(1));
+            next.inherit_hover(&old, 0, 0);
+            assert_eq!(next.hover, None);
+            next.hits[1].1 = Cmd::Meter("ZCode");
+            next.inherit_hover(&old, px(dpi, 72), 0);
+            assert_eq!(next.hover, None);
+        }
+    }
 
     #[test]
     fn rounded_meters_preserve_the_logo_and_report_progress_monotonically() {
@@ -1197,7 +1403,7 @@ mod tests {
         };
         for name in [
             "bubble", "plus", "pin", "gear", "back", "send", "down", "refresh", "stats", "close",
-            "check", "dot", "x",
+            "check", "dot", "x", "question", "shield", "pulse",
         ] {
             surf.data.fill(BASE);
             surf.glyph(Area(4, 4, 24, 24).scaled(96), name, WHITE);

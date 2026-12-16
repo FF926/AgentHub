@@ -5,6 +5,10 @@ use super::skin::Skin;
 const INK: u32 = 0x281E31;
 const PAPER: u32 = 0xFFFDF4;
 const ROSE: u32 = 0xFF9879;
+// Keep task signals legible on every skin, including custom palettes.
+const QUESTION: u32 = 0x7BC3FF;
+const COMPLETE: u32 = 0x52E5AD;
+const APPROVAL: u32 = 0xFFC056;
 
 fn shade(x: u32, y: u32, k: u32) -> u32 {
     let mix = |n: u32| ((((x >> n) & 255) * (8 - k) + ((y >> n) & 255) * k) / 8) << n;
@@ -122,7 +126,7 @@ impl Sprite<'_> {
             (0, 0)
         };
         self.bun(26, 34 - b, 4, 4, s.fur);
-        if pose == 4 || pose == 5 {
+        if matches!(pose, 4 | 5 | 7) {
             let swing = [0, 0, -1, -2, -2, -1, 0, 1, 1, 0, -1, -1, 0][f as usize];
             self.bun(11, 33, 4, 4, s.fur);
             self.bun(7 + swing, 30 + swing, 4, 5, s.cream);
@@ -178,6 +182,29 @@ impl Sprite<'_> {
             }
         }
     }
+    fn shield(&mut self, x: i32, y: i32) {
+        // Outlined shield with a closed padlock. The lock stays closed in
+        // every frame: calling attention to a request never grants consent.
+        for (i, width) in [1, 4, 7, 7, 7, 7, 7, 7, 7, 6, 6, 5, 4, 3, 2, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let row = y - 7 + i as i32;
+            self.bar(x - width, row, width * 2 + 1, 1, INK);
+        }
+        for (i, inner) in [1, 4, 6, 6, 6, 6, 6, 5, 5, 4, 3, 2, 1, 0]
+            .into_iter()
+            .enumerate()
+        {
+            self.bar(x - inner, y - 6 + i as i32, inner * 2 + 1, 1, APPROVAL);
+        }
+        self.bar(x - 5, y - 4, 2, 1, PAPER);
+        self.bar(x - 1, y - 4, 3, 1, INK);
+        self.bar(x - 2, y - 3, 1, 3, INK);
+        self.bar(x + 2, y - 3, 1, 3, INK);
+        self.bar(x - 3, y - 1, 7, 5, INK);
+        self.bar(x, y, 1, 2, APPROVAL);
+    }
     fn signal(&mut self, s: Skin, p: u8, f: i32) {
         let lift = i32::from((2..=5).contains(&f) || (8..=10).contains(&f));
         match p {
@@ -201,14 +228,19 @@ impl Sprite<'_> {
             }
             4 | 5 => {
                 let y = 10 - lift * 2;
-                let color = if p == 4 { 0xFFC056 } else { 0x52E5AD };
+                let color = if p == 4 { QUESTION } else { COMPLETE };
                 self.bun(39, y, 7, 7, color);
                 self.bar(34, y + 5, 4, 3, INK);
                 self.bar(35, y + 4, 3, 3, color);
-                self.bar(36, y - 5, 3, 1, PAPER);
+                self.bar(35, y - 4, 1, 2, PAPER);
                 if p == 4 {
-                    self.bar(38, y - 3, 3, 5, INK);
-                    self.bar(38, y + 3, 3, 2, INK);
+                    // The isolated dot and curved stem remain distinct at 1×.
+                    self.bar(37, y - 5, 5, 2, INK);
+                    self.bar(36, y - 4, 2, 3, INK);
+                    self.bar(41, y - 4, 2, 4, INK);
+                    self.bar(39, y - 1, 3, 2, INK);
+                    self.bar(38, y, 2, 2, INK);
+                    self.bar(38, y + 3, 2, 2, INK);
                 } else {
                     for i in 0..3 {
                         self.bar(35 + i, y + i, 2, 2, INK);
@@ -218,7 +250,7 @@ impl Sprite<'_> {
                     }
                 }
                 if lift == 1 && p == 5 {
-                    self.star(5, 11, color);
+                    self.star(43, 23, color);
                 }
             }
             6 => {
@@ -230,6 +262,7 @@ impl Sprite<'_> {
                     }
                 }
             }
+            7 => self.shield(39, 10 - lift * 2),
             _ => {}
         }
     }
@@ -243,8 +276,8 @@ impl Sprite<'_> {
 
 pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
     rgba.fill(0);
-    let p = if pose <= 6 { pose } else { 0 };
-    let f = if frame <= 12 && p != 6 {
+    let p = if pose < super::POSE_COUNT { pose } else { 0 };
+    let f = if frame < super::FRAME_COUNT && p != 6 && pose == p {
         i32::from(frame)
     } else {
         0
@@ -253,14 +286,14 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
     let phase = [0, 0, 1, 1, 1, 0, 0, 0, -1, -1, 0, 0, 0][f as usize];
     let height = match p {
         1..=3 => 19 - (f % 3 == 1) as i32,
-        4 | 5 => 18 - phase,
+        4 | 5 | 7 => 18 - phase,
         6 => 22,
         _ => 19 - phase,
     };
     let look = match p {
         1 => 1,
         2 | 3 if f % 6 < 3 => -1,
-        2..=4 => 1,
+        2..=4 | 7 => 1,
         _ => 0,
     };
     a.body(s, phase);

@@ -28,6 +28,11 @@ impl App {
         f.hit(Area(x + 14, y + 62, W - 28, 65), Cmd::Quiet);
 
         for (index, (key, name, note)) in [
+            (
+                "island",
+                "灵动岛",
+                "显示任务状态，点击进入会话。关闭后使用经典悬浮条。",
+            ),
             ("sound", "提示音", "使用 Windows 系统通知音。"),
             (
                 "popupWaiting",

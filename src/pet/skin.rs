@@ -116,6 +116,7 @@ struct Notifications {
     popup_done: bool,
     show_counts: bool,
     show_usage: bool,
+    island: bool,
 }
 impl Notifications {
     const DEFAULT: Self = Self {
@@ -124,6 +125,7 @@ impl Notifications {
         popup_done: false,
         show_counts: true,
         show_usage: true,
+        island: true,
     };
     fn update(&mut self, j: &Value) -> Result<(), &'static str> {
         let bad = "请选择一项有效的通知设置。";
@@ -135,6 +137,7 @@ impl Notifications {
             "popupDone" => &mut self.popup_done,
             "showCounts" => &mut self.show_counts,
             "showUsage" => &mut self.show_usage,
+            "island" => &mut self.island,
             _ => return Err(bad),
         };
         *option = v.as_bool().ok_or(bad)?;

@@ -267,6 +267,7 @@ struct NotificationOptions: Decodable, Equatable {
     var popupDone = false
     var showCounts = true
     var showUsage = true
+    var island = true
 }
 
 /// Only the core issues notices. Resolve against a live row again on click.
@@ -399,6 +400,79 @@ struct PetStatus: Decodable, Equatable {
     let theme, mode, name: String
     let revision: UInt64
     let hasCustom: Bool
+    var state, id, request: String?
+}
+
+/// The shared core selects one activity, including the short-lived completion.
+/// Do not promote old transcript rows when nothing is currently active.
+struct IslandActivity: Equatable {
+    enum Phase: String {
+        case running, question, approval, done
+
+        var label: String {
+            switch self {
+            case .running: return "运行中"
+            case .question: return "待回复"
+            case .approval: return "待审批"
+            case .done: return "已完成"
+            }
+        }
+    }
+    let key: RequestKey
+    let phase: Phase
+    let agent: String
+    let progress: Double?
+    let fraction: String?
+
+    init?(_ snapshot: Snapshot) {
+        guard let pet = snapshot.pet,
+              let state = pet.state, let phase = Phase(rawValue: state),
+              let id = pet.id, !id.isEmpty, let request = pet.request,
+              let row = snapshot.find(RequestKey(id: id, request: request)),
+              row.status == state, !row.pending || row.activeWaiting else { return nil }
+        self.key = row.key
+        self.agent = row.agent
+        self.phase = phase
+        if phase == .running, row.total > 0, (0...row.total).contains(row.step) {
+            progress = Double(row.step) / Double(row.total)
+            fraction = snapshot.options.showCounts ? "\(row.step)/\(row.total)" : nil
+        } else {
+            progress = nil
+            fraction = nil
+        }
+    }
+}
+
+/// Use the same measurements for NSPanel and SwiftUI. The compact format
+/// never drops a provider or changes width between active states.
+struct StripMetrics {
+    static let islandWidth: CGFloat = 114
+    let agents: [AgentInfo]
+    let activity: IslandActivity?
+    let showUsage: Bool
+    let width, railWidth, railHeight: CGFloat
+    private let limit: CGFloat
+
+    init(_ snapshot: Snapshot) {
+        let items = snapshot.stripAgents
+        let activity = snapshot.options.island ? IslandActivity(snapshot) : nil
+        let labels = snapshot.options.showUsage
+        let gaps = CGFloat(max(0, items.count - 1)) * 5
+        let base: CGFloat = 84 + gaps + (activity == nil ? 0 : Self.islandWidth + 5)
+        let limit = floor((478 - base) / CGFloat(max(1, items.count)))
+        agents = items
+        self.activity = activity
+        showUsage = labels
+        self.limit = limit
+        width = base + items.reduce(CGFloat(0)) { $0 + (labels ? min(limit, $1.stripWidth) : 30) }
+        railWidth = labels ? 112 : 52
+        railHeight = 84 + CGFloat(items.count * 40) + (activity == nil ? 0 : 41)
+    }
+
+    func quotaWidth(_ item: AgentInfo, vertical: Bool) -> CGFloat {
+        guard showUsage else { return 30 }
+        return vertical ? item.stripWidth : min(item.stripWidth, limit)
+    }
 }
 
 struct Snapshot: Decodable {

@@ -115,12 +115,22 @@ pub(super) fn check(row: &Value, j: &Value) -> Result<(), String> {
 }
 
 pub(super) fn activity(rows: &Value, mut pet: Value) -> Value {
+    let now = deadline_ms(Duration::ZERO);
     let mut running = 0_u64;
     let mut count = 0_u64;
     let mut cue = String::new();
+    let mut target = None;
+    // The same ordered, de-duplicated cards are used for the island, pet
+    // and review queue. A passive mirror cannot overtake an active form.
     for row in rows.as_array().into_iter().flatten() {
-        if actionable(row) || (row["nativePending"] == true && waiting(row)) {
+        if row["maintenance"] == true {
+            continue;
+        }
+        if (actionable(row) || (row["nativePending"] == true && waiting(row)))
+            && row["deadlineMs"].as_u64().is_none_or(|end| end > now)
+        {
             if count == 0 {
+                target = Some(row);
                 cue = if row["nativePending"] == true {
                     format!("pending:{}:{}", row["id"], row["queueOrder"])
                 } else {
@@ -128,11 +138,28 @@ pub(super) fn activity(rows: &Value, mut pet: Value) -> Value {
                 };
             }
             count += 1;
-        } else if status(row) == "running" {
+        } else if status(row) == "running"
+            && row["liveHook"] != true
+            && row["delivery"] != "pending"
+        {
+            target.get_or_insert(row);
             running += 1;
         }
     }
-    pet["pose"] = Value::from(if count > 0 { 4 } else { running.min(3) });
+    let state = target.map(status).unwrap_or("idle");
+    for field in ["id", "request"] {
+        pet[field] = Value::from(
+            target
+                .and_then(|row| row[field].as_str())
+                .unwrap_or_default(),
+        );
+    }
+    pet["state"] = Value::from(state);
+    pet["pose"] = Value::from(match state {
+        "approval" => 7,
+        "question" => 4,
+        _ => running.min(3),
+    });
     pet["count"] = Value::from(count);
     pet["cue"] = Value::from(cue);
     pet["running"] = Value::from(running);

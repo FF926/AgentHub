@@ -19,10 +19,12 @@ struct DragSurface: NSViewRepresentable {
         private var start = NSPoint.zero
         private var origin = NSPoint.zero
         private var dragged = false
+        private var pressAction: (() -> Void)?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func resetCursorRects() { addCursorRect(bounds, cursor: NSCursor.openHand) }
         override func mouseDown(with event: NSEvent) {
+            pressAction = clicked
             start = NSEvent.mouseLocation
             origin = window?.frame.origin ?? .zero
             dragged = false
@@ -35,7 +37,9 @@ struct DragSurface: NSViewRepresentable {
             window?.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
         }
         override func mouseUp(with event: NSEvent) {
-            if dragged { moved() } else { clicked() }
+            let action = pressAction
+            pressAction = nil
+            if dragged { moved() } else { action?() }
             dragged = false
         }
     }
@@ -276,15 +280,16 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         // Keep the pill centered and stationary when a tooltip appears. The
         // transparent window is otherwise no larger than its interactive views.
         let peeking = hub.preview != nil
+        let strip = hub.strip
         var target: NSRect
         if vertical {
             let extra: CGFloat = hub.expanded ? width + 6 : (peeking ? 282 : 0)
-            let w = hub.railWidth + extra
-            let h = hub.expanded ? max(hub.stripHeight, height) : hub.stripHeight
+            let w = strip.railWidth + extra
+            let h = hub.expanded ? max(strip.railHeight, height) : strip.railHeight
             let x = hub.placement == .left ? visible.minX + margin : visible.maxX - w - margin
             target = NSRect(x: x, y: visible.midY - h / 2, width: w, height: h)
         } else {
-            let w = hub.expanded ? width : max(hub.stripWidth, peeking ? 282 : 0)
+            let w = hub.expanded ? width : max(strip.width, peeking ? 282 : 0)
             let h: CGFloat = 52 + (hub.expanded ? height + 4 : (peeking ? 35 : 0))
             let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 4
             let topCenter = NSPoint(x: visible.midX, y: safeTop)

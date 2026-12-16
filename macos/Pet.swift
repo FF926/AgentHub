@@ -23,7 +23,7 @@ enum MotionPolicy: Equatable {
     func frames(pose: UInt8) -> [UInt8] {
         switch self {
         case .normal: return Array(1...12)
-        case .economical: return pose == 4 || pose == 5 ? [2, 6, 10] : []
+        case .economical: return [4, 5, 7].contains(pose) ? [2, 6, 10] : []
         case .still: return []
         }
     }
@@ -47,12 +47,12 @@ struct PetPlayback: Equatable {
     }
 
     func clip(after old: Self?) -> (pose: UInt8, frames: [UInt8]) {
-        let completed = pose == 0 && (1...3).contains(old?.pose ?? 0)
-        let gesture: UInt8 = completed ? 5 : pose
+        // Only a confirmed completion from the core can trigger pose 5.
+        // Losing a connection or dismissing a running row must stay quiet.
         let changed = pose != old?.pose || cue != old?.cue
-        let quiet = muted && (gesture == 4 || gesture == 5)
-        let actionable = gesture != 0 && (gesture != 4 || !cue.isEmpty)
-        return (gesture, changed && !quiet && actionable ? policy.frames(pose: gesture) : [])
+        let alert = [4, 5, 7].contains(pose)
+        let animate = (1...3).contains(pose) || (alert && !muted && !cue.isEmpty)
+        return (pose, changed && animate ? policy.frames(pose: pose) : [])
     }
 }
 
@@ -182,15 +182,17 @@ struct Companion: View {
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @State private var lifted = false
 
-    private func open() {
+    private func open(_ activity: IslandActivity?) {
         player.wake()
-        hub.focusPending()
+        hub.openCompanion(activity)
     }
 
     var body: some View {
+        let activity = IslandActivity(hub.snapshot)
         let badge = player.badge
         let animate = !reducedMotion && player.policy == .normal
-        let hint = badge.waiting ? "查看 \(badge.count) 项待答请求" : "查看会话"
+        let tint: Color = hub.snapshot.pet?.pose == 4 ? .sky : .honey
+        let hint = activity.map { "查看 \($0.agent) · \($0.phase.label)" } ?? "查看会话"
         // Leave the upper-right signal visible while the count changes.
         return ZStack(alignment: .topLeading) {
             Image(nsImage: player.image ?? hub.icon).resizable().interpolation(.none).scaledToFit()
@@ -198,17 +200,17 @@ struct Companion: View {
                 .offset(y: lifted && animate ? -4 : 0)
                 .animation(animate ? .easeOut(duration: 0.15) : nil, value: lifted)
             if badge.count > 0 && !hub.snapshot.options.showCounts {
-                Circle().fill(Color.honey).frame(width: 10, height: 10)
+                Circle().fill(tint).frame(width: 10, height: 10)
                     .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
             } else if badge.count > 0 {
                 Text(badge.count > 99 ? "99+" : String(badge.count))
                     .font(.system(size: 12, weight: .bold)).monospacedDigit()
                     .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
-                    .background(Color.honey, in: Capsule())
+                    .background(tint, in: Capsule())
             }
         }
         .frame(width: 102, height: 102)
-        .overlay(DragSurface(click: open, moved: { player.wake(); hub.moveHUD(true) }))
+        .overlay(DragSurface(click: { open(activity) }, moved: { player.wake(); hub.moveHUD(true) }))
         .onHover { inside in
             lifted = inside
             if inside { player.wake() }
@@ -217,7 +219,7 @@ struct Companion: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(hint))
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { open() }
+        .accessibilityAction { open(activity) }
     }
 }
 
@@ -270,7 +272,7 @@ struct PetPreferences: View {
                         .buttonStyle(Chip())
                         .help("恢复经典主题和自动动效，保留导入的皮肤")
                 }
-                Text("闲置 45 秒后休息。低功耗模式只短暂提醒待答与完成，系统减少动态效果优先。")
+                Text("闲置 45 秒后休息。低功耗模式只短暂提醒待答、审批和完成，系统减少动态效果优先。")
                     .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 if hub.snapshot.demo {
                     Text("演示模式仅预览主题和动效，退出演示后还原。")

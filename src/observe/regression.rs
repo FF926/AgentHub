@@ -48,6 +48,65 @@ fn feed(record: &mut Record, v: Value, at: u64) {
 }
 
 #[test]
+fn compact_only_is_silent_and_does_not_replace_the_answer_or_following_turn() {
+    let mut r = Record::default();
+    let row = |r: &Record| r.snapshot(Source::Codex, 1020).unwrap().1;
+    let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}});
+    let compact = json!({"type":"response_item","metadata":{"compaction_output":true},
+        "payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Active task\ninternal"}]}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":TURN,"last_agent_message":null}});
+    feed(
+        &mut r,
+        json!({"type":"session_meta","payload":{"id":THREAD}}),
+        1000,
+    );
+    feed(
+        &mut r,
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"更新完成"}}),
+        1001,
+    );
+    feed(&mut r, start.clone(), 1002);
+    feed(&mut r, compact.clone(), 1003);
+    assert_eq!(row(&r)["maintenance"], true);
+    assert!(!row(&r).to_string().contains("internal"));
+    feed(
+        &mut r,
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":42}}}}),
+        1004,
+    );
+    feed(&mut r, end.clone(), 1005);
+    let previous = row(&r);
+    assert_eq!(previous["maintenance"], true);
+    assert_eq!(previous["tokens"], 42);
+    assert_eq!(previous["lastAssistant"], "更新完成");
+    assert_eq!(previous["turnId"], TURN);
+    for before in [true, false] {
+        feed(&mut r, start.clone(), 1006);
+        if before {
+            feed(&mut r, compact.clone(), 1007);
+        }
+        feed(
+            &mut r,
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Active task 是什么意思？"}}),
+            1008,
+        );
+        feed(&mut r, compact.clone(), 1009);
+        assert_eq!(row(&r)["maintenance"], false);
+        feed(
+            &mut r,
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"## Active task\n当前任务"}}),
+            1010,
+        );
+        feed(&mut r, end.clone(), 1011);
+        let next = row(&r);
+        assert_eq!(next["maintenance"], false);
+        assert_eq!(next["status"], "done");
+        assert_eq!(next["lastUser"], "Active task 是什么意思？");
+        assert_eq!(next["lastAssistant"], "## Active task\n当前任务");
+    }
+}
+
+#[test]
 fn late_completion_and_error_cannot_release_the_wrong_turn() {
     let mut r = Record::default();
     feed(

@@ -21,7 +21,9 @@ extension Session {
         if delivery == "unknown" || delivery == "rejected" { return .honey }
         if sendingDesktop { return .sky }
         switch status {
-        case "question", "approval": return .honey
+        case "question": return .sky
+        case "approval": return .honey
+        case "done": return IslandActivity.Phase.done.tint
         case "running": return .running
         case "error": return .coral
         default: return .dim
@@ -121,13 +123,14 @@ private struct Ring: View {
 private struct Quota: View {
     @ObservedObject var hub: HubState
     let item: AgentInfo
+    let width: CGFloat
     @State private var hover = false
     var body: some View {
         Button {
             hub.usageAnchor = item.agent
             hub.open(.usage)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: width < 73 ? 3 : 6) {
                 Ring(item: item)
                 if hub.snapshot.options.showUsage, let value = item.stripValue {
                     Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
@@ -135,7 +138,7 @@ private struct Quota: View {
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .frame(width: hub.snapshot.options.showUsage ? item.stripWidth : 30, height: 32)
+            .frame(width: width, height: 32)
             .background(hover ? Color.white.opacity(0.11) : .clear, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -146,7 +149,6 @@ private struct Quota: View {
         }
         .accessibilityLabel(Text(item.summary))
         .accessibilityHint("打开用量与接入")
-        .help(item.summary)
     }
 }
 
@@ -192,7 +194,7 @@ private struct Bar: View {
         let badgeValue = hub.badge
         let pending = badgeValue.waiting ? badgeValue.count : 0
         let count = badgeValue.count
-        let color: Color = badgeValue.waiting ? .honey : .running
+        let color: Color = badgeValue.waiting ? (hub.snapshot.nextWaiting?.tint ?? .honey) : .running
         return ZStack(alignment: .topTrailing) {
             Image(systemName: "bubble.left")
                 .font(.system(size: 17, weight: .medium))
@@ -219,34 +221,45 @@ private struct Bar: View {
         .accessibilityAction { selectBubble() }
         .help("点击查看会话，拖动气泡移动或吸附悬浮窗")
     }
-    private var strip: some View {
+    @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
+        if let activity = metrics.activity {
+            IslandChip(hub: hub, activity: activity, vertical: vertical)
+        }
+        ForEach(metrics.agents) { item in
+            Quota(hub: hub, item: item, width: metrics.quotaWidth(item, vertical: vertical))
+        }
+    }
+    private func strip(_ metrics: StripMetrics) -> some View {
+        let accent = metrics.activity?.phase.tint ?? .running
+        let lit = metrics.activity != nil || hub.stripGlow
         let background = RoundedRectangle(cornerRadius: vertical ? 19 : 21, style: .continuous)
         return Group {
             if vertical {
                 VStack(spacing: 8) {
-                    ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
+                    contents(metrics)
                 }
                 .frame(width: hub.snapshot.options.showUsage ? 98 : 39).padding(.vertical, 9)
             } else {
                 HStack(spacing: 5) {
-                    ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
+                    contents(metrics)
                 }
                 .padding(.horizontal, 10).frame(height: 39)
             }
         }
         .background(Color.shell, in: background)
-        .overlay(background.strokeBorder(hub.stripGlow ? Color.running.opacity(0.45) : Color.white.opacity(0.14),
+        .overlay(background.strokeBorder(lit ? accent.opacity(0.45) : Color.white.opacity(0.14),
                                          lineWidth: 0.85))
-        .shadow(color: hub.stripGlow && !opaque ? Color.running.opacity(0.42) : .clear, radius: 6, y: 1)
+        .shadow(color: lit && !opaque ? accent.opacity(0.32) : .clear, radius: 6, y: 1)
     }
     var body: some View {
-        Group {
+        let metrics = hub.strip
+        return Group {
             if vertical {
-                VStack(spacing: 9) { strip; badge }
-                    .frame(width: hub.railWidth, height: hub.stripHeight)
+                VStack(spacing: 9) { strip(metrics); badge }
+                    .frame(width: metrics.railWidth, height: metrics.railHeight)
             } else {
-                HStack(spacing: 9) { strip; badge }
-                    .frame(width: hub.stripWidth, height: 52)
+                HStack(spacing: 9) { strip(metrics); badge }
+                    .frame(width: metrics.width, height: 52)
             }
         }
     }
@@ -1677,6 +1690,7 @@ struct HUD: View {
         }
         .font(.system(size: 13)).foregroundColor(.white)
         .environment(\.colorScheme, .dark)
+        .contentShape(Rectangle())
         .onHover { hub.hover($0) }
         .onExitCommand {
             switch hub.page {

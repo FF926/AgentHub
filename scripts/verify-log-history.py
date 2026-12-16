@@ -59,6 +59,19 @@ def fixture(root):
                 dict(type="event_msg", payload=dict(type="agent_message", message=answer)),
                 dict(type="event_msg", payload=dict(type="task_complete")),
             ])
+        # Same envelope as the real CLI's thread/compact/start. The title
+        # itself is arbitrary model output, not a reliable classification.
+        turn = str(uuid.uuid4())
+        records.extend([
+            dict(type="event_msg", payload=dict(type="task_started", turn_id=turn)),
+            dict(type="response_item", metadata=dict(compaction_output=True),
+                 payload=dict(type="message", role="assistant", content=[
+                     dict(type="output_text", text="## Active task\nFix two visual issues COMPACT_SECRET")])),
+            dict(type="compacted", payload=dict(message="CONTEXT_SECRET")),
+            dict(type="event_msg", payload=dict(type="item_completed", thread_id=thread, turn_id=turn,
+                 item=dict(type="ContextCompaction"))),
+            dict(type="event_msg", payload=dict(type="task_complete", turn_id=turn, last_agent_message=None)),
+        ])
         write(logs / f"rollout-2026-12-15T11-31-40-{name}.jsonl", records, 40 - end)
     write(root / ".codex" / "session_index.jsonl", [
         dict(id=str(uuid.uuid4()), thread_name="TITLE_SECRET"),
@@ -126,6 +139,8 @@ def verify(hub):
                     time.sleep(.05)
                 check(set(rows) == {codex, claude}, "Missing or unexpected external thread")
                 check(all("history" not in r for r in rows.values()), "Read history before selection")
+                check(rows[codex].get("maintenance") and rows[codex]["lastAssistant"] == expected[-1][1],
+                      "Standalone compaction replaced the last reply or appeared as a job")
                 for key, title, user in ((codex, "重命名的任务", "第 39 个问题"), (claude, "地图项目检查", "第二个会话")):
                     item = rows[key]
                     check(item["project"] == "project" and item.get("title") == title
@@ -146,7 +161,7 @@ def verify(hub):
                 if child.poll() is None:
                     child.kill()
                 timer.cancel()
-    print("PASS history: 32/80 Codex messages in two segments, Claude switch, filtering and close.")
+    print("PASS history: 32/80 Codex messages, no internal compaction output, Claude switch and close.")
 
 
 if __name__ == "__main__":

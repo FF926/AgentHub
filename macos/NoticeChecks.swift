@@ -11,7 +11,7 @@ enum NoticeChecks {
               let done = demo.sessions.first(where: { $0.status == "done" }) else { throw fail }
         let fields: [(String, KeyPath<NotificationOptions, Bool>)] = [
             ("sound", \.sound), ("popupDone", \.popupDone), ("popupWaiting", \.popupWaiting),
-            ("showCounts", \.showCounts), ("showUsage", \.showUsage)
+            ("showCounts", \.showCounts), ("showUsage", \.showUsage), ("island", \.island)
         ]
         for (name, path) in fields {
             let original = saved[keyPath: path]

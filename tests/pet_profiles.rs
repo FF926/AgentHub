@@ -229,7 +229,7 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
     let original = snapshot(&mut hub);
     assert_eq!(
         original["notifications"],
-        json!({"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":true})
+        json!({"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":true,"island":true})
     );
     assert_eq!(original["alerts"], json!([]));
     let mut expected = original["notifications"].clone();
@@ -239,6 +239,7 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
         "popupDone",
         "showCounts",
         "showUsage",
+        "island",
     ] {
         let on = !expected[name].as_bool().unwrap();
         let mut edit = json!({"op":"notificationSettings"});
@@ -257,6 +258,8 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
     assert_eq!(snapshot(&mut hub)["notifications"], expected);
     let disk = fs::read(home.config()).unwrap();
     hub.call(json!({"op":"demo","enabled":true}), true);
+    hub.call(json!({"op":"notificationSettings","island":true}), true);
+    assert_eq!(snapshot(&mut hub)["notifications"]["island"], true);
     hub.call(json!({"op":"notificationSettings","sound":true}), true);
     assert_eq!(snapshot(&mut hub)["notifications"]["sound"], true);
     hub.call(json!({"op":"demo","enabled":false}), true);

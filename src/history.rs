@@ -11,6 +11,24 @@ pub struct Page {
 
 pub const MAX_MESSAGES: usize = 256;
 
+// Codex records model output produced for context compression as a normal
+// assistant message, with a flag on the rollout envelope. Do not use a
+// heading like "Active task" as a filter: it can also be a real answer.
+// See openai/codex: codex-rs/history/src/{lib,rollout_payload}.rs.
+pub(crate) fn compaction_output(item: &Value) -> bool {
+    let meta = &item["metadata"];
+    meta["compaction_output"] == true
+        || meta["compactionOutput"] == true
+        || item["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array()
+            .is_some_and(|kinds| {
+                !kinds.is_empty()
+                    && kinds
+                        .iter()
+                        .all(|k| k.as_str().is_some_and(|s| s.starts_with("compaction.")))
+            })
+}
+
 pub fn message(role: &str, text: &str, at: u64) -> Option<Value> {
     let raw = text.trim();
     if !matches!(role, "user" | "assistant") || raw.is_empty() {

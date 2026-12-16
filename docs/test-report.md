@@ -1,3 +1,18 @@
+# 0.10.0 Alpha 灵动岛、桌宠与鼠标移入
+
+[六步计划](plan-0.10.0.md) · [技术参考](island-references.md) · [桌面流水线](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml) · [实机复核](ci.md)
+
+| 项目 | 可复现验证 | 结果与边界 |
+|---|---|---|
+| 指针移入 | Windows 时序测试、命中区域检查、`--ui-smoke` 原生更新区域检查。Swift 跨额度切换测试 | 本地模型检查通过。Win32 自检模拟连续移动 24 次、迟到的悬停事件和移入聊天区。Mac 测试 100 次快速掠过及 50 次切换。屏幕是否曾出现空白帧仍需实机观察 |
+| Active task | `scripts/verify-codex.py` 使用真实 CLI、隔离用户目录和本机模拟模型，触发 `thread/compact/start`。配合 `scripts/verify-log-history.py` 和 Rust 回归 | 在 0.9.0 复现额外摘要。新版保留真实回答和普通同名标题，不为已识别的独立压缩操作发完成提醒。若旧日志既无标记也无匹配检查点，按原文保留 |
+| 客户端覆盖 | [注册表](../src/providers.rs)、[接入矩阵](../README.md#能回复哪些会话)及独立客户端测试 | Codex、Claude Code、ZCode、Antigravity 可交互。OpenCode 只读。模拟宿主通过不代表所有实际客户端版本都能原会话回复 |
+| 灵动岛 | `cargo test --test windows_island`、`cargo test --test pet_profiles`、Swift 桥接测试及两端原生自检 | 绑定原任务、过期拒绝、关闭回经典、隐藏数字、进度范围、设置持久化和演示隔离。本地验证通过 |
+| 桌宠 | `cargo test pet::`、[离线图集](pet-contract.md)、[主题约束](../schemas/otter-v1.schema.json) | 检查 8 个姿态各 13 帧、原生接口与 Rust 像素一致、回退、低功耗采样和主题导入。无新图像运行库 |
+| 完成状态 | `cargo test bridge::activity` 及 `cargo test --test conditional_snapshot` | 演示请求按问答、审批、完成、并行任务恢复顺序流转。6 秒后无新消息也可收到更新，不多响一次。异常、取消连接、待机和旧记录均不推测成功 |
+
+本地执行 Linux 与 Windows GNU 严格 Clippy 以及 Windows x64 交叉构建。当前 Linux 沙箱不允许本机套接字。命名管道、Unix 域套接字、原生 UI 与双架构打包结果见同一提交的工作流。真实账号、桌面音量、不同显卡、屏幕录制与长时间功耗另行核验。
+
 # 0.9.0 Alpha 问卷、交互和消息提醒
 
 [实施计划](plan-0.9.0.md) · [对应提交的桌面构建与自检](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml) · [ZCode 接入步骤](zcode-interactions.md)

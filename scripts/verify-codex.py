@@ -54,7 +54,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             check(not follow or marker == "probe-M-821", "New turn targeted the wrong thread")
             answers = [i["output"] for i in items if i.get("type") == "function_call_output"]
             check(CANCELLED not in body, "A cancelled message was submitted")
-            if marker == NATIVE:
+            if marker == NATIVE and "CONTEXT CHECKPOINT COMPACTION" in body:
+                stage = "compact"
+                item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
+                            status="completed", content=[dict(type="output_text",
+                            text="## Active task\nFix two visual issues in the Portal. INTERNAL_CHECKPOINT")])
+            elif marker == NATIVE:
                 check(QUEUED not in body, "Local queue crossed into the native test thread")
                 if TO_ACTIVE not in body:
                     check(TO_IDLE not in body, "Missing first native submission")
@@ -455,16 +460,26 @@ enabled = false
             history = completed(3)
             check(history.count(TO_ACTIVE) == history.count(TO_IDLE) == 1, "Duplicate or missing native turn")
             latest = find(lambda r: r["status"] == "done" and r.get("lastAssistant") == "native-idle " + NATIVE)
-            check(hub.timeline(latest) == [
+            replies = [
                 ("user", NATIVE), ("assistant", "original " + NATIVE),
                 ("user", TO_ACTIVE), ("assistant", "native-active " + NATIVE),
                 ("user", TO_IDLE), ("assistant", "native-idle " + NATIVE)
-            ], "The original Codex window and the observed timeline differ")
+            ]
+            check(hub.timeline(latest) == replies, "The original Codex window and the observed timeline differ")
             check(not original.rpc(5, "thread/queue/list", dict(threadId=tid))["data"],
                   "Leftover submission after original client processed both messages")
+            original.rpc(6, "thread/compact/start", dict(threadId=tid))
+            compact = find(lambda r: r.get("maintenance") and r["status"] == "done")
+            check(any(b"INTERNAL_CHECKPOINT" in path.read_bytes()
+                      for path in (cfg / "sessions").rglob("*.jsonl")), "No local compaction output")
+            check(compact.get("lastAssistant") == latest["lastAssistant"] and hub.timeline(compact) == replies,
+                  "Compaction output appeared in user-visible chat")
+            check(not any(a["id"] == compact["id"] for a in hub.hub("snapshot").get("alerts", [])),
+                  "Compaction generated a completion notice")
             check(fixture.failures.empty(), "Unexpected native fixture error")
         hub.hub("shutdown")
     print("PASS: external running CLI, queue, cancel and exact-once continuation after completion.")
+    print("PASS: CLI thread/compact/start recorded a checkpoint without a new chat message or completion alert.")
     print("PASS: verified original thread and workspace, native queue accepted exactly one Chinese message "
           "each while running and idle; original Codex processed all three turns without releasing the writer.")
     print("PASS: restarted AgentHub, resumed observed thread, steered exact active turn, "

@@ -41,7 +41,9 @@ impl Track {
     fn sample(row: &Value, now: u64) -> Self {
         let native = row["nativePending"] == true;
         let active = row["deadlineMs"].as_u64().is_none_or(|end| end > now);
-        let stage = if waiting(row) && active && (review::actionable(row) || native) {
+        let stage = if row["maintenance"] == true {
+            Stage::Other
+        } else if waiting(row) && active && (review::actionable(row) || native) {
             Stage::Waiting
         } else if status(row) == "running"
             && row["liveHook"] != true

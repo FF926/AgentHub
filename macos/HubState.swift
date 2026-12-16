@@ -63,12 +63,8 @@ enum Page: Equatable {
         guard !expanded, let name = hoverAgent else { return nil }
         return snapshot.stripAgents.first { $0.agent == name }
     }
-    var stripWidth: CGFloat {
-        let items = snapshot.stripAgents
-        return 84 + items.reduce(CGFloat(0)) { $0 + (snapshot.options.showUsage ? $1.stripWidth : 30) } + CGFloat(items.count - 1) * 5
-    }
-    var railWidth: CGFloat { snapshot.options.showUsage ? 112 : 52 }
-    var stripHeight: CGFloat { 84 + CGFloat(snapshot.stripAgents.count * 40) }
+    var strip: StripMetrics { StripMetrics(snapshot) }
+    var stripWidth: CGFloat { strip.width }
     var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
     @Published var choices: [RequestKey: Int] = [:]
@@ -81,6 +77,8 @@ enum Page: Equatable {
         .flatMap { NSImage(contentsOf: $0) } ?? NSImage(size: NSSize(width: 28, height: 28))
     private var hoverWork: DispatchWorkItem?
     private var dismissWork: DispatchWorkItem?
+    private var previewWork: DispatchWorkItem?
+    private var hoveredMeter: String?
     private var hovering = false
     private var loaded = false
     private var lastAlert: UInt64 = 0
@@ -423,7 +421,7 @@ enum Page: Equatable {
         }
         page = target
         pinned = true
-        hoverAgent = nil
+        resetPreview()
         expanded = true
         message = ""
         syncHistory()
@@ -438,7 +436,7 @@ enum Page: Equatable {
         hoverWork?.cancel()
         dismissWork?.cancel()
         pinned = false
-        hoverAgent = nil
+        resetPreview()
         expanded = false
         resignEditor()
         closeHistory()
@@ -456,6 +454,49 @@ enum Page: Equatable {
             activateEditor()
         } else {
             open(.detail(row.key))
+        }
+    }
+
+    /// Resolve the original target again on mouse-up. A replacement
+    /// question cannot inherit the preceding card's click.
+    func openIsland(_ target: IslandActivity) {
+        guard snapshot.options.island else { return }
+        openActivity(target)
+    }
+
+    // Clicking an active pet follows its visible state, even if the user
+    // disables the island or has older unread completions. Do not pull a user
+    // away from an editor or change an outstanding selection.
+    func openCompanion(_ target: IslandActivity?) {
+        guard !panelAsleep else { return }
+        if expanded {
+            switch page {
+            case .start where !prompt.isEmpty:
+                activateEditor()
+                return
+            case .interaction(let key), .detail(let key):
+                if drafts[key]?.isEmpty == false || choices[key] != nil ||
+                    (page == .interaction(key) && snapshot.find(key)?.activeWaiting == true) {
+                    activateEditor()
+                    return
+                }
+            default: break
+            }
+        }
+        if let target { openActivity(target) }
+        else if IslandActivity(snapshot) == nil { focusPending() }
+    }
+
+    private func openActivity(_ target: IslandActivity) {
+        guard !panelAsleep, let current = IslandActivity(snapshot),
+              current.key == target.key, current.phase == target.phase,
+              current.agent == target.agent, let row = snapshot.find(target.key) else { return }
+        if row.interactive {
+            open(.interaction(row.key))
+            activateEditor()
+        } else {
+            // Navigation alone must not launch a verification or reply.
+            open(.detail(row.key), automatic: true)
         }
     }
 
@@ -498,35 +539,70 @@ enum Page: Equatable {
         if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: 0.38) }
     }
 
+    private func resetPreview() {
+        previewWork?.cancel()
+        previewWork = nil
+        hoveredMeter = nil
+        if hoverAgent != nil { hoverAgent = nil }
+    }
+
+    // One intent per crossing. Skimming the bar should never resize the
+    // panel. Between adjacent meters, keep the current preview mounted and
+    // replace its contents without passing through a zero-height frame.
     func previewQuota(_ agent: String, inside: Bool) {
-        guard !expanded else { return }
+        guard !expanded, !panelAsleep else { return }
         if inside {
             hoverWork?.cancel()
-            hoverAgent = agent
-        } else if hoverAgent == agent {
-            hoverAgent = nil
+            guard hoveredMeter != agent else { return }
+            hoveredMeter = agent
+        } else {
+            guard hoveredMeter == agent else { return }
+            hoveredMeter = nil
         }
-        layout()
+        previewWork?.cancel()
+        if inside && hoverAgent != nil {
+            settlePreview()
+        } else {
+            let work = DispatchWorkItem { [weak self] in self?.settlePreview() }
+            previewWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (inside ? 0.09 : 0.12), execute: work)
+        }
+    }
+
+    func settlePreview() {
+        previewWork?.cancel()
+        previewWork = nil
+        guard !expanded, !panelAsleep else { return }
+        let wasVisible = preview != nil
+        if hoverAgent != hoveredMeter { hoverAgent = hoveredMeter }
+        if wasVisible != (preview != nil) { layout() }
+        if hovering && hoveredMeter == nil { scheduleExpand() }
+    }
+
+    private func scheduleExpand() {
+        hoverWork?.cancel()
+        guard !expanded && hoveredMeter == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.hovering, !self.expanded, !self.panelAsleep,
+                  self.hoveredMeter == nil, self.hoverAgent == nil else { return }
+            self.expanded = true
+            if case .detail(let key) = self.page { self.markViewed(key) }
+            self.syncHistory()
+            self.layout()
+        }
+        hoverWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     func hover(_ inside: Bool) {
+        guard hovering != inside else { return }
         hovering = inside
         hoverWork?.cancel()
         if inside {
             dismissWork?.cancel()
-            if !expanded {
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.hovering, self.hoverAgent == nil else { return }
-                    self.expanded = true
-                    if case .detail(let key) = self.page { self.markViewed(key) }
-                    self.syncHistory()
-                    self.layout()
-                }
-                hoverWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
-            }
+            scheduleExpand()
         } else {
-            if hoverAgent != nil { hoverAgent = nil; layout() }
+            if let agent = hoveredMeter { previewQuota(agent, inside: false) }
             scheduleCollapse(after: 0.38)
         }
     }

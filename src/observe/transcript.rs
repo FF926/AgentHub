@@ -148,6 +148,7 @@ struct Chat {
     turn: Option<u64>,
     occurrences: HashMap<u64, usize>,
     previous: Option<(u64, u8)>,
+    checkpoint: Option<u64>,
     partial: bool,
 }
 
@@ -176,6 +177,14 @@ impl Chat {
             {
                 return;
             }
+            if v["type"] == "compacted" {
+                self.checkpoint = preview::checkpoint(&v);
+                return;
+            }
+            if preview::generated(&v) {
+                self.checkpoint = None;
+                return;
+            }
             if v["type"] == "event_msg" {
                 // The reader visits a completed turn from its end to its start.
                 self.turn = match p["type"].as_str() {
@@ -188,6 +197,7 @@ impl Chat {
                 };
                 self.occurrences.clear();
                 self.previous = None;
+                self.checkpoint = None;
                 return;
             }
         }
@@ -198,6 +208,14 @@ impl Chat {
         let Some((role, text)) = preview::visible(source, v) else {
             return;
         };
+        if let Some(id) = self.checkpoint.take() {
+            if role == preview::Role::Assistant
+                && v["type"] == "response_item"
+                && id == hash(&text.trim())
+            {
+                return;
+            }
+        }
         let role = match role {
             preview::Role::User => "user",
             preview::Role::Assistant => "assistant",
@@ -283,6 +301,7 @@ impl Chat {
     ) -> io::Result<()> {
         self.turn = None;
         self.previous = None;
+        self.checkpoint = None;
         let mut end = file.metadata()?.len();
         while end > start && self.items.len() <= limit && *budget > 0 {
             let bytes = (end - start).min(CHUNK).min(*budget);

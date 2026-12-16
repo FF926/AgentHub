@@ -1,14 +1,14 @@
 use super::*;
+mod island;
 mod notifications;
 mod prompt;
 pub(super) use prompt::GROUP;
 
 fn status(t: &Value) -> (&'static str, u32, u32) {
+    if let Some((title, _, fg, bg)) = island::style(s(t, "status")) {
+        return (title, fg, bg);
+    }
     match s(t, "status") {
-        "question" => ("待回复", AMBER, 0x38281c),
-        "approval" => ("待审批", AMBER, 0x38281c),
-        "running" => ("运行中", MINT, 0x153329),
-        "done" => ("已完成", 0xc0c0c9, BTN),
         "stale" if t["liveHook"] == true => ("通知", SKY, BTN),
         "stale" => ("已断开", RED, 0x3b2020),
         _ => ("异常", RED, 0x3b2020),
@@ -148,7 +148,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
-        Page::Notifications => 494,
+        Page::Notifications => 554,
         Page::Connections => 506,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
@@ -194,6 +194,13 @@ impl App {
             .unwrap_or_default()
             .as_secs();
         let active = strip_agents(&self.snapshot, now);
+        let live = island_row(&self.snapshot);
+        let lead = match (live.is_some(), side) {
+            (false, _) => 0,
+            (true, true) => island::VERTICAL,
+            (true, false) => island::LEAD,
+        };
+        let available = (W - 14 - H - GAP - lead) / active.len().max(1) as i32;
         let slots: Vec<_> = active
             .into_iter()
             .map(|a| {
@@ -211,19 +218,25 @@ impl App {
                 } else {
                     42
                 };
-                (a, label, p, value_span)
+                let span = if !side && live.is_some() && value_span > 0 {
+                    (available - 39).clamp(0, 48)
+                } else {
+                    value_span
+                };
+                (a, label, p, span)
             })
             .collect();
-        let extent = if side {
-            16 + slots
-                .iter()
-                .map(|v| if v.1.is_empty() { 38 } else { 55 })
-                .sum::<i32>()
-                + SIDE
-                + GAP
-        } else {
-            14 + slots.iter().map(|v| 39 + v.3).sum::<i32>() + H + GAP
-        };
+        let extent = lead
+            + if side {
+                16 + slots
+                    .iter()
+                    .map(|v| if v.1.is_empty() { 38 } else { 55 })
+                    .sum::<i32>()
+                    + SIDE
+                    + GAP
+            } else {
+                14 + slots.iter().map(|v| 39 + v.3).sum::<i32>() + H + GAP
+            };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
         let tip_span = if side {
@@ -306,7 +319,10 @@ impl App {
         };
         let mut f = Frame::with_size(d, width, height, strip, panel);
         f.hit(strip, Cmd::Toggle);
-        let mut pos = if side { strip.1 + 8 } else { strip.0 + 7 };
+        if let Some(row) = live {
+            island::draw(&mut f, row, show_badge(&self.snapshot), side);
+        }
+        let mut pos = lead + if side { strip.1 + 8 } else { strip.0 + 7 };
         for (name, label, p, span) in slots {
             let color = if p.is_none() && !label.is_empty() {
                 AMBER
@@ -344,8 +360,13 @@ impl App {
                 pos += dy;
             } else {
                 if !label.is_empty() {
-                    let size = if label.len() >= 7 { -12 } else { -13 };
-                    f.center(Area(x + 31, 0, span, 44), label, size, color);
+                    let area = Area(x + 31, 0, span, H);
+                    if live.is_some() {
+                        island::caption(&mut f, area, &label, color);
+                    } else {
+                        let size = if label.len() >= 7 { -12 } else { -13 };
+                        f.center(area, label, size, color);
+                    }
                 }
                 f.hit(Area(pos + 1, 5, 37 + span, 34), Cmd::Meter(name));
                 pos += 39 + span;
@@ -1127,12 +1148,18 @@ impl App {
 
     fn appearance(&self, f: &mut Frame, x: i32, y: i32) {
         let pet = &self.snapshot["pet"];
-        let pose = n(pet, "pose").min(4) as u8;
+        let pose = u8::try_from(n(pet, "pose"))
+            .ok()
+            .filter(|&p| p < agenthub::pet::POSE_COUNT)
+            .unwrap_or(0);
         let label = match pose {
             1 => "工作中",
             2 => "两项任务并行",
             3 => "多项任务并行",
-            4 => "等待答复",
+            4 => "待回复",
+            5 => "已完成",
+            6 => "休眠中",
+            7 => "待审批",
             _ => "待机",
         };
         f.fill(Area(x + 20, y + 64, W - 40, 118), 18, TILE);
