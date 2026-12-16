@@ -79,14 +79,34 @@ enum AppArtwork {
         }
         for agent in AgentInfo.names + ["OpenCode"] {
             for size: CGFloat in [16, 23] {
-                let renderer = ImageRenderer(content: AgentLogo(agent: agent, side: size))
-                renderer.scale = size == 16 ? 1 : 2
+                let logo = AgentLogo(agent: agent, side: size)
+                let scale: CGFloat = size == 16 ? 1 : 2
+                let host = NSHostingView(rootView: logo)
+                guard host.fittingSize == NSSize(width: size, height: size) else {
+                    throw HubClient.Failure(message: "智能体图标布局尺寸异常。")
+                }
+                if let source = provider(agent) {
+                    guard let original = source.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                          let pixels = FeedbackChecks.bitmap(side: Int(size * scale), paint: { ctx, bounds in
+                              ctx.interpolationQuality = .high
+                              ctx.draw(original, in: bounds)
+                          }), visible(pixels) else {
+                        throw HubClient.Failure(message: "缩放后的智能体图标不可见。")
+                    }
+                } else if logo.monogram != "OC" {
+                    throw HubClient.Failure(message: "OpenCode 图标回退不可用。")
+                }
+                guard FeedbackChecks.useSnapshot else { continue }
+                let renderer = ImageRenderer(content: logo)
+                renderer.scale = scale
                 guard let image = renderer.cgImage, visible(image) else {
                     throw HubClient.Failure(message: "\(agent) 图标在 \(Int(size)) 点下不可见。")
                 }
             }
         }
-        print("AgentHub macOS signed Finder icon, otter, agent logos and fallback pixels passed")
+        print("AgentHub macOS signed Finder icon, otter, scaled pixels and fallback layout passed")
+        print(FeedbackChecks.useSnapshot ? "Extra SwiftUI logo snapshots passed" :
+              "Using CoreGraphics raster checks on the hosted Intel runner")
     }
 }
 
@@ -95,14 +115,18 @@ struct AgentLogo: View {
     let agent: String
     let side: CGFloat
 
+    var monogram: String {
+        let name = agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.lowercased() == "opencode" ? "OC" : (name.first.map { String($0).uppercased() } ?? "?")
+    }
+
     var body: some View {
         Group {
             if let image = AppArtwork.provider(agent) {
                 Image(nsImage: image).renderingMode(.original).resizable().interpolation(.high).scaledToFit()
             } else {
                 // OpenCode and any missing resource retain a recognizable tile.
-                let name = agent.trimmingCharacters(in: .whitespacesAndNewlines)
-                Text(name.lowercased() == "opencode" ? "OC" : (name.first.map { String($0).uppercased() } ?? "?"))
+                Text(monogram)
                     .font(.system(size: side * 0.51, weight: .bold, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.7).foregroundColor(.white)
                     .frame(width: side, height: side)

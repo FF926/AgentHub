@@ -13,6 +13,8 @@
 | 桌宠 | 跨轮、静音/省电/减少动态、计时器取消、休眠与唤醒、切换任务时的姿态。第 0 帧只作静态展示 |
 | 额度 | 检查 0%、10%、11%、25%、26%，以及多周期和无数据。Windows 进一步检查隐藏数字时的实际色点 |
 
+[第 17 次构建](https://github.com/FF926/AgentHub/actions/runs/49804961857)在 macOS 15 Intel 虚拟机离屏绘图时遇到 Metal 的 `Target device architecture is nil` 断言。[同类运行器问题](https://github.com/actions/runner-images/issues/15251)。两种架构现在都用 CoreGraphics 检查缩放图标像素、实际裁剪路径内的不透明度和路径外的透明度，同时检查原生视图布局。Apple Silicon 和本地 Mac 额外执行 SwiftUI 图标、裁剪快照检查。GitHub 的 Intel 环境不调用会触发断言的离屏 SwiftUI 光栅化接口。正常启动时的绘制方式不变。
+
 原生自检使用隔离会话和演示数据。合成器、显卡与多显示器的实测需在目标机器逐帧检查。
 
 ---

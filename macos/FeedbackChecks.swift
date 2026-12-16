@@ -5,6 +5,30 @@ import SwiftUI
 /// without sleeping the UI thread or depending on the runner's refresh rate.
 @MainActor
 enum FeedbackChecks {
+    // The macOS 15 Intel hosted runner aborts inside Metal when RenderBox
+    // prepares its first texture. This process cannot catch a SIGABRT.
+    // Run the software pixel checks everywhere and add SwiftUI snapshots on
+    // physical Intel Macs and Apple Silicon. No production rendering changes.
+    static var useSnapshot: Bool {
+        #if arch(x86_64)
+        return ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+        #else
+        return true
+        #endif
+    }
+
+    static func bitmap(side: Int, paint: (CGContext, CGRect) -> Void) -> CGImage? {
+        guard let canvas = CGContext(data: nil, width: side, height: side,
+                                     bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side))
+        canvas.clear(bounds)
+        paint(canvas, bounds)
+        return canvas.makeImage()
+    }
+
     static func run() throws {
         try scrollChecks()
         let motionError = HubClient.Failure(message: "消息动效时间或降级策略异常。")
@@ -54,6 +78,22 @@ enum FeedbackChecks {
             // Sample the center while still inside the moving edge. A faded
             // or prematurely transparent card would reveal the window below.
             let clip = PanelReveal(placement: placement, progress: 0.625)
+            guard let fill = Color.shell.cgColor, let surface = bitmap(side: 80, paint: { ctx, bounds in
+                ctx.addPath(clip.path(in: bounds).cgPath)
+                ctx.clip()
+                ctx.setFillColor(fill)
+                ctx.fill(bounds)
+            }) else { throw surfaceError }
+            let pixels = NSBitmapImageRep(cgImage: surface)
+            // Verify both sides of the real reveal path. A solid rectangle
+            // without a clip would incorrectly pass a center-only test.
+            let corners = [(2,2), (77,2), (2,77), (77,77)].compactMap { x, y in
+                pixels.colorAt(x: x, y: y)?.alphaComponent
+            }
+            guard let middle = pixels.colorAt(x: 40, y: 40), middle.alphaComponent > 0.99,
+                  corners.filter({ $0 < 0.01 }).count == 2,
+                  corners.filter({ $0 > 0.99 }).count == 2 else { throw surfaceError }
+            guard useSnapshot else { continue }
             let sample = Color.shell.frame(width: 80, height: 80).clipShape(clip)
             guard let image = ImageRenderer(content: sample).cgImage,
                   let center = NSBitmapImageRep(cgImage: image).colorAt(x: image.width / 2, y: image.height / 2),

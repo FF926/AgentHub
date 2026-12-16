@@ -185,13 +185,14 @@ enum DockChecks {
         defer { hub.topBand = previous }
         hub.topBand = band
         let bar = HUDHost(rootView: Bar(hub: hub, vertical: false).environment(\.colorScheme, .dark))
-        bar.sizingOptions = []
+        bar.usePanelGeometry()
+        if #available(macOS 13.3, *), !bar.safeAreaRegions.isEmpty { throw fail }
         panel.contentView = bar
         panel.setContentSize(NSSize(width: band.width,height: band.height))
         bar.layoutSubtreeIfNeeded()
         guard bar.bounds.width == band.width && bar.bounds.height == band.height else { throw fail }
         // This is the app's isolated demo surface, never a screen capture.
-        if let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"],
+        if FeedbackChecks.useSnapshot, let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"],
            hub.placement == .top, let rep = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) {
             bar.cacheDisplay(in: bar.bounds,to: rep)
             guard let data = rep.representation(using: .png, properties: [:]) else { throw fail }

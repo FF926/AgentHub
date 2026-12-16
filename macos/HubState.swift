@@ -75,6 +75,7 @@ enum Page: Equatable {
     @Published var choices: [RequestKey: Int] = [:]
     var layout: () -> Void = {}
     var moveHUD: (Bool) -> Void = { _ in }
+    var choosePlacement: ((Placement) -> Void)?
     var activateEditor: () -> Void = {}
     var resignEditor: () -> Void = {}
     var hooksReady = false

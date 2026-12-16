@@ -50,6 +50,13 @@ struct DragSurface: NSViewRepresentable {
 /// A first mouse down in an inactive panel must reach the actual control.
 @MainActor final class HUDHost<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func usePanelGeometry() {
+        sizingOptions = []
+        // TopBand has already reserved the camera housing. Insetting a
+        // second time here would push the strip down from the physical lip.
+        if #available(macOS 13.3, *) { safeAreaRegions = [] }
+    }
 }
 
 @MainActor final class FloatingPanel: NSPanel {
@@ -217,8 +224,9 @@ struct PanelReveal: Shape {
     init(_ hub: HubState) {
         self.hub = hub
         let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
-        view.sizingOptions = []
+        view.usePanelGeometry()
         panel.contentView = view
+        hub.choosePlacement = { [weak self] in self?.dock($0) }
         hub.layout = { [weak self] in self?.place() }
         hub.moveHUD = { [weak self] pet in self?.didDrag(pet: pet) }
         hub.activateEditor = { [weak self] in self?.panel.makeKeyAndOrderFront(nil) }

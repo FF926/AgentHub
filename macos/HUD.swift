@@ -1427,7 +1427,9 @@ private struct Preferences: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
-                Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { hub.setPlacement($0) })) {
+                Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
+                    if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
+                })) {
                     ForEach(Placement.allCases, id: \.self) { place in
                         Text(place == .top && hub.snapshot.options.island ? "顶部灵动岛" : place.rawValue).tag(place)
                     }
