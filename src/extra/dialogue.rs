@@ -1,9 +1,10 @@
-//! Explicit history requests only. Use an exact, opaque source id and a known
-//! data root. Never treat a path or SQL fragment from a request as authority.
+//! Both list previews and on-demand history use the same visibility rules.
+//! Use an exact, opaque source id and a known data root. Never treat a path or SQL fragment from a request as authority.
 use super::*;
 use crate::history::{message, Page};
 
 mod sqlite;
+pub(super) use sqlite::CardBatch;
 
 const READ_BYTES: u64 = 4 * 1024 * 1024;
 const LINE_BYTES: usize = 512 * 1024;
@@ -92,13 +93,17 @@ fn event_time(v: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-fn line_message(v: &Value, seen: &mut HashSet<(&'static str, u64)>) -> Option<Value> {
+pub(super) fn authored(v: &Value) -> Option<(&'static str, &str)> {
     let role = match (v["type"].as_str()?, v["source"].as_str()) {
         ("USER_INPUT", None | Some("USER_EXPLICIT" | "USER" | "HUMAN")) => "user",
         ("PLANNER_RESPONSE", None | Some("MODEL" | "ASSISTANT")) => "assistant",
         _ => return None,
     };
-    let content = visible_text(role, v["content"].as_str()?)?;
+    Some((role, visible_text(role, v["content"].as_str()?)?))
+}
+
+fn line_message(v: &Value, seen: &mut HashSet<(&'static str, u64)>) -> Option<Value> {
+    let (role, content) = authored(v)?;
     // A model step can be emitted repeatedly as it streams. Read backwards
     // and keep its latest non-empty revision. Repeated prompts in distinct
     // steps remain distinct even if their text happens to be identical.

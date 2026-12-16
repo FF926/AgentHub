@@ -54,7 +54,7 @@ pub(crate) fn sensitive(s: &str) -> bool {
             .any(|part| (part.starts_with("sk-") && part.len() > 12) || part.len() > 48)
 }
 
-fn snippet(text: &str, max: usize) -> String {
+pub(crate) fn snippet(text: &str, max: usize) -> String {
     // Redact the entire preview if either side of a secret could be shown.
     if sensitive(text) {
         return "已隐藏可能含有敏感信息的消息".into();

@@ -1,0 +1,624 @@
+//! A companion initiated by the original desktop app connects as an authenticated
+//! IPC client. Only a confirmed, in-process UI request can enqueue a write.
+//! A job leaves the queue at most once. Never replay on timeout or client exit.
+use super::*;
+use crate::history::{message, Page};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+mod setup;
+pub(super) use setup::setup;
+
+const AG: &str = "Antigravity";
+const ZC: &str = "ZCode";
+const POLL: Duration = Duration::from_secs(12);
+const LEASE: Duration = Duration::from_secs(44);
+const READ: Duration = Duration::from_secs(10);
+const SEND: Duration = Duration::from_secs(40);
+
+struct Peer {
+    client: String,
+    generation: String,
+    seen: Instant,
+    sessions: HashMap<String, Value>,
+    signal: Option<Sender<()>>,
+}
+struct Job {
+    id: String,
+    sid: String,
+    request: String,
+    client: String,
+    agent: String,
+    key: String,
+    cwd: String,
+    body: String,
+    limit: usize,
+    issued: bool,
+    until: Instant,
+    read: Option<Sender<Option<Page>>>,
+}
+struct Receipt {
+    request: String,
+    status: &'static str,
+    hint: &'static str,
+    sent: Option<Value>,
+    at: u64,
+    key: String,
+}
+#[derive(Default)]
+pub(super) struct State {
+    peers: HashMap<String, Peer>,
+    jobs: VecDeque<Job>,
+    receipts: HashMap<String, Receipt>,
+    suppressed: HashMap<String, u64>,
+    pub(super) installed: bool,
+    exported: String,
+    timer: bool,
+}
+impl State {
+    pub(super) fn pending(&self, id: &str) -> bool {
+        self.jobs.iter().any(|j| j.id == id && j.read.is_none())
+    }
+    pub(super) fn sending(&self) -> bool {
+        self.jobs.iter().any(|j| j.read.is_none())
+    }
+    pub(super) fn forget(&mut self, id: &str) {
+        self.receipts.remove(id);
+    }
+    pub(super) fn dismiss(&mut self, id: &str, row: &Value) {
+        let key = string(row, "sourceId");
+        if key.starts_with("zcode:") {
+            if self.suppressed.len() >= 256 {
+                self.suppressed.clear();
+            }
+            self.suppressed
+                .insert(key.to_owned(), row["updated"].as_u64().unwrap_or(0));
+        }
+        self.forget(id);
+    }
+    pub(super) fn disconnect(&mut self) {
+        self.peers.clear();
+        self.jobs.clear();
+        self.receipts.clear();
+        self.suppressed.clear();
+    }
+    fn online(&self, agent: &str) -> Option<&Peer> {
+        self.peers.get(agent).filter(|p| p.seen.elapsed() < LEASE)
+    }
+    fn push(&mut self, j: Job) {
+        if let Some(tx) = self.peers.get_mut(&j.agent).and_then(|p| p.signal.take()) {
+            let _ = tx.send(());
+        }
+        self.jobs.push_back(j);
+    }
+}
+fn random_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+fn string<'a>(r: &'a Value, key: &str) -> &'a str {
+    r[key].as_str().unwrap_or("")
+}
+fn valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn field(s: &str, n: usize) -> String {
+    message("user", s, 0).map_or_else(String::new, |v| short(string(&v, "text"), n))
+}
+fn permitted(h: &Hub) -> bool {
+    !h.testing && !h.stopping && h.watch.is_some()
+}
+fn target<'a>(h: &'a Hub, id: &str) -> Option<(&'a Peer, &'a str, &'a str, &'a str)> {
+    if !permitted(h) {
+        return None;
+    }
+    let e = h.items.get(id)?;
+    let r = &e.row;
+    let key = e.key.as_deref()?;
+    if key != string(r, "sourceId")
+        || e.sender.is_some()
+        || !matches!(status(r), "running" | "done" | "error")
+    {
+        return None;
+    }
+    let agent = string(r, "agent");
+    let p = h.desktop.online(agent)?;
+    let (sid, identity) = match agent {
+        AG if r["agyOrigin"] == "app" => (key.strip_prefix("antigravity:")?, "app"),
+        ZC => {
+            let sid = key.strip_prefix("zcode:")?;
+            let info = p.sessions.get(sid)?;
+            if !string(r, "cwd").is_empty() && r["cwd"] != info["cwd"] {
+                return None;
+            }
+            (sid, string(info, "targetKey"))
+        }
+        _ => return None,
+    };
+    if !valid(sid)
+        || h.items
+            .values()
+            .any(|v| v.sender.is_some() && v.row["sourceId"] == key)
+    {
+        return None;
+    }
+    Some((p, agent, sid, identity))
+}
+fn token(h: &Hub, id: &str, p: &Peer, identity: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let r = &h.items[id].row;
+    let mut hash = DefaultHasher::new();
+    (
+        id,
+        identity,
+        &r["sourceId"],
+        &r["cwd"],
+        &r["status"],
+        &r["updated"],
+        h.desktop.receipts.get(id).map(|v| &v.request),
+    )
+        .hash(&mut hash);
+    format!("desk-{}-{:016x}", p.generation, hash.finish())
+}
+fn receipt<'a>(h: &'a Hub, id: &str) -> Option<&'a Receipt> {
+    let r = h.desktop.receipts.get(id)?;
+    target(h, id).filter(|(_, _, _, key)| *key == r.key)?;
+    Some(r)
+}
+pub(super) fn decorate(h: &Hub, out: &mut Value) {
+    let d = &h.desktop;
+    out["desktop"] = json!({"agyInstalled":!h.testing && d.installed,"agyConnected":permitted(h) && d.online(AG).is_some(),
+        "zcodeConnected":permitted(h) && d.online(ZC).is_some(),"zcodePath":if h.testing{""}else{d.exported.as_str()}});
+    let Some(rows) = out["sessions"].as_array_mut() else {
+        return;
+    };
+    for r in rows.iter_mut() {
+        let id = string(r, "id").to_owned();
+        if let Some((peer, agent, sid, identity)) = target(h, &id) {
+            let pending = d.pending(&id);
+            r["relay"] = json!("desktop");
+            r["sessionId"] = json!(sid);
+            r["verified"] = json!(true);
+            r["readonly"] = json!(pending);
+            r["canReply"] = json!(!pending);
+            r["canText"] = json!(!pending);
+            r["request"] = json!(token(h, &id, peer, identity));
+            r["replyHint"] = json!(if agent == AG {
+                "将发送到原 Antigravity App 对话。"
+            } else {
+                "将发送到原 ZCode 任务，忙时由客户端排队。"
+            });
+        }
+        if let Some(rec) = d.receipts.get(&id) {
+            r["delivery"] = json!(rec.status);
+            r["deliveryHint"] = json!(rec.hint);
+            if let Some(m) = &rec.sent {
+                if receipt(h, &id).is_some() && r["updated"].as_u64().unwrap_or(0) <= rec.at {
+                    r["lastUser"] = json!(short(string(m, "text"), 250));
+                    r["updated"] = json!(rec.at);
+                }
+            }
+        }
+        if string(r, "title").trim().is_empty() {
+            let title = string(r, "lastUser")
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("");
+            if !title.is_empty() {
+                r["title"] = json!(short(title.trim(), 44));
+            }
+        }
+    }
+    // Preserve the original priority groups, but move a recently accepted turn
+    // above older conversations as soon as the original app acknowledges it.
+    if !d.receipts.is_empty() {
+        rows.sort_by_key(|r| {
+            (
+                match status(r) {
+                    "question" | "approval" => 0,
+                    "error" => 1,
+                    "running" => 2,
+                    _ => 3,
+                },
+                std::cmp::Reverse(r["updated"].as_u64().unwrap_or(0)),
+            )
+        });
+    }
+}
+fn make_job(
+    h: &Hub,
+    id: &str,
+    limit: usize,
+    read: Option<Sender<Option<Page>>>,
+    body: &str,
+) -> Option<Job> {
+    let (p, agent, sid, identity) = target(h, id)?;
+    if h.desktop.jobs.len() >= 12 {
+        return None;
+    }
+    Some(Job {
+        id: id.into(),
+        sid: sid.into(),
+        client: p.client.clone(),
+        agent: agent.into(),
+        key: identity.into(),
+        cwd: string(&h.items[id].row, "cwd").into(),
+        limit,
+        issued: false,
+        request: random_id()?,
+        until: Instant::now() + if read.is_some() { READ } else { SEND },
+        read,
+        body: body.into(),
+    })
+}
+pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
+    let (p, _, _, identity) = target(h, id).ok_or("原客户端已断开或目标发生变化，消息未发送。")?;
+    if j["op"] != "send" || j["request"] != token(h, id, p, identity) || h.desktop.pending(id) {
+        return Err("请求已处理或会话已更新，请核对后再发送。".into());
+    }
+    let text = string(j, "text");
+    if text.trim().is_empty() || text.len() > 32768 || text.contains('\0') {
+        return Err("回复为空、含无效字符或超出 32 KiB。".into());
+    }
+    let job = make_job(h, id, 0, None, text).ok_or("本机通道暂时繁忙，消息未发送。")?;
+    h.desktop.receipts.insert(
+        id.into(),
+        Receipt {
+            request: job.request.clone(),
+            key: job.key.clone(),
+            status: "pending",
+            hint: "正在等待原客户端接收…",
+            sent: None,
+            at: now(),
+        },
+    );
+    h.desktop.push(job);
+    h.changed();
+    Ok(())
+}
+fn matches_target(h: &Hub, j: &Job) -> bool {
+    target(h, &j.id).is_some_and(|(p, agent, sid, identity)| {
+        p.client == j.client
+            && j.agent == agent
+            && j.sid == sid
+            && j.key == identity
+            && string(&h.items[&j.id].row, "cwd") == j.cwd
+    })
+}
+fn finish(h: &mut Hub, job: Job, reply: &Value) {
+    let valid = matches_target(h, &job);
+    if let Some(tx) = job.read {
+        let page = if valid && reply["status"] == "accepted" {
+            reply["messages"].as_array().map(|messages| {
+                let mut rows: Vec<_> = messages
+                    .iter()
+                    .rev()
+                    .filter_map(|m| {
+                        message(
+                            string(m, "role"),
+                            string(m, "text"),
+                            m["at"].as_u64().unwrap_or(0),
+                        )
+                    })
+                    .take(job.limit)
+                    .collect();
+                rows.reverse();
+                Page {
+                    more: reply["more"] == true || messages.len() > job.limit,
+                    messages: rows,
+                    hint: String::new(),
+                }
+            })
+        } else {
+            None
+        };
+        let _ = tx.send(page);
+        return;
+    }
+    let Some(receipt) = h
+        .desktop
+        .receipts
+        .get_mut(&job.id)
+        .filter(|r| r.request == job.request)
+    else {
+        return;
+    };
+    let (state, hint) = match (job.issued, valid, string(reply, "status")) {
+        (false, _, _) => ("rejected", "连接已变化，消息未发出。"),
+        (_, true, "accepted") => ("accepted", "原客户端已接收，请在对话中查看执行结果。"),
+        (_, true, "rejected") => ("rejected", "原客户端未接收，请检查目标会话和授权。"),
+        _ => ("unknown", "未能确认送达，请先核对原对话，避免重复发送。"),
+    };
+    receipt.status = state;
+    receipt.hint = hint;
+    receipt.at = now();
+    if state == "accepted" {
+        receipt.sent = message("user", &job.body, receipt.at);
+        h.timeline.invalidate(&job.id);
+    }
+    h.changed();
+}
+fn expire(h: &mut Hub) {
+    let now = Instant::now();
+    let count = h.desktop.peers.len();
+    h.desktop.peers.retain(|_, p| p.seen.elapsed() < LEASE);
+    if count != h.desktop.peers.len() {
+        h.changed()
+    }
+    let mut i = 0;
+    while i < h.desktop.jobs.len() {
+        let job = &h.desktop.jobs[i];
+        if job.until <= now || (!job.issued && !matches_target(h, job)) {
+            let job = h.desktop.jobs.remove(i).unwrap();
+            finish(h, job, &Value::Null);
+        } else {
+            i += 1
+        }
+    }
+}
+fn monitor(h: &mut Hub) -> bool {
+    if h.desktop.timer {
+        return true;
+    }
+    h.desktop.timer = thread::Builder::new()
+        .name("agenthub-connections".into())
+        .spawn(|| loop {
+            thread::sleep(Duration::from_secs(4));
+            if !mutate(|h| {
+                expire(h);
+                h.desktop.timer = !h.desktop.peers.is_empty() || !h.desktop.jobs.is_empty();
+                h.desktop.timer
+            }) {
+                break;
+            }
+        })
+        .is_ok();
+    h.desktop.timer
+}
+fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
+    let rows = rows.as_array()?;
+    if rows.len() > 32 {
+        return None;
+    }
+    let mut out = HashMap::new();
+    for src in rows {
+        let sid = string(src, "sessionId");
+        let cwd = string(src, "cwd");
+        let binding = string(src, "targetKey");
+        if !valid(sid)
+            || !(sid.starts_with("sess_") || sid.starts_with("session_"))
+            || binding.len() != 32
+            || !binding.bytes().all(|b| b.is_ascii_hexdigit())
+            || cwd.chars().any(char::is_control)
+            || cwd.chars().count() > 4096
+            || !std::path::Path::new(cwd).is_absolute()
+            || out.contains_key(sid)
+        {
+            return None;
+        }
+        let mut row = json!({"targetKey":binding, "cwd":cwd,"agent":ZC,"sessionId":sid,"sourceId":format!("zcode:{sid}"),
+            "status":if src["status"]=="running"{"running"}else{"done"},
+            "updated":src["updated"].as_u64().unwrap_or(0).min(now())});
+        for (key, n) in [
+            ("title", 96),
+            ("project", 150),
+            ("lastUser", 250),
+            ("lastAssistant", 510),
+        ] {
+            let v = field(string(src, key), n);
+            if !v.is_empty() {
+                row[key] = json!(v)
+            }
+        }
+        row["summary"] = if row["status"] == "running" {
+            json!("ZCode 正在处理")
+        } else if row["lastAssistant"].is_string() {
+            row["lastAssistant"].clone()
+        } else {
+            json!("已连接原会话")
+        };
+        out.insert(sid.to_string(), row);
+    }
+    Some(out)
+}
+fn sync_rows(h: &mut Hub, rows: &HashMap<String, Value>) {
+    for src in rows.values() {
+        let key = string(src, "sourceId");
+        if h.desktop
+            .suppressed
+            .get(key)
+            .is_some_and(|s| *s >= src["updated"].as_u64().unwrap_or(0))
+        {
+            continue;
+        }
+        let id = h
+            .items
+            .iter()
+            .find(|(_, e)| e.key.as_deref() == Some(key))
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| h.token());
+        let e = h.items.entry(id.clone()).or_insert_with(|| Entry {
+            row: empty(&id),
+            key: Some(key.into()),
+            sender: None,
+        });
+        let r = &mut e.row;
+        if !string(r, "cwd").is_empty() && r["cwd"] != src["cwd"] {
+            continue;
+        }
+        let old = r.clone();
+        merge(r, src, String::new(), true);
+        set_route(r, "", String::new());
+        // The extension host (not the database title or project name) owns this identity.
+        if *r != old {
+            h.timeline.invalidate(&id);
+            h.changed();
+        }
+    }
+    h.prune(true, 84);
+}
+fn register(
+    h: &mut Hub,
+    agent: &str,
+    client: &str,
+    sessions: HashMap<String, Value>,
+) -> Option<Receiver<()>> {
+    if !permitted(h) {
+        return None;
+    }
+    expire(h);
+    if h.desktop.online(agent).is_some_and(|p| p.client != client) || !monitor(h) {
+        return None;
+    }
+    let first = !h.desktop.peers.contains_key(agent);
+    let (tx, rx) = mpsc::channel();
+    if first {
+        h.desktop.peers.insert(
+            agent.into(),
+            Peer {
+                client: client.into(),
+                generation: random_id()?,
+                seen: Instant::now(),
+                sessions: HashMap::new(),
+                signal: None,
+            },
+        );
+        h.changed();
+    }
+    let peer = h.desktop.peers.get_mut(agent)?;
+    let changed = peer.sessions != sessions;
+    peer.seen = Instant::now();
+    peer.signal = Some(tx.clone());
+    if agent == ZC && (first || changed) {
+        peer.sessions = sessions.clone();
+        sync_rows(h, &sessions);
+        h.changed();
+    }
+    if h.desktop
+        .jobs
+        .iter()
+        .any(|j| !j.issued && j.client == client && j.agent == agent)
+    {
+        let _ = tx.send(());
+    }
+    Some(rx)
+}
+fn take(h: &mut Hub, agent: &str, client: &str) -> Value {
+    expire(h);
+    if !permitted(h) || h.desktop.online(agent).is_none_or(|p| p.client != client) {
+        return json!({"ok":false});
+    }
+    let Some(j) = h
+        .desktop
+        .jobs
+        .iter_mut()
+        .find(|j| !j.issued && j.agent == agent && j.client == client)
+    else {
+        return json!({"ok":true,"job":null});
+    };
+    if let Some(p) = h.desktop.peers.get_mut(agent) {
+        p.seen = Instant::now();
+    }
+    j.issued = true;
+    let kind = if j.read.is_some() { "history" } else { "send" };
+    let payload = json!({"kind":kind,"sessionId":j.sid,"requestId":j.request,"text":j.body,"limit":j.limit,"targetKey":j.key});
+    json!({"ok":true,"job":payload})
+}
+fn ack(h: &mut Hub, agent: &str, client: &str, v: &Value) -> bool {
+    if !permitted(h) {
+        return false;
+    }
+    let Some(index) = h.desktop.jobs.iter().position(|j| {
+        j.issued
+            && j.agent == agent
+            && j.client == client
+            && v["sessionId"] == j.sid
+            && v["requestId"] == j.request
+    }) else {
+        return false;
+    };
+    let job = h.desktop.jobs.remove(index).unwrap();
+    if job.until < Instant::now() {
+        finish(h, job, &Value::Null);
+        return false;
+    }
+    if let Some(p) = h
+        .desktop
+        .peers
+        .get_mut(agent)
+        .filter(|p| p.client == client)
+    {
+        p.seen = Instant::now();
+    }
+    finish(h, job, v);
+    true
+}
+/// Reachable only through the mutually authenticated per-launch socket.
+/// The consumer has no method to start a send, grant permission or launch a task.
+pub(crate) fn handle(data: &Value) -> Value {
+    let agent = string(data, "agent");
+    let client = string(data, "client");
+    if !matches!(agent, ZC | AG) || !valid(client) || !(16..=64).contains(&client.len()) {
+        return json!({"ok":false});
+    }
+    match string(data, "event") {
+        "ready" => json!({"ok":permitted(&guard())}),
+        "poll" => {
+            let sessions = if agent == ZC {
+                let Some(rows) = ztargets(&data["sessions"]) else {
+                    return json!({"ok":false});
+                };
+                rows
+            } else {
+                HashMap::new()
+            };
+            let Some(rx) = mutate(|h| register(h, agent, client, sessions)) else {
+                return json!({"ok":false});
+            };
+            match rx.recv_timeout(POLL) {
+                Ok(()) => mutate(|h| take(h, agent, client)),
+                Err(mpsc::RecvTimeoutError::Timeout) => json!({"ok":true,"job":null}),
+                Err(_) => json!({"ok":false}),
+            }
+        }
+        "ack" => json!({"ok":mutate(|h|ack(h,agent,client,data))}),
+        _ => json!({"ok":false}),
+    }
+}
+pub(super) fn history(id: &str, key: &str, limit: usize, version: u64) -> Option<Page> {
+    let (tx, rx) = mpsc::channel();
+    let request = mutate(|h| {
+        if !timeline::current(&h.timeline, id, version)
+            || h.items.get(id)?.key.as_deref() != Some(key)
+        {
+            return None;
+        }
+        let job = make_job(h, id, limit, Some(tx), "")?;
+        if job.agent != ZC {
+            return None;
+        }
+        let req = job.request.clone();
+        h.desktop.push(job);
+        Some(req)
+    })?;
+    let started = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(response) => return response,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(_) => {}
+        }
+        if started.elapsed() >= READ || !timeline::current(&guard().timeline, id, version) {
+            mutate(|h| h.desktop.jobs.retain(|j| j.request != request));
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

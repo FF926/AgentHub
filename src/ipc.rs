@@ -37,7 +37,7 @@ fn random() -> io::Result<Secret> {
     getrandom::fill(&mut x).map_err(|_| invalid())?;
     Ok(x)
 }
-fn location() -> io::Result<PathBuf> {
+pub(crate) fn location() -> io::Result<PathBuf> {
     let base = env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {

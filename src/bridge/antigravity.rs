@@ -34,7 +34,7 @@ pub(super) fn channel(r: &Value) -> &'static str {
 
 pub(super) fn reason(row: &Value) -> &'static str {
     match row["agyOrigin"].as_str() {
-        Some("app") => "App 会话需在原窗口发送。可复制草稿，或带上下文新建。",
+        Some("app") => "请在设置中启用 Antigravity 直连并重启原应用。未连接时可复制草稿。",
         Some("ide") => "IDE 会话需在原窗口发送。可复制草稿，或带上下文新建。",
         Some("conflict") => "多个客户端有相同编号，已停止读取和发送。",
         Some("cli") if status(row) == "running" => {

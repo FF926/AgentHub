@@ -139,17 +139,17 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         case .list:
             let count = hub.filter == 1 ? hub.snapshot.pending :
                 hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count
-            desired = count == 0 ? 338 : min(492, 89 + CGFloat(min(count, 5)) * 99)
+            desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * 105)
         case .detail(let key):
             if let item = hub.snapshot.find(key) {
                 let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
-                if item.externalAgy || item.history?.isEmpty == false || item.historyLoading == true {
-                    desired = 536
+                if item.externalAgy || item.originalDesktop || item.history?.isEmpty == false || item.historyLoading == true {
+                    desired = 550
                 } else if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
                     desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
                 } else { desired = 512 }
             }
-        case .settings: desired = 436
+        case .settings: desired = hub.snapshot.demo ? 436 : 534
         case .start: desired = 410
         case .usage: break
         }

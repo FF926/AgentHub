@@ -68,6 +68,16 @@ jobs:
           for test in observed log-history extra-history; do
             "$python_bin" "scripts/verify-$test.py" --hub target/debug/agenthub
           done
+      - name: Test authenticated desktop delivery and Markdown with isolated client fixtures
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          python_bin=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python_bin=python; fi
+          "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub
+          node scripts/verify-zplugin.mjs --hub target/debug/agenthub
+          "$python_bin" scripts/verify-desktop.py --hub target/debug/agenthub
       - name: Test quota windows and concurrent ACP sessions with local fixtures
         if: runner.os == 'Linux'
         run: |

@@ -1,0 +1,13 @@
+{
+  "name": "agenthub",
+  "description": "在本机使用 AgentHub 悬浮窗继续已有 ZCode 桌面对话。",
+  "plugins": [
+    {
+      "name": "agenthub-zcode",
+      "description": "授权后同步近期项目、会话和对话，向所选 ZCode 桌面会话发送消息。",
+      "version": "0.5.0",
+      "category": "productivity",
+      "source": "./plugins/agenthub-zcode"
+    }
+  ]
+}

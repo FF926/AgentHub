@@ -120,3 +120,35 @@ fn joins_live_windows_only_for_segments_of_same_account() {
         }
     }
 }
+
+#[test]
+fn codex_segment_title_does_not_change_on_follow_up_or_account_switch() {
+    for (account, expected) in [("author", "最初的问题"), ("other", "继续")] {
+        let mut reader = Reader::default();
+        for (suffix, name, account, at) in [
+            (String::new(), "最初的问题", "author", 1000),
+            (format!("_{SEGMENT}"), "继续", account, 1100),
+        ] {
+            let mut c = Cursor::default();
+            let path = PathBuf::from(format!(
+                "rollout-2026-12-15T10-00-00-{THREAD}{suffix}.jsonl"
+            ));
+            feed(
+                &mut c.record,
+                json!({"type":"session_meta","payload":{"id":THREAD,"creator_account_id":account,"cwd":std::env::temp_dir()}}),
+                at,
+            );
+            feed(
+                &mut c.record,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":name}}),
+                at,
+            );
+            reader.files.insert(path, (Source::Codex, c));
+        }
+        let mut rows = vec![];
+        reader.emit(1100, |_, v| rows.push(v));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], expected);
+        assert_eq!(rows[0]["lastUser"], "继续");
+    }
+}

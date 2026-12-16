@@ -277,3 +277,57 @@ fn token_only_tail_reports_unknown_activity_and_accepts_secondary_window() {
     assert_eq!(row["quota"], 10);
     assert_eq!(row["tokens"], 11);
 }
+
+#[test]
+fn custom_title_wins_and_secrets_are_filtered_on_cards() {
+    let mut r = Record::default();
+    feed(
+        &mut r,
+        Source::Claude,
+        &[
+            json!({"type":"user","sessionId":"a","message":{"role":"user","content":"密码 secret"}}),
+            json!({"type":"custom-title","sessionId":"b","customTitle":"secret"}),
+            json!({"type":"user","sessionId":"a","isMeta":true,"message":{"role":"user","content":"secret"}}),
+        ],
+    );
+    let (_, v) = r.snapshot(Source::Claude, 2000000000).unwrap();
+    assert!(!v.to_string().contains("secret"));
+    feed(
+        &mut r,
+        Source::Claude,
+        &[
+            json!({"type":"custom-title","sessionId":"a","customTitle":"检查项目"}),
+            json!({"type":"ai-title","sessionId":"a","aiTitle":"不应覆盖手工改名"}),
+            json!({"type":"user","sessionId":"a","message":{"role":"user","content":"继续检查"}}),
+        ],
+    );
+    let (_, v) = r.snapshot(Source::Claude, 2000000000).unwrap();
+    assert_eq!(v["title"], "检查项目");
+    assert_eq!(v["lastUser"], "继续检查");
+}
+
+#[test]
+fn codex_long_log_keeps_first_prompt_and_last_visible_user() {
+    let dir = Temp::new();
+    let p = dir.0.join("rollout-test.jsonl");
+    let user =
+        |msg: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":msg}});
+    let tool = json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(TAIL as usize * 2)}});
+    fs::write(
+        &p,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            header("x"),
+            user("# 遥感数据处理\n检查地图"),
+            tool,
+            user("下一步"),
+            codex_event("task_started")
+        ),
+    )
+    .unwrap();
+    let mut c = Cursor::default();
+    c.refresh(&p, Source::Codex).unwrap();
+    let (_, v) = c.record.snapshot(Source::Codex, 0).unwrap();
+    assert_eq!(v["title"], "遥感数据处理");
+    assert_eq!(v["lastUser"], "下一步");
+}

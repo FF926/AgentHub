@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private extension Color {
     init(rgb value: UInt32) {
@@ -17,6 +18,8 @@ private extension Color {
 
 private extension Session {
     var tint: Color {
+        if delivery == "unknown" || delivery == "rejected" { return .honey }
+        if sendingDesktop { return .sky }
         switch status {
         case "question", "approval": return .honey
         case "running": return .running
@@ -25,6 +28,8 @@ private extension Session {
         }
     }
     var symbol: String {
+        if delivery == "unknown" || delivery == "rejected" { return "exclamationmark.circle" }
+        if sendingDesktop { return "paperplane" }
         switch status {
         case "question": return "ellipsis.bubble"
         case "approval": return "checkmark.shield"
@@ -232,16 +237,25 @@ private struct Bar: View {
 
 private struct SessionHeader: View {
     let item: Session
+    var showAgent = false
     var body: some View {
-        HStack(spacing: 8) {
-            Text(item.project.isEmpty ? item.agent : item.project)
-                .font(.system(size: 14, weight: .semibold))
-                .lineLimit(1).truncationMode(.middle)
-            Label(item.title, systemImage: item.symbol)
-                .font(.system(size: 11, weight: .medium)).foregroundColor(item.tint)
-                .fixedSize()
-            Spacer(minLength: 2)
-            Text(item.lastUpdate).monospacedDigit().foregroundColor(.dim).font(.system(size: 11))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+                Image(systemName: "folder").accessibilityHidden(true)
+                Text(item.project.isEmpty || item.project == item.agent ? "#" + item.threadTag : item.project)
+                    .foregroundColor(.sky).lineLimit(1).truncationMode(.middle)
+                    .help(item.cwd.isEmpty ? item.project : item.cwd)
+                Spacer(minLength: 2)
+                if showAgent { Text(item.agent).fixedSize() }
+                Text(item.lastUpdate).monospacedDigit().lineLimit(1).fixedSize()
+            }.font(.system(size: 11, weight: .medium)).foregroundColor(.dim)
+            HStack(spacing: 6) {
+                Text(item.conversationTitle).font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1).truncationMode(.tail).help(item.conversationTitle)
+                Spacer(minLength: 2)
+                Label(item.statusTitle, systemImage: item.symbol).foregroundColor(item.tint)
+                    .font(.system(size: 11, weight: .medium)).fixedSize()
+            }
         }
     }
 }
@@ -249,6 +263,7 @@ private struct SessionHeader: View {
 @MainActor
 private struct SessionCard: View {
     let item: Session
+    let hasDraft: Bool
     let action: () -> Void
     @State private var hover = false
     var body: some View {
@@ -256,30 +271,40 @@ private struct SessionCard: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(item.iconName).renderingMode(.original).resizable().scaledToFit()
                     .frame(width: 23, height: 23).padding(.top, 2)
-                VStack(alignment: .leading, spacing: 6) {
-                    SessionHeader(item: item)
-                    Text(item.summary.isEmpty ? item.title : item.summary)
-                        .font(.system(size: 13)).foregroundColor(Color.white.opacity(0.92))
-                        .lineLimit(2).multilineTextAlignment(.leading)
+                VStack(alignment: .leading, spacing: 5) {
+                    SessionHeader(item: item, showAgent: true)
+                    let prompt = item.promptPreview
+                    if !prompt.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("你").foregroundColor(.running)
+                            Text(prompt).foregroundColor(Color.white.opacity(0.94))
+                                .lineLimit(1).help(prompt)
+                        }.font(.system(size: 13))
+                    } else {
+                        Text(item.cwd.isEmpty ? "暂无可读取的用户消息" : item.cwd)
+                            .lineLimit(1).truncationMode(.middle).font(.system(size: 12)).foregroundColor(.dim)
+                    }
                     HStack(spacing: 6) {
-                        Text(item.agent)
                         if item.total > 0 {
                             Text("\(item.step)/\(item.total)").monospacedDigit()
                             ProgressView(value: Double(max(0, min(item.step, item.total))),
                                          total: Double(item.total))
                                 .progressViewStyle(.linear).tint(Color.running).frame(width: 65)
-                        } else {
-                            Text("·").accessibilityHidden(true)
-                            Text("#" + item.threadTag).font(.system(size: 11, design: .monospaced))
+                        }
+                        if item.sendingDesktop || item.delivery == "rejected" || item.delivery == "unknown" {
+                            Text(item.guidance).lineLimit(1).help(item.guidance).foregroundColor(item.tint)
+                        } else if !item.updatePreview.isEmpty && item.updatePreview != prompt {
+                            Text(item.updatePreview).lineLimit(1).help(item.updatePreview)
+                                .foregroundColor(item.pending ? .honey : .dim)
                         }
                         Spacer(minLength: 4)
-                        Text(item.replyTitle).fixedSize()
+                        Text(hasDraft && !item.channelBusy ? "有草稿" : item.replyTitle).fixedSize()
                             .foregroundColor(item.pending ? .honey : item.readonly && !item.canVerify ? .dim : .sky)
                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
                     }.font(.system(size: 12)).foregroundColor(.dim)
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 12)
+            .padding(.horizontal, 10).padding(.vertical, 10)
             .background(hover ? Color.white.opacity(0.075) : .clear,
                         in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .contentShape(Rectangle())
@@ -331,7 +356,9 @@ private struct SessionList: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { row in
-                            SessionCard(item: row) { hub.open(.detail(row.key)) }
+                            SessionCard(item: row, hasDraft: hub.drafts[row.key]?.isEmpty == false) {
+                                hub.open(.detail(row.key))
+                            }
                             if row.id != rows.last?.id { Divider().padding(.leading, 45) }
                         }
                     }
@@ -404,11 +431,47 @@ private struct ConversationPane: View {
     @ObservedObject var hub: HubState
     let row: Session
     @State private var jump = 0
+    @State private var source = false
+    @State private var copied = false
+    @State private var resetCopy: DispatchWorkItem?
 
     private var rows: [HistoryMessage] { row.history ?? [] }
+    private var reply: String? { rows.last { $0.role == "assistant" && !$0.text.isEmpty }?.text }
+
+    private func copyMarkdown() {
+        guard let reply else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.setString(reply, forType: .string) else {
+            hub.message = "未能写入剪贴板，请选中原文后按 ⌘C。"
+            return
+        }
+        copied = true
+        resetCopy?.cancel()
+        let reset = DispatchWorkItem { copied = false }
+        resetCopy = reset
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: reset)
+    }
+
+    private func saveMarkdown() {
+        guard let reply else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let picker = NSSavePanel()
+        picker.title = "保存最近一条回复的 Markdown 原文"
+        picker.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        picker.isExtensionHidden = false
+        picker.nameFieldStringValue = row.agent + "-回复.md"
+        defer { hub.activateEditor() }
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        do {
+            try reply.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            hub.message = "保存失败，" + error.localizedDescription
+        }
+    }
 
     private var pages: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             let more = row.historyMore == true && (row.historyLimit ?? rows.count) < 256
             if row.historyLoading == true {
                 ProgressView().controlSize(.small)
@@ -423,6 +486,20 @@ private struct ConversationPane: View {
             }
             if !rows.isEmpty { Text("\(rows.count) 条").monospacedDigit().foregroundColor(.dim) }
             Spacer(minLength: 4)
+            if !rows.isEmpty {
+                Picker("Markdown", selection: $source) {
+                    Text("预览").tag(false)
+                    Text("原文").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 95)
+                    .help("切换 Markdown 预览和原文")
+                Tool(system: copied ? "checkmark" : "doc.on.doc",
+                     text: copied ? "已复制" : "复制最近一条回复的 Markdown 原文", active: copied) {
+                    copyMarkdown()
+                }.disabled(reply == nil)
+                Tool(system: "square.and.arrow.down", text: "最近一条回复另存为 .md") {
+                    saveMarkdown()
+                }.disabled(reply == nil)
+            }
             Button { jump += 1 } label: {
                 Label("回到底部", systemImage: "arrow.down.to.line")
             }.foregroundColor(.sky).frame(height: 28).disabled(rows.isEmpty)
@@ -436,7 +513,7 @@ private struct ConversationPane: View {
             pages
             if !rows.isEmpty {
                 GeometryReader { size in
-                    ConversationText(agent: row.agent, rows: rows, jump: jump)
+                    ConversationText(agent: row.agent, rows: rows, jump: jump, source: source)
                         .frame(width: size.size.width, height: size.size.height)
                 }
             } else {
@@ -453,7 +530,8 @@ private struct ConversationPane: View {
                     .lineLimit(rows.isEmpty ? 3 : 1).help(hint).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 6)
             }
-        }
+        }.onDisappear { resetCopy?.cancel(); resetCopy = nil; copied = false }
+            .onChange(of: reply) { _ in copied = false }
     }
 }
 
@@ -562,7 +640,9 @@ private struct AgyComposer: View {
             if !copyOnly {
                 Button(copied ? "已复制" : "复制草稿") { copy() }.disabled(!ready)
             }
-            if !hub.canCreateAgy(row) && !row.verifying {
+            if row.agyOrigin == "app" && !hub.snapshot.demo {
+                Button("设置原会话回复") { hub.open(.settings) }
+            } else if !hub.canCreateAgy(row) && !row.verifying {
                 Button("查看接入") { hub.usageAnchor = row.agent; hub.open(.usage) }
             }
             Spacer(minLength: 2)
@@ -682,7 +762,7 @@ private struct Detail: View {
         if !reply.isEmpty { chatLine(author: row.agent, text: reply, mine: false) }
         if !row.summary.isEmpty && row.summary != reply && row.summary != user && row.summary != row.guidance {
             if reply.isEmpty || row.pending || row.status == "error" {
-                chatLine(author: row.pending ? row.title : row.agent, text: row.summary, mine: false)
+                chatLine(author: row.pending ? row.statusTitle : row.agent, text: row.summary, mine: false)
             } else {
                 Text(row.summary).foregroundColor(.dim).textSelection(.enabled)
             }
@@ -716,6 +796,11 @@ private struct Detail: View {
     private func confirmation(_ row: Session, _ text: String) -> some View {
         let note: String
         if separate { note = "将在同一目录创建独立会话，不继承原会话记录。" }
+        else if row.originalDesktop {
+            note = row.delivery == "unknown" ?
+                "上次发送结果未知。请确认原会话未收到消息，再决定是否发送。" :
+                "发到 \(row.agent) 桌面的当前会话。沿用原会话的上下文和权限，可能消耗额度。"
+        }
         else if row.relay == "agyResume" { note = "将使用 agy CLI 继续已核对的原会话，可能消耗额度。" }
         else if row.relay == "queue" { note = "当前任务正常结束后，由本机 CLI 继续原会话。" }
         else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
@@ -723,7 +808,11 @@ private struct Detail: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text(separate ? "新建 \(row.agent) 会话" : "\(row.agent)  ·  #\(row.threadTag)")
                 .font(.headline)
-            Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd).foregroundColor(.dim)
+            if row.originalDesktop {
+                Text(row.conversationTitle).lineLimit(1).help(row.conversationTitle).foregroundColor(.dim)
+            } else {
+                Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd).foregroundColor(.dim)
+            }
             Text(note).foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 Text(text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -760,7 +849,13 @@ private struct Detail: View {
     }
 
     @ViewBuilder private func controls(_ row: Session) -> some View {
-        if let draftToConfirm {
+        if row.sendingDesktop {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(row.guidance).foregroundColor(.dim).lineLimit(2).help(row.guidance)
+                Spacer()
+            }.frame(minHeight: 38)
+        } else if let draftToConfirm {
             confirmation(row, draftToConfirm)
         } else if row.externalAgy {
             AgyComposer(hub: hub, row: row, draft: draft, create: $agyDraft, confirm: $draftToConfirm)
@@ -804,7 +899,8 @@ private struct Detail: View {
             let fallback = hub.canStartAlongside(row) && (row.readonly || row.canVerify)
             if !row.guidance.isEmpty && !separate && row.guidance != hub.message {
                 Text(row.guidance).font(.system(size: 12))
-                    .foregroundColor(row.verifyError?.isEmpty == false ? .honey : .dim)
+                    .foregroundColor(row.delivery == "accepted" ? .running :
+                        (row.verifyError?.isEmpty == false || row.delivery == "unknown" || row.delivery == "rejected" ? .honey : .dim))
                     .lineLimit(3).help(row.guidance).textSelection(.enabled)
             }
             if fallback || (row.canVerify && row.relay != "verify") || (row.readonly && !row.verifying) {
@@ -817,7 +913,9 @@ private struct Detail: View {
                         if row.canVerify && row.relay != "verify" {
                             Button("连接原会话") { hub.verify(key) }
                         }
-                        if row.readonly {
+                        if row.readonly && row.agent == "ZCode" && !hub.snapshot.demo {
+                            Button("设置原会话回复") { hub.open(.settings) }
+                        } else if row.readonly {
                             Button("检查接入状态") {
                                 hub.usageAnchor = row.agent
                                 hub.open(.usage)
@@ -842,7 +940,7 @@ private struct Detail: View {
                 } else {
                     identity(row)
                     Divider()
-                    if showEarlierTurns || (!row.pending && (row.externalAgy || row.history?.isEmpty == false)) {
+                    if showEarlierTurns || (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
                         ConversationPane(hub: hub, row: row)
                     } else {
                         ScrollView {
@@ -880,6 +978,10 @@ private struct Detail: View {
             separate = false
             showEarlierTurns = false
             showIdentity = false
+        }
+        .onChange(of: hub.snapshot.find(key)?.relay) { _ in
+            draftToConfirm = nil
+            separate = false
         }
     }
 }
@@ -1061,6 +1163,125 @@ private struct UsageView: View {
 }
 
 @MainActor
+private struct DesktopSetup: View {
+    @ObservedObject var hub: HubState
+    @State private var requestedAction: String?
+    @State private var copied = false
+
+    private var desktop: Snapshot.Desktop? { hub.snapshot.desktop }
+    private var folder: String {
+        hub.zcodeExport.isEmpty ? (desktop?.zcodePath ?? "") : hub.zcodeExport
+    }
+
+    private func header(_ agent: String, connected: Bool, installed: Bool = false) -> some View {
+        HStack(spacing: 7) {
+            Image(agent == "ZCode" ? "zcode" : "antigravity")
+                .renderingMode(.original).resizable().scaledToFit().frame(width: 17, height: 17)
+            Text(agent).fontWeight(.medium)
+            Text(connected ? "已连接" : (installed ? "已安装，等待连接" : "未连接"))
+                .font(.system(size: 11)).foregroundColor(connected ? .running : .dim)
+            Spacer()
+        }
+    }
+
+    private var antigravity: some View {
+        let installed = desktop?.agyInstalled == true
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                header("Antigravity App", connected: desktop?.agyConnected == true, installed: installed)
+                Button(installed ? "移除扩展…" : "启用扩展…") {
+                    requestedAction = installed ? "removeAgy" : "installAgy"
+                }.buttonStyle(Chip(fg: installed ? .coral : .sky))
+            }
+            Text("使用 App 的 Sidecar 发送到原对话。更改后请重启 Antigravity App。独立 IDE 不支持此方式。")
+                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var zcode: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                header("ZCode", connected: desktop?.zcodeConnected == true)
+                Button("导出插件…") { requestedAction = "exportZcode" }
+                    .buttonStyle(Chip(fg: .sky))
+            }
+            Text("在 ZCode 插件市场添加导出的本地目录，安装 AgentHub 插件并授权会话读写（sessions.write）。重新加载扩展后打开原任务。")
+                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+            if folder.hasPrefix("/"), !folder.hasPrefix("//") {
+                HStack(spacing: 7) {
+                    Text(folder).lineLimit(1).truncationMode(.middle).help(folder).textSelection(.enabled)
+                    Spacer(minLength: 1)
+                    Tool(system: copied ? "checkmark" : "doc.on.doc", text: "复制插件目录") {
+                        let board = NSPasteboard.general
+                        board.clearContents()
+                        copied = board.setString(folder, forType: .string)
+                        if !copied { hub.message = "未能复制，请手动选取目录。" }
+                    }
+                    Tool(system: "folder", text: "在访达中打开插件目录") {
+                        if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder) {
+                            hub.message = "无法打开目录，请重新导出扩展。"
+                        }
+                    }
+                }.font(.system(size: 11, design: .monospaced))
+            }
+        }
+    }
+
+    private func confirm(_ action: String) -> some View {
+        let question: String
+        let button: String
+        switch action {
+        case "installAgy":
+            question = "允许 AgentHub 写入本机 Sidecar 配置，并在 Antigravity App 中启用原会话回复？"
+            button = "确认启用"
+        case "removeAgy":
+            question = "移除 AgentHub 的 Sidecar 配置？这会停用原会话回复，保留原聊天记录。"
+            button = "确认移除"
+        default:
+            question = "将 AgentHub 扩展导出至本机供 ZCode 安装？安装和授权需在 ZCode 内完成。"
+            button = "确认导出"
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(question).foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("取消") { requestedAction = nil }.buttonStyle(Chip())
+                Spacer()
+                Button(button) {
+                    requestedAction = nil
+                    copied = false
+                    hub.configureDesktop(action)
+                }.buttonStyle(Chip(fg: .black, bg: action == "removeAgy" ? .coral : .running))
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text("原会话回复").font(.headline)
+            if !hub.snapshot.watching {
+                Text("使用前请开启本机观察。").foregroundColor(.honey)
+            }
+            if let requestedAction {
+                confirm(requestedAction)
+            } else {
+                antigravity
+                Divider()
+                zcode
+            }
+            if hub.configuringDesktop {
+                ProgressView().controlSize(.small)
+            } else if !hub.setupNotice.isEmpty {
+                Text(hub.setupNotice).foregroundColor(.sky).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 12)).padding(12)
+        .background(Color.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .disabled(hub.configuringDesktop)
+    }
+}
+
+@MainActor
 private struct Preferences: View {
     @ObservedObject var hub: HubState
     var body: some View {
@@ -1079,6 +1300,7 @@ private struct Preferences: View {
                 Text("读取本机日志并刷新用量。打开详情后按需读取聊天记录，关闭详情后释放。发送到已有会话前需确认。")
                     .foregroundColor(.dim).font(.callout).fixedSize(horizontal: false, vertical: true)
                 if !hub.snapshot.demo {
+                    DesktopSetup(hub: hub)
                     Button("查看智能体接入状态") { hub.open(.usage) }.buttonStyle(Chip(fg: .sky))
                     Label(hub.hooksReady ? "本机监听已就绪，外部客户端的交互请求需配置对应 Hook。" : "本机监听未启动，请检查是否有其他实例。",
                           systemImage: hub.hooksReady ? "link" : "link.badge.plus")

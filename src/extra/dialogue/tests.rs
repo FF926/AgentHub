@@ -149,3 +149,56 @@ fn opencode_current_parts_follow_ordinals_without_migration_overlap() {
     assert_eq!(p.messages[0]["text"], "项目");
     assert_eq!(p.messages[1]["text"], "一\n二");
 }
+
+#[test]
+fn app_requires_the_exact_local_directory_and_a_unique_valid_app_log() {
+    let tmp = Fixture::new();
+    let roots = [
+        ("Antigravity", tmp.brain("antigravity")),
+        ("Antigravity", tmp.brain("antigravity-ide")),
+    ];
+    let path = tmp.log("antigravity", "App-123");
+    let row = json!({"type":"USER_INPUT","content":"核查火点"});
+    fs::write(&path, row.to_string()).unwrap();
+    assert!(antigravity::app_session(&roots, "App-123"));
+    assert!(!antigravity::app_session(&roots, "app-123"));
+    assert!(!antigravity::app_session(&roots, "../App-123"));
+    fs::write(&path, "{}\n").unwrap();
+    assert!(!antigravity::app_session(&roots, "App-123"));
+    let wrong = json!({"type":"USER_INPUT","content":"另一会话","conversationId":"different"});
+    fs::write(&path, wrong.to_string()).unwrap();
+    assert!(!antigravity::app_session(&roots, "App-123"));
+    fs::write(&path, row.to_string()).unwrap();
+    fs::write(tmp.log("antigravity-ide", "App-123"), row.to_string()).unwrap();
+    assert!(!antigravity::app_session(&roots, "App-123"));
+}
+
+#[test]
+fn card_first_prompt_and_latest_prompt_match_history_filters() {
+    let db = sql(&[
+        "CREATE TABLE session(id TEXT, time_updated INT)",
+        "INSERT INTO session VALUES('a',2000)",
+        "CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,sequence INTEGER,time_created INTEGER)",
+        "CREATE TABLE part(message_id TEXT,session_id TEXT,data TEXT,sequence INTEGER)",
+        r#"INSERT INTO message VALUES('first','a','{"role":"user"}',1,1),('last','a','{"role":"user","semantics":{"kind":"user_prompt","origin":"real_user","uiVisibility":"visible"}}',2,2),('sys','a','{"role":"user","semantics":{"kind":"system_reminder","uiVisibility":"hidden"}}',3,3)"#,
+        r#"INSERT INTO part VALUES ('first','a','{"type":"text","text":"**核查项目**"}',0),('last','a','{"type":"text","text":"再给建议"}',2),('last','a','{"type":"text","text":"先分析"}',1),('last','other','{"type":"text","text":"internal"}',3),('last','a','{"type":"text","text":"internal","ignored":true}',4),('last','a','{"type":"tool","text":"internal"}',5),('sys','a','{"type":"text","text":"internal"}',0)"#
+    ]);
+    let chats = database(&db, true);
+    assert_eq!(chats["a"].title, "核查项目");
+    assert_eq!(chats["a"].last_user, "先分析\n再给建议");
+}
+
+#[test]
+fn opencode_card_prefers_native_title_and_current_visible_user() {
+    let db = sql(&[
+        "CREATE TABLE session_v2(id TEXT, time_updated INT, title TEXT)",
+        "INSERT INTO session_v2 VALUES('a',2000,'原生标题')",
+        "CREATE TABLE session_message(id TEXT,session_id TEXT,data TEXT,seq INTEGER,type TEXT)",
+        "CREATE TABLE session_part(message_id TEXT,session_id TEXT,data TEXT,ordinal INTEGER,type TEXT)",
+        r#"INSERT INTO session_message VALUES('m1','a','{}',1,'user'),('m2','a','{}',2,'assistant')"#,
+        r#"INSERT INTO session_part VALUES ('m1','a','{"text":"我发送的内容"}',0,'text'),('m2','a','{"text":"internal"}',0,'reasoning')"#,
+    ]);
+    let chats = database(&db, false);
+    assert_eq!(chats["a"].title, "原生标题");
+    assert_eq!(chats["a"].last_user, "我发送的内容");
+}

@@ -1,6 +1,7 @@
 //! Event-driven Win32 shell. Callbacks draw the last display list and defer
 //! actions to the main loop. Only the latter owns the mutable view model.
 mod chat;
+mod document;
 mod draw;
 mod layout;
 mod model;
@@ -20,14 +21,12 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{
         Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
-        DataExchange::GetClipboardSequenceNumber,
         LibraryLoader::GetModuleHandleW,
         Threading::CreateMutexW,
     },
     UI::{
         Controls::{
-            EM_GETSEL, EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER,
-            WM_MOUSELEAVE,
+            EM_LINESCROLL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSEHOVER, WM_MOUSELEAVE,
         },
         HiDpi::*,
         Input::KeyboardAndMouse::*,
@@ -80,6 +79,10 @@ enum Cmd {
     Latest(Target),
     HistoryView(Target),
     CopyDraft(Target),
+    Markdown(Target, bool),
+    Export(Target, bool),
+    Setup(&'static str),
+    CopyPath,
     WithContext(Target),
     Project(Target),
     Browse,
@@ -105,6 +108,13 @@ enum Cmd {
     Demo,
     Dismiss(Target),
 }
+#[derive(PartialEq, Eq)]
+enum Feedback {
+    Draft,
+    Markdown,
+    Saved,
+    Path,
+}
 struct Press {
     point: POINT,
     origin: RECT,
@@ -122,7 +132,8 @@ struct App {
     chat_target: Option<Target>,
     history_id: Option<String>,
     reading: bool,
-    copied: bool,
+    feedback: Option<Feedback>,
+    awaiting: HashMap<String, String>,
     delta: i32,
     font: HFONT,
     dpi: i32,
@@ -277,7 +288,7 @@ impl App {
     fn queued(&self) -> bool {
         sessions(&self.snapshot)
             .iter()
-            .any(|v| v["relay"] == "queued")
+            .any(|v| v["relay"] == "queued" || v["delivery"] == "pending")
     }
     unsafe fn tray(&mut self, op: u32, info: Option<&str>) {
         let mut n = NOTIFYICONDATAW {
@@ -329,25 +340,40 @@ impl App {
                 continue;
             };
             let next = Page::Detail(target(new));
+            // Acknowledgements can arrive while the user has another
+            // conversation open. Only clear drafts we submitted ourselves.
+            let acknowledged = if self
+                .awaiting
+                .get(s(new, "id"))
+                .is_some_and(|id| id == s(new, "sourceId"))
+                && matches!(s(new, "delivery"), "accepted" | "rejected" | "unknown")
+            {
+                self.awaiting.remove(s(new, "id"));
+                new["delivery"] == "accepted"
+            } else {
+                false
+            };
+            let clear = acknowledged || new["relay"] == "delivered";
             if self.page == old_page {
                 self.page = next.clone();
                 if self.bound.as_ref() == Some(&old_page) {
-                    self.bound = if new["relay"] == "delivered" {
-                        None
-                    } else {
-                        Some(next.clone())
-                    };
+                    self.bound = if clear { None } else { Some(next.clone()) };
                 }
                 if old["request"] != new["request"] {
                     self.focused = None;
                 }
             }
             if let Some(text) = self.drafts.remove(&old_page) {
-                if new["relay"] != "delivered" {
+                if !clear {
                     self.drafts.insert(next, text);
                 }
             }
         }
+        self.awaiting.retain(|id, source| {
+            sessions(&self.snapshot)
+                .iter()
+                .any(|row| row["id"] == id.as_str() && row["sourceId"] == source.as_str())
+        });
         before
     }
     unsafe fn update(&mut self) {
@@ -375,7 +401,11 @@ impl App {
                     "stale" => "有新通知",
                     _ => "任务遇到问题",
                 };
-                let text = format!("{} · {description}。点击查看。", s(t, "agent"));
+                let text = format!(
+                    "{} · {}\r\n{description}。点击查看。",
+                    s(t, "agent"),
+                    headline(t)
+                );
                 self.tray(NIM_MODIFY, Some(&text));
                 if self.pet_on {
                     SetTimer(self.hwnd, PET_ANIM, 260, None);
@@ -401,8 +431,9 @@ impl App {
     unsafe fn page(&mut self, p: Page) {
         self.save_draft();
         self.page = p;
+        self.chat.source = false;
         self.reading = false;
-        self.copied = false;
+        self.feedback = None;
         self.delta = 0;
         self.choice = None;
         self.choice_base = 0;
@@ -674,7 +705,28 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
-                if matches!(s(t, "relay"), "resume" | "queue" | "enqueue" | "agyResume") {
+                if t["relay"] == "desktop" {
+                    let info = if t["delivery"] == "unknown" {
+                        "上条消息未收到回执，可能已经送达。请先检查原窗口，避免重复发送。"
+                    } else if t["agent"] == "ZCode" {
+                        "通过本机 ZCode 扩展发送。正在处理其他消息时会由 ZCode 排队。"
+                    } else {
+                        "通过 Antigravity App 的本机扩展发送到这条对话。"
+                    };
+                    let preview: String = text.chars().take(140).collect();
+                    let tail = if preview.len() < text.len() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    let prompt=format!(
+                      "{} · {}\r\n{}\r\n会话 {}\r\n\r\n{info}\r\n\r\n你的消息\r\n{preview}{tail}\r\n\r\n可能消耗账户额度。确认发送至原会话？",
+                      s(t,"agent"),s(t,"project"),headline(t),s(t,"sessionId")
+                    );
+                    if !confirm(self.hwnd, &prompt) {
+                        return;
+                    }
+                } else if matches!(s(t, "relay"), "resume" | "queue" | "enqueue" | "agyResume") {
                     let timing = if t["relay"] == "agyResume" {
                         "将通过 agy 继续此 CLI 会话。请先确认原客户端已停止执行。"
                     } else if t["relay"] == "enqueue" {
@@ -703,6 +755,16 @@ impl App {
         };
         let native = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v|v["relay"]=="enqueue"));
         if self.operation(cmd) {
+            if let Page::Detail(key) = &p {
+                if let Some(t) =
+                    resolve(&self.snapshot, key).filter(|row| row["relay"] == "desktop")
+                {
+                    self.awaiting
+                        .insert(key.id.clone(), s(t, "sourceId").into());
+                    self.save_draft();
+                    return;
+                }
+            }
             if native {
                 self.save_draft();
                 return;
@@ -730,6 +792,49 @@ impl App {
         }
         self.bound = None;
     }
+    unsafe fn acknowledge(&mut self, feedback: Feedback) {
+        self.feedback = Some(feedback);
+        SetTimer(self.hwnd, COPY_ACK, 2100, None);
+    }
+    unsafe fn copy_source(&mut self, text: &str, feedback: Feedback) {
+        if document::copy(self.hwnd, text) {
+            self.acknowledge(feedback);
+        } else {
+            self.error = "剪贴板暂不可用，请重试或手动复制。".into();
+        }
+    }
+
+    unsafe fn setup(&mut self, action: &str) {
+        if self.demo() || self.page != Page::Settings {
+            return;
+        }
+        let prompt=match action {
+            "installAgy"=>"将向 Antigravity 的本机配置添加 AgentHub 扩展，允许你向已有 App 对话发送消息。请保留当前程序路径，启用后重新启动 Antigravity App。继续吗？",
+            "removeAgy"=>"将从 Antigravity 本机配置中移除 AgentHub 扩展。重启 Antigravity App 后生效。继续吗？",
+            "exportZcode"=>"将 AgentHub 扩展导出为 ZCode 本地插件市场。完成后需在 ZCode 中添加此目录，安装扩展并确认会话读写权限。继续吗？",
+            _=>return,
+        };
+        if !confirm(self.hwnd, prompt) {
+            return;
+        }
+        let response = agenthub::request(json!({"op":"desktopSetup","action":action}));
+        if response["ok"] != true {
+            self.error = s(&response, "error").to_owned();
+            return;
+        }
+        let mut note = s(&response, "message").to_owned();
+        if action == "exportZcode" {
+            let path = s(&response, "path");
+            note.push_str(&format!("\r\n\r\n{path}\r\n\r\n在 ZCode 插件市场中选「添加插件市场」，选择上述本地目录。安装 AgentHub，允许会话读写并重新加载扩展。请开启 AgentHub 本机观察。"));
+        }
+        MessageBoxW(
+            self.hwnd,
+            wide(&note).as_ptr(),
+            wide("AgentHub · 原会话接入").as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+
     unsafe fn act(&mut self, c: Cmd) {
         let focus_editor = matches!(
             c,
@@ -742,7 +847,7 @@ impl App {
         );
         let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
-        self.copied = false;
+        self.feedback = None;
         self.focused = None;
         self.preview = None;
         match c {
@@ -812,31 +917,49 @@ impl App {
                     self.delta = 0;
                 }
             }
+            Cmd::Markdown(key, source) => {
+                if self.chat_target.as_ref() == Some(&key) {
+                    self.chat.source = source;
+                }
+            }
+            Cmd::Export(key, save) => {
+                if self.chat_target.as_ref() == Some(&key) {
+                    if let Some(reply) = resolve(&self.snapshot, &key)
+                        .and_then(latest_reply)
+                        .map(str::to_owned)
+                    {
+                        if save {
+                            match document::save_markdown(self.hwnd, &reply) {
+                                Ok(true) => self.acknowledge(Feedback::Saved),
+                                Ok(false) => {}
+                                Err(e) => self.error = e,
+                            }
+                        } else {
+                            self.copy_source(&reply, Feedback::Markdown);
+                        }
+                    }
+                }
+            }
+            Cmd::CopyPath => {
+                if self.page == Page::Settings && !self.demo() {
+                    let path = s(&self.snapshot["desktop"], "zcodePath").to_owned();
+                    if !path.is_empty() {
+                        self.copy_source(&path, Feedback::Path);
+                    }
+                }
+            }
+            Cmd::Setup(action) => self.setup(action),
             Cmd::CopyDraft(key) => {
                 if self.page == Page::Detail(key.clone())
                     && self.bound.as_ref() == Some(&self.page)
-                    && resolve(&self.snapshot, &key).is_some_and(external_agy)
+                    && resolve(&self.snapshot, &key).is_some_and(local_composer)
                 {
-                    if read_text(self.input).trim().is_empty() {
+                    let text = read_text(self.input);
+                    if text.trim().is_empty() {
                         self.error = "请先输入要复制的消息。".into();
                         SetFocus(self.input);
                     } else {
-                        let before = GetClipboardSequenceNumber();
-                        let sel = SendMessageW(self.input, EM_GETSEL, 0, 0) as u32;
-                        SendMessageW(self.input, EM_SETSEL, 0, -1);
-                        SendMessageW(self.input, WM_COPY, 0, 0);
-                        SendMessageW(
-                            self.input,
-                            EM_SETSEL,
-                            (sel & 65535) as usize,
-                            (sel >> 16) as isize,
-                        );
-                        if GetClipboardSequenceNumber() != before {
-                            self.copied = true;
-                            SetTimer(self.hwnd, COPY_ACK, 2100, None);
-                        } else {
-                            self.error = "剪贴板暂不可用，请重试或手动复制。".into();
-                        }
+                        self.copy_source(&text, Feedback::Draft);
                     }
                 }
             }
@@ -985,7 +1108,7 @@ impl App {
             }
             Cmd::Send(page) => self.send(page),
             Cmd::Dismiss(k) => {
-                if resolve(&self.snapshot, &k).is_some()
+                if resolve(&self.snapshot, &k).is_some_and(|row| row["delivery"] != "pending")
                     && self.operation(json!({"op":"dismiss","id":k.id}))
                 {
                     self.page(Page::Tasks);
@@ -1021,7 +1144,7 @@ impl App {
                     !self.queued()
                         || confirm(
                             self.hwnd,
-                            "关闭本机观察会取消尚未发送的排队回复。继续关闭吗？",
+                            "关闭本机观察会取消排队回复。发往原客户端的消息可能已送达，请核对原窗口。继续关闭吗？",
                         )
                 };
                 if proceed && self.operation(json!({"op":"watch","enabled":on})) && on {
@@ -1068,7 +1191,7 @@ impl App {
                     });
                 if !busy
                     || self.demo()
-                    || confirm(self.hwnd, "退出会断开托管会话并取消排队回复。仍要退出吗？")
+                    || confirm(self.hwnd, "退出会断开托管会话并取消排队回复。发往原客户端的消息可能已送达，请核对原窗口。仍要退出吗？")
                 {
                     DestroyWindow(self.hwnd);
                     return;
@@ -1141,7 +1264,7 @@ impl App {
             ),
             (
                 "能按区域汇总一下吗？",
-                "西岸新增水面约 0.7 平方公里，北侧河口约 1.2 平方公里。",
+                "## 水面变化汇总\n- 西岸新增 **0.7 km²**\n- 北侧河口新增 **1.2 km²**\n\n已整理为 \x60湖区变化.md\x60。",
             ),
         ]
         .into_iter()
@@ -1149,10 +1272,10 @@ impl App {
         {
             let stamp = 1800000000u64 + idx as u64 * 120;
             history.push(json!({"role":"user","text":user,"at":stamp}));
-            history.push(json!({"role":"assistant","text":agent,"at":stamp+45}));
+            history.push(json!({"role":"assistant","text":agent,"at":stamp+45,"md":agenthub::markdown(agent)}));
         }
         let sample = json!({
-            "id":"display-only","agent":"Antigravity","project":"湖区变化监测",
+            "id":"display-only","agent":"Antigravity","project":"湖区变化监测","title":"两期影像的水面变化",
             "cwd":"","sourceId":"antigravity:01234567-89ab-4cde-8000-000000000001",
             "status":"done","summary":"本轮已结束","agyOrigin":"app",
             "canReply":false,"canText":false,"readonly":true,"verified":false,"relay":"agyUnsupported",
@@ -1200,9 +1323,60 @@ impl App {
                 return false;
             }
         }
-        if self.chat.first() <= earlier
-            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
+        if self.chat.first() <= earlier {
+            return false;
+        }
+        // Switch the same in-memory conversation to a verified desktop target.
+        // Inspect controls without submitting, saving files or touching the clipboard.
+        let Some(sample) = self.snapshot["sessions"]
+            .as_array_mut()
+            .and_then(|rows| rows.last_mut())
+        else {
+            return false;
+        };
+        sample["relay"] = json!("desktop");
+        sample["verified"] = json!(true);
+        sample["canReply"] = json!(true);
+        sample["canText"] = json!(true);
+        sample["readonly"] = json!(false);
+        sample["sessionId"] = json!("01234567-89ab-4cde-8000-000000000001");
+        sample["replyHint"] = json!("将发送到原 Antigravity App 对话。");
+        self.chat.source = true;
+        self.refresh();
+        // Rich Edit's reported length may count CR while WM_GETTEXT
+        // returns CRLF. Give this small fixture ample space for both.
+        let read_fixture = |hwnd| {
+            let mut buf = [0u16; 4096];
+            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        };
+        let raw = read_fixture(self.chat.hwnd);
+        self.chat.source = false;
+        self.refresh();
+        self.chat.bottom();
+        let formatted = read_fixture(self.chat.hwnd);
+        if !raw.contains("**0.7")
+            || formatted.contains("**0.7")
+            || !formatted.contains("水面变化汇总")
+            || read_text(self.input) != example
         {
+            return false;
+        }
+        let actions = self.layout(self.dpi);
+        for action in ["source", "copy", "save", "send"] {
+            if !actions.hits.iter().any(|(_, cmd)| {
+                matches!(
+                    (action, cmd),
+                    ("source", Cmd::Markdown(_, true))
+                        | ("copy", Cmd::Export(_, false))
+                        | ("save", Cmd::Export(_, true))
+                        | ("send", Cmd::Send(_))
+                )
+            }) {
+                return false;
+            }
+        }
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp")) {
             return false;
         }
         self.bound = None;
@@ -1536,7 +1710,7 @@ impl App {
                             self.act(Cmd::Verify(k.clone()));
                             return true;
                         }
-                        if external_agy(t) && !can_edit(t) {
+                        if local_composer(t) && !can_edit(t) {
                             self.error = "可复制草稿到原窗口，或选择新建独立会话。".into();
                             self.refresh();
                             return true;
@@ -1650,8 +1824,8 @@ impl App {
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == COPY_ACK => {
                 KillTimer(self.hwnd, COPY_ACK);
-                if self.copied {
-                    self.copied = false;
+                if self.feedback.is_some() {
+                    self.feedback = None;
                     self.refresh();
                 }
             }
@@ -1823,7 +1997,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         chat_target: None,
         history_id: None,
         reading: false,
-        copied: false,
+        feedback: None,
+        awaiting: HashMap::new(),
         delta: 0,
         font: null_mut(),
         dpi: 0,

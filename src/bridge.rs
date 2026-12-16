@@ -1,5 +1,6 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
 mod antigravity;
+pub(crate) mod desktop;
 mod original;
 mod timeline;
 use crate::codex::is_thread_id as is_uuid;
@@ -47,6 +48,7 @@ struct Hub {
     watch: Option<Watch>,
     inventory: crate::providers::Inventory,
     timeline: timeline::State,
+    desktop: desktop::State,
     queued: HashMap<String, PendingReply>,
     refreshing: bool,
     initialized: bool,
@@ -140,6 +142,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("agent", 64),
         ("agyOrigin", 16),
         ("project", 150),
+        ("title", 96),
         ("cwd", 4096),
         ("summary", 350),
         ("detail", 4096),
@@ -258,6 +261,7 @@ impl Hub {
                 e.key.is_some() == observer
                     && e.sender.is_none()
                     && !self.queued.contains_key(*id)
+                    && !self.desktop.pending(id)
                     && !original::busy(&e.row)
             })
             .map(|(k, e)| (e.row["updated"].as_u64().unwrap_or(0), k.clone()))
@@ -266,6 +270,7 @@ impl Hub {
         let remove = keys.len().saturating_sub(limit);
         for (_, k) in keys.into_iter().take(remove) {
             self.timeline.forget(&k);
+            self.desktop.forget(&k);
             self.items.remove(&k);
         }
     }
@@ -297,6 +302,7 @@ impl Hub {
             .inventory
             .render(&visible, self.testing, self.watch.is_some(), now());
         let mut result = json!({"ok":true,"providers":providers,"refreshing":!self.testing && self.refreshing,"revision":self.revision,"notice":self.notice,"sessions":visible,"demo":self.testing,"watching":self.watch.is_some()});
+        desktop::decorate(self, &mut result);
         self.timeline.decorate(&mut result);
         result
     }
@@ -304,7 +310,7 @@ impl Hub {
         if on == self.testing {
             return Ok(());
         }
-        if on && !self.queued.is_empty() {
+        if on && (!self.queued.is_empty() || self.desktop.sending()) {
             return Err("请先取消排队中的消息".into());
         }
         if on
@@ -316,16 +322,17 @@ impl Hub {
             return Err("请先处理正在运行的真实请求，再进入演示。".into());
         }
         self.timeline.close(None);
+        self.desktop.disconnect();
         self.testing = on;
         self.demo.clear();
         self.notice.clear();
         if on {
             self.notice = "演示数据 · 不会修改文件或联系模型".into();
             for (i,patch) in [
-     json!({"agent":"Codex","project":"MindGIS","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
-     json!({"agent":"Claude Code","project":"MindGIS","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
-     json!({"agent":"ZCode","project":"标准地图","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"readonly":true}),
-     json!({"agent":"Antigravity","project":"海洋预警","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"readonly":true})
+     json!({"agent":"Codex","project":"MindGIS","title":"底图加载与超时重试","status":"question","summary":"地图切片加载失败时，应该如何处理？","detail":"fix/tiles · 模拟提问，可直接输入处理方式。","canText":true,"options":["重试 3 次","跳过并记录"],"tokens":24680,"lastUser":"检查底图加载失败时的处理逻辑。","lastAssistant":"有两张切片请求超时。先重试还是跳过并记录？","quota":89,"weekly":86,"resetAt":now()+8160,"weeklyResetAt":now()+246300}),
+     json!({"agent":"Claude Code","project":"MindGIS","title":"统一地图投影","lastUser":"把默认投影改成 Web Mercator。","status":"approval","summary":"请求修改地图的默认投影配置","detail":"feat/crs · src/config/projection.ts\n- previewCRS = 'EPSG:4326'\n+ previewCRS = 'EPSG:3857'","tokens":42000,"quota":63,"weekly":38,"resetAt":now()+12180,"weeklyResetAt":now()+127300}),
+     json!({"agent":"ZCode","project":"标准地图","title":"图幅编号质量检查","lastUser":"检查全省图幅，列出重号和漏号。","status":"running","summary":"正在校验 1,445 幅标准地图的图幅编号","detail":"已完成 3 项，正在校验图幅编号。","step":3,"total":5,"tokens":38000,"costUsd":3.73,"readonly":true}),
+     json!({"agent":"Antigravity","project":"海洋预警","title":"近岸异常周报","lastUser":"把高优先级的记录单列一页。","status":"done","summary":"已生成本周预警报告，汇总了 18 条异常记录。","detail":"","agyOrigin":"app","sourceId":"antigravity:demo-000004","tokens":9500,"readonly":true})
     ].into_iter().enumerate(){
       let id=format!("demo-{}",i+1);let mut row=empty(&id);merge(&mut row,&patch,self.token(),false);row["updated"]=json!(now().saturating_sub([120,300,720,1560][i]));
       if i==3{set_route(&mut row,"agyUnsupported",self.token());}
@@ -337,6 +344,7 @@ impl Hub {
     }
     fn stop_watch(&mut self) {
         self.timeline.close(None);
+        self.desktop.disconnect();
         self.epoch += 1;
         if let Some(w) = self.watch.take() {
             let _ = w.stop.send(());
@@ -395,12 +403,15 @@ impl Hub {
         let op = j["op"].as_str().unwrap_or_default();
         let token = self.token();
         let demo = self.testing;
+        let delivery_pending = self.desktop.pending(id);
         let e = self.visible_mut().get_mut(id).ok_or("会话已结束")?;
         if op == "dismiss" {
-            if updatable(&e.row) || original::busy(&e.row) {
+            if updatable(&e.row) || original::busy(&e.row) || delivery_pending {
                 return Err("请先完成或拒绝当前请求".into());
             }
+            let removed = e.row.clone();
             self.timeline.forget(id);
+            self.desktop.dismiss(id, &removed);
             self.visible_mut().remove(id);
             self.changed();
             return Ok(());
@@ -440,7 +451,12 @@ impl Hub {
             let response = match action {
                 Action::Approve { allow: true, .. } => "演示 · 已允许本次修改".into(),
                 Action::Approve { allow: false, .. } => "演示 · 已拒绝修改".into(),
-                Action::Send { text, .. } => format!("演示 · 已收到回复：{}", short(&text, 120)),
+                Action::Send { text, .. } => {
+                    if let Some(v) = crate::history::message("user", &text, now()) {
+                        r["lastUser"] = v["text"].clone();
+                    }
+                    format!("演示 · 已收到回复：{}", short(&text, 120))
+                }
             };
             merge(
                 r,
@@ -578,7 +594,7 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
         "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
-        _ if row["agent"] == "ZCode" => "外部窗口没有回复通道，可从 AgentHub 新建托管会话。",
+        _ if row["agent"] == "ZCode" => "请在设置中接入 ZCode 桌面扩展，打开原任务后即可回复。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
@@ -626,6 +642,13 @@ impl Hub {
         let id = j["id"].as_str().ok_or("缺少会话")?;
         if self.testing || self.items.get(id).is_none_or(|e| e.key.is_none()) {
             self.apply(j)?;
+            return Ok(None);
+        }
+        if j["request"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("desk-"))
+        {
+            desktop::submit(self, id, j)?;
             return Ok(None);
         }
         let token = self.token();
@@ -738,6 +761,7 @@ pub fn observed(key: &str, delta: Value) {
         for k in [
             "sessionId",
             "identityHint",
+            "title",
             "lastUser",
             "lastAssistant",
             "turnId",
@@ -947,6 +971,9 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "snapshot" {
         return Ok(guard().snapshot());
     }
+    if op == "desktopSetup" {
+        return desktop::setup(&j);
+    }
     if op == "historyDraft" {
         return timeline::draft(&j);
     }
@@ -955,8 +982,10 @@ pub fn execute(j: Value) -> Result<Value, String> {
     } else if op == "init" {
         if !guard().initialized {
             let on = crate::providers::saved();
+            let installed = crate::sidecar::installed();
             mutate(|h| {
                 h.initialized = true;
+                h.desktop.installed = installed;
                 h.monitor(on)
             })?;
             if on {

@@ -1,3 +1,9 @@
+# 0.5.0 Alpha 原会话与 Markdown
+
+- 本地隔离测试覆盖重复点击、同项目错会话、连接过期、工作区变化、关闭观察和无法确认的回执。脚本验证插件导出、配置备份与无损卸载。
+- Markdown 使用 UTF-16 位置供两端渲染，测试中文、表格、列表、代码、表情符号及原文切换。Windows 生成演示数据截图，Mac 以 AppKit 组件自检。
+- [四平台工作流](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml)在独立目录中以模拟的 ZCode 宿主和 agentapi 运行真实的本机通信流程。这些测试不验证个人账号授权、特定客户端版本或模型服务。
+
 # 0.4.0 Alpha 聊天记录与 Antigravity 续聊
 
 在隔离目录下运行以下本地检查。桌面版原生界面、IPC、签名与构建结果以[本次提交对应的工作流](https://github.com/FF926/AgentHub/actions/workflows/desktop.yml)为准。

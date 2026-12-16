@@ -81,7 +81,7 @@ const W: i32 = 484;
 const SIDE: i32 = 56;
 const H: i32 = 44;
 const HEAD: i32 = 50;
-const ROW: i32 = 76;
+const ROW: i32 = TASK_ROW_HEIGHT;
 const FOOT: i32 = 44;
 const GAP: i32 = 8;
 const USAGE_ROW: i32 = 91;
@@ -124,7 +124,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
     match page {
         Page::Tasks => panel_height(count, offset),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
-        Page::Settings => 395,
+        Page::Settings => 534,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
         Page::Project(..) => 402,
@@ -426,13 +426,7 @@ impl App {
                 Page::Project(..) => "独立新会话",
                 Page::Start(_) => "新建会话",
                 Page::Detail(k) => resolve(&self.snapshot, k)
-                    .map(|t| {
-                        if external_agy(t) && t["project"] == t["agent"] {
-                            "对话记录"
-                        } else {
-                            s(t, "project")
-                        }
-                    })
+                    .map(headline)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("会话详情"),
                 Page::Tasks => "会话",
@@ -540,19 +534,79 @@ impl App {
             if i > 0 {
                 f.fill(Area(x + 57, top, W - 76, 1), 0, DIVIDER);
             }
-            f.logo(Area(x + 18, top + 16, 26, 26), s(t, "agent"), true);
             let key = target(t);
-            let title = if s(t, "project").is_empty() {
-                s(t, "agent")
+            let left = x + 57;
+            let agent = s(t, "agent");
+            let project = s(t, "project").trim();
+            let title = headline(t);
+            let user = s(t, "lastUser").trim();
+            let summary = task_summary(t);
+            f.logo(Area(x + 18, top + 15, 26, 26), agent, true);
+            if pending(t) {
+                f.fill(Area(x + 7, top + 15, 3, 26), 2, col);
+            }
+            // Project and agent stay separate from the larger conversation
+            // title. Never put a draft or a model answer in the user's row.
+            let context = if project.is_empty() || project == agent || project == title {
+                short_id(t)
             } else {
-                s(t, "project")
+                project.to_owned()
             };
-            f.text(Area(x + 57, top + 7, 249, 24), title, -15, WHITE);
-            f.text(Area(x + 311, top + 7, 86, 24), s(t, "agent"), 12, FAINT);
-            f.center(Area(x + 412, top + 7, 54, 24), age(t), 12, SUBTLE);
-            let summary = s(t, "summary");
-            f.text(Area(x + 57, top + 29, 310, 23), summary, 13, 0xdbdce1);
-            let action = if self.drafts.contains_key(&Page::Detail(key.clone())) {
+            f.text(Area(left, top + 7, 248, 20), context, 12, SKY);
+            f.text(Area(x + 316, top + 7, 90, 20), agent, 12, FAINT);
+            f.center(Area(x + 411, top + 7, 55, 20), age(t), 12, SUBTLE);
+            f.text(Area(left, top + 26, 329, 24), title, -15, WHITE);
+            f.fill(Area(x + 394, top + 27, 69, 22), 11, bg);
+            f.fill(Area(x + 403, top + 35, 6, 6), 3, col);
+            f.text(Area(x + 415, top + 27, 46, 22), status, 11, col);
+            if !user.is_empty() {
+                f.text(Area(left, top + 51, 21, 20), "你", -12, MINT);
+                f.text(Area(left + 22, top + 51, 385, 20), user, 13, 0xdadfe5);
+            } else if !s(t, "cwd").is_empty() {
+                f.text(Area(left, top + 51, 405, 20), s(t, "cwd"), 12, FAINT);
+            } else {
+                f.text(
+                    Area(left, top + 51, 405, 20),
+                    "暂无可读取的用户消息",
+                    12,
+                    SUBTLE,
+                );
+            }
+            let total = n(t, "total");
+            let mut indent = 0;
+            if total > 0 {
+                let completed = n(t, "step").min(total);
+                f.fill(Area(left, top + 81, 57, 4), 2, BTN);
+                if completed > 0 {
+                    f.fill(
+                        Area(
+                            left,
+                            top + 81,
+                            (completed.saturating_mul(57) / total).max(1) as i32,
+                            4,
+                        ),
+                        2,
+                        MINT,
+                    );
+                }
+                f.text(
+                    Area(left + 65, top + 72, 46, 22),
+                    format!("{completed}/{total}"),
+                    11,
+                    FAINT,
+                );
+                indent = 114;
+            }
+            let warning = matches!(s(t, "delivery"), "rejected" | "unknown");
+            f.text(
+                Area(left + indent, top + 72, 312 - indent, 22),
+                summary,
+                12,
+                if pending(t) || warning { AMBER } else { FAINT },
+            );
+            let action = if t["delivery"] != "pending"
+                && self.drafts.contains_key(&Page::Detail(key.clone()))
+            {
                 "有草稿"
             } else {
                 card_action(t)
@@ -565,46 +619,11 @@ impl App {
                 FAINT
             };
             f.center(
-                Area(x + 375, top + 27, 90, 30),
+                Area(x + 375, top + 68, 90, 30),
                 format!("{action}  ›"),
                 -12,
                 accent,
             );
-            f.fill(Area(x + 57, top + 53, 7, 7), 4, col);
-            f.text(Area(x + 70, top + 46, 51, 22), status, 11, col);
-            let total = n(t, "total");
-            if total > 0 {
-                let completed = n(t, "step").min(total);
-                f.fill(Area(x + 129, top + 55, 95, 4), 2, BTN);
-                if completed > 0 {
-                    f.fill(
-                        Area(
-                            x + 129,
-                            top + 55,
-                            (completed.saturating_mul(95) / total).max(1) as i32,
-                            4,
-                        ),
-                        2,
-                        MINT,
-                    );
-                }
-                f.text(
-                    Area(x + 232, top + 46, 82, 22),
-                    format!("{completed}/{total}"),
-                    11,
-                    FAINT,
-                );
-            } else {
-                let meta = if n(t, "tokens") > 0 {
-                    format!("{} tokens", token_text(n(t, "tokens")))
-                } else {
-                    short_id(t)
-                };
-                f.text(Area(x + 129, top + 46, 211, 22), meta, 11, SUBTLE);
-            }
-            if pending(t) {
-                f.fill(Area(x + 10, top + 21, 2, 20), 1, bg);
-            }
             f.hit(Area(x + 8, top + 2, W - 16, ROW - 4), Cmd::Open(key));
         }
     }
@@ -777,21 +796,98 @@ impl App {
             f.hit(Area(x + 15, a + 3, W - 30, 35), cmd);
         }
         rule(f, x, y + 270);
+        let desk = &self.snapshot["desktop"];
+        f.text(Area(x + 20, y + 276, 230, 28), "原会话回复", -14, WHITE);
+        let info = if self.demo() {
+            "演示中不可修改"
+        } else if !self.watching() {
+            "请先开启本机观察"
+        } else {
+            "仅限本机"
+        };
+        f.center(Area(x + 326, y + 276, 140, 28), info, 12, FAINT);
+        let installed = desk["agyInstalled"] == true;
+        for (i, (name, connected, action, button)) in [
+            (
+                "Antigravity App",
+                desk["agyConnected"] == true,
+                if installed { "removeAgy" } else { "installAgy" },
+                if installed {
+                    "移除扩展"
+                } else {
+                    "启用扩展"
+                },
+            ),
+            (
+                "ZCode",
+                desk["zcodeConnected"] == true,
+                "exportZcode",
+                "导出插件",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let top = y + 307 + i as i32 * 44;
+            let (label, color) = if self.demo() {
+                ("演示", FAINT)
+            } else if connected {
+                ("已连接", MINT)
+            } else if i == 0 && installed {
+                ("等待连接", AMBER)
+            } else {
+                ("未连接", FAINT)
+            };
+            f.text(Area(x + 20, top, 148, 31), name, 14, WHITE);
+            f.fill(Area(x + 176, top + 13, 6, 6), 3, color);
+            f.text(Area(x + 189, top, 85, 31), label, 12, color);
+            if self.demo() {
+                f.center(Area(x + 361, top, 104, 31), button, 13, FAINT);
+            } else {
+                f.button(
+                    Area(x + 361, top, 104, 31),
+                    button,
+                    if installed && i == 0 { FAINT } else { MINT },
+                    TILE,
+                    Cmd::Setup(action),
+                );
+            }
+        }
+        if !self.demo() && !s(desk, "zcodePath").is_empty() {
+            f.center(
+                Area(x + 270, y + 351, 83, 31),
+                if self.feedback == Some(Feedback::Path) {
+                    "已复制 ✓"
+                } else {
+                    "复制路径"
+                },
+                12,
+                SKY,
+            );
+            f.hit(Area(x + 270, y + 351, 83, 31), Cmd::CopyPath);
+        }
         f.text(
-            Area(x + 20, y + 276, W - 40, 22),
-            "拖动悬浮条可停靠屏幕边缘，右键打开快捷菜单。",
+            Area(x + 20, y + 394, W - 40, 20),
+            "启用后重启 Antigravity App。ZCode 需在插件市场添加导出的",
             12,
             FAINT,
         );
+        f.text(
+            Area(x + 20, y + 413, W - 40, 20),
+            "本地目录，安装插件，授权会话读写后重新加载扩展。",
+            12,
+            FAINT,
+        );
+        rule(f, x, y + 442);
         f.button(
-            Area(x + 19, y + 307, 122, 32),
+            Area(x + 19, y + 450, 122, 32),
             "最小化到托盘",
             WHITE,
             TILE,
             Cmd::Hide,
         );
         f.button(
-            Area(x + 361, y + 307, 104, 32),
+            Area(x + 361, y + 450, 104, 32),
             "退出程序",
             RED,
             TILE,
@@ -946,9 +1042,7 @@ impl App {
             };
             let a = Area(x + 53, y + 7, span, 30);
             f.text(a, msg, 12, color);
-            if !matches!(self.page, Page::Detail(_)) {
-                f.hit(a, Cmd::Notice(msg.into()));
-            }
+            f.hit(a, Cmd::Notice(msg.into()));
         } else if !self.watching() && !self.demo() && matches!(self.page, Page::Tasks | Page::Usage)
         {
             f.text(Area(x + 54, y + 6, 170, 32), "开启本机观察", 13, MINT);
@@ -956,7 +1050,8 @@ impl App {
         } else if let Page::Detail(k) = &self.page {
             if let Some(t) = resolve(&self.snapshot, k) {
                 if matches!(s(t, "status"), "stale" | "done" | "error")
-                    && (!can_draft(t) || external_agy(t))
+                    && t["delivery"] != "pending"
+                    && (!can_draft(t) || local_composer(t))
                     && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
                 {
                     f.text(Area(x + 53, y + 7, 130, 30), "从列表移除", 12, FAINT);
@@ -1002,11 +1097,20 @@ impl App {
         }
     }
 
-    fn agy_composer(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
+    fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
         let verified = can_edit(t);
-        let error = s(t, "verifyError");
+        let zcode = t["agent"] == "ZCode";
+        let error = if matches!(s(t, "delivery"), "rejected" | "unknown") {
+            s(t, "deliveryHint")
+        } else {
+            s(t, "verifyError")
+        };
         let hint = if !error.is_empty() {
             error
+        } else if zcode {
+            "尚未连接 ZCode 原会话。请在 ZCode 中安装并授权 AgentHub 插件。"
+        } else if t["agyOrigin"] == "app" && !self.demo() {
+            "暂未连接 Antigravity App。打开设置，启用扩展后重启 App。"
         } else if matches!(s(t, "agyOrigin"), "app" | "ide")
             && !self.demo()
             && provider(&self.snapshot, "Antigravity")["canStart"] != true
@@ -1052,15 +1156,37 @@ impl App {
         let context = can_copy_context(&self.snapshot, t);
         f.button(
             Area(x + 25, row, 92, 31),
-            if self.copied {
+            if self.feedback == Some(Feedback::Draft) {
                 "已复制 ✓"
             } else {
                 "复制草稿"
             },
-            if self.copied { MINT } else { WHITE },
+            if self.feedback == Some(Feedback::Draft) {
+                MINT
+            } else {
+                WHITE
+            },
             BTN,
             Cmd::CopyDraft(k.clone()),
         );
+        if zcode {
+            if project_agent(t).is_some() && !self.demo() {
+                f.center(Area(x + 126, row, 106, 31), "同项目新建  ›", 13, SKY);
+                f.hit(Area(x + 126, row, 106, 31), Cmd::Project(k.clone()));
+            }
+            f.button(
+                Area(x + 326, row, 128, 32),
+                "设置接入",
+                BASE,
+                MINT,
+                Cmd::Settings,
+            );
+            return;
+        }
+        if !self.demo() && t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported" {
+            f.center(Area(x + 122, row, 105, 31), "设置接入  ›", 13, SKY);
+            f.hit(Area(x + 122, row, 105, 31), Cmd::Settings);
+        }
         if t["relay"] == "agyChecking" {
             f.center(Area(x + 322, row, 130, 31), "正在连接…", 13, FAINT);
             return;
@@ -1074,8 +1200,13 @@ impl App {
                 Cmd::Project(k.clone()),
             );
         } else {
-            f.center(Area(x + 126, row, 106, 31), "新建会话  ›", 13, SKY);
-            f.hit(Area(x + 126, row, 106, 31), Cmd::Project(k.clone()));
+            let left = if t["agyOrigin"] == "app" && !self.demo() {
+                x + 231
+            } else {
+                x + 127
+            };
+            f.center(Area(left, row, 76, 31), "新建  ›", 13, SKY);
+            f.hit(Area(left, row, 76, 31), Cmd::Project(k.clone()));
         }
         if t["relay"] == "agyCheck" {
             f.button(
@@ -1146,6 +1277,9 @@ impl App {
                 Area(x + 224, meta + 6, 123, 28),
                 Cmd::HistoryView(key.clone()),
             );
+        } else if desktop_target(t) {
+            f.glyph(Area(x + 229, meta + 11, 18, 18), "check", MINT);
+            f.text(Area(x + 250, meta + 6, 106, 28), "原会话已连接", 12, MINT);
         } else if verified {
             f.glyph(Area(x + 229, meta + 11, 18, 18), "check", MINT);
             f.text(Area(x + 250, meta + 6, 90, 28), "已核对", 12, MINT);
@@ -1172,8 +1306,9 @@ impl App {
             full
         };
         let info = format!(
-            "{agent}  ·  {}\r\n{path}\r\n\r\n会话  {}\r\n\r\n{}",
+            "{agent}  ·  {}\r\n{}\r\n{path}\r\n\r\n会话  {}\r\n\r\n{}",
             s(t, "project"),
+            headline(t),
             if origin.is_empty() {
                 s(t, "id")
             } else {
@@ -1195,33 +1330,74 @@ impl App {
             } else if earlier {
                 "↑  加载更早".into()
             } else if count >= 256 {
-                "仅最近 256 条".into()
+                "最近 256 条".into()
             } else {
                 format!("{count} 条消息")
             };
+            let note = s(t, "historyHint");
+            let info = if !note.is_empty() && !earlier {
+                format!("{count} 条  ⓘ")
+            } else {
+                label
+            };
             f.text(
-                Area(x + 30, top + 3, 112, 29),
-                label,
+                Area(x + 29, top + 3, 90, 29),
+                info,
                 12,
-                if earlier { SKY } else { FAINT },
+                if earlier || !note.is_empty() {
+                    SKY
+                } else {
+                    FAINT
+                },
             );
             if earlier {
+                f.hit(Area(x + 23, top + 3, 91, 29), Cmd::LoadEarlier(key.clone()));
+            } else if !note.is_empty() {
+                f.hit(Area(x + 23, top + 3, 91, 29), Cmd::Notice(note.into()));
+            }
+            f.fill(Area(x + 114, top + 5, 106, 25), 12, BASE);
+            for (i, label) in ["预览", "原文"].into_iter().enumerate() {
+                let raw = i == 1;
+                let box_area = Area(x + 116 + i as i32 * 51, top + 7, 51, 21);
+                let active = self.chat.source == raw;
+                if active {
+                    f.fill(box_area, 10, BTN);
+                }
+                f.center(box_area, label, 12, if active { MINT } else { FAINT });
                 f.hit(
-                    Area(x + 24, top + 3, 109, 29),
-                    Cmd::LoadEarlier(key.clone()),
+                    Area(box_area.0, top + 3, 51, 29),
+                    Cmd::Markdown(key.clone(), raw),
                 );
             }
-            let note = s(t, "historyHint");
-            if earlier || !note.is_empty() {
-                let message = if note.is_empty() {
-                    format!("已加载 {count} 条")
-                } else {
-                    note.into()
-                };
-                f.center(Area(x + 132, top + 3, 217, 29), message, 12, SUBTLE);
+            if latest_reply(t).is_some() {
+                for (i, (label, ack)) in [
+                    ("复制回复", Feedback::Markdown),
+                    ("存为 .md", Feedback::Saved),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let a = Area(x + 226 + i as i32 * 76, top + 3, 76, 29);
+                    let ok = self.feedback.as_ref() == Some(&ack);
+                    f.center(
+                        a,
+                        if ok {
+                            if i == 0 {
+                                "已复制 ✓"
+                            } else {
+                                "已保存 ✓"
+                            }
+                        } else {
+                            label
+                        },
+                        12,
+                        if ok { MINT } else { SKY },
+                    );
+                    f.hit(a, Cmd::Export(key.clone(), i == 1));
+                }
             }
-            f.center(Area(x + 357, top + 3, 99, 29), "回到最新  ↓", 12, SKY);
-            f.hit(Area(x + 355, top + 3, 104, 29), Cmd::Latest(key.clone()));
+            f.center(Area(x + 381, top + 3, 78, 29), "最新  ↓", 12, SKY);
+            f.hit(Area(x + 381, top + 3, 78, 29), Cmd::Latest(key.clone()));
             f.fill(Area(x + 29, top + 34, W - 58, 1), 0, DIVIDER);
             f.chat = Some(Area(x + 30, top + 45, W - 60, end - top - 64));
             if pending(t) {
@@ -1246,8 +1422,21 @@ impl App {
             f.fill(Area(x + 17, top, W - 34, body_h + 18), 14, TILE);
             f.detail = Some((Area(x + 30, top + 10, W - 60, body_h), body));
         }
-        if external_agy(t) {
-            self.agy_composer(f, x, form, key, t);
+        if t["delivery"] == "pending" {
+            f.text(
+                Area(x + 20, form + 8, W - 40, 34),
+                if !s(t, "deliveryHint").is_empty() {
+                    s(t, "deliveryHint")
+                } else {
+                    "正在等待原客户端确认，请勿重复发送…"
+                },
+                13,
+                SKY,
+            );
+            return;
+        }
+        if local_composer(t) {
+            self.local_composer_form(f, x, form, key, t);
             return;
         }
         if !opt.is_empty() {
@@ -1316,7 +1505,9 @@ impl App {
             && project_agent(t).is_some()
             && t["readonly"] == true
             && !matches!(relay, "verifying" | "delivered" | "sending");
-        let hint = if !s(t, "replyHint").is_empty() {
+        let hint = if !s(t, "deliveryHint").is_empty() {
+            s(t, "deliveryHint")
+        } else if !s(t, "replyHint").is_empty() {
             s(t, "replyHint")
         } else if !s(t, "verifyError").is_empty() {
             s(t, "verifyError")
@@ -1327,9 +1518,11 @@ impl App {
         } else {
             "此会话暂未连接，无法直接回复。"
         };
-        let hint_color = if !s(t, "verifyError").is_empty() {
+        let hint_color = if !s(t, "verifyError").is_empty()
+            || matches!(s(t, "delivery"), "unknown" | "rejected")
+        {
             AMBER
-        } else if relay == "delivered" {
+        } else if relay == "delivered" || t["delivery"] == "accepted" {
             MINT
         } else {
             FAINT
@@ -1348,6 +1541,9 @@ impl App {
             };
             let note_area = Area(x + 29, form + 4, W - 58, 22);
             f.text(note_area, &note, 12, hint_color);
+            if !s(t, "deliveryHint").is_empty() {
+                f.hit(note_area, Cmd::Notice(note));
+            }
 
             f.input = Some(Area(x + 29, form + 31, W - 58, 34));
             let button_y = form + 68;
@@ -1377,7 +1573,7 @@ impl App {
                 );
             } else {
                 let title = match relay {
-                    "enqueue" => "发到原会话",
+                    "enqueue" | "desktop" => "发到原会话",
                     "resume" => "继续会话",
                     "queue" => "排队回复",
                     "steer" => "追加指令",
@@ -1420,7 +1616,9 @@ impl App {
     }
 }
 fn form_height(t: &Value) -> i32 {
-    if external_agy(t) {
+    if t["delivery"] == "pending" {
+        60
+    } else if local_composer(t) {
         138
     } else if can_draft(t) {
         120

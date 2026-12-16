@@ -1,4 +1,26 @@
-# AgentHub 0.4.0 Alpha 接入指南
+# AgentHub 0.5.0 Alpha 接入指南
+
+## 桌面原会话
+
+先在 AgentHub 设置打开本机观察并退出演示。以下两种连接使用同一系统用户的本机通道。选择会话，核对项目、标题、上一条消息和编号后确认发送。发送会使用原客户端账号和权限，可能消耗额度。无需把账号或密钥交给 AgentHub。
+
+### Antigravity App
+
+1. 将解压后的程序放到固定目录，Mac 请把 AgentHub.app 放到应用程序目录。在 AgentHub 设置中启用 Antigravity App 扩展并确认。安装向 `~/.gemini/config/sidecars/agenthub-reply/` 添加启动配置，在全局配置中启用它。已有全局配置需要更改时先备份。移动可执行文件后请重新安装。
+2. 完全退出并重新启动 Antigravity App。它负责启动 Sidecar、提供 [agentapi](https://antigravity.google/docs/sidecars/) 及管理事件记录。无需单独运行命令行或打开网络端口。确认设置显示已连接，并在 App 里打开一个近期有本机记录的原对话。
+3. AgentHub 只把已确认的文本发给原 App 对话编号。若有多个来源使用同一个编号、无法确认归属、客户端未提供 agentapi 或找不到日志，停止发送。独立 IDE 会话不使用此接口。
+4. 要停用，在 AgentHub 设置中移除扩展，再重启原客户端。若当前程序版本更新后路径变化，重新启用。不会改写第三方 Sidecar 条目。
+
+### ZCode 桌面
+
+1. 在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
+2. 安装 `agenthub-zcode`，检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
+3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件报告最多 32 条符合条件的近期桌面会话。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
+4. 插件只读取可见的对话和预览，调用原任务的发送接口。排队不意味着已经执行。审批和问题仍需在原客户端处理。停用时请在 ZCode 的插件管理关闭或卸载此扩展。
+
+### 发送和隐私
+
+本机命名管道或 Unix 域套接字采用每次启动更换的密钥双向校验。停用本机观察后不再提供新消息或继续同步。已交给客户端的消息无法撤回。应用不会自动重发回执不明的消息。安装、保存和导出需要手动操作。路径、消息、截图和导出的文件可能包含敏感内容，请妥善保管。界面只对部分常见敏感信息做遮蔽。
 
 ## Codex
 
@@ -40,15 +62,16 @@ Claude Code 的本机 CLI、`AGENTHUB_CLAUDE` 和可选实时问答钩子见[Cla
 | 来源 | 可用操作 | 限制 |
 | --- | --- | --- |
 | CLI | 加载近期记录，连接已结束的原会话，继续追问 | 先检查 `session/list` 中的完整编号及工作目录，发送时再次核对。支持 `session/resume` 或 `session/load` 才可恢复。忙碌、目录变化、身份冲突或客户端拒绝时停止 |
-| App、独立 IDE | 查看历史，编辑草稿，复制到原窗口，或带上下文新建 | [官方 ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)说明这两类原会话不会出现在 CLI 可恢复列表中。新会话不与原窗口同步 |
+| App | 通过已启用的侧边进程向原会话发送 | 需要客户端运行、提供 agentapi、有明确归属的本地日志 |
+| 独立 IDE 或未接入的 App | 查看历史，编辑草稿，复制到原窗口，或带上下文新建 | [官方 ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)说明这两类原会话不会出现在 CLI 可恢复列表中。新会话不与原窗口同步 |
 
 如需使用 App 的较完整历史，可在已登录的 Antigravity CLI 输入 `/resume`，按 Tab 切到 Other，选中对话后按 Enter，再按 Y 确认导入副本。参见[官方说明](https://antigravity.google/docs/search/)。此操作由用户在 CLI 中完成。AgentHub 不替换数据目录，不自动导入会话。
 
 「带上下文新建」从当前展开的对话中取最近最多 8 条正文，按角色引用，只生成可编辑草稿。请先检查草稿中是否有敏感信息。明确确认新建并发送后，所选客户端才会收到草稿。
 
-### 在悬浮窗发起对话与追问
+### 通过 ACP 新建托管会话与追问
 
-ZCode 和 Antigravity 使用 ACP 1 协议，属于**实验功能**。协议验证使用模拟客户端，未完成真实账号端到端验证。只需按使用的客户端完成以下设置。仅查看历史记录时可跳过本节。
+从 AgentHub 新建的 ZCode 和 Antigravity 托管会话使用 ACP 1 协议，属于**实验功能**。协议验证使用模拟客户端，未完成真实账号端到端验证。只需按使用的客户端完成以下设置。仅查看历史记录时可跳过本节。
 
 1. **ZCode** 需要额外安装可信的第三方 `zcode-acp-server`。确认它支持 `zcode-acp server`，并按该工具要求完成账号配置。若自动检测失败，让 `AGENTHUB_ZCODE_ACP` 指向 `zcode-acp` 可执行文件，或 npm 包中 `node_modules/zcode-acp-server/dist/cli.js` 的绝对路径。使用 JS 入口时还需确保应用能找到 `node`。Windows 请用原生 `.exe` 或 JS 入口，`.cmd` 启动脚本不可用。
 2. **Antigravity** 需要完成登录且支持 `agy acp` 的原生 `agy` 命令行程序。若存在同名 IDE 启动器，将 `AGENTHUB_AGY` 指向实际 CLI 的绝对路径，Windows 选择 `agy.exe`。在用量页手动点「刷新用量」时，AgentHub 还会调用 `agy -p /usage --output-format json`，仅显示 Gemini 的有效短周期和周额度。

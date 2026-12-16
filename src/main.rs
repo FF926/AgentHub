@@ -87,6 +87,20 @@ fn main() {
                 )
             }
         }
+        Some("--antigravity-sidecar") => agenthub::sidecar::run(),
+        Some(action @ ("--install-antigravity" | "--remove-antigravity" | "--export-zcode")) => {
+            let op = match action {
+                "--install-antigravity" => "installAgy",
+                "--remove-antigravity" => "removeAgy",
+                _ => "exportZcode",
+            };
+            let result = request(json!({"op":"desktopSetup","action":op}));
+            let success = result["ok"] == true;
+            emit(result);
+            if !success {
+                std::process::exit(1);
+            }
+        }
         Some("--smoke-test") => smoke(),
         Some("--stdio") => console(false),
         Some("--hook-stdio") => console(true),

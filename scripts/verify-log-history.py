@@ -60,9 +60,15 @@ def fixture(root):
                 dict(type="event_msg", payload=dict(type="task_complete")),
             ])
         write(logs / f"rollout-2026-12-15T11-31-40-{name}.jsonl", records, 40 - end)
+    write(root / ".codex" / "session_index.jsonl", [
+        dict(id=str(uuid.uuid4()), thread_name="TITLE_SECRET"),
+        dict(id=thread, thread_name="旧名称"),
+        dict(id=thread, thread_name="重命名的任务"),
+    ])
     common = dict(sessionId=sid, cwd=str(project))
     write(root / ".claude" / "projects" / "shared" / (sid + ".jsonl"), [
         dict(**common, type="user", uuid=str(uuid.uuid4()), message=dict(role="user", content="第二个会话")),
+        dict(type="custom-title", sessionId=sid, customTitle="地图项目检查"),
         dict(**common, type="assistant", uuid=str(uuid.uuid4()), message=dict(role="assistant",
              content=[dict(type="thinking", thinking="THOUGHT_SECRET"),
                       dict(type="text", text="另一个回复")], stop_reason="end_turn")),
@@ -120,6 +126,10 @@ def verify(hub):
                     time.sleep(.05)
                 check(set(rows) == {codex, claude}, "Missing or unexpected external thread")
                 check(all("history" not in r for r in rows.values()), "Read history before selection")
+                for key, title, user in ((codex, "重命名的任务", "第 39 个问题"), (claude, "地图项目检查", "第二个会话")):
+                    item = rows[key]
+                    check(item["project"] == "project" and item.get("title") == title
+                          and item["lastUser"] == user, "Wrong external project, title or prompt")
                 page(codex, 32, expected[-32:], True)
                 page(codex, 128, expected, False)
                 page(claude, 32, [("user", "第二个会话"), ("assistant", "另一个回复")], False)

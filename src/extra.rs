@@ -1,8 +1,9 @@
-//! Local session discovery projects metadata only. A separate, opt-in history
-//! reader retrieves the selected thread's visible text on demand.
+//! Local sessions keep only a bounded title and last user prompt for list
+//! cards. The full selected transcript is read separately, on demand.
 mod antigravity;
 mod dialogue;
-pub(crate) use antigravity::agy_cli_idle;
+use crate::observe::{caption, snippet};
+pub(crate) use antigravity::{agy_app_exists, agy_cli_idle};
 pub(crate) use dialogue::history;
 use serde_json::{json, Value};
 use std::{
@@ -262,12 +263,43 @@ fn timestamp(t: SystemTime) -> u64 {
 #[derive(Clone, Default)]
 struct Session {
     cwd: String,
+    title: String,
+    last_user: String,
+    project: String,
     time: u64,
     tokens: u64,
     cost: Option<f64>,
     status: &'static str,
 }
 impl Session {
+    fn prompt(&mut self, body: &str) {
+        if self.title.is_empty() {
+            self.title = caption(body);
+        }
+        self.last_user = snippet(body, 240);
+    }
+    fn antigravity_card(&mut self, v: &Value) {
+        if let Some(dir) = antigravity::project(v) {
+            self.cwd = dir.to_owned();
+        }
+        if let Some(("user", user)) = dialogue::authored(v) {
+            self.prompt(user);
+        }
+        // Only accept explicit conversation labels. Tool titles and internal
+        // task summaries must not be mistaken for an authored session title.
+        if let Some(title) = ["conversationTitle", "conversation_title"]
+            .iter()
+            .find_map(|k| v[*k].as_str().filter(|s| !s.trim().is_empty()))
+        {
+            self.title = caption(title);
+        }
+        if let Some(project) = ["projectName", "project_name"]
+            .iter()
+            .find_map(|k| v[*k].as_str().filter(|s| !s.trim().is_empty()))
+        {
+            self.project = caption(project);
+        }
+    }
     fn add(&mut self, n: u64, cost: &str) {
         self.tokens = self.tokens.saturating_add(n);
         if let Ok(x) = cost.parse::<f64>() {
@@ -293,10 +325,14 @@ impl Session {
         } else {
             ""
         };
-        let project = Path::new(cwd)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(agent);
+        let project = if self.project.is_empty() {
+            Path::new(cwd)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(agent)
+        } else {
+            &self.project
+        };
         let status = match self.status {
             "running" if now.saturating_sub(self.time) < 300 => "running",
             "done" => "done",
@@ -310,7 +346,7 @@ impl Session {
             _ => "近期会话 · 状态待确认",
         };
         let key = format!("{}:{id}", agent.to_ascii_lowercase());
-        let mut v = json!({"agent":agent,"sourceId":key,"project":project,"cwd":cwd,"status":status,"summary":summary,
+        let mut v = json!({"agent":agent,"sourceId":key,"project":project,"title":self.title,"lastUser":self.last_user,"cwd":cwd,"status":status,"summary":summary,
             "tokens":self.tokens,"updated":self.time,"readonly":true,
             "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
         if let Some(cost) = self.cost {
@@ -321,7 +357,8 @@ impl Session {
 }
 type Sessions = HashMap<String, Session>;
 
-// Fixed projection, never copy prompts, titles, assistant text or tool arguments.
+// Only project a bounded name and a visible user prompt for each card.
+// Do not retain any raw message JSON, assistant text or tool arguments.
 // Rowid windows avoid scanning the whole database even on long-lived accounts.
 fn database(db: &Db, zcode: bool) -> Sessions {
     let mut sessions = Sessions::new();
@@ -345,6 +382,10 @@ fn database(db: &Db, zcode: bool) -> Sessions {
         } else {
             "NULL"
         };
+        let title = ["title", "name"]
+            .into_iter()
+            .find(|key| cols.contains(*key))
+            .unwrap_or("NULL");
         let mut cond = String::new();
         for name in ["time_archived", "time_deleted", "parent_id"] {
             if cols.contains(name) {
@@ -352,7 +393,7 @@ fn database(db: &Db, zcode: bool) -> Sessions {
             }
         }
         let sql = format!(
-            "SELECT id,{dir},{updated} FROM {st}
+            "SELECT id,{dir},{updated},{title} FROM {st}
                            WHERE 1{cond} ORDER BY rowid DESC LIMIT 256"
         );
         db.query(&sql, |s| {
@@ -366,6 +407,7 @@ fn database(db: &Db, zcode: bool) -> Sessions {
                         } else {
                             String::new()
                         },
+                        title: caption(s.text(3)),
                         time: sec(s.n(2)),
                         ..Session::default()
                     });
@@ -385,17 +427,20 @@ fn database(db: &Db, zcode: bool) -> Sessions {
         } else {
             "json_extract(data,'$.time.created')"
         };
-        let current = if mt == "session_message" { ",type" } else { "" };
-        let created = if messages.contains("time_created") {
-            ",time_created"
+        let parts = if mt == "session_message" {
+            "session_part"
         } else {
-            ""
+            "part"
         };
+        let pcols = db.columns(parts);
+        let structured = pcols.contains("message_id") && pcols.contains("data");
+        let fields = dialogue::CardBatch::fields(&messages, role);
+        let mut cards = dialogue::CardBatch::default();
         let sql = format!(
             "SELECT session_id,{role},{clock},json_extract(data,'$.finish'),
             json_extract(data,'$.time.completed'),json_extract(data,'$.error.type'),
-            json_extract(data,'$.tokens'),json_extract(data,'$.cost')
-            FROM (SELECT session_id,data{current}{created} FROM {mt} ORDER BY rowid DESC LIMIT 512)
+            json_extract(data,'$.tokens'),json_extract(data,'$.cost'),{fields}
+            FROM (SELECT rowid AS card_row,* FROM {mt} ORDER BY rowid DESC LIMIT 512)
             WHERE json_valid(data)"
         );
         let mut found = HashSet::new();
@@ -410,6 +455,9 @@ fn database(db: &Db, zcode: bool) -> Sessions {
             let role = s.text(1);
             if !matches!(role, "assistant" | "user") {
                 return;
+            }
+            if role == "user" {
+                cards.include(s, structured);
             }
             if found.insert(id.to_owned()) {
                 row.time = row.time.max(sec(s.n(2))).max(sec(s.n(4)));
@@ -441,6 +489,7 @@ fn database(db: &Db, zcode: bool) -> Sessions {
                 row.add(tokens, s.text(7));
             }
         });
+        cards.apply(db, parts, &pcols, &mut sessions);
         selected.extend(found);
     }
     if zcode {
@@ -471,13 +520,30 @@ fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
     let mut file = antigravity::read_log(path)?;
     let len = file.metadata().ok()?.len();
     let offset = len.saturating_sub(TRANSCRIPT_BYTES);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut buf = Vec::new();
-    file.take(TRANSCRIPT_BYTES).read_to_end(&mut buf).ok()?;
     let mut row = Session {
         time,
         ..Session::default()
     };
+    if offset > 0 {
+        // Large logs usually put the first prompt and project before the
+        // tail window. Read a small head only, never count these tokens twice.
+        let mut start = vec![0; offset.min(64 * 1024) as usize];
+        file.read_exact(&mut start).ok()?;
+        for line in start.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                if !antigravity::matches_session(&v, id) {
+                    return None;
+                }
+                row.antigravity_card(&v);
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(TRANSCRIPT_BYTES).read_to_end(&mut buf).ok()?;
     let mut counters = HashMap::new();
     for (i, line) in buf.split(|b| *b == b'\n').enumerate() {
         if i == 0 && offset != 0 {
@@ -494,9 +560,7 @@ fn transcript(path: &Path, time: u64, id: &str) -> Option<Session> {
         if !antigravity::matches_session(&v, id) {
             return None;
         }
-        if let Some(cwd) = antigravity::project(&v) {
-            row.cwd = cwd.to_owned();
-        }
+        row.antigravity_card(&v);
         match v["type"].as_str() {
             Some("USER_INPUT") if v["source"] != "SYSTEM" => row.status = "running",
             Some("TOOL_RESPONSE" | "GENERIC") => row.status = "running",
@@ -630,6 +694,8 @@ pub fn scan() -> Vec<(String, Value)> {
                 if origin == "conflict" {
                     row["cwd"] = json!("");
                     row["project"] = json!("Antigravity");
+                    row["title"] = json!("");
+                    row["lastUser"] = json!("");
                     row["status"] = json!("stale");
                     row["summary"] = json!("多个客户端使用同一会话编号，请在原客户端查看。");
                 }
@@ -672,7 +738,7 @@ mod tests {
     fn opencode_activity_and_privacy() {
         let db = memory(&[
             "CREATE TABLE session(id TEXT,time_updated INT,title TEXT)",
-            "INSERT INTO session VALUES('ses_test',1750000000000,'secret')",
+            "INSERT INTO session VALUES('ses_test',1750000000000,'API_KEY=secret')",
             "CREATE TABLE message(session_id TEXT,data TEXT)",
             r#"INSERT INTO message VALUES('ses_test','{"role":"assistant","text":"secret","time":{"completed":1750000001000},"tokens":{"input":44,"output":5,"cache":{"read":9}},"cost":0.25,"finish":"stop"}')"#,
         ]);

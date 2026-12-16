@@ -140,11 +140,49 @@ private func signalChange() { changes.add(data: 1) }
         _ = try? HubClient.call("shutdown")
     }
 
+    private func checkDesktopStates() throws {
+        let fail = HubClient.Failure(message: "桌面会话身份或发送回执异常。")
+        let data = try HubClient.call("snapshot")
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["sessions"] as? [[String: Any]] else { throw fail }
+        for name in ["Antigravity", "ZCode"] {
+            guard var fields = rows.first(where: { $0["agent"] as? String == name }) else { throw fail }
+            fields["sourceId"] = name.lowercased() + ":example"
+            fields["relay"] = "desktop"
+            fields["request"] = "current"
+            fields["readonly"] = false
+            fields["canReply"] = true
+            fields["canText"] = true
+            func sample() throws -> Session {
+                try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
+            }
+            let ready = try sample()
+            guard ready.originalDesktop, ready.editable, ready.needsConfirmation,
+                  !ready.project.isEmpty, ready.title?.isEmpty == false, !ready.promptPreview.isEmpty else { throw fail }
+            fields["request"] = "next"
+            fields["delivery"] = "pending"
+            let sending = try sample()
+            guard !sending.editable, sending.channelBusy, sending.follows(ready),
+                  sending.panelIdentity == ready.panelIdentity else { throw fail }
+            fields["delivery"] = "accepted"
+            let received = try sample()
+            guard received.editable, received.follows(sending), !received.guidance.isEmpty else { throw fail }
+            fields["sourceId"] = name.lowercased() + ":other"
+            if try sample().follows(ready) { throw fail }
+            if name == "Antigravity" {
+                fields["agyOrigin"] = "ide"
+                if try sample().editable { throw fail }
+            }
+        }
+        print("AgentHub macOS desktop reply target and receipt states passed")
+    }
+
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
     private func smokeTest() throws {
         let fail = HubClient.Failure(message: "演示会话、悬浮面板或回执异常。")
         try HubClient.call("demo", ["enabled": true])
         hub.refresh(alert: false)
+        try checkDesktopStates()
         guard hub.snapshot.demo, hub.snapshot.pending >= 2,
               let question = hub.snapshot.sessions.first(where: { $0.status == "question" && $0.canText }),
               let approval = hub.snapshot.sessions.first(where: { $0.status == "approval" }),
@@ -190,10 +228,23 @@ private func signalChange() { changes.add(data: 1) }
         conversation.layoutSubtreeIfNeeded()
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(x: 0, y: 0, width: 420, height: 160)
+        guard let document = scroll.documentView as? NSTextView else { throw fail }
+        document.isRichText = true
         let renderer = ConversationText.Coordinator()
         renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
-        guard let document = scroll.documentView as? NSTextView,
-              document.string.contains(rows[0].text), document.string.contains(rows[5].text) else { throw fail }
+        guard let md = rows[5].md, !md.text.isEmpty, md.text != rows[5].text,
+              let heading = md.runs.first(where: { $0.style & 16 != 0 }),
+              document.string.contains(rows[0].text), document.string.contains(md.text) else { throw fail }
+        let range = (document.string as NSString).range(of: md.text)
+        guard range.location != NSNotFound, heading.start >= 0, heading.start < range.length,
+              let font = document.textStorage?.attribute(.font, at: range.location + heading.start,
+                                                        effectiveRange: nil) as? NSFont,
+              font.pointSize > 14 else { throw fail }
+        renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0, source: true)
+        guard document.string.contains(rows[5].text) else { throw fail }
+        renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
+        guard document.string.contains(md.text) else { throw fail }
+        print("AgentHub macOS Markdown formatting and source round trip passed")
         hub.collapse()
         let cleared = try HubClient.snapshot()
         guard cleared.find(agy.key)?.history == nil else { throw fail }

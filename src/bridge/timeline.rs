@@ -61,6 +61,17 @@ fn record(id: &str, role: &str, body: &str, ephemeral: bool) {
         if h.stopping || !h.items.contains_key(id) {
             return;
         }
+        if let Some(row) = h.items.get_mut(id).map(|e| &mut e.row) {
+            let body = m["text"].as_str().unwrap_or("");
+            if role == "user" {
+                if row["title"].as_str().is_none_or(str::is_empty) {
+                    row["title"] = json!(short(body.lines().next().unwrap_or(""), 48));
+                }
+                row["lastUser"] = json!(short(body, 250));
+            } else {
+                row["lastAssistant"] = json!(short(body, 510));
+            }
+        }
         let queue = h.timeline.live.entry(id.to_owned()).or_default();
         queue.push_back(m);
         let mut size = queue
@@ -232,6 +243,11 @@ fn load(task: &Read) -> Page {
         .key
         .as_deref()
         .and_then(|key| {
+            if key.starts_with("zcode:") && task.observed {
+                if let Some(page) = desktop::history(&task.id, key, task.limit, task.version) {
+                    return Some(page);
+                }
+            }
             if key.starts_with("codex:") || key.starts_with("claude:") {
                 crate::observe::history(key, task.limit)
             } else {
@@ -240,7 +256,9 @@ fn load(task: &Read) -> Page {
         })
         .unwrap_or_default();
     if task.demo {
-        page.messages = task.preview.clone();
+        if task.id != "demo-4" {
+            page.messages = task.preview.clone();
+        }
         if task.id == "demo-4" {
             for (i, (role, body)) in [
                 ("user", "请检查本周海洋预警记录。"),
@@ -250,7 +268,7 @@ fn load(task: &Read) -> Page {
                 ("user", "把高优先级的记录单列一页。"),
                 (
                     "assistant",
-                    "已完成分组。报告首页展示 4 条高优先级记录，其余 14 条列在附表。",
+                    "## 本周近岸预警\n\n已整理 **4 条高优先级记录**。\n\n- 2 条船舶越界\n- 2 条水质异常\n\n其余 14 条记录见 `附表.md`。",
                 ),
             ]
             .iter()
@@ -285,7 +303,26 @@ fn load(task: &Read) -> Page {
         page.more = true;
         page.messages.drain(..page.messages.len() - task.limit);
     }
+    // Markdown is compiled on the history worker, only for the open conversation.
+    let mut remaining = 512 * 1024usize;
+    let mut runs = 3072usize;
+    for m in page.messages.iter_mut().rev() {
+        if m["role"] == "assistant" && runs > 0 {
+            if let Some(text) = m["text"].as_str().filter(|v| v.len() <= remaining) {
+                remaining -= text.len();
+                let md = crate::markdown(text);
+                let n = md["runs"].as_array().map_or(0, Vec::len);
+                if n <= runs {
+                    runs -= n;
+                    m["md"] = md;
+                }
+            }
+        }
+    }
     page
+}
+pub(super) fn current(state: &State, id: &str, version: u64) -> bool {
+    state.version == version && state.focus.as_ref().is_some_and(|f| f.id == id)
 }
 
 fn run() {

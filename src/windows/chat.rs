@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX},
 };
 
-// The rich-edit messages and CHARFORMATW layout are defined in richedit.h.
+// The rich-edit messages and CHARFORMAT2W layout are defined in richedit.h.
 const EM_EXGETSEL: u32 = WM_USER + 52;
 const EM_EXLINEFROMCHAR: u32 = WM_USER + 54;
 const EM_EXSETSEL: u32 = WM_USER + 55;
@@ -19,8 +19,9 @@ const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
 const SCF_SELECTION: usize = 1;
 const SCF_ALL: usize = 4;
-// 256 records of 8192 scalars can require over 4 Mi UTF-16 units with headers.
-const TRANSCRIPT_LIMIT: usize = 5 * 1024 * 1024;
+// Up to 256 rendered 64 KiB messages, including Markdown table padding
+// plus headers. Raising the control limit does not allocate the space.
+const TRANSCRIPT_LIMIT: usize = 17 * 1024 * 1024;
 #[repr(C)]
 #[derive(Default)]
 struct CharFormat {
@@ -33,6 +34,71 @@ struct CharFormat {
     charset: u8,
     pitch: u8,
     face: [u16; 32],
+    weight: u16,
+    spacing: i16,
+    back: u32,
+    lcid: u32,
+    reserved: u32,
+    style: i16,
+    kerning: u16,
+    underline: u8,
+    animation: u8,
+    author: u8,
+    underline_color: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Mark {
+    start: i32,
+    end: i32,
+    style: u32,
+}
+
+impl Mark {
+    fn format(self) -> CharFormat {
+        let b = self.style;
+        let code = b & (4 | 8) != 0;
+        let title = b & 16 != 0;
+        let table = b & 256 != 0;
+        let mut fmt = CharFormat {
+            size: size_of::<CharFormat>() as u32,
+            // CFM_COLOR | CFM_SIZE | CFM_BOLD | CFM_ITALIC |
+            // CFM_STRIKEOUT | CFM_UNDERLINE. Never set CFM_LINK.
+            mask: 0xc000000f,
+            effects: u32::from(b & (1 | 16) != 0)
+                | (b & 2)
+                | (u32::from(b & 32 != 0) << 2)
+                | (u32::from(b & 128 != 0) << 3),
+            height: if title {
+                252
+            } else if code || table {
+                195
+            } else {
+                210
+            },
+            color: rgb(if code {
+                0xa6f7d3
+            } else if b & 32 != 0 {
+                SKY
+            } else if b & (64 | 128) != 0 {
+                0xb4baca
+            } else if b & 1 != 0 && !title {
+                0xffdb82
+            } else {
+                WHITE
+            }),
+            ..CharFormat::default()
+        };
+        if code || table {
+            fmt.mask |= 0x2000_0000; // CFM_FACE
+            caption(&mut fmt.face, "Consolas");
+        }
+        if code {
+            fmt.mask |= 0x0400_0000; // CFM_BACKCOLOR
+            fmt.back = rgb(0x1f302e);
+        }
+        fmt
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +113,8 @@ struct Span {
 pub(super) struct Chat {
     pub(super) hwnd: HWND,
     rich: bool,
+    pub(super) source: bool,
+    displayed_source: bool,
     id: String,
     signature: u64,
     spans: Vec<Span>,
@@ -85,17 +153,31 @@ fn time_of_day(seconds: u64) -> String {
 
 /// Rich Edit 4.1 stores a hard break as one CR. EDIT stores CRLF. Selection
 /// positions are code-unit offsets, not UTF-8 indices or Unicode characters.
-fn transcript(rows: &[Value], agent: &str, rich: bool) -> (Vec<u16>, Vec<Span>) {
+fn transcript(
+    rows: &[Value],
+    agent: &str,
+    rich: bool,
+    source: bool,
+) -> (Vec<u16>, Vec<Span>, Vec<Mark>) {
     let br: &[u16] = if rich { &[13] } else { &[13, 10] };
     let mut text = Vec::new();
     let mut spans = Vec::new();
+    let mut marks = Vec::new();
     for row in rows {
         let mine = match s(row, "role") {
             "user" => true,
             "assistant" => false,
             _ => continue,
         };
-        let body = s(row, "text").trim();
+        let md = &row["md"];
+        // Rendering is opt-in per message. Approval arguments and drafts
+        // always use untouched text, even when they contain Markdown.
+        let styled = rich && !source && !mine && !s(md, "text").is_empty();
+        let body = if styled {
+            s(md, "text")
+        } else {
+            s(row, "text")
+        };
         if body.is_empty() {
             continue;
         }
@@ -122,6 +204,7 @@ fn transcript(rows: &[Value], agent: &str, rich: bool) -> (Vec<u16>, Vec<Span>) 
             key: fingerprint(row),
         });
         text.extend(br);
+        let base = text.len();
         let mut was_cr = false;
         for unit in body.encode_utf16() {
             match unit {
@@ -132,9 +215,31 @@ fn transcript(rows: &[Value], agent: &str, rich: bool) -> (Vec<u16>, Vec<Span>) 
             }
             was_cr = unit == 13;
         }
+        if styled {
+            // Rust supplies UTF-16 positions in the rendered LF string. Each
+            // LF is now one CR. Bound native calls for very dense documents.
+            let units = &text[base..];
+            let boundary =
+                |i: usize| i <= units.len() && !matches!(units.get(i), Some(0xdc00..=0xdfff));
+            for run in md["runs"].as_array().into_iter().flatten() {
+                if marks.len() >= 3072 {
+                    break;
+                }
+                let start = n(run, "start") as usize;
+                let end = start.saturating_add(n(run, "len") as usize);
+                let style = n(run, "style") as u32;
+                if end > start && style != 0 && boundary(start) && boundary(end) {
+                    marks.push(Mark {
+                        start: (base + start) as i32,
+                        end: (base + end) as i32,
+                        style,
+                    });
+                }
+            }
+        }
     }
     text.push(0);
-    (text, spans)
+    (text, spans, marks)
 }
 
 // Preserve offsets within a message when earlier history has been prepended.
@@ -200,6 +305,8 @@ impl Chat {
         Self {
             hwnd,
             rich,
+            source: false,
+            displayed_source: false,
             id: String::new(),
             signature: 0,
             spans: Vec::new(),
@@ -212,10 +319,11 @@ impl Chat {
     unsafe fn format(&self, scope: usize, color: u32, twips: i32, bold: bool) {
         let fmt = CharFormat {
             size: size_of::<CharFormat>() as u32,
-            mask: 0xc0000001, // CFM_SIZE | CFM_COLOR | CFM_BOLD
+            mask: 0xc400000f, // Include all character effects and CFM_BACKCOLOR.
             effects: u32::from(bold),
             height: twips,
             color: rgb(color),
+            back: rgb(TILE),
             ..CharFormat::default()
         };
         SendMessageW(
@@ -278,6 +386,7 @@ impl Chat {
     ) -> bool {
         let mut h = DefaultHasher::new();
         agent.hash(&mut h);
+        self.source.hash(&mut h);
         for row in rows {
             fingerprint(row).hash(&mut h);
         }
@@ -302,9 +411,9 @@ impl Chat {
             );
         }
         let [a, b] = range;
-        let selected = same && a != b;
+        let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (content, spans) = transcript(rows, agent, self.rich);
+        let (content, spans, marks) = transcript(rows, agent, self.rich, self.source);
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
         SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
@@ -326,7 +435,18 @@ impl Chat {
                     self.format(SCF_SELECTION, FAINT, 170, false);
                 }
             }
+            for mark in marks {
+                self.select(mark.start, mark.end);
+                let fmt = mark.format();
+                SendMessageW(
+                    self.hwnd,
+                    EM_SETCHARFORMAT,
+                    SCF_SELECTION,
+                    &fmt as *const _ as isize,
+                );
+            }
         }
+        self.displayed_source = self.source;
         self.text_len = (content.len() - 1) as i32;
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
@@ -390,7 +510,7 @@ mod tests {
     use super::*;
     #[test]
     fn anchors_follow_utf16_and_prepended_messages() {
-        assert_eq!(size_of::<CharFormat>(), 92);
+        assert_eq!(size_of::<CharFormat>(), 116);
         let rows = [
             json!({"role":"user","text":"旧记录"}),
             json!({"role":"assistant","text":"比例尺 🌏\r\n已确认"}),
@@ -398,14 +518,42 @@ mod tests {
             json!({"role":"tool","text":"hidden"}),
         ];
         for rich in [true, false] {
-            let (text, next) = transcript(&rows, "Antigravity", rich);
-            let (_, before) = transcript(&rows[1..], "Antigravity", rich);
+            let (text, next, _) = transcript(&rows, "Antigravity", rich, false);
+            let (_, before, _) = transcript(&rows[1..], "Antigravity", rich, false);
             assert_eq!(next.len(), 3);
             let body = String::from_utf16(&text).unwrap();
             assert!(!body.contains("hidden"));
             assert_eq!(text[next[2].start as usize], '你' as u16);
             let at = before[0].time_end + 4;
             assert_eq!(relocate(&before, &next, at), Some(next[1].time_end + 4));
+        }
+    }
+    #[test]
+    fn markdown_marks_are_local_utf16_and_never_cross_messages() {
+        let rows = [
+            json!({"role":"user","text":"**照抄**","md":{"text":"照抄"}}),
+            json!({"role":"assistant","text":"🌏\n**湖泊**","md":{"text":"🌏\n湖泊","runs":[
+                {"start":1,"len":1,"style":16},
+                {"start":3,"len":2,"style":1},
+                {"start":1,"len":4000,"style":8},
+            ]}}),
+            json!({"role":"user","text":"继续"}),
+        ];
+        let (text, _, marks) = transcript(&rows, "ZCode", true, false);
+        assert_eq!(marks.len(), 1);
+        let m = marks[0];
+        assert_eq!(
+            String::from_utf16(&text[m.start as usize..m.end as usize]).unwrap(),
+            "湖泊"
+        );
+        assert_eq!(m.format().effects, 1);
+        let rendered = String::from_utf16(&text).unwrap();
+        assert!(rendered.contains("**照抄**"));
+        assert!(rendered.contains("🌏\r湖泊"));
+        for (rich, source) in [(true, true), (false, false)] {
+            let (text, _, marks) = transcript(&rows, "ZCode", rich, source);
+            assert!(String::from_utf16(&text).unwrap().contains("**湖泊**"));
+            assert!(marks.is_empty());
         }
     }
 }

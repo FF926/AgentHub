@@ -6,6 +6,9 @@ mod claude_cli;
 mod codex;
 mod extra;
 mod history;
+mod markdown;
+pub mod sidecar;
+pub use markdown::markdown;
 mod ipc;
 mod observe;
 mod providers;
@@ -27,6 +30,9 @@ pub fn process_hook(input: Value) -> Value {
     }
 }
 fn dispatch(mut data: Value) -> Value {
+    if data["provider"] == "desktop" {
+        return bridge::desktop::handle(&data);
+    }
     if !bridge::can_receive() {
         return json!({});
     }

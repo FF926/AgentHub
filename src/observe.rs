@@ -4,7 +4,10 @@
 mod identity;
 #[path = "observe/preview.rs"]
 mod preview;
-pub(crate) use preview::sensitive;
+pub(crate) use preview::{sensitive, snippet};
+#[path = "observe/title.rs"]
+mod title;
+pub(crate) use title::caption;
 #[path = "observe/record.rs"]
 mod record;
 #[path = "observe/transcript.rs"]
@@ -250,6 +253,15 @@ impl Cursor {
                     .read_until(b'\n', &mut head)?;
                 if head.ends_with(b"\n") {
                     self.record.line(src, &head, seconds(modified), true);
+                    let early = (len - TAIL)
+                        .saturating_sub(head.len() as u64)
+                        .min(64 * 1024);
+                    if early > 0 && self.record.title.text().is_empty() {
+                        file.seek(SeekFrom::Start(head.len() as u64))?;
+                        let mut start = vec![0; early as usize];
+                        file.read_exact(&mut start)?;
+                        self.record.leading(src, &start);
+                    }
                 }
                 self.record.partial = true;
                 self.offset = len - TAIL;
@@ -297,6 +309,7 @@ impl Cursor {
 
 #[derive(Default)]
 struct Reader {
+    names: title::Names,
     files: HashMap<PathBuf, (Source, Cursor)>,
     sent: HashMap<String, (u64, bool)>,
 }
@@ -411,12 +424,46 @@ impl Reader {
                 rows.insert(id, (rank, c.record.account, v));
             }
         }
+        // A new rollout segment must not rename a resumed thread to its
+        // follow-up prompt. Use only segments of the same thread and account.
+        for (key, ((_, _, newest), account, row)) in &mut rows {
+            let Some(id) = key.strip_prefix("codex:") else {
+                continue;
+            };
+            let pieces = &index[key];
+            if pieces.iter().any(|p| p.account != *account)
+                || identity::log_id(Source::Codex, newest)
+                    .is_some_and(|s| !s.eq_ignore_ascii_case(id))
+            {
+                continue;
+            }
+            if let Some(name) = self.names.get(id).filter(|name| !name.is_empty()) {
+                row["title"] = serde_json::json!(name);
+            } else if pieces.len() > 1 {
+                let mut matching = pieces
+                    .iter()
+                    .filter(|p| {
+                        identity::log_id(Source::Codex, &p.path)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    })
+                    .collect::<Vec<_>>();
+                matching.sort_unstable_by_key(|p| (p.updated, p.modified, &p.path));
+                let titles = || matching.iter().map(|p| &self.files[&p.path].1.record.title);
+                if let Some(name) = titles()
+                    .rev()
+                    .find(|t| t.explicit())
+                    .or_else(|| titles().find(|t| !t.text().is_empty()))
+                {
+                    row["title"] = serde_json::json!(name.text());
+                }
+            }
+        }
         transcript::publish(index);
         for (key, (_, retained)) in &self.sent {
             if *retained && !rows.contains_key(key) {
                 send(
                     key,
-                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1,"weekly":-1,"sessionId":"","turnId":"","lastUser":"","lastAssistant":"","identityProbe":false,"identityHint":"日志已移出观察范围"}),
+                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true,"quota":-1,"weekly":-1,"sessionId":"","turnId":"","title":"","lastUser":"","lastAssistant":"","identityProbe":false,"identityHint":"日志已移出观察范围"}),
                 );
             }
         }
@@ -497,6 +544,10 @@ pub fn run(stop: Receiver<()>) {
     .ok();
     let mut watched = HashSet::new();
     let mut state = Reader::default();
+    let codex_home = roots
+        .iter()
+        .find(|(s, _)| *s == Source::Codex)
+        .and_then(|(_, p)| p.parent());
     let mut reconcile = Instant::now();
     let mut last_check = Instant::now();
     let mut extras_at = Instant::now();
@@ -558,6 +609,9 @@ pub fn run(stop: Receiver<()>) {
             if stopped(&stop) {
                 return;
             }
+            if let Some(home) = codex_home {
+                state.names.refresh(home);
+            }
             state.emit(time, bridge::observed);
             if full {
                 let next = if fallback {
@@ -571,6 +625,9 @@ pub fn run(stop: Receiver<()>) {
             }
             last_check = now;
         } else if last_check.elapsed() >= Duration::from_secs(30) {
+            if let Some(home) = codex_home {
+                state.names.refresh(home);
+            }
             state.emit(seconds(SystemTime::now()), bridge::observed);
             last_check = now;
         }

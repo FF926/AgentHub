@@ -8,9 +8,18 @@ struct RequestKey: Hashable {
 }
 
 struct HistoryMessage: Decodable, Equatable {
+    struct Markdown: Decodable, Equatable {
+        struct Run: Decodable, Equatable {
+            let start, len, style: Int
+        }
+        let text: String
+        let runs: [Run]
+    }
+
     let role: String
     let text: String
     let at: Double
+    var md: Markdown?
 
     var mine: Bool { role == "user" }
     var displayTime: String? { AgentInfo.time(at) }
@@ -22,6 +31,7 @@ struct Session: Decodable, Identifiable {
     let turnId, verifiedTurn: String?
     let liveHook: Bool?
     let relay, replyHint, verifyError, lastUser, lastAssistant: String?
+    let title, delivery, deliveryHint: String?
     let verified: Bool?
     let agyOrigin: String?
     let history: [HistoryMessage]?
@@ -36,6 +46,23 @@ struct Session: Decodable, Identifiable {
 
     var key: RequestKey { RequestKey(id: id, request: request) }
     var pending: Bool { status == "question" || status == "approval" }
+    var originalDesktop: Bool {
+        relay == "desktop" && (agent == "ZCode" || (agent == "Antigravity" && agyOrigin == "app"))
+    }
+    var sendingDesktop: Bool { delivery == "pending" }
+    var conversationTitle: String {
+        if let name = title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        return agent + " · #" + threadTag
+    }
+    var promptPreview: String {
+        (lastUser ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+    var updatePreview: String {
+        let latest = (lastAssistant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let showReply = !latest.isEmpty && (status == "done" || summary.isEmpty)
+        let detail = showReply ? String(latest.drop(while: { $0 == "#" || $0 == "*" || $0.isWhitespace })) : summary
+        return detail.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
     var externalAgy: Bool {
         agent == "Antigravity" && agyOrigin?.isEmpty == false &&
             ["agyCheck", "agyChecking", "agyUnsupported", "agyResume"].contains(relay ?? "")
@@ -43,11 +70,12 @@ struct Session: Decodable, Identifiable {
     // Keep the native scroll view anchored when the same external row gains
     // a fresh request token. Sends still bind to the actual key, never this one.
     var panelIdentity: RequestKey {
-        guard externalAgy, let sourceId, !sourceId.isEmpty, let agyOrigin else { return key }
-        return RequestKey(id: id, request: "history/" + agyOrigin + "/" + sourceId)
+        guard !pending, externalAgy || originalDesktop || agent == "ZCode",
+              let sourceId, !sourceId.isEmpty else { return key }
+        return RequestKey(id: id, request: "history/" + (agyOrigin ?? agent) + "/" + sourceId)
     }
     var agyLabel: String? {
-        guard externalAgy else { return nil }
+        guard agent == "Antigravity", externalAgy || originalDesktop else { return nil }
         switch agyOrigin {
         case "cli": return "CLI"
         case "app": return "App"
@@ -59,7 +87,10 @@ struct Session: Decodable, Identifiable {
         externalAgy && agyOrigin == "cli" && relay == "agyCheck" && !request.isEmpty
     }
     var editable: Bool {
-        guard !readonly, !request.isEmpty, relay != "queued" else { return false }
+        guard !readonly, !request.isEmpty, relay != "queued", !sendingDesktop else { return false }
+        if relay == "desktop" {
+            return originalDesktop && sourceId?.isEmpty == false && canText && canReply && !pending
+        }
         if externalAgy {
             return agyOrigin == "cli" && relay == "agyResume" && verified == true &&
                 canReply && cwd.hasPrefix("/") && !cwd.hasPrefix("//") && !pending
@@ -72,8 +103,8 @@ struct Session: Decodable, Identifiable {
         agent == "Codex" && verified != true && !request.isEmpty &&
         (relay == "verify" || relay == "queue" || relay == "resume")
     }
-    var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" }
-    var needsConfirmation: Bool { relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
+    var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" || sendingDesktop }
+    var needsConfirmation: Bool { originalDesktop || relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
     var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
     var threadTag: String {
         String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
@@ -84,6 +115,11 @@ struct Session: Decodable, Identifiable {
     // Only the observer's own verified channel transitions may rotate a draft's
     // request key. A question, approval or new client request is never eligible.
     func follows(_ old: Session) -> Bool {
+        if originalDesktop || old.originalDesktop || sendingDesktop || old.sendingDesktop {
+            return id == old.id && agent == old.agent && sourceId?.isEmpty == false &&
+                sourceId == old.sourceId && agyOrigin == old.agyOrigin && !pending && !old.pending &&
+                (cwd == old.cwd || cwd.isEmpty || old.cwd.isEmpty)
+        }
         if let turn = knownTurn, let prior = old.knownTurn, turn != prior { return false }
         if externalAgy || old.externalAgy {
             // ACP can supply a verified directory that wasn't present in the log.
@@ -98,6 +134,8 @@ struct Session: Decodable, Identifiable {
             !pending && !old.pending
     }
     var replyTitle: String {
+        if sendingDesktop { return "发送中…" }
+        if originalDesktop && editable { return "发到原会话" }
         if relay == "verify" || canCheckAgy { return "连接原会话" }
         if relay == "agyResume" && editable { return "继续原会话" }
         if relay == "agyUnsupported" { return "查看对话" }
@@ -120,6 +158,15 @@ struct Session: Decodable, Identifiable {
         return status == "done" ? "查看结果" : "查看详情"
     }
     var guidance: String {
+        if let hint = deliveryHint, !hint.isEmpty { return hint }
+        if sendingDesktop { return "正在等待 \(agent) 确认接收…" }
+        if delivery == "accepted" { return "\(agent) 已接收，执行结果请看对话。" }
+        if delivery == "rejected" { return "原会话未接收，草稿已保留。" }
+        if delivery == "unknown" { return "未收到回执，请先检查原会话，避免重复发送。" }
+        if originalDesktop {
+            if let hint = replyHint, !hint.isEmpty { return hint }
+            return "消息将直接发送到当前桌面会话。"
+        }
         if let error = verifyError, !error.isEmpty { return error }
         if let hint = replyHint, !hint.isEmpty { return hint }
         if externalAgy {
@@ -134,7 +181,10 @@ struct Session: Decodable, Identifiable {
         if relay == "steer" { return "发送给正在运行的任务。" }
         return readonly ? "此来源仅提供状态通知，请在原客户端处理。" : ""
     }
-    var title: String {
+    var statusTitle: String {
+        if sendingDesktop { return "发送中" }
+        if delivery == "rejected" { return "未接收" }
+        if delivery == "unknown" { return "未确认送达" }
         if relay == "sending" { return "发送中" }
         if relay == "delivered" { return "已交给 Codex" }
         if relay == "queued" { return "已排队" }
@@ -220,12 +270,17 @@ struct AgentInfo: Decodable, Identifiable {
 }
 
 struct Snapshot: Decodable {
+    struct Desktop: Decodable {
+        let agyInstalled, agyConnected, zcodeConnected: Bool
+        let zcodePath: String?
+    }
     let sessions: [Session]
     let notice: String
     let revision: UInt64
     let demo, watching: Bool
     var providers: [AgentInfo]?
     var refreshing: Bool?
+    var desktop: Desktop?
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
     var pending: Int { sessions.filter(\.pending).count }
@@ -267,6 +322,15 @@ enum HubClient {
         var errorDescription: String? { message }
     }
     private struct Response: Decodable { let ok: Bool; let error: String? }
+    struct SetupResponse: Decodable {
+        let message: String
+        let path: String?
+    }
+
+    static func desktopSetup(_ action: String) throws -> SetupResponse {
+        let data = try call("desktopSetup", ["action": action])
+        return try JSONDecoder().decode(SetupResponse.self, from: data)
+    }
 
     @discardableResult
     static func call(_ op: String, _ fields: [String: Any] = [:]) throws -> Data {

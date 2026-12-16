@@ -107,10 +107,10 @@ fn continuation_and_one_shot_queue_bind_to_an_exact_request() {
 
 #[test]
 fn short_list_uses_less_space() {
-    assert_eq!(panel_height(4, 0), 398);
-    assert_eq!(panel_height(10, 8), 246);
-    assert_eq!(panel_height(1, 0), 170);
-    assert_eq!(panel_height(15, 12), 322);
+    assert_eq!(panel_height(4, 0), 510);
+    assert_eq!(panel_height(10, 8), 302);
+    assert_eq!(panel_height(1, 0), 198);
+    assert_eq!(panel_height(15, 12), 406);
 }
 
 #[test]
@@ -327,4 +327,105 @@ fn precision_wheel_accumulates_small_deltas_and_discards_opposite_remainders() {
     assert_eq!(wheel_lines(&mut remainder, 25), 0);
     assert_eq!(wheel_lines(&mut remainder, -40), 1);
     assert_eq!(remainder, 0);
+}
+
+fn desktop_row(agent: &str) -> serde_json::Value {
+    let mut row = json!({"agent":agent,"id":"card","request":"n1","relay":"desktop",
+        "sessionId":"one","sourceId":format!("{}:one",agent.to_ascii_lowercase()),
+        "status":"done","readonly":false,"verified":true,"canText":true,"canReply":true,
+        "cwd":"D:\\maps"});
+    if agent == "Antigravity" {
+        row["agyOrigin"] = json!("app");
+    }
+    row
+}
+
+#[test]
+fn desktop_reply_requires_a_live_matching_original_thread() {
+    for agent in ["Antigravity", "ZCode"] {
+        let row = desktop_row(agent);
+        let prompt = "## 请补充\n\n- **示例**";
+        assert_eq!(
+            submitted(&row, prompt),
+            Some(json!({"op":"send","id":"card","request":"n1","text":prompt}))
+        );
+        for (field, value) in [
+            ("verified", json!(false)),
+            ("sessionId", json!("another")),
+            ("sourceId", json!("")),
+            ("canReply", json!(false)),
+            ("canText", json!(false)),
+            ("readonly", json!(true)),
+            ("status", json!("question")),
+            ("status", json!("approval")),
+        ] {
+            let mut unsafe_target = row.clone();
+            unsafe_target[field] = value;
+            assert!(!can_edit(&unsafe_target));
+            assert_eq!(submitted(&unsafe_target, prompt), None);
+        }
+    }
+    let mut agy = desktop_row("Antigravity");
+    agy["agyOrigin"] = json!("ide");
+    assert!(!can_edit(&agy));
+}
+
+#[test]
+fn desktop_pending_locks_submission_until_receipt_and_keeps_draft_bound_to_the_same_source() {
+    for agent in ["Antigravity", "ZCode"] {
+        let old = desktop_row(agent);
+        let mut row = old.clone();
+        row["request"] = json!("n2");
+        row["delivery"] = json!("pending");
+        assert!(follows_thread(&old, &row));
+        assert!(!can_draft(&row));
+        assert!(submitted(&row, "again").is_none());
+        row["delivery"] = json!("rejected");
+        row["status"] = json!("error");
+        assert!(can_draft(&row));
+        assert_eq!(submitted(&row, "retry").unwrap()["request"], "n2");
+        row["cwd"] = json!("D:\\unrelated");
+        assert!(!follows_thread(&old, &row));
+        row["cwd"] = old["cwd"].clone();
+        row["sessionId"] = json!("two");
+        assert!(!follows_thread(&old, &row));
+    }
+}
+
+#[test]
+fn task_and_export_use_title_latest_activity_and_original_markdown_separately() {
+    let mut row = json!({"title":"水面变化","project":"地图","lastUser":"再核对一下","status":"done",
+        "lastAssistant":"## 水面变化汇总","summary":"工具已返回","history":[
+            {"role":"assistant","text":"旧版"},
+            {"role":"assistant","text":"## 水面变化汇总\n\n**1.2 km²**","md":{"text":"水面变化汇总\n\n1.2 km²"}},
+            {"role":"user","text":"再核对一下"}]});
+    assert_eq!(headline(&row), "水面变化");
+    assert_eq!(latest_reply(&row), Some("## 水面变化汇总\n\n**1.2 km²**"));
+    assert_eq!(task_summary(&row), "水面变化汇总");
+    row["title"] = json!("");
+    row["status"] = json!("running");
+    assert_eq!(headline(&row), "地图");
+    assert_eq!(task_summary(&row), "工具已返回");
+    row["delivery"] = json!("pending");
+    row["deliveryHint"] = json!("等待确认");
+    assert_eq!(task_summary(&row), "等待确认");
+}
+
+#[test]
+fn disconnected_desktop_composer_can_copy_but_cannot_send() {
+    for (agent, relay) in [("Antigravity", "agyUnsupported"), ("ZCode", "")] {
+        let online = desktop_row(agent);
+        let mut offline = online.clone();
+        offline["relay"] = json!(relay);
+        offline["verified"] = json!(false);
+        offline["readonly"] = json!(true);
+        offline["canReply"] = json!(false);
+        offline["canText"] = json!(false);
+        offline["request"] = json!("disconnected");
+        assert!(follows_thread(&online, &offline));
+        assert!(local_composer(&offline));
+        assert!(can_draft(&offline));
+        assert!(!can_edit(&offline));
+        assert!(submitted(&offline, "never send this").is_none());
+    }
 }

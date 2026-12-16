@@ -65,6 +65,29 @@ pub(crate) fn agy_cli_idle(session: &str) -> bool {
         && stamp(&path) == Some(before)
 }
 
+/// Verify the App's actual session before delivery. Joining the supplied id
+/// can succeed with the wrong case on Windows and on default Mac volumes.
+pub(crate) fn agy_app_exists(session: &str) -> bool {
+    app_session(&locations(), session)
+}
+
+pub(super) fn app_session(roots: &[(&str, PathBuf)], session: &str) -> bool {
+    let Some(("app", path)) = unique(roots, session) else {
+        return false;
+    };
+    let Some(before) = stamp(&path) else {
+        return false;
+    };
+    roots.iter().any(|(name, root)| {
+        *name == "Antigravity"
+            && origin(root) == Some("app")
+            && path.starts_with(root)
+            && fs::read_dir(root)
+                .is_ok_and(|items| items.flatten().any(|item| item.file_name() == session))
+    }) && transcript(&path, timestamp(before.1), session).is_some()
+        && stamp(&path) == Some(before)
+}
+
 pub(super) fn read_log(path: &Path) -> Option<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);

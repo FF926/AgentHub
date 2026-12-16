@@ -27,6 +27,9 @@ enum Page: Equatable {
     @Published private(set) var pinned = false
     @Published var filter = 0
     @Published var message = ""
+    @Published private(set) var configuringDesktop = false
+    @Published private(set) var setupNotice = ""
+    @Published private(set) var zcodeExport = ""
     @Published var pet = UserDefaults.standard.bool(forKey: "pet") {
         didSet { UserDefaults.standard.set(pet, forKey: "pet"); layout() }
     }
@@ -114,7 +117,7 @@ enum Page: Equatable {
             guard let old = previous.sessions.first(where: { $0.id == row.id }),
                   row.follows(old) else { continue }
             let pending = waitingReceipt[row.id]
-            if row.relay == "delivered", let pending {
+            if row.relay == "delivered" || row.delivery == "accepted", let pending {
                 drafts.removeValue(forKey: pending)
                 drafts.removeValue(forKey: old.key)
                 waitingReceipt.removeValue(forKey: row.id)
@@ -124,11 +127,11 @@ enum Page: Equatable {
                 drafts.removeValue(forKey: old.key)
                 if pending != nil { waitingReceipt[row.id] = row.key }
             }
-            if row.relay != "sending" { waitingReceipt.removeValue(forKey: row.id) }
+            if row.relay != "sending" && !row.sendingDesktop { waitingReceipt.removeValue(forKey: row.id) }
             if page == .detail(old.key) && old.key != row.key { page = .detail(row.key) }
         }
         waitingReceipt = waitingReceipt.filter { id, key in
-            next.sessions.contains { $0.id == id && $0.key == key && $0.relay == "sending" }
+            next.sessions.contains { $0.id == id && $0.key == key && ($0.relay == "sending" || $0.sendingDesktop) }
         }
     }
 
@@ -165,6 +168,28 @@ enum Page: Equatable {
     func verify(_ key: RequestKey) {
         guard let row = snapshot.find(key), row.canVerify, !snapshot.demo else { return }
         _ = perform("verifyThread", ["id": key.id, "request": key.request])
+    }
+
+    func configureDesktop(_ action: String) {
+        guard !configuringDesktop, !snapshot.demo,
+              ["installAgy", "removeAgy", "exportZcode"].contains(action) else { return }
+        configuringDesktop = true
+        setupNotice = ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try HubClient.desktopSetup(action) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.configuringDesktop = false
+                switch result {
+                case .success(let info):
+                    self.setupNotice = info.message
+                    if action == "exportZcode", let path = info.path { self.zcodeExport = path }
+                case .failure(let error):
+                    self.setupNotice = error.localizedDescription
+                }
+                self.refresh(alert: false)
+            }
+        }
     }
 
     @discardableResult
@@ -440,7 +465,14 @@ enum Page: Equatable {
             op = "send"
             fields["text"] = answer
         }
-        if item.relay == "enqueue" {
+        if item.originalDesktop {
+            guard page == .detail(key), !snapshot.demo, item.editable, op == "send",
+                  waitingReceipt[key.id] == nil else {
+                message = "请返回原会话核对接入状态。"
+                return
+            }
+        }
+        if item.relay == "enqueue" || item.originalDesktop {
             waitingReceipt[key.id] = key
             if !perform(op, fields) { waitingReceipt.removeValue(forKey: key.id) }
             return

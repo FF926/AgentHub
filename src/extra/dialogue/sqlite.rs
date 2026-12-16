@@ -170,3 +170,126 @@ fn fetch(db: &Db, id: &str, limit: usize) -> Option<Page> {
     }
     None
 }
+
+// Gather the visible user messages during the existing bounded discovery
+// query. Read a single, bounded slice of the parts table across all cards.
+// Never run a conversation history query for each row in the list.
+#[derive(Default)]
+pub(in crate::extra) struct CardBatch {
+    prompts: HashMap<(String, String), Vec<(u64, String)>>,
+    order: Vec<(u64, String, String)>,
+}
+impl CardBatch {
+    pub(in crate::extra) fn fields(cols: &HashSet<String>, role: &str) -> String {
+        let id = choose(cols, &["id"], "card_row");
+        let sequence = choose(cols, &["sequence", "seq", "time_created"], "card_row");
+        format!(
+            "CASE WHEN {role}='user' AND {VISIBLE}
+            AND (coalesce(json_type(data,'$.semantics'),'') <> 'object'
+                OR (json_extract(data,'$.semantics.uiVisibility')='visible'
+                    AND json_extract(data,'$.semantics.origin')='real_user'
+                    AND json_extract(data,'$.semantics.kind') IN ('user_prompt','slash_command')))
+            THEN {id} END,
+            CASE WHEN {role}='user' THEN CASE
+                WHEN json_type(data,'$.text')='text' THEN json_extract(data,'$.text')
+                WHEN json_type(data,'$.content')='text' THEN json_extract(data,'$.content') END END,
+            {sequence}"
+        )
+    }
+
+    pub(in crate::extra) fn include(&mut self, s: &Statement, structured: bool) {
+        let id = s.text(8);
+        if !valid_id(id) {
+            return;
+        }
+        let sid = s.text(0);
+        let mut parts = Vec::new();
+        if !structured {
+            if let Some(s) = visible_text("user", s.text(9)) {
+                parts.push((0, snippet(s, 240)));
+            }
+        }
+        self.prompts.insert((sid.to_owned(), id.to_owned()), parts);
+        self.order.push((s.n(10), sid.to_owned(), id.to_owned()));
+    }
+
+    pub(in crate::extra) fn apply(
+        mut self,
+        db: &Db,
+        table: &str,
+        cols: &HashSet<String>,
+        sessions: &mut Sessions,
+    ) {
+        if self.order.is_empty() {
+            return;
+        }
+        if cols.contains("message_id") && cols.contains("data") {
+            let kind = choose(cols, &["type"], "json_extract(data,'$.type')");
+            let order = choose(cols, &["sequence", "ordinal", "time_created"], "card_row");
+            let has_session = cols.contains("session_id");
+            let session = if has_session { "session_id" } else { "NULL" };
+            let mut owners = HashMap::new();
+            if !has_session {
+                for (_, sid, mid) in &self.order {
+                    owners
+                        .entry(mid.as_str())
+                        .and_modify(|id| *id = "")
+                        .or_insert(sid.as_str());
+                }
+            }
+            let sql = format!(
+                "SELECT {session},message_id,coalesce({order},card_row),json_extract(data,'$.text')
+                FROM (SELECT rowid AS card_row,* FROM {table} ORDER BY rowid DESC LIMIT 2048)
+                WHERE json_valid(data) AND {kind}='text' AND json_type(data,'$.text')='text'
+                AND {VISIBLE}
+                AND coalesce(json_extract(data,'$.semantics.uiVisibility'),'visible')='visible'"
+            );
+            if db
+                .query(&sql, |s| {
+                    let mid = s.text(1);
+                    let sid = if has_session {
+                        s.text(0)
+                    } else {
+                        owners.get(mid).copied().unwrap_or("")
+                    };
+                    if !valid_id(sid) || !valid_id(mid) {
+                        return;
+                    }
+                    let Some(parts) = self.prompts.get_mut(&(sid.to_owned(), mid.to_owned()))
+                    else {
+                        return;
+                    };
+                    if let Some(body) = visible_text("user", s.text(3)) {
+                        parts.push((s.n(2), snippet(body, 240)));
+                    }
+                })
+                .is_none()
+            {
+                return;
+            }
+        }
+        // SQL rows are newest-first. Reverse before stable sorting so that
+        // equal timestamps retain their insertion order.
+        self.order.reverse();
+        self.order.sort_by_key(|p| p.0);
+        for (_, sid, mid) in self.order {
+            let Some(row) = sessions.get_mut(&sid) else {
+                continue;
+            };
+            let Some(mut parts) = self.prompts.remove(&(sid, mid)) else {
+                continue;
+            };
+            if parts.is_empty() {
+                continue;
+            }
+            parts.reverse();
+            parts.sort_by_key(|p| p.0);
+            let text = parts
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+                .join("\n");
+            row.prompt(&text);
+        }
+    }
+}

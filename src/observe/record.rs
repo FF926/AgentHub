@@ -4,6 +4,7 @@ use super::{
     hash,
     identity::uuid,
     preview::{Preview, Role},
+    title::Title,
     Source,
 };
 use crate::usage::{self, event_time, WINDOWS};
@@ -18,6 +19,7 @@ pub(super) struct Record {
     id: String,
     turn_id: String,
     preview: Preview,
+    pub(super) title: Title,
     identity_hint: &'static str,
     pub(super) account: Option<u64>,
     cwd: String,
@@ -98,9 +100,18 @@ impl Record {
                 }
             }
         }
-        if header_only {
+        if source == Source::Codex
+            && payload["thread_id"]
+                .as_str()
+                .is_some_and(|id| !self.id.is_empty() && !self.id.eq_ignore_ascii_case(id))
+        {
             return;
         }
+        if header_only {
+            self.title.head(source, &v);
+            return;
+        }
+        self.title.inspect(source, &v);
         let at = v["timestamp"]
             .as_str()
             .and_then(event_time)
@@ -123,6 +134,9 @@ impl Record {
             }
         }
         let said = self.preview.update(source, &v);
+        if said == Some(Role::User) {
+            self.title.first(&self.preview.user);
+        }
         let activity = match source {
             Source::Codex => self.codex(ty, payload, at).or(match said {
                 Some(Role::User) => Some(("running", "已收到新消息")),
@@ -150,6 +164,44 @@ impl Record {
             self.status = status;
             self.summary = summary;
             self.updated = at;
+        }
+    }
+
+    // Sample just the beginning of a large file for the title. Never let early
+    // content affect the newest turn's identity, quota, status or progress.
+    pub fn leading(&mut self, source: Source, bytes: &[u8]) {
+        if self.id.is_empty() {
+            return;
+        }
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match source {
+                Source::Claude
+                    if v["isSidechain"] == true
+                        || v["sessionId"]
+                            .as_str()
+                            .is_none_or(|id| !self.id.eq_ignore_ascii_case(id)) =>
+                {
+                    continue
+                }
+                Source::Codex
+                    if v["type"] == "session_meta"
+                        || v["payload"]["thread_id"]
+                            .as_str()
+                            .is_some_and(|id| !self.id.eq_ignore_ascii_case(id)) =>
+                {
+                    break
+                }
+                _ => self.title.head(source, &v),
+            }
+            if !self.title.text().is_empty() {
+                break;
+            }
         }
     }
 
@@ -210,7 +262,7 @@ impl Record {
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
                 self.plan = (0, 0);
-                self.preview = Preview::default();
+                self.preview.assistant.clear();
                 Some(("running", "已开始新一轮任务"))
             }
             ("event_msg", "user_message") => Some(("running", "已收到新消息")),
@@ -421,6 +473,7 @@ impl Record {
             coverage
         );
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
+        row["title"] = json!(self.title.text());
         row["turnId"] = json!(self.turn_id);
         row["identityHint"] = json!(self.identity_hint);
         row["lastUser"] = json!(self.preview.user);

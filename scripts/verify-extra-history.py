@@ -29,6 +29,10 @@ def fixture(root):
         for n in range(40):
             prompt = dict(step_index=n*3, type="USER_INPUT", source="USER_EXPLICIT", created_at=now,
                           content=f"<USER_REQUEST>{sid}问题{n}</USER_REQUEST><ADDITIONAL_METADATA>HIDDEN</ADDITIONAL_METADATA>")
+            if n == 0:
+                prompt["cwd"] = str(root / "海洋工程")
+                if sid == "app":
+                    prompt["conversationTitle"] = "海洋巡检"
             records.append(prompt)
             records.append(dict(type="TOOL_RESPONSE", step_index=n*3+1, content="HIDDEN"))
             answer = dict(type="PLANNER_RESPONSE", status="DONE", source="MODEL", step_index=n*3+2,
@@ -42,11 +46,11 @@ def fixture(root):
         db = sqlite3.connect(path)
         try:
             db.executescript("""
-                CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_updated INT);
+                CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_updated INT, title TEXT);
                 CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT, sequence INT);
                 CREATE TABLE part(message_id TEXT, session_id TEXT, data TEXT, sequence INT);
             """)
-            db.execute("INSERT INTO session VALUES(?,?,?)", ("test", str(root), now))
+            db.execute("INSERT INTO session VALUES(?,?,?,?)", ("test", str(root / "海洋工程"), now, agent+"巡检"))
             for n, role in enumerate(("user", "assistant")):
                 mid = "mid_" + str(n)
                 data = dict(role=role, finish="stop", time=dict(created=now, completed=now))
@@ -113,8 +117,12 @@ def verify(hub):
                     check(rows[key]["agyOrigin"] == origin, "Incorrect Antigravity origin")
                     page = history(key, 12)
                     if origin == "conflict":
-                        check(not page["history"], "Mixed clients sharing an id")
+                        check(not page["history"] and not page.get("lastUser") and not page.get("title"),
+                              "Mixed clients sharing an id")
                         continue
+                    check(page["project"] == "海洋工程"
+                          and page.get("title") == ("海洋巡检" if origin == "app" else origin+"问题0")
+                          and page.get("lastUser") == origin+"问题39", "Wrong Antigravity list preview")
                     check(len(page["history"]) == 12 and page["historyMore"], "Expected earlier turns")
                     check(page["history"][0]["text"] == origin + "问题34", "Wrong start")
                     full = history(key, 100)
@@ -129,6 +137,8 @@ def verify(hub):
                         check(len(snapshot()) == 6, "Preparing a draft must not start a new session")
                 for agent in ("opencode", "zcode"):
                     key = agent + ":test"
+                    check(rows[key]["project"] == "海洋工程" and rows[key].get("title") == agent+"巡检"
+                          and rows[key].get("lastUser") == agent+"user", "Wrong database list preview")
                     page = history(key, 10)
                     check([m["text"] for m in page["history"]] == [agent+"user", agent+"assistant"],
                           "Wrong SQLite text")

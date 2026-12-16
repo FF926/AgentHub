@@ -51,7 +51,50 @@ pub fn external_agy(t: &Value) -> bool {
     s(t, "agent") == "Antigravity" && !pending(t) && agy_route(t)
 }
 
+// Managed CLI sessions use other relays. An observed desktop row stays a
+// draft until the original host identifies that exact thread as writable.
+pub fn desktop_source(t: &Value) -> bool {
+    !pending(t)
+        && match s(t, "agent") {
+            "Antigravity" if t["agyOrigin"] == "app" => {
+                s(t, "sourceId").starts_with("antigravity:")
+            }
+            "ZCode" => s(t, "sourceId").starts_with("zcode:"),
+            _ => false,
+        }
+}
+pub fn desktop_target(t: &Value) -> bool {
+    let id = s(t, "sessionId");
+    desktop_source(t)
+        && !id.is_empty()
+        && t["relay"] == "desktop"
+        && t["verified"] == true
+        && s(t, "sourceId")
+            .split_once(':')
+            .is_some_and(|(_, src)| src == id)
+}
+
+// Both integrations can drop while text is being composed. Retain a
+// copyable local draft in the detail view when their transport goes away.
+pub fn local_composer(t: &Value) -> bool {
+    external_agy(t)
+        || (desktop_source(t)
+            && t["agent"] == "ZCode"
+            && t["readonly"] == true
+            && t["relay"] != "desktop")
+}
+
 pub fn can_edit(t: &Value) -> bool {
+    if t["delivery"] == "pending" {
+        return false;
+    }
+    if t["relay"] == "desktop" {
+        return desktop_target(t)
+            && can_write(t)
+            && t["canReply"] == true
+            && t["canText"] == true
+            && matches!(s(t, "status"), "done" | "running" | "error");
+    }
     if agy_route(t) {
         return external_agy(t)
             && t["status"] == "done"
@@ -78,7 +121,10 @@ pub fn can_edit(t: &Value) -> bool {
 }
 // Capability to write into a local draft is distinct from permission to transmit.
 pub fn can_draft(t: &Value) -> bool {
-    external_agy(t)
+    if t["delivery"] == "pending" {
+        return false;
+    }
+    local_composer(t)
         || can_edit(t)
         || (s(t, "agent") == "Codex" && matches!(s(t, "relay"), "verify" | "verifying"))
 }
@@ -107,6 +153,17 @@ pub fn verify_command(t: &Value) -> Option<Value> {
 // An observed thread may get a fresh request nonce between verification and
 // its reply. Transfer *only* the draft, never a previous send/approval.
 pub fn follows_thread(a: &Value, b: &Value) -> bool {
+    if desktop_source(a) || desktop_source(b) {
+        return desktop_source(a)
+            && desktop_source(b)
+            && ["id", "agent", "sourceId"]
+                .iter()
+                .all(|k| !s(a, k).is_empty() && s(a, k) == s(b, k))
+            && (s(a, "cwd").is_empty() || s(a, "cwd") == s(b, "cwd"))
+            && (s(a, "sessionId").is_empty()
+                || s(b, "sessionId").is_empty()
+                || s(a, "sessionId") == s(b, "sessionId"));
+    }
     if external_agy(a) || external_agy(b) {
         // An ACP lookup can supply a missing directory. An existing one
         // changing is a different binding and must never inherit a draft.
@@ -175,6 +232,8 @@ pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
 pub fn submitted(t: &Value, text: &str) -> Option<Value> {
     if !can_write(t)
         || text.trim().is_empty()
+        || t["delivery"] == "pending"
+        || (t["relay"] == "desktop" && !desktop_target(t))
         || matches!(
             s(t, "relay"),
             "verify" | "verifying" | "sending" | "delivered"
@@ -188,6 +247,41 @@ pub fn submitted(t: &Value, text: &str) -> Option<Value> {
         None
     }
 }
+/// The reply source is taken from this row only. Form controls, draft
+/// text and presentation-only Rich Edit content are never exported.
+pub fn latest_reply(t: &Value) -> Option<&str> {
+    history(t)
+        .iter()
+        .rev()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| s(m, "text"))
+        .find(|v| !v.trim().is_empty())
+}
+
+pub fn headline(t: &Value) -> &str {
+    let title = s(t, "title").trim();
+    if !title.is_empty() {
+        return title;
+    }
+    if !s(t, "project").is_empty() {
+        return s(t, "project");
+    }
+    s(t, "agent")
+}
+
+pub fn task_summary(t: &Value) -> &str {
+    if !s(t, "deliveryHint").is_empty()
+        && matches!(s(t, "delivery"), "rejected" | "unknown" | "pending")
+    {
+        return s(t, "deliveryHint");
+    }
+    let assistant = s(t, "lastAssistant").trim();
+    if !assistant.is_empty() && (t["status"] == "done" || s(t, "summary").is_empty()) {
+        return assistant.trim_start_matches(['#', '*', ' ', '\t', '\n', '\r']);
+    }
+    s(t, "summary")
+}
+
 pub fn history(t: &Value) -> &[Value] {
     t["history"].as_array().map_or(&[], Vec::as_slice)
 }
@@ -240,7 +334,7 @@ pub fn disclosure(t: &Value) -> String {
     // Identity, route and project live in the header and composer. Keep the
     // complete request text here, in particular approval arguments and options.
     let mut out = String::new();
-    if external_agy(t)
+    if (external_agy(t) || desktop_source(t))
         && history(t).is_empty()
         && s(t, "lastUser").is_empty()
         && s(t, "lastAssistant").is_empty()
@@ -349,6 +443,12 @@ pub fn cost(v: &Value) -> Option<String> {
 }
 
 pub fn card_action(v: &Value) -> &'static str {
+    if v["delivery"] == "pending" {
+        return "发送中";
+    }
+    if v["relay"] == "desktop" && can_edit(v) {
+        return "直接回复";
+    }
     match s(v, "relay") {
         "agyResume" => return "继续对话",
         "agyCheck" | "agyUnsupported" => return "查看对话",
@@ -382,11 +482,13 @@ pub fn cancel_queue(v: &Value) -> Option<Value> {
     }
 }
 
+pub const TASK_ROW_HEIGHT: i32 = 104;
+
 /// The final page is allowed to collapse too, but empty states have room for onboarding.
 pub fn panel_height(count: usize, offset: usize) -> i32 {
     match count.saturating_sub(offset) {
         0 => 292,
-        rows => 94 + rows.min(4) as i32 * 76,
+        rows => 94 + rows.min(4) as i32 * TASK_ROW_HEIGHT,
     }
 }
 
