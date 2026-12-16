@@ -186,6 +186,10 @@ struct InteractionCard: View {
             }.buttonStyle(.plain).help("查看会话详情和聊天记录")
             Spacer(minLength: 0)
             if hub.snapshot.demo { Text("演示").foregroundColor(.honey) }
+            if row.canOpenOriginal && !hub.snapshot.demo {
+                Button("回原会话") { hub.openOriginal(row) }
+                    .buttonStyle(Chip(fg: .sky)).fixedSize()
+            }
             if pending.count > 1, let i = pending.firstIndex(where: { $0.key == key }) {
                 Tool(system: "chevron.left", text: "上一条待办") { hub.turnInteraction(key, delta: -1) }
                 Text("\(i + 1) / \(pending.count)").monospacedDigit().foregroundColor(.dim).fixedSize()
@@ -307,9 +311,10 @@ struct InteractionCard: View {
             header
             contents
             Divider()
-            if !hub.message.isEmpty {
-                Text(hub.message).font(.system(size: 12)).foregroundColor(.honey)
-                    .lineLimit(2).help(hub.message).padding(.top, 5)
+            let notice = hub.message.isEmpty ? (row.nativeHint ?? "") : hub.message
+            if !notice.isEmpty {
+                Text(notice).font(.system(size: 12)).foregroundColor(.honey)
+                    .lineLimit(2).help(notice).padding(.top, 5)
             }
             DecisionFooter(hub: hub, row: row, ready: ready, writing: writing)
         }

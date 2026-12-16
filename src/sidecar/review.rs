@@ -183,7 +183,7 @@ fn handle(input: &Value) -> Option<Value> {
             "Antigravity",
             cwd,
             project,
-            json!({"status":"stale","summary":NATIVE,
+            json!({"status":"stale","summary":NATIVE,"inputSignal":true,
             "detail":NATIVE,"liveHook":true,"watchBound":true,"sourceId":source,"readonly":true}),
         );
         return None;

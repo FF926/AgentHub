@@ -27,12 +27,28 @@ struct HistoryMessage: Decodable, Equatable {
 
 struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
-    let sourceId: String?
+    let sourceId, sessionId: String?
     let turnId, verifiedTurn: String?
     let liveHook: Bool?
     let relay, replyHint, verifyError, lastUser, lastAssistant: String?
     let title, delivery, deliveryHint: String?
     let verified: Bool?
+    let canOpen, nativePending: Bool?
+    let nativeKey, nativeOpen, nativeHint: String?
+    var canOpenOriginal: Bool {
+        canOpen == true && nativeKey?.isEmpty == false && nativeOpen != "pending"
+    }
+    // A prompt can be delivered by a different adapter than the transcript.
+    // Never infer identity from a title, a path or a short display suffix.
+    func sameConversation(as prior: Session) -> Bool {
+        guard !agent.isEmpty, agent == prior.agent else { return false }
+        if sourceId?.isEmpty != false || prior.sourceId?.isEmpty != false {
+            return !id.isEmpty && id == prior.id && sourceId == prior.sourceId && cwd == prior.cwd
+        }
+        return sourceId == prior.sourceId && agyOrigin == prior.agyOrigin &&
+            (sessionId?.isEmpty != false || prior.sessionId?.isEmpty != false || sessionId == prior.sessionId) &&
+            (cwd.isEmpty || prior.cwd.isEmpty || cwd == prior.cwd)
+    }
     let agyOrigin: String?
     let hookAt: UInt64?
     let history: [HistoryMessage]?
@@ -59,6 +75,9 @@ struct Session: Decodable, Identifiable {
               !needsConfirmation, !summary.isEmpty else { return false }
         if status == "approval" { return detail.contains { !$0.isWhitespace } }
         return !options.isEmpty || canText || canSkipQuestion || canReturn == true
+    }
+    var activeWaiting: Bool {
+        pending && (interactive || nativePending == true) && remainingSeconds() != 0
     }
     var canSkipQuestion: Bool { status == "question" && canSkip == true }
     var skipExplanation: String {
@@ -166,6 +185,7 @@ struct Session: Decodable, Identifiable {
             !pending && !old.pending
     }
     var replyTitle: String {
+        if nativePending == true { return "查看待办" }
         if sendingDesktop { return "发送中…" }
         if originalDesktop && editable { return "发到原会话" }
         if relay == "verify" || canCheckAgy { return "连接原会话" }
@@ -190,6 +210,9 @@ struct Session: Decodable, Identifiable {
         return status == "done" ? "查看结果" : "查看详情"
     }
     var guidance: String {
+        if nativePending == true {
+            return replyHint.flatMap { $0.isEmpty ? nil : $0 } ?? "原客户端正在等你回答。"
+        }
         if let hint = deliveryHint, !hint.isEmpty { return hint }
         if sendingDesktop { return "正在等待 \(agent) 确认接收…" }
         if delivery == "accepted" { return "\(agent) 已接收，执行结果请看对话。" }
@@ -214,6 +237,7 @@ struct Session: Decodable, Identifiable {
         return readonly ? "此来源仅提供状态通知，请在原客户端处理。" : ""
     }
     var statusTitle: String {
+        if nativePending == true { return "原端待答" }
         if sendingDesktop { return "发送中" }
         if delivery == "rejected" { return "未接收" }
         if delivery == "unknown" { return "未确认送达" }
@@ -236,14 +260,26 @@ struct Session: Decodable, Identifiable {
             dateStyle: Calendar.current.isDateInToday(date) ? .none : .short, timeStyle: .short)
     }
 
-    // Notification identity includes only significant transitions, never streamed output.
-    func deservesAlert(previous: Session?) -> Bool {
-        guard pending || status == "done" || status == "error" || (status == "stale" && liveHook == true) else { return false }
-        if let previous {
-            return previous.status != status || (pending && previous.request != request)
-                || (liveHook == true && (hookAt ?? 0) > (previous.hookAt ?? 0))
-        }
-        return pending || liveHook == true || (!readonly && status == "error")
+}
+struct NotificationOptions: Decodable, Equatable {
+    var sound = true
+    var popupWaiting = true
+    var popupDone = false
+    var showCounts = true
+    var showUsage = true
+}
+
+/// Only the core issues notices. Resolve against a live row again on click.
+struct HubAlert: Decodable, Equatable {
+    let id, request, kind: String
+    let seq: UInt64
+    var key: RequestKey { RequestKey(id: id, request: request) }
+    var waiting: Bool { kind == "waiting" }
+
+    func resolve(_ snapshot: Snapshot) -> Session? {
+        guard let row = snapshot.find(key) else { return nil }
+        if waiting { return row.activeWaiting ? row : nil }
+        return kind == "done" && row.status == "done" && !row.sendingDesktop ? row : nil
     }
 }
 
@@ -383,6 +419,10 @@ struct Snapshot: Decodable {
     var refreshingAll: Bool?
     var desktop: Desktop?
     var pet: PetStatus?
+    var notifications: NotificationOptions?
+    var alerts: [HubAlert]?
+    var alertSeq: UInt64?
+    var options: NotificationOptions { notifications ?? NotificationOptions() }
 
     static let empty = Snapshot(sessions: [], notice: "", revision: 0, demo: false, watching: false)
     var pending: Int { sessions.filter(\.pending).count }
@@ -393,6 +433,10 @@ struct Snapshot: Decodable {
     }
     var requests: [Session] {
         sessions.filter(\.interactive).sorted(by: earlierRequest)
+    }
+    var nextWaiting: Session? {
+        requests.first(where: { $0.activeWaiting }) ??
+            sessions.first(where: { $0.activeWaiting && $0.nativePending == true })
     }
     var running: Int { sessions.filter { $0.status == "running" }.count }
     var sorted: [Session] {
@@ -409,8 +453,10 @@ struct Snapshot: Decodable {
         }
     }
     func nextExpiry(after now: TimeInterval) -> TimeInterval? {
-        (providers ?? []).flatMap { [$0.expiresAt, $0.resetAt, $0.weeklyResetAt, $0.detailExpiresAt] }
-            .compactMap { $0 }.filter { $0 > now }.min()
+        let quotas = (providers ?? []).flatMap { [$0.expiresAt, $0.resetAt, $0.weeklyResetAt, $0.detailExpiresAt] }
+            .compactMap { $0 }
+        let deadlines = sessions.filter(\.pending).compactMap(\.deadlineMs).map { Double($0) / 1_000 }
+        return (quotas + deadlines).filter { $0 > now }.min()
     }
     struct Badge: Equatable {
         let count: Int

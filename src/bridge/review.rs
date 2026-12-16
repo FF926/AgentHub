@@ -18,7 +18,7 @@ pub(super) fn stamp_offers(
 ) {
     let mut live = new
         .iter_mut()
-        .filter(|(_, v)| v["interaction"].is_object())
+        .filter(|(_, v)| v["interaction"].is_object() || v["needsAttention"] == true)
         .collect::<Vec<_>>();
     live.sort_by_key(|(id, v)| (v["batchOrder"].as_u64(), *id));
     for (sid, row) in live {
@@ -26,7 +26,12 @@ pub(super) fn stamp_offers(
         let n = old
             .get(sid)
             .filter(|prior| {
-                prior["interaction"] == row["interaction"]
+                // A list event may precede a structured form. Upgrading
+                // that same notice should not reorder it or sound again.
+                (prior["interaction"] == row["interaction"]
+                    || (prior["interaction"].is_null()
+                        && prior["needsAttention"] == true
+                        && row["interaction"].is_object()))
                     && prior["targetKey"] == row["targetKey"]
                     && prior["cwd"] == row["cwd"]
             })
@@ -59,6 +64,18 @@ pub(super) fn order(rows: &mut Value) {
     let Some(rows) = rows.as_array_mut() else {
         return;
     };
+    for r in rows
+        .iter_mut()
+        .filter(|r| r["inputSignal"] == true && !waiting(r))
+    {
+        let sequence = r["queueOrder"].clone();
+        super::invalidate(r);
+        r["queueOrder"] = sequence;
+        r["status"] = Value::from("question");
+        r["nativePending"] = Value::Bool(true);
+        r["readonly"] = Value::Bool(true);
+        r["replyHint"] = Value::from("原客户端正在等待输入，请在原窗口回答。");
+    }
     // First sort by arrival for live prompts, then by recency for activity.
     // Deterministic id tie-break for earlier data without an arrival sequence.
     rows.sort_by_cached_key(|r| {
@@ -70,7 +87,7 @@ pub(super) fn order(rows: &mut Value) {
             "running" => 3,
             _ => 4,
         };
-        let time = if live {
+        let time = if live || r["nativePending"] == true {
             r["queueOrder"].as_u64().unwrap_or(u64::MAX)
         } else {
             u64::MAX - r["updated"].as_u64().unwrap_or(0)
@@ -100,11 +117,15 @@ pub(super) fn check(row: &Value, j: &Value) -> Result<(), String> {
 pub(super) fn activity(rows: &Value, mut pet: Value) -> Value {
     let mut running = 0_u64;
     let mut count = 0_u64;
-    let mut cue = "";
+    let mut cue = String::new();
     for row in rows.as_array().into_iter().flatten() {
-        if actionable(row) {
+        if actionable(row) || (row["nativePending"] == true && waiting(row)) {
             if count == 0 {
-                cue = row["request"].as_str().unwrap_or_default();
+                cue = if row["nativePending"] == true {
+                    format!("pending:{}:{}", row["id"], row["queueOrder"])
+                } else {
+                    row["request"].as_str().unwrap_or_default().to_owned()
+                };
             }
             count += 1;
         } else if status(row) == "running" {

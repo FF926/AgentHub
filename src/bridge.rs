@@ -1,7 +1,9 @@
 //! The only owner of presentation state. Callbacks never run while the lock is held.
+mod alerts;
 mod antigravity;
 mod cards;
 pub(crate) mod desktop;
+mod navigation;
 mod original;
 mod refresh;
 mod review;
@@ -48,6 +50,7 @@ struct Watch {
 }
 #[derive(Default)]
 struct Hub {
+    alerts: alerts::Stream,
     items: HashMap<String, Entry>,
     demo: HashMap<String, Entry>,
     testing: bool,
@@ -1077,11 +1080,19 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "snapshot" {
         // Only coalesced UI wakeups opt in. Explicit reads and time-based
         // expiry use a full snapshot even if the revision has not changed.
-        let h = guard();
+        let mut h = guard();
         if j["ifRevision"].as_u64() == Some(h.revision) {
             return Ok(json!({"ok":true,"unchanged":true}));
         }
-        return Ok(h.snapshot());
+        let mut view = h.snapshot();
+        let epoch = h.epoch;
+        h.alerts.decorate(&mut view, epoch);
+        navigation::decorate(&mut view);
+        view["notifications"] = crate::pet::skin::notifications();
+        return Ok(view);
+    }
+    if op == "openOriginal" {
+        return navigation::open(&j);
     }
     if op == "desktopSetup" {
         return desktop::setup(&j);
@@ -1089,7 +1100,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "historyDraft" {
         return timeline::draft(&j);
     }
-    if op == "petSettings" {
+    if matches!(op, "petSettings" | "notificationSettings") {
         crate::pet::skin::configure(&j)?;
         mutate(|h| h.changed());
     } else if op == "desktopRecheck" {

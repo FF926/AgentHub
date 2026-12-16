@@ -106,9 +106,56 @@ enum Mode {
     Eco,
     Reduced,
 }
+/// Notification preferences share the atomic local profile, but the skin
+/// importer only accepts Pack. A palette cannot change alert policy.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+struct Notifications {
+    sound: bool,
+    popup_waiting: bool,
+    popup_done: bool,
+    show_counts: bool,
+    show_usage: bool,
+}
+impl Notifications {
+    const DEFAULT: Self = Self {
+        sound: true,
+        popup_waiting: true,
+        popup_done: false,
+        show_counts: true,
+        show_usage: true,
+    };
+    fn update(&mut self, j: &Value) -> Result<(), &'static str> {
+        let bad = "请选择一项有效的通知设置。";
+        let obj = j.as_object().filter(|obj| obj.len() == 2).ok_or(bad)?;
+        let (key, v) = obj.iter().find(|(k, _)| k.as_str() != "op").ok_or(bad)?;
+        let option = match key.as_str() {
+            "sound" => &mut self.sound,
+            "popupWaiting" => &mut self.popup_waiting,
+            "popupDone" => &mut self.popup_done,
+            "showCounts" => &mut self.show_counts,
+            "showUsage" => &mut self.show_usage,
+            _ => return Err(bad),
+        };
+        *option = v.as_bool().ok_or(bad)?;
+        Ok(())
+    }
+}
+impl Default for Notifications {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+pub(crate) fn notifications() -> Value {
+    json!(state().current.notifications)
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    #[serde(default)]
+    notifications: Notifications,
     version: u8,
     theme: Theme,
     mode: Mode,
@@ -117,6 +164,7 @@ struct Settings {
 
 impl Settings {
     const DEFAULT: Self = Self {
+        notifications: Notifications::DEFAULT,
         version: 1,
         theme: Theme::Classic,
         mode: Mode::Auto,
@@ -144,6 +192,9 @@ impl Settings {
         }
     }
     fn update(&mut self, request: &Value) -> Result<(), &'static str> {
+        if request["op"] == "notificationSettings" {
+            return self.notifications.update(request);
+        }
         const ONE: &str = "请一次只修改一项桌宠设置。";
         if request["op"] != "petSettings" || request.as_object().is_none_or(|obj| obj.len() != 2) {
             return Err(ONE);
@@ -239,7 +290,7 @@ pub(crate) fn configure(j: &Value) -> Result<(), String> {
     next.update(j)?;
     let palette = next.palette()?;
     if !preview {
-        save(&next).map_err(|_| "桌宠设置保存失败，原设置已保留。")?;
+        save(&next).map_err(|_| "偏好设置保存失败，原设置已保留。")?;
     }
     commit(&mut state(), next, palette);
     Ok(())

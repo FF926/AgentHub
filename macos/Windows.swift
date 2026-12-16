@@ -41,7 +41,31 @@ struct DragSurface: NSViewRepresentable {
     }
 }
 
+/// A first mouse down in an inactive panel must reach the actual control.
+@MainActor final class HUDHost<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor final class FloatingPanel: NSPanel {
+    /// Resize and lay out the transparent surface as one non-animated update.
+    /// Only SwiftUI animates the attached card. Avoid ordering a new panel in
+    /// front with its initial (420 × 49) backing store and then resizing it.
+    func present(_ rect: NSRect, on screen: NSScreen) {
+        let scale = max(screen.backingScaleFactor, 1)
+        let target = aligned(rect, scale: scale)
+        let resize = frame != target
+        guard resize || !isVisible else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            if resize { setFrame(target, display: false, animate: false) }
+            contentView?.layoutSubtreeIfNeeded()
+            contentView?.displayIfNeeded()
+            if !isVisible { orderFrontRegardless() }
+        }
+    }
+
+
     var handleInteractionKey: ((NSEvent) -> Bool)?
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown && isKeyWindow && handleInteractionKey?(event) == true { return }
@@ -73,6 +97,13 @@ struct DragSurface: NSViewRepresentable {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         isExcludedFromWindowsMenu = true
     }
+}
+
+/// Use the screen's backing grid, preserving logical size on Retina.
+func aligned(_ rect: NSRect, scale: CGFloat) -> NSRect {
+    func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+    return NSRect(x: snap(rect.minX), y: snap(rect.minY),
+                  width: snap(rect.width), height: snap(rect.height))
 }
 
 private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
@@ -130,6 +161,8 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     private let motion = PanelMotion()
     private let player = PetPlayer()
     private var companion: FloatingPanel?
+    private var noticePanel: FloatingPanel?
+    private var presented: HubAlert?
     private var preferredScreen: NSScreen?
     private var freeTopCenter: NSPoint?
     private var petPosition: NSPoint?
@@ -139,7 +172,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
 
     init(_ hub: HubState) {
         self.hub = hub
-        let view = NSHostingView(rootView: HUD(hub: hub, motion: motion))
+        let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
         view.sizingOptions = []
         panel.contentView = view
         hub.layout = { [weak self] in self?.place() }
@@ -197,6 +230,8 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
             player.stop()
             panel.orderOut(nil)
             companion?.orderOut(nil)
+            if let event = hub.compact { hub.closeCompact(event) }
+            clearNotice()
         } else { screensChanged() }
     }
 
@@ -244,7 +279,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         var target: NSRect
         if vertical {
             let extra: CGFloat = hub.expanded ? width + 6 : (peeking ? 282 : 0)
-            let w = 112 + extra
+            let w = hub.railWidth + extra
             let h = hub.expanded ? max(hub.stripHeight, height) : hub.stripHeight
             let x = hub.placement == .left ? visible.minX + margin : visible.maxX - w - margin
             target = NSRect(x: x, y: visible.midY - h / 2, width: w, height: h)
@@ -263,11 +298,41 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
                       animated: panel.isVisible && MotionPolicy.current(hub.snapshot.pet) == .normal) {
             [weak self] in self?.place()
         }
-        if !motion.holdingFrame && panel.frame != target.integral {
-            panel.setFrame(target.integral, display: true)
-        }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        if !motion.holdingFrame { panel.present(target, on: screen) }
         placePet()
+        placeNotice(on: screen)
+    }
+
+    private func clearNotice() {
+        noticePanel?.orderOut(nil)
+        noticePanel = nil
+        presented = nil
+    }
+
+    private func placeNotice(on screen: NSScreen) {
+        guard let event = hub.compact, !hub.muted, event.resolve(hub.snapshot) != nil else {
+            clearNotice()
+            return
+        }
+        let notice = noticePanel ?? FloatingPanel(name: "AgentHub 提醒")
+        if event != presented {
+            let view = HUDHost(rootView: NoticeView(hub: hub, event: event))
+            view.sizingOptions = []
+            notice.contentView = view
+            noticePanel = notice
+            presented = event
+        }
+        let area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        let w = min(365, area.width)
+        let h: CGFloat = 72
+        // Pick a free corner. Never place a toast over the user's draft.
+        let candidates = [area.maxX - w, area.minX].flatMap { x in
+            [area.maxY - h, area.minY].map { y in NSRect(x: x, y: y, width: w, height: h) }
+        }
+        let target = candidates.first { candidate in
+            !panel.frame.intersects(candidate) && companion?.frame.intersects(candidate) != true
+        }
+        notice.present(target ?? candidates[0], on: screen)
     }
 
     private func placePet() {
@@ -280,7 +345,7 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         player.update(status, policy: .current(status), muted: hub.muted)
         if companion == nil {
             let pet = FloatingPanel(name: "AgentHub 桌宠")
-            let view = NSHostingView(rootView: Companion(hub: hub, player: player))
+            let view = HUDHost(rootView: Companion(hub: hub, player: player))
             view.sizingOptions = []
             pet.contentView = view
             companion = pet
@@ -291,7 +356,6 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
         let area = screen.visibleFrame
         let anchor = petPosition ?? NSPoint(x: area.maxX - 150, y: area.minY + 42)
         let rect = confined(NSRect(origin: anchor, size: NSSize(width: 102, height: 102)), to: area)
-        if pet.frame != rect.integral { pet.setFrame(rect.integral, display: true) }
-        if !pet.isVisible { pet.orderFrontRegardless() }
+        pet.present(rect, on: screen)
     }
 }

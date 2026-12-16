@@ -1,4 +1,4 @@
-# AgentHub 0.8.0 Alpha 构建、下载与校验
+# AgentHub 0.9.0 Alpha 构建、下载与校验
 
 仓库的 [AgentHub desktop 工作流](../.github/workflows/desktop.yml) 在拉取请求、推送到 `main`、推送 `v*` 标签及手动运行时执行。首次上传到私有仓库的 `main` 可直接生成测试包。仅推送版本标签会尝试创建 GitHub Release。手动运行不会发布版本。
 
@@ -13,7 +13,7 @@
 | macOS 15 Intel | `AgentHub-macOS-x86_64.zip` | 与 Apple Silicon 相同，在 Intel 机器上执行 |
 | Ubuntu 24.04 x64 | 无桌面包 | Rust 测试、模拟额度和并发 ACP 会话测试、汇总校验 |
 
-Windows 的界面自检另存演示截图。会话列表为 `agenthub-windows.bmp`，详情、用量和收起的悬浮条打包为 `agenthub-views`。截图保留 7 天，不放入桌面应用包。截图中的额度与消息均为演示数据。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
+Windows 的界面自检另存演示截图。会话列表为 `agenthub-windows.bmp`，详情、用量、收起的悬浮条、问卷、审批、水獭、通知设置、圆角白底合成和 ZCode 示例打包为 `agenthub-views`。截图保留 7 天，不放入桌面应用包。截图中的额度与消息均为演示数据。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
 
 构建结束后，可在运行记录的 **Summary** 查看任务结果与 SHA-256。希望收到构建完成提醒时，先关注仓库，再到 [GitHub 通知设置](https://github.com/settings/notifications) 的 **System → Actions** 中选择 **On GitHub** 或 **Email**，并关闭 **Only notify for failed workflows**。工作流本身不发送邮件，不接入第三方消息服务。
 
@@ -58,9 +58,9 @@ bash scripts/build-macos.sh
 dist/AgentHub.app/Contents/MacOS/AgentHub --smoke-test
 ```
 
-## 0.8.0 Alpha 手工验收
+## 0.9.0 Alpha 手工验收
 
-先按[本版优化方案](plan-0.8.0.md)固定设备、账号和会话，再与旧版本对照。另测三个场景。
+先按[本版优化方案](plan-0.9.0.md)固定设备、账号和会话，再与旧版本对照。另测三个场景。
 
 - 桌面插件在等待问卷时临时断开。旧卡消失，恢复后核对原请求。新卡作答一次，宿主只收到一次。权限撤回后没有自动答复。
 - 后台检查时连续刷新同一来源。确认仅执行一次手动查询。先打开只有数量的模型，再打开只有 MCP 次数的套餐，核对页面上没有虚构的百分比。
@@ -115,7 +115,7 @@ python3 scripts/verify-claude-cli.py --hub target/debug/agenthub --claude /path/
 
 普通构建只授予读取仓库内容的权限。工作流固定 GitHub 官方操作的完整提交号，检出后不保留 Git 凭证。建议对 `v*` 标签配置保护规则，只允许维护者创建。发布任务不检出源码，不运行压缩包内的程序。它在三份 ZIP 均通过校验后，复核校验值和标签对应提交，再用当前仓库的临时令牌创建 Release。令牌只传给最后的 GitHub CLI 命令步骤。无需配置个人令牌或第三方发布服务。
 
-示例标签 `v0.8.0-alpha.1` 生成预发布，`v0.8.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
+示例标签 `v0.9.0-alpha.1` 生成预发布，`v0.9.0` 生成正式发布。已有 Release 不会被自动覆盖。仓库仍为私有时，发行页面与附件的访问权限随仓库权限生效。
 
 若 **Actions** 中没有运行记录，先确认默认分支包含工作流、仓库允许 GitHub Actions、账号有可用构建额度。若仅发布任务失败，先检查版本标签、仓库工作流写权限和既有 Release。即使发布失败，也可从通过校验的运行记录下载尚在保留期内的包。
 

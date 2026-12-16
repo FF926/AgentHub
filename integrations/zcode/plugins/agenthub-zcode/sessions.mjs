@@ -1,5 +1,5 @@
 // ZCode extension API 1.3+, sessions protocol 1. The host owns the session
-// and enforces permissions. We never open, clone, resume or approve a session.
+// and enforces permissions. Navigation is independent of submitting any answer.
 import { createHash } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { subscriptions } from './interactions.mjs';
@@ -120,6 +120,8 @@ function preview(messages) {
 export function adapter(ctx, owner, wake = () => {}) {
     const api = ctx.sessions;
     const reviews = subscriptions(api, wake);
+    const canOpen = item => typeof api.openSession === 'function' &&
+        item.availableActions.includes('openSession');
     const previews = new Map();
     const used = new Set();
     let offered = new Map();
@@ -174,9 +176,12 @@ export function adapter(ctx, owner, wake = () => {}) {
             }
         }
         signal.throwIfAborted();
+        // A synchronous list snapshot can immediately promote a pending task
+        // beyond the 32-item preview cap. Asynchronous events wake the poll.
+        reviews.watchList();
         // Don't let the 32-item preview cap suppress a new pending question.
         for (const [id, entry] of catalog) {
-            if (entry.item.status === 'needs_attention' || reviews.waiting(id)) {
+            if (reviews.status(entry.item) === 'needs_attention') {
                 consider(id, entry);
                 catalog.delete(id);
             }
@@ -199,7 +204,7 @@ export function adapter(ctx, owner, wake = () => {}) {
         let reads = 4;
         for (const item of candidates) {
             const ref = item.session;
-            const revision = JSON.stringify([identity(ref), item.updatedAt, item.status]);
+            const revision = JSON.stringify([identity(ref), item.updatedAt, reviews.status(item)]);
             const cached = previews.get(ref.sessionId);
             if (cached?.revision === revision) continue;
             previews.delete(ref.sessionId);
@@ -234,13 +239,16 @@ export function adapter(ctx, owner, wake = () => {}) {
                 project: projects.get(JSON.stringify([ref.sourceServerId, ref.project?.projectId])) ||
                     display(basename(cwd), 100) || 'ZCode',
                 updated: Math.max(0, Math.floor(Date.parse(item.updatedAt) / 1000) || 0),
-                status: ['running', 'needs_attention'].includes(item.status) ? 'running' : 'done',
+                status: ['running', 'needs_attention'].includes(reviews.status(item)) ? 'running' : 'done',
                 ...previews.get(sessionId)?.value,
             };
+            if (canOpen(item)) row.canOpen = true;
             const interaction = reviews.card(sessionId);
             if (interaction) row.interaction = interaction;
-            if (interaction || reviews.waiting(sessionId) || item.status === 'needs_attention') {
+            if (interaction || reviews.status(item) === 'needs_attention') {
                 row.needsAttention = true;
+                row.status = 'running';
+                if (!interaction) row.interactionState = reviews.reason(sessionId);
             }
             const bytes = size(row);
             if (bytes > budget) {
@@ -249,7 +257,7 @@ export function adapter(ctx, owner, wake = () => {}) {
             }
             budget -= bytes;
             rows.push(row);
-            targets.set(sessionId, ref);
+            targets.set(sessionId, { ref, canOpen: !!row.canOpen, waiting: !!row.needsAttention });
         }
         for (const id of previews.keys()) if (!targets.has(id)) previews.delete(id);
         report = { seenCount: targets.size + skipped, diagnostics };
@@ -259,9 +267,10 @@ export function adapter(ctx, owner, wake = () => {}) {
 
     async function handle(job, signal = owner) {
         const { kind, sessionId, requestId, text } = job;
-        const ref = offered.get(sessionId);
+        const target = offered.get(sessionId);
+        const ref = target?.ref;
         const response = { sessionId, requestId, status: 'rejected' };
-        if (!ref || job.targetKey !== targetKey(ref) || !['send', 'history', 'answer'].includes(kind) || typeof requestId !== 'string' ||
+        if (!ref || job.targetKey !== targetKey(ref) || !['send', 'history', 'answer', 'open'].includes(kind) || typeof requestId !== 'string' ||
             !requestId.trim() || requestId.length > 256 || used.has(requestId)) return response;
         used.add(requestId);
         if (used.size > 512) used.delete(used.values().next().value);
@@ -272,6 +281,17 @@ export function adapter(ctx, owner, wake = () => {}) {
             const result = await api.readSession({ sessionId, view: 'summary' });
             checked(result.view === 'summary' && !restriction(result.summary) && same(result.summary.session, ref));
             signal.throwIfAborted();
+            if (kind === 'open') {
+                // App-control navigation accepts a full session reference.
+                // No generated prompt, no window IDs and no permission answer.
+                checked(target.canOpen && canOpen(result.summary) && offered.get(sessionId) === target &&
+                    !['text', 'allow', 'skip', 'returnNative', 'offerId', 'interactionId'].some(k => Object.hasOwn(job, k)));
+                response.status = 'unknown'; // A lost ack must not replay navigation.
+                const receipt = await api.openSession({ session: ref });
+                response.status = receipt?.status === 'opened' ? 'accepted' :
+                    receipt?.status === 'unavailable' ? 'rejected' : 'unknown';
+                return response;
+            }
             if (kind === 'history') {
                 const n = Number.isInteger(job.limit) ? Math.min(256, Math.max(1, job.limit)) : 32;
                 const page = await tail(api, ref, n, signal, 24);
@@ -286,7 +306,7 @@ export function adapter(ctx, owner, wake = () => {}) {
                 return response;
             }
             // Never put a pending form answer into the normal message queue.
-            checked(result.summary.status !== 'needs_attention' && !reviews.waiting(sessionId) &&
+            checked(!target.waiting && result.summary.status !== 'needs_attention' && !reviews.waiting(ref) &&
                 !reviews.card(sessionId));
             checked(typeof text === 'string' && text.trim() && !text.includes('\0') &&
                 Buffer.byteLength(text) <= 32768);

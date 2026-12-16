@@ -306,7 +306,16 @@ pub fn handle(input: Value) -> Value {
         .find(|s| !s.is_empty())
         .unwrap_or("Claude");
     if !matches!(card.status, "question" | "approval") {
-        bridge::notify("Claude Code", card.cwd, project, card.delta());
+        let mut delta = card.delta();
+        if card.event == "Notification"
+            && matches!(
+                input["notification_type"].as_str(),
+                Some("idle_prompt" | "permission_prompt" | "elicitation_dialog")
+            )
+        {
+            delta["inputSignal"] = json!(true);
+        }
+        bridge::notify("Claude Code", card.cwd, project, delta);
         return json!({});
     }
     let until = Instant::now() + DEADLINE;

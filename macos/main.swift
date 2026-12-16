@@ -33,6 +33,8 @@ private func signalChange() { changes.add(data: 1) }
     private var windows: Windows?
     private var statusItem: NSStatusItem?
     private var scheduled = false
+    private var menuSession: Session?
+    private var chime: NSSound?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--smoke-test") {
@@ -46,11 +48,19 @@ private func signalChange() { changes.add(data: 1) }
                 exit(1)
             }
         }
+        // Establish the cursor before init or the listener can publish a form.
+        if !CommandLine.arguments.contains("--demo") { hub.refresh(alert: false) }
         hub.hooksReady = hub_listen() == 1
         if CommandLine.arguments.contains("--demo") {
             _ = hub.perform("demo", ["enabled": true])
         }
         installMenu()
+        hub.playNotice = { [weak self] waiting in
+            guard let self else { return }
+            self.chime?.stop()
+            self.chime = NSSound(named: NSSound.Name(waiting ? "Glass" : "Pop"))
+            if self.chime?.play() != true { NSSound.beep() }
+        }
         windows = Windows(hub)
         windows?.onChange = { [weak self] in self?.updateStatus() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOff(_:)),
@@ -77,10 +87,19 @@ private func signalChange() { changes.add(data: 1) }
         if hub.snapshot.demo || !hub.message.isEmpty { hub.open(.list) }
     }
 
-    private func installMenu() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem = item
+    @objc private func statusClick(_ button: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
+            hub.focusPending()
+            hub.activateEditor()
+            return
+        }
         let menu = NSMenu()
+        menuSession = hub.recent
+        if menuSession?.canOpenOriginal == true && !hub.snapshot.demo {
+            menu.addItem(withTitle: "回到原会话", action: #selector(returnToThread), keyEquivalent: "").target = self
+        }
         let entries: [(String, Selector)] = [
             ("显示会话", #selector(showList)), ("新建智能体会话…", #selector(start)),
             ("查看用量", #selector(usage)), ("显示或隐藏桌宠", #selector(togglePet)),
@@ -91,7 +110,27 @@ private func signalChange() { changes.add(data: 1) }
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 AgentHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.menu = menu
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+        menuSession = nil
+    }
+
+    @objc private func returnToThread() {
+        if let session = menuSession, !hub.openOriginal(session), !hub.expanded {
+            let error = hub.message
+            hub.open(.list)
+            hub.message = error
+        }
+    }
+
+    private func installMenu() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(statusClick(_:))
+            button.toolTip = "AgentHub · 单击查看会话，右键打开菜单"
+            _ = button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
 
         let main = NSMenu()
         let actionsMenu = NSMenu(title: "AgentHub")
@@ -121,8 +160,9 @@ private func signalChange() { changes.add(data: 1) }
     }
 
     private func updateStatus() {
-        let pending = hub.snapshot.pending
-        let title = pending > 0 ? "AgentHub · \(pending)" : "AgentHub"
+        let count = hub.badge.count
+        let title = count == 0 ? "AgentHub" : (hub.snapshot.options.showCounts
+            ? "AgentHub · \(count)" : "AgentHub •")
         if statusItem?.button?.title != title { statusItem?.button?.title = title }
     }
 
@@ -282,6 +322,10 @@ private func signalChange() { changes.add(data: 1) }
         let probe = HubState(muted: false)
         probe.receive(fixture([]), alert: false)
         probe.receive(fixture([first]), alert: true)
+        guard !probe.expanded, probe.badge.count == 0 else { throw fail }
+        // A prompt already at its deadline cannot alert. Also exercise
+        // the submit path as if the panel were open before expiry.
+        probe.open(.interaction(first.key))
         probe.submit(first.key, allow: true)
         guard probe.message.contains("截止") else { throw fail }
         probe.message = ""
@@ -511,6 +555,21 @@ private func signalChange() { changes.add(data: 1) }
         let panel = FloatingPanel(name: "AgentHub Smoke")
         defer { panel.close() }
         try checkPet(panel: panel)
+        let (sampleHub, event) = try NoticeChecks.run()
+        let preview = HUDHost(rootView: NoticeView(hub: sampleHub, event: event))
+        preview.sizingOptions = []
+        panel.contentView = preview
+        panel.setContentSize(NSSize(width: 365, height: 72))
+        preview.layoutSubtreeIfNeeded()
+        guard preview.bounds.width > 0, preview.bounds.height > 0,
+              preview.acceptsFirstMouse(for: nil) else { throw fail }
+        for scale: CGFloat in [1, 2] {
+            let rect = aligned(NSRect(x: -21.45, y: 14.7, width: 365, height: 72), scale: scale)
+            guard (rect.minX * scale).rounded() == rect.minX * scale,
+                  (rect.minY * scale).rounded() == rect.minY * scale,
+                  rect.width == 365, rect.height == 72 else { throw fail }
+        }
+        print("AgentHub macOS compact notice layout and backing grid passed")
         let quotaProbe = try checkUsage()
         let quotaView = NSHostingView(rootView: HUD(hub: quotaProbe))
         quotaView.sizingOptions = []

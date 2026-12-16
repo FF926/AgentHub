@@ -211,3 +211,62 @@ fn invalid_imports_and_storage_failure_preserve_state() {
     assert_eq!(fs::read(home.config()).unwrap(), b"{broken");
     hub.stop();
 }
+
+#[test]
+fn notification_settings_survive_restart_and_do_not_change_the_skin() {
+    let home = Home::new();
+    let mut hub = Hub::start(&home.0);
+    hub.set("theme", json!("berry"));
+    hub.stop();
+    // Emulate the last version's on-disk format. Loading the file must not
+    // silently reset the user's chosen palette.
+    let mut saved: Value = serde_json::from_slice(&fs::read(home.config()).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("notifications");
+    fs::write(home.config(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut hub = Hub::start(&home.0);
+    assert_eq!(hub.pet()["theme"], "berry");
+    let snapshot = |h: &mut Hub| h.call(json!({"op":"snapshot"}), true);
+    let original = snapshot(&mut hub);
+    assert_eq!(
+        original["notifications"],
+        json!({"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":true})
+    );
+    assert_eq!(original["alerts"], json!([]));
+    let mut expected = original["notifications"].clone();
+    for name in [
+        "sound",
+        "popupWaiting",
+        "popupDone",
+        "showCounts",
+        "showUsage",
+    ] {
+        let on = !expected[name].as_bool().unwrap();
+        let mut edit = json!({"op":"notificationSettings"});
+        edit[name] = json!(on);
+        hub.call(edit, true);
+        expected[name] = json!(on);
+        assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    }
+    for j in [
+        json!({"op":"notificationSettings","sound":"yes"}),
+        json!({"op":"notificationSettings","popupWaiting":true,"popupDone":false}),
+        json!({"op":"notificationSettings","volume":true}),
+    ] {
+        hub.call(j, false);
+    }
+    assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    let disk = fs::read(home.config()).unwrap();
+    hub.call(json!({"op":"demo","enabled":true}), true);
+    hub.call(json!({"op":"notificationSettings","sound":true}), true);
+    assert_eq!(snapshot(&mut hub)["notifications"]["sound"], true);
+    hub.call(json!({"op":"demo","enabled":false}), true);
+    assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    assert_eq!(fs::read(home.config()).unwrap(), disk);
+    hub.stop();
+    let mut hub = Hub::start(&home.0);
+    assert_eq!(hub.pet()["theme"], "berry");
+    assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    hub.set("reset", json!(true));
+    assert_eq!(snapshot(&mut hub)["notifications"], expected);
+    hub.stop();
+}

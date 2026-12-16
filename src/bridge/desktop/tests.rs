@@ -372,3 +372,182 @@ fn zcode_attention_without_an_offer_preserves_native_confirmation() {
     assert!(string(&snap["sessions"][0], "replyHint").contains("等待确认"));
     assert!(h.submit(&ordinary).is_err());
 }
+
+pub(super) fn attention(h: &mut Hub, interaction: Value) -> Value {
+    let rows = ztargets(&json!([{
+        "sessionId":ID,"targetKey":"a".repeat(32),"canOpen":true,
+        "cwd":std::env::current_dir().unwrap(),"updated":1,"status":"done",
+        "needsAttention":true,"interactionState":"projectRestricted","interaction":interaction
+    }]))
+    .unwrap();
+    register(h, ZC, CLIENT, rows).unwrap();
+    h.snapshot()["sessions"][0].clone()
+}
+
+#[test]
+fn idle_history_upgrades_in_place_to_a_live_question_without_reordering() {
+    let mut h = fixture();
+    let old = send(&h);
+    let id = string(&old, "id");
+    h.timeline.select(id, 32);
+    let waiting = attention(&mut h, Value::Null);
+    assert_eq!(waiting["id"], id);
+    assert_eq!(waiting["status"], "question");
+    assert_eq!(waiting["nativePending"], true);
+    assert_eq!(waiting["verified"], true);
+    assert_eq!(waiting["readonly"], true);
+    assert_eq!(waiting["canReply"], false);
+    assert_eq!(waiting["canText"], false);
+    assert_eq!(waiting["request"], "");
+    assert!(waiting["queueOrder"].is_u64());
+    assert!(string(&waiting, "replyHint").contains("本机问答"));
+    assert!(h.submit(&old).is_err());
+    assert!(h
+        .submit(&json!({"id":id,"op":"send","request":"","text":"2"}))
+        .is_err());
+    assert!(h.desktop.jobs.is_empty());
+    let again = attention(&mut h, Value::Null);
+    assert_eq!(again["queueOrder"], waiting["queueOrder"]);
+    let card = json!({"id":"d".repeat(32),"offerId":"b".repeat(32),"kind":"question",
+        "summary":"哪个更好笑？选完我接着往下编。","detail":"哪个更好笑？","questionHeader":"选笑话",
+        "options":["笑话 1《AI 懂我》","笑话 2《稳定运行》"],
+        "optionDescriptions":["给一个视频模型","最稳定的部件是所有人的恐惧"],"canText":true,"canSkip":true});
+    let q = attention(&mut h, card.clone());
+    assert_eq!(q["id"], id);
+    assert_eq!(q["queueOrder"], waiting["queueOrder"]);
+    assert_eq!(q["nativeKey"], waiting["nativeKey"]);
+    assert_eq!(q["readonly"], false);
+    assert_ne!(q["nativePending"], true);
+    assert_eq!(q["options"], card["options"]);
+    assert_eq!(q["optionDescriptions"], card["optionDescriptions"]);
+    assert_eq!(q["questionHeader"], "选笑话");
+    assert!(super::super::review::actionable(&q));
+    let answer = json!({"id":id,"op":"send","request":q["request"],"text":q["options"][1]});
+    h.submit(&answer).unwrap();
+    assert!(h.submit(&answer).is_err());
+    let job = &take(&mut h, ZC, CLIENT)["job"];
+    assert_eq!(job["kind"], "answer");
+    assert_eq!(job["offerId"], card["offerId"]);
+    assert_eq!(job["interactionId"], card["id"]);
+    assert_eq!(job["text"], q["options"][1]);
+    assert_eq!(job["sessionId"], ID);
+    assert_eq!(h.timeline.focused_id(), Some(id));
+}
+
+#[test]
+fn original_navigation_has_its_own_receipt_and_cannot_reply_or_consume_the_question() {
+    let mut h = fixture();
+    let card = json!({"id":"d".repeat(32),"kind":"question","detail":"请选择","summary":"请选择","options":["A","B"]});
+    let q = attention(&mut h, card);
+    assert_eq!(q["canOpen"], true);
+    assert!(string(&q, "nativeKey").starts_with("open:"));
+    assert!(!q.to_string().contains(&"a".repeat(32)));
+    let command = json!({"id":q["id"],"op":"openOriginal","nativeKey":q["nativeKey"]});
+    for (field, value) in [
+        ("nativeKey", json!("forged")),
+        ("id", json!("stale")),
+        ("text", json!("A")),
+        ("allow", json!(false)),
+        ("skip", json!(true)),
+        ("request", q["request"].clone()),
+    ] {
+        let mut bad = command.clone();
+        bad[field] = value;
+        assert!(navigation::enqueue(&mut h, &bad).is_err());
+    }
+    navigation::enqueue(&mut h, &command).unwrap();
+    assert!(navigation::enqueue(&mut h, &command).is_err());
+    assert!(!h.desktop.sending());
+    let pending = &h.snapshot()["sessions"][0];
+    assert_eq!(pending["nativeOpen"], "pending");
+    assert_eq!(pending["request"], q["request"]);
+    assert_eq!(pending["readonly"], false);
+    assert!(take(&mut h, ZC, "other")["job"].is_null());
+    let job = &take(&mut h, ZC, CLIENT)["job"];
+    assert_eq!(
+        *job,
+        json!({"kind":"open","requestId":job["requestId"],"sessionId":ID,"targetKey":"a".repeat(32)})
+    );
+    let acked = json!({"sessionId":ID,"requestId":job["requestId"],"status":"accepted"});
+    assert!(ack(&mut h, ZC, CLIENT, &acked));
+    assert!(!ack(&mut h, ZC, CLIENT, &acked));
+    let out = &h.snapshot()["sessions"][0];
+    assert_eq!(out["nativeOpen"], "accepted");
+    assert!(out["delivery"].is_null());
+    assert_eq!(out["request"], q["request"]);
+    assert_eq!(out["lastUser"], q["lastUser"]);
+    h.submit(&json!({"id":q["id"],"op":"send","request":q["request"],"text":"A"}))
+        .unwrap();
+    assert_eq!(take(&mut h, ZC, CLIENT)["job"]["kind"], "answer");
+}
+
+#[test]
+fn original_navigation_rechecks_binding_connection_and_permission_before_dispatch() {
+    for reason in [
+        "rebound",
+        "moved",
+        "restarted",
+        "revoked",
+        "expired",
+        "different-session",
+        "hidden",
+    ] {
+        let mut h = fixture();
+        let row = attention(&mut h, Value::Null);
+        let command = json!({"id":row["id"],"op":"openOriginal","nativeKey":row["nativeKey"]});
+        navigation::enqueue(&mut h, &command).unwrap();
+        let peer = h.desktop.peers.get_mut(ZC).unwrap();
+        let live = peer.sessions.get_mut(ID).unwrap();
+        match reason {
+            "rebound" => live["targetKey"] = json!("c".repeat(32)),
+            "moved" => live["cwd"] = json!(std::env::current_dir().unwrap().parent().unwrap()),
+            "restarted" => peer.generation = "new".into(),
+            "revoked" => live["canOpen"] = json!(false),
+            "expired" => peer.seen = Instant::now() - LEASE,
+            "different-session" => {
+                h.items.get_mut(string(&row, "id")).unwrap().row["sessionId"] = json!("sess_other")
+            }
+            _ => h.hide_child("zcode:sess_z01"),
+        }
+        assert!(take(&mut h, ZC, CLIENT)["job"].is_null(), "{reason}");
+        assert!(navigation::enqueue(&mut h, &command).is_err(), "{reason}");
+        assert!(h.desktop.jobs.is_empty());
+    }
+}
+
+#[test]
+fn navigation_timeout_is_not_replayed_or_counted_as_a_message() {
+    let mut h = fixture();
+    let row = attention(&mut h, Value::Null);
+    let command = json!({"id":row["id"],"op":"openOriginal","nativeKey":row["nativeKey"]});
+    navigation::enqueue(&mut h, &command).unwrap();
+    let job = &take(&mut h, ZC, CLIENT)["job"];
+    assert_eq!(job["kind"], "open");
+    h.desktop.jobs.front_mut().unwrap().until = Instant::now();
+    expire(&mut h);
+    let pending = &h.snapshot()["sessions"][0];
+    assert_eq!(pending["nativeOpen"], "unknown");
+    assert_eq!(pending["nativePending"], true);
+    assert_eq!(pending["queueOrder"], row["queueOrder"]);
+    assert!(pending["delivery"].is_null());
+    assert!(take(&mut h, ZC, CLIENT)["job"].is_null());
+    let late = json!({"sessionId":ID,"requestId":job["requestId"],"status":"accepted"});
+    assert!(!ack(&mut h, ZC, CLIENT, &late));
+}
+
+#[test]
+fn private_form_is_only_an_attention_notice_and_does_not_leak_its_fields() {
+    let mut h = fixture();
+    let rows = ztargets(&json!([{"sessionId":ID,"targetKey":"a".repeat(32),
+        "cwd":std::env::current_dir().unwrap(),"status":"needs_attention"}]))
+    .unwrap();
+    assert_eq!(rows[ID]["needsAttention"], true);
+    assert_ne!(rows[ID]["status"], "done");
+    let private = json!({"id":"d".repeat(32),"kind":"question","detail":"private-form-field",
+        "summary":"private-form-title","options":["A","B"],"isSecret":true});
+    let r = attention(&mut h, private);
+    assert_eq!(r["nativePending"], true);
+    assert_eq!(r["readonly"], true);
+    assert!(string(&r, "replyHint").contains("无法安全展示"));
+    assert!(!h.snapshot().to_string().contains("private-form-"));
+}

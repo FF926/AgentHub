@@ -1,5 +1,11 @@
 //! Event-driven Win32 shell. Callbacks draw the last display list and defer
 //! actions to the main loop. Only the latter owns the mutable view model.
+#[track_caller]
+fn smoke_failure() -> bool {
+    eprintln!("UI check failed at {}", std::panic::Location::caller());
+    false
+}
+
 mod chat;
 mod document;
 mod draw;
@@ -7,6 +13,8 @@ mod kinetics;
 mod layout;
 mod model;
 mod motion;
+mod outline;
+mod tray;
 use draw::*;
 use layout::{MAX_HEIGHT, MAX_WIDTH};
 use model::*;
@@ -67,6 +75,7 @@ enum Page {
     Tasks,
     Settings,
     Appearance,
+    Notifications,
     Connections,
     Usage,
     Start(&'static str),
@@ -101,6 +110,7 @@ enum Cmd {
     Settings,
     Tab(u8),
     Open(Target),
+    Jump(NativeLink),
     Choose(Target, usize),
     Other(Target),
     Skip(Target),
@@ -119,6 +129,9 @@ enum Cmd {
     Pin,
     Pet,
     Appearance,
+    Notifications,
+    Notification(&'static str),
+    PreviewSound,
     PetTheme(&'static str),
     PetMode(&'static str),
     ImportSkin,
@@ -153,6 +166,7 @@ struct PetFrame {
     x: i32,
     y: i32,
     count: u64,
+    numbered: bool,
     sprite: (u8, u8),
     revision: u64,
 }
@@ -192,6 +206,7 @@ struct App {
     pinned: bool,
     offset: usize,
     quiet: bool,
+    alerts: Alerts,
     pet_on: bool,
     pet_frame: Option<PetFrame>,
     motion: motion::Motion,
@@ -200,6 +215,7 @@ struct App {
     position: POINT,
     pet_pos: POINT,
     balloon: Option<Target>,
+    balloon_native: Option<NativeLink>,
     focused: Option<usize>,
 }
 fn wide(s: &str) -> Vec<u16> {
@@ -241,6 +257,15 @@ fn clamp(x: i32, low: i32, high: i32) -> i32 {
 }
 unsafe fn invalidate(h: HWND) {
     InvalidateRect(h, null(), 0);
+}
+unsafe fn redraw_panel(hwnd: HWND) {
+    // Complete the buffered parent and native children in one paint pass.
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+    );
 }
 fn caption(dst: &mut [u16], text: &str) {
     for (slot, c) in dst.iter_mut().zip(text.encode_utf16()) {
@@ -299,8 +324,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             ));
             1
         }
+        TRAY if !pet => {
+            if let Some(action) = tray::command(w, l) {
+                PostMessageW(hwnd, action, 0, 0);
+            }
+            0
+        }
         WM_CONTEXTMENU => {
-            PostMessageW(hwnd, POPUP, 0, 0);
+            PostMessageW(hwnd, POPUP, 1, 0);
             0
         }
         WM_DESTROY => {
@@ -339,7 +370,7 @@ impl App {
         let mut n = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
-            uID: 1,
+            uID: tray::ID,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
             hIcon: self.icon,
@@ -348,7 +379,7 @@ impl App {
         caption(&mut n.szTip, "AgentHub · 单击展开，右键查看菜单");
         if let Some(text) = info {
             n.uFlags |= NIF_INFO;
-            n.dwInfoFlags = NIIF_INFO;
+            n.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
             caption(&mut n.szInfoTitle, "AgentHub");
             caption(&mut n.szInfo, text);
         }
@@ -443,49 +474,6 @@ impl App {
         });
         before
     }
-    // An incoming question can expand the island, but may not grab keyboard
-    // focus, replace an active draft, or dismiss another open request.
-    unsafe fn reveal_prompt(&mut self, before: &Value) {
-        if self.quiet
-            || self.hidden
-            || self.demo() != (before["demo"] == true)
-            || self.press.is_some()
-        {
-            return;
-        }
-        // If the original client already resolved the visible request, the
-        // next card may have been in the queue for some time.
-        let completed = self.expanded
-            && matches!(&self.page, Page::Detail(k)
-                if resolve(before, k).is_some_and(actionable)
-                    && !resolve(&self.snapshot, k).is_some_and(actionable));
-        let key = if completed {
-            prompt_queue(&self.snapshot).into_iter().next()
-        } else {
-            new_prompt(&self.snapshot, before)
-        };
-        let Some(key) = key else {
-            return;
-        };
-        if self.expanded && self.page != Page::Tasks {
-            let Page::Detail(previous) = &self.page else {
-                return;
-            };
-            // A new question can replace the stale "running" view of its
-            // own session, never a live question or a draft being edited.
-            if self.reading
-                || !completed
-                    && (key.id != previous.id
-                        || resolve(&self.snapshot, previous).is_some()
-                        || resolve(before, previous).is_none_or(pending))
-                || self.bound.is_some() && !read_text(self.input).is_empty()
-            {
-                return;
-            }
-        }
-        self.error.clear();
-        self.navigate(Page::Detail(key), false);
-    }
     unsafe fn update(&mut self, conditional: bool) {
         PENDING.store(false, Ordering::Release);
         let before =
@@ -502,47 +490,119 @@ impl App {
             } else {
                 self.snapshot()
             };
-        self.reveal_prompt(&before);
-        if !self.quiet && self.demo() == (before["demo"] == true) {
-            let event = sessions(&self.snapshot)
-                .iter()
-                .filter(|t| {
-                    let status = s(t, "status");
-                    let incoming = t["liveHook"] == true && status != "running";
-                    if !incoming && !pending(t) && !matches!(status, "done" | "error") {
-                        return false;
-                    }
-                    let last = if pending(t) {
-                        resolve(&before, &target(t))
-                    } else {
-                        sessions(&before).iter().find(|v| v["id"] == t["id"])
-                    };
-                    last.map_or(incoming || pending(t), |v| {
-                        v["status"] != t["status"]
-                            || (pending(t) && v["request"] != t["request"])
-                            || (incoming && n(t, "hookAt") > n(v, "hookAt"))
-                    })
-                })
-                .min_by_key(|row| queue_key(row));
-            if let Some(t) = event {
-                self.balloon = Some(target(t));
-                let description = match s(t, "status") {
-                    "question" => "有问题等待回答",
-                    "approval" => "有操作等待审批",
-                    "done" => "本轮已结束",
-                    "stale" => "有新通知",
-                    _ => "任务遇到问题",
-                };
-                let text = format!(
-                    "{} · {}\r\n{description}。点击查看。",
-                    s(t, "agent"),
-                    headline(t)
-                );
-                self.tray(NIM_MODIFY, Some(&text));
-            }
-        }
+        self.deliver_notices(&before, false, false);
         self.refresh();
     }
+
+    /// SND_SYSTEM routes audio through the system sounds mixer. Shell toasts
+    /// have NIIF_NOSOUND so a single event can never ring twice.
+    unsafe fn ring_notice(&self, waiting: bool) -> bool {
+        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_SYSTEM};
+        let alias = if waiting {
+            windows_sys::core::w!("SystemNotification")
+        } else {
+            windows_sys::core::w!("SystemAsterisk")
+        };
+        PlaySoundW(alias, null_mut(), SND_ALIAS | SND_SYSTEM | SND_ASYNC) != 0
+    }
+
+    // Explicit UI commands also fetch snapshots, so both the command path
+    // and the asynchronous update path acknowledge the same event stream.
+    unsafe fn deliver_notices(&mut self, before: &Value, submitted: bool, resuming: bool) {
+        // On unmute the synchronous snapshot can already contain events that
+        // arrived while the settings panel was quiet. Advance silently.
+        let event = self.alerts.observe(&self.snapshot, self.quiet || resuming);
+        self.present_alert(before, submitted, event);
+    }
+
+    unsafe fn present_alert(&mut self, before: &Value, submitted: bool, event: Option<Alert>) {
+        if self.demo() != (before["demo"] == true) {
+            self.balloon = None;
+            self.balloon_native = None;
+            return;
+        }
+        if let Some(form) = self
+            .balloon
+            .as_ref()
+            .and_then(|key| follow_waiting_preview(before, &self.snapshot, key))
+        {
+            self.balloon = Some(form);
+            self.balloon_native = None;
+        }
+        let draft = if self.bound.as_ref() == Some(&self.page) {
+            GetWindowTextLengthW(self.input) != 0
+        } else {
+            self.drafts
+                .get(&self.page)
+                .is_some_and(|text| !text.is_empty())
+        };
+        let busy = self.press.is_some() || self.reading || self.choice.is_some() || draft;
+        // Keep the currently displayed conversation up to date even with
+        // notifications disabled. A preview can turn into a real form after
+        // the host delivers its request token. Never redirect an open draft.
+        let mut resolved = false;
+        if let Page::Detail(key) = &self.page {
+            resolved = self.expanded
+                && resolve(before, key).is_some_and(actionable)
+                && !resolve(&self.snapshot, key).is_some_and(actionable);
+            if !busy {
+                if let Some(next) = follow_notice(before, &self.snapshot, key) {
+                    self.page = Page::Detail(next);
+                    self.choice_base = 0;
+                    self.focused = None;
+                    self.feedback = None;
+                }
+            }
+        }
+        let mut popup_allowed = !busy
+            && !self.hidden
+            && self.error.is_empty()
+            && (!self.expanded || self.page == Page::Tasks || resolved);
+        if (submitted || resolved)
+            && popup_allowed
+            && !self.quiet
+            && notice_option(&self.snapshot, "popupWaiting")
+        {
+            if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
+                self.navigate(Page::Detail(next), false);
+                popup_allowed = false;
+            }
+        }
+        let Some(event) = event else {
+            return;
+        };
+        if event.sound && !self.demo() {
+            self.ring_notice(event.waiting);
+        }
+        if self.expanded && !self.hidden && self.page == Page::Detail(event.key.clone()) {
+            return;
+        }
+        if event.popup && popup_allowed {
+            self.navigate(Page::Detail(event.key), false);
+            return;
+        }
+        if self.demo() {
+            return;
+        }
+        let Some(t) = resolve(&self.snapshot, &event.key) else {
+            return;
+        };
+        self.balloon_native = native_link(t);
+        self.balloon = Some(event.key);
+        let description = match s(t, "status") {
+            _ if t["nativePending"] == true => "请回到原会话处理",
+            "approval" => "有操作等待审批",
+            "question" => "有问题等待回答",
+            _ => "本轮已完成",
+        };
+        let text = format!(
+            "{} · {}\r\n{description}。点击查看。",
+            s(t, "agent"),
+            headline(t)
+        );
+        self.tray(NIM_MODIFY, Some(&text));
+    }
+
     unsafe fn save_draft(&mut self) {
         if let Some(page) = self.bound.as_ref() {
             let text = read_text(self.input);
@@ -629,6 +689,11 @@ impl App {
             && deadline_left(row, wall_ms()) != Some(0)
     }
     unsafe fn refresh(&mut self) {
+        if self.expanded && !self.hidden {
+            if let Page::Detail(key) = &self.page {
+                self.alerts.read(key, &self.snapshot);
+            }
+        }
         self.sync_history();
         self.arm_prompt();
         self.draw_pet(false);
@@ -660,31 +725,19 @@ impl App {
                 || last.strip.3 != f.strip.3
                 || last.panel.map(|v| (v.0, v.1, v.2, v.3)) != f.panel.map(|v| (v.0, v.1, v.2, v.3))
         });
-        if reflow || animate {
-            f.region(self.hwnd, amount);
-        }
         if self.dpi != d {
             let new = font(d, 14);
             self.chat.hide();
             for ctrl in [self.input, self.detail] {
-                SendMessageW(ctrl, WM_SETFONT, new as usize, 1);
+                SendMessageW(ctrl, WM_SETFONT, new as usize, 0);
             }
             DeleteObject(self.font);
             self.font = new;
             self.dpi = d;
         }
         if self.hidden {
+            self.motion.fringe.hide();
             ShowWindow(self.hwnd, SW_HIDE);
-        } else {
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
         }
         if let Some(area) = f.input {
             if self.bound.as_ref() != Some(&self.page) {
@@ -757,9 +810,45 @@ impl App {
             })
         });
         f.focus = self.focused;
-        f.cache_transition(self.motion.panel.moving());
+        let old = bounds(self.hwnd);
+        let reveal = IsWindowVisible(self.hwnd) == 0;
+        let resize = old.right - old.left != w || old.bottom - old.top != h;
+        let present_now = reveal || reflow || animate || resize;
+        // Prepare the first bitmap while the old surface is still on screen,
+        // including when power/accessibility settings suppress the animation.
+        f.cache_transition(!self.hidden && present_now);
+        // Install the new display list BEFORE changing the visible region or
+        // window bounds. Both calls can synchronously dispatch WM_PAINT.
         VIEW.with(|v| v.replace(f));
-        invalidate(self.hwnd);
+        if self.hidden {
+            return;
+        }
+        VIEW.with(|v| {
+            self.motion
+                .fringe
+                .present(&v.borrow(), self.hwnd, amount, x, y)
+        });
+        if reveal || resize || x != old.left || y != old.top {
+            let no_copy = if reveal || resize { SWP_NOCOPYBITS } else { 0 };
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | no_copy,
+            );
+        }
+        self.motion.fringe.show();
+        if present_now {
+            redraw_panel(self.hwnd);
+            if !self.motion.panel.moving() {
+                VIEW.with(|v| v.borrow_mut().cache_transition(false));
+            }
+        } else {
+            invalidate(self.hwnd);
+        }
     }
     fn operation(&mut self, j: Value) -> bool {
         let r = agenthub::request(j);
@@ -997,6 +1086,7 @@ impl App {
             _ => false,
         };
         let handoff = matches!(&c, Cmd::ReturnNative(_));
+        let resuming = self.quiet && c == Cmd::Quiet;
         let focus_editor = matches!(
             c,
             Cmd::Open(_)
@@ -1046,6 +1136,22 @@ impl App {
                 self.page(Page::Detail(key));
                 if let Some(req) = auto {
                     self.operation(req);
+                }
+            }
+            Cmd::Jump(link) => {
+                let request = navigation_request(&self.snapshot, &link);
+                self.save_draft();
+                if request.is_some_and(|j| self.operation(j)) {
+                    self.alerts.read(&link.key, &self.snapshot);
+                } else {
+                    if self.error.is_empty() {
+                        self.error = "原会话已变化，请重新选择。".into();
+                    }
+                    if resolve(&self.snapshot, &link.key).is_some() {
+                        self.page(Page::Detail(link.key));
+                    } else {
+                        self.page(Page::Tasks);
+                    }
                 }
             }
             Cmd::Recheck(key) => {
@@ -1197,6 +1303,17 @@ impl App {
             }
             Cmd::Settings => self.page(Page::Settings),
             Cmd::Appearance => self.page(Page::Appearance),
+            Cmd::Notifications => self.page(Page::Notifications),
+            Cmd::Notification(key) => {
+                if self.page == Page::Notifications {
+                    self.operation(json!({"op":"notificationSettings",(key):!notice_option(&self.snapshot,key)}));
+                }
+            }
+            Cmd::PreviewSound => {
+                if self.page == Page::Notifications && !self.quiet && !self.ring_notice(true) {
+                    self.error = "提示音播放失败，请检查 Windows 声音设置。".into();
+                }
+            }
             Cmd::PetTheme(theme) => {
                 self.operation(json!({"op":"petSettings","theme":theme}));
             }
@@ -1253,7 +1370,10 @@ impl App {
                 }
             }
             Cmd::Back => {
-                if matches!(self.page, Page::Connections | Page::Appearance) {
+                if matches!(
+                    self.page,
+                    Page::Connections | Page::Appearance | Page::Notifications
+                ) {
                     self.page(Page::Settings);
                 } else if self.reading {
                     self.reading = false;
@@ -1434,13 +1554,11 @@ impl App {
             }
         }
         let before = self.snapshot();
-        if handling_prompt && self.page == Page::Tasks && self.error.is_empty() {
-            if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
-                self.navigate(Page::Detail(next), false);
-            }
-        } else {
-            self.reveal_prompt(&before);
-        }
+        self.deliver_notices(
+            &before,
+            handling_prompt && self.page == Page::Tasks,
+            resuming,
+        );
         self.refresh();
         let answering_by_number = matches!(&self.page,Page::Detail(key) if resolve(&self.snapshot,key)
             .is_some_and(|t|t["status"]=="question"&&!choices(t).is_empty()));
@@ -1452,12 +1570,178 @@ impl App {
         }
     }
 
+    // The isolated demo never notifies the OS. Route simulated input changes
+    // through the actual native panel, including the draft and mute guards.
+    unsafe fn reveal_prompt(&mut self, before: &Value) {
+        let event = new_prompt(&self.snapshot, before)
+            .filter(|_| !self.quiet)
+            .map(|key| Alert {
+                key,
+                waiting: true,
+                sound: false,
+                popup: notice_option(&self.snapshot, "popupWaiting"),
+            });
+        self.present_alert(before, false, event);
+    }
+
+    unsafe fn smoke_notifications(&mut self) -> bool {
+        self.act(Cmd::Settings);
+        if !self
+            .layout(96)
+            .hits
+            .iter()
+            .any(|(_, c)| *c == Cmd::Notifications)
+        {
+            return crate::windows::smoke_failure();
+        }
+        self.act(Cmd::Notifications);
+        if self.page != Page::Notifications
+            || !VIEW.with(|v| {
+                v.borrow()
+                    .smoke_named(self.hwnd, "agenthub-notifications.bmp")
+            })
+        {
+            return crate::windows::smoke_failure();
+        }
+        let keys = [
+            "sound",
+            "popupWaiting",
+            "popupDone",
+            "showCounts",
+            "showUsage",
+        ];
+        let prev = self.dock;
+        for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
+            self.dock = dock;
+            for dpi in [96, 144, 192] {
+                let f = self.layout(dpi);
+                for cmd in keys
+                    .map(Cmd::Notification)
+                    .into_iter()
+                    .chain([Cmd::Quiet, Cmd::PreviewSound])
+                {
+                    let Some((r, _)) = f.hits.iter().find(|(_, c)| *c == cmd) else {
+                        return crate::windows::smoke_failure();
+                    };
+                    if f.at(px(dpi, r.0 + r.2 / 2), px(dpi, r.1 + r.3 / 2))
+                        .is_none_or(|i| f.hits[i].1 != cmd)
+                    {
+                        return crate::windows::smoke_failure();
+                    }
+                }
+            }
+        }
+        self.dock = prev;
+        let original = self.snapshot["notifications"].clone();
+        if keys.map(|key| original[key].as_bool()) != [true, true, false, true, true].map(Some) {
+            return crate::windows::smoke_failure();
+        }
+        let full = self.layout(96).strip.2;
+        for key in keys {
+            self.act(Cmd::Notification(key));
+            if !self.error.is_empty() || self.snapshot["notifications"][key] == original[key] {
+                return crate::windows::smoke_failure();
+            }
+        }
+        if self.layout(96).strip.2 >= full || show_badge(&self.snapshot) {
+            return crate::windows::smoke_failure();
+        }
+        for key in keys {
+            self.act(Cmd::Notification(key));
+        }
+        if self.snapshot["notifications"] != original {
+            return crate::windows::smoke_failure();
+        }
+        self.act(Cmd::Quiet);
+        if self
+            .layout(96)
+            .hits
+            .iter()
+            .any(|(_, c)| *c == Cmd::PreviewSound)
+        {
+            return crate::windows::smoke_failure();
+        }
+        self.act(Cmd::Quiet);
+        self.act(Cmd::Back);
+        if self.page != Page::Settings {
+            return crate::windows::smoke_failure();
+        }
+        self.act(Cmd::Back);
+        self.page == Page::Tasks
+    }
+
+    // Both common paths use the real panel. Only the fixture is synthetic.
+    // Never send a prompt, play audio or open a real ZCode session in CI.
+    unsafe fn smoke_zcode_notice(&mut self) -> bool {
+        let original = self.snapshot.clone();
+        let preview = json!({
+            "id":"z-preview","request":"","agent":"ZCode","sourceId":"zcode:sample",
+            "project":"笑话创作","cwd":"D:/demo","status":"question","readonly":true,
+            "nativePending":true,"summary":"等待回答"
+        });
+        let form = json!({
+            "id":"z-form","request":"z-question","agent":"ZCode","sourceId":"zcode:sample",
+            "project":"笑话创作","cwd":"D:/demo","status":"question","readonly":false,
+            "questionHeader":"选笑话","summary":"哪个更好笑？选完我接着往下编。",
+            "options":["笑话 1《AI 懂我》","笑话 2《稳定运行》"],
+            "optionDescriptions":["AI 看穿家庭财政的猫，丈夫败给了一个视频模型","三年不敢重启的服务器，最稳定的部件是集体恐惧"],
+            "canText":true,"canSkip":true,"history":[{"role":"user","text":"讲两个笑话。"}]
+        });
+        let key = target(&form);
+        self.snapshot["sessions"] = json!([form]);
+        self.snapshot["notifications"]["popupWaiting"] = json!(false);
+        self.reveal_prompt(&original);
+        if self.page != Page::Tasks {
+            return crate::windows::smoke_failure();
+        }
+        self.snapshot["notifications"]["popupWaiting"] = json!(true);
+        self.reveal_prompt(&original);
+        if self.page != Page::Detail(key.clone()) {
+            return crate::windows::smoke_failure();
+        }
+        // A previously opened read-only preview should become an answerable
+        // form in place even when a second notification is suppressed.
+        self.snapshot["sessions"] = json!([preview]);
+        self.page = Page::Detail(target(&preview));
+        if self.layout(96).input.is_some() {
+            return crate::windows::smoke_failure();
+        }
+        let hint = self.snapshot.clone();
+        self.snapshot["sessions"] = json!([form]);
+        self.quiet = true;
+        self.present_alert(&hint, false, None);
+        self.quiet = false;
+        if self.page != Page::Detail(key.clone()) {
+            return crate::windows::smoke_failure();
+        }
+        self.refresh();
+        self.smoke_ready();
+        let rendered = self.bound.as_ref() == Some(&self.page)
+            && read_text(self.detail).contains("哪个更好笑")
+            && VIEW.with(|v| {
+                let f = v.borrow();
+                [
+                    Cmd::Choose(key.clone(), 0),
+                    Cmd::Choose(key.clone(), 1),
+                    Cmd::Other(key),
+                ]
+                .iter()
+                .all(|cmd| f.hits.iter().any(|(_, c)| c == cmd))
+                    && f.smoke_named(self.hwnd, "agenthub-zcode.bmp")
+            });
+        self.history_id = None;
+        self.snapshot = original;
+        self.page(Page::Tasks);
+        self.refresh();
+        rendered
+    }
+
     unsafe fn smoke_usage(&mut self) -> bool {
         // These readings are confined to this demo frame. Never probe a
         // real provider in the UI smoke test.
         let original = self.snapshot.clone();
         let Some(rows) = self.snapshot["providers"].as_array_mut() else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         for row in rows {
             match s(row, "agent") {
@@ -1472,13 +1756,13 @@ impl App {
         }
         self.refresh();
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-usage.bmp")) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let usage = self.layout(96);
         if usage.hits.iter().filter(|(_,c)| matches!(c,Cmd::Meter(_))).count() < AGENTS.len()
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("MCP 剩余 0 / 100 次") && text.contains("模型额度未知")))
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("剩余 0") && text.contains("剩余 451"))) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         // Check hit testing at different scale factors without executing a click.
         self.snapshot["demo"] = json!(false);
@@ -1490,14 +1774,14 @@ impl App {
                     .iter()
                     .find(|(_, cmd)| *cmd == Cmd::Refresh(target))
                 else {
-                    return false;
+                    return crate::windows::smoke_failure();
                 };
                 let hit = frame.at(px(dpi, area.0 + area.2 / 2), px(dpi, area.1 + area.3 / 2));
                 if hit
                     .and_then(|i| frame.hits.get(i))
                     .is_none_or(|(_, cmd)| *cmd != Cmd::Refresh(target))
                 {
-                    return false;
+                    return crate::windows::smoke_failure();
                 }
             }
         }
@@ -1541,7 +1825,7 @@ impl App {
             Some((i, ((y << 16) | x) as isize))
         });
         let Some((i, at)) = shot else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         self.focused = Some(i);
         for code in [VK_RETURN, VK_SPACE] {
@@ -1553,14 +1837,14 @@ impl App {
                 ..Default::default()
             }) || resolve(&self.snapshot, a).is_none()
             {
-                return false;
+                return crate::windows::smoke_failure();
             }
         }
         // Simulate the client resolving A and immediately issuing B in
         // the same thread, at the same coordinates. B is local to this test.
         let original = self.snapshot.clone();
         let Some(index) = sessions(&original).iter().position(|r| target(r) == *a) else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         let row = &mut self.snapshot["sessions"][index];
         row["request"] = json!("demo-next");
@@ -1574,7 +1858,7 @@ impl App {
             ..Default::default()
         });
         if self.press.is_some() || self.page != Page::Detail(b.clone()) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.smoke_ready();
         if !VIEW.with(|v| {
@@ -1583,7 +1867,7 @@ impl App {
                 .iter()
                 .any(|(_, c)| *c == Cmd::Approve(b.clone(), true))
         }) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let row = &mut self.snapshot["sessions"][index];
         row["deadlineMs"] = json!(wall_ms());
@@ -1597,13 +1881,13 @@ impl App {
                     .any(|(_, c)| matches!(c, Cmd::Approve(..) | Cmd::ReturnNative(_)))
             })
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         SendMessageW(self.detail, EM_LINESCROLL, 0, 8);
         let top = SendMessageW(self.detail, EM_GETFIRSTVISIBLELINE, 0, 0);
         self.refresh();
         if top <= 0 || SendMessageW(self.detail, EM_GETFIRSTVISIBLELINE, 0, 0) != top {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let old = std::mem::replace(&mut self.snapshot, original);
         self.reveal_prompt(&old);
@@ -1615,8 +1899,12 @@ impl App {
     // CI exercises the actual native controls against isolated data, including
     // two equal project names, a hidden draft, readback, and a single approval.
     unsafe fn smoke_actions(&mut self) -> bool {
-        if !self.demo() || !self.smoke_pet() {
-            return false;
+        if !self.demo()
+            || !self.smoke_pet()
+            || !self.smoke_notifications()
+            || !self.smoke_zcode_notice()
+        {
+            return crate::windows::smoke_failure();
         }
         let find = |status: &str| {
             sessions(&self.snapshot)
@@ -1625,11 +1913,11 @@ impl App {
                 .map(target)
         };
         let (Some(q), Some(a)) = (find("question"), find("approval")) else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         self.act(Cmd::Fold);
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp")) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         // Validate input-free, nonactivating hover previews on each docking edge.
         let old_dock = self.dock;
@@ -1644,7 +1932,7 @@ impl App {
                     a.0 < 0 || a.1 < 0 || a.0 + a.2 > tip.width || a.1 + a.3 > tip.height
                 })
             {
-                return false;
+                return crate::windows::smoke_failure();
             }
         }
         self.dock = old_dock;
@@ -1691,7 +1979,7 @@ impl App {
         });
         let shown = Page::Detail(target(&sample));
         let Some(rows) = self.snapshot["sessions"].as_array_mut() else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         rows.push(sample);
         self.page(shown.clone());
@@ -1700,7 +1988,7 @@ impl App {
             || self.chat_target.is_none()
             || self.rendered.is_some()
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let example = "把变化最明显的区域标在地图上。";
         SetWindowTextW(self.input, wide(example).as_ptr());
@@ -1708,11 +1996,11 @@ impl App {
         self.chat.scroll(-4);
         let earlier = self.chat.first();
         if end <= 0 || earlier >= end {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.refresh();
         if self.chat.first() != earlier || read_text(self.input) != example {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.chat.bottom();
         let actions = self.layout(self.dpi);
@@ -1721,7 +2009,7 @@ impl App {
             .iter()
             .any(|(_, c)| matches!(c, Cmd::New | Cmd::Project(_) | Cmd::WithContext(_)))
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         for action in ["copy", "latest", "earlier"] {
             let exists = actions.hits.iter().any(|(_, cmd)| {
@@ -1733,11 +2021,11 @@ impl App {
                 )
             });
             if !exists {
-                return false;
+                return crate::windows::smoke_failure();
             }
         }
         if self.chat.first() <= earlier {
-            return false;
+            return crate::windows::smoke_failure();
         }
         // Switch the same in-memory conversation to a verified desktop target.
         // Inspect controls without submitting, saving files or touching the clipboard.
@@ -1745,7 +2033,7 @@ impl App {
             .as_array_mut()
             .and_then(|rows| rows.last_mut())
         else {
-            return false;
+            return crate::windows::smoke_failure();
         };
         sample["relay"] = json!("desktop");
         sample["verified"] = json!(true);
@@ -1773,7 +2061,7 @@ impl App {
             || !formatted.contains("水面变化汇总")
             || read_text(self.input) != example
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let actions = self.layout(self.dpi);
         for action in ["source", "copy", "save", "send"] {
@@ -1786,11 +2074,11 @@ impl App {
                         | ("send", Cmd::Send(_))
                 )
             }) {
-                return false;
+                return crate::windows::smoke_failure();
             }
         }
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp")) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.bound = None;
         self.page = Page::Tasks;
@@ -1800,7 +2088,7 @@ impl App {
         self.reveal_prompt(&empty);
         self.quiet = false;
         if self.page != Page::Tasks {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let mut prior = self.snapshot.clone();
         prior["sessions"]
@@ -1809,11 +2097,11 @@ impl App {
             .retain(|v| target(v) != q);
         self.reveal_prompt(&prior);
         if self.page != Page::Detail(q.clone()) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.refresh();
         if self.rendered.is_none() || self.bound.is_none() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         // The chosen row must remain bound to the original nonce and retain
         // the custom draft when the user returns to the text form.
@@ -1827,24 +2115,24 @@ impl App {
         };
         let right = key(VK_2);
         if !self.prompt_key(&right, VK_2, false) || self.choice != Some(1) || self.bound.is_some() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.smoke_ready();
         let mut held = key(VK_RETURN);
         held.lParam = 1 << 30;
         if !self.prompt_key(&held, VK_RETURN, false) || resolve(&self.snapshot, &q).is_none() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-question.bmp")) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::NextPrompt(q.clone()));
         if self.page != Page::Detail(a.clone()) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::NextPrompt(a.clone()));
         if self.page != Page::Detail(q.clone()) || read_text(self.input) != "自己的选项" {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let stale = Target {
             id: q.id.clone(),
@@ -1852,27 +2140,49 @@ impl App {
         };
         self.act(Cmd::Skip(stale));
         if self.error.is_empty() || resolve(&self.snapshot, &q).is_none() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Open(q.clone()));
         let draft = "先重试 3 次，仍然失败就记录图幅编号。";
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.act(Cmd::Fold);
         if self.expanded || resolve(&self.snapshot, &q).is_none() {
-            return false;
+            return crate::windows::smoke_failure();
+        }
+        // A completion with auto-open enabled must not steal the folded
+        // editor or replace the user's unfinished answer.
+        let Some(done) = sessions(&self.snapshot)
+            .iter()
+            .find(|row| row["status"] == "done")
+            .map(target)
+        else {
+            return crate::windows::smoke_failure();
+        };
+        self.present_alert(
+            &self.snapshot.clone(),
+            false,
+            Some(Alert {
+                key: done,
+                waiting: false,
+                sound: false,
+                popup: true,
+            }),
+        );
+        if self.expanded || self.page != Page::Detail(q.clone()) {
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Fold);
         self.update(true);
         if read_text(self.input) != draft {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Usage);
         if !self.smoke_usage() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Open(q.clone()));
         if read_text(self.input) != draft {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.smoke_ready();
         self.act(Cmd::Send(Page::Detail(q.clone())));
@@ -1880,55 +2190,113 @@ impl App {
             || resolve(&self.snapshot, &q).is_some()
             || self.page != Page::Detail(a.clone())
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         if !self.smoke_approval(&a) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let changed = "注入的过期请求";
         SetWindowTextW(self.detail, wide(changed).as_ptr());
         self.act(Cmd::Approve(a.clone(), true));
         if self.error.is_empty() || resolve(&self.snapshot, &a).is_none() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.detail_value.clear();
         self.refresh();
         self.act(Cmd::Approve(a.clone(), false));
         self.error.is_empty() && resolve(&self.snapshot, &a).is_none()
     }
-    unsafe fn popup(&mut self) {
+    unsafe fn tray_menu(&self, context: Option<Target>) -> Option<(HMENU, Vec<(String, Cmd)>)> {
         let menu = CreatePopupMenu();
-        let p = cursor();
-        let commands = [
-            ("显示会话", Cmd::Tab(0)),
-            ("查看用量", Cmd::Usage),
-            ("悬浮窗设置", Cmd::Settings),
-            (
-                if self.pet_on {
-                    "隐藏桌宠"
-                } else {
-                    "显示桌宠"
-                },
-                Cmd::Pet,
-            ),
-            (
-                if self.quiet {
-                    "启用通知"
-                } else {
-                    "静音通知"
-                },
-                Cmd::Quiet,
-            ),
-            ("自由悬浮", Cmd::Dock(Dock::Free)),
-            ("顶部吸附", Cmd::Dock(Dock::Top)),
-            ("左侧停靠", Cmd::Dock(Dock::Left)),
-            ("右侧停靠", Cmd::Dock(Dock::Right)),
-            ("最小化到托盘", Cmd::Hide),
-            ("退出 AgentHub", Cmd::Quit),
-        ];
-        for (i, (text, _)) in commands.iter().enumerate() {
-            AppendMenuW(menu, MF_STRING, i + 1, wide(text).as_ptr());
+        if menu.is_null() {
+            return None;
         }
+        let mut commands = Vec::new();
+        let selected = match &self.page {
+            Page::Detail(key) if resolve(&self.snapshot, key).is_some() => Some(key.clone()),
+            _ => None,
+        };
+        let destination = context
+            .or_else(|| selected.clone().filter(|_| self.expanded && !self.hidden))
+            .or_else(|| inbox_target(&self.snapshot, &self.alerts))
+            .or(selected)
+            .or_else(|| self.balloon.clone());
+        if let Some(row) = destination
+            .as_ref()
+            .and_then(|k| resolve(&self.snapshot, k))
+        {
+            let title = headline(row)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(23)
+                .collect::<String>()
+                .replace('&', "&&");
+            let (label, action) = if let Some(link) = native_link(row) {
+                ("回到原会话", Cmd::Jump(link))
+            } else {
+                ("查看会话详情", Cmd::Open(target(row)))
+            };
+            commands.push((format!("{label}  ·  {title}"), action));
+        }
+        commands.extend(
+            [
+                ("显示会话", Cmd::Tab(0)),
+                ("查看用量", Cmd::Usage),
+                ("悬浮窗设置", Cmd::Settings),
+                ("通知设置", Cmd::Notifications),
+                (
+                    if self.pet_on {
+                        "隐藏桌宠"
+                    } else {
+                        "显示桌宠"
+                    },
+                    Cmd::Pet,
+                ),
+                (
+                    if self.quiet {
+                        "启用通知"
+                    } else {
+                        "静音通知"
+                    },
+                    Cmd::Quiet,
+                ),
+                ("自由悬浮", Cmd::Dock(Dock::Free)),
+                ("顶部吸附", Cmd::Dock(Dock::Top)),
+                ("左侧停靠", Cmd::Dock(Dock::Left)),
+                ("右侧停靠", Cmd::Dock(Dock::Right)),
+                ("最小化到托盘", Cmd::Hide),
+                ("退出 AgentHub", Cmd::Quit),
+            ]
+            .map(|(name, cmd)| (name.to_owned(), cmd)),
+        );
+        for (i, (text, _)) in commands.iter().enumerate() {
+            if AppendMenuW(menu, MF_STRING, i + 1, wide(text).as_ptr()) == 0 {
+                DestroyMenu(menu);
+                return None;
+            }
+        }
+        Some((menu, commands))
+    }
+    unsafe fn popup(&mut self, on_panel: bool) {
+        let context = if on_panel && self.expanded && !self.hidden {
+            let mut p = cursor();
+            ScreenToClient(self.hwnd, &mut p);
+            VIEW.with(|v| {
+                let frame = v.borrow();
+                match &frame.hits[frame.at(p.x, p.y)?].1 {
+                    Cmd::Jump(link) => Some(link.key.clone()),
+                    Cmd::Open(key) => Some(key.clone()),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let Some((menu, commands)) = self.tray_menu(context) else {
+            self.alert_open(false);
+            return;
+        };
+        let p = cursor();
         SetForegroundWindow(self.hwnd);
         let i = TrackPopupMenu(
             menu,
@@ -1939,6 +2307,9 @@ impl App {
             self.hwnd,
             null(),
         );
+        // Release the foreground menu loop even after the user dismisses it.
+        // Otherwise the next notification-area menu can close immediately.
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
         if i > 0 {
             if let Some((_, cmd)) = commands.get(i as usize - 1) {
@@ -1947,17 +2318,46 @@ impl App {
         }
     }
     unsafe fn alert_open(&mut self, notify: bool) {
-        let key = if notify {
-            self.balloon.clone()
-        } else {
-            first_pending(&self.snapshot)
-        };
+        if notify {
+            if let Some(key) = self
+                .balloon
+                .clone()
+                .filter(|k| resolve(&self.snapshot, k).is_some())
+            {
+                if let Some(link) =
+                    notification_link(&self.snapshot, &key, self.balloon_native.as_ref())
+                {
+                    self.act(Cmd::Jump(link));
+                    return;
+                }
+                if self.page == Page::Detail(key.clone()) {
+                    self.hidden = false;
+                    self.pinned = true;
+                    self.expanded = true;
+                    self.refresh();
+                } else {
+                    self.act(Cmd::Open(key));
+                }
+            } else {
+                // A stale notification is never a shortcut to a different
+                // request, even if another card happens to head the queue.
+                self.page(Page::Tasks);
+                self.tab = 0;
+                self.offset = 0;
+                self.error = "通知对应的会话已变化，请重新选择。".into();
+                self.refresh();
+            }
+            SetForegroundWindow(self.hwnd);
+            return;
+        }
+        let key =
+            inbox_target(&self.snapshot, &self.alerts).or_else(|| first_pending(&self.snapshot));
         // A passive log view should not hide a real request when the pet
         // is clicked. Preserve an explicitly selected card or an editor.
         let live = key
             .as_ref()
             .and_then(|k| resolve(&self.snapshot, k))
-            .is_some_and(actionable);
+            .is_some_and(|r| waiting_notice(r) || r["status"] == "done");
         let draft = self.drafts.contains_key(&self.page)
             || self.bound.as_ref() == Some(&self.page) && !read_text(self.input).is_empty();
         let stay = match &self.page {
@@ -2033,6 +2433,11 @@ impl App {
                             0,
                             SWP_NOSIZE | SWP_NOACTIVATE,
                         );
+                        if !pet {
+                            self.motion
+                                .fringe
+                                .align(p.origin.left + dx, p.origin.top + dy);
+                        }
                     }
                 } else if !pet {
                     KillTimer(self.hwnd, AUTO_CLOSE);
@@ -2112,7 +2517,9 @@ impl App {
                         self.preview = Some(name);
                         self.refresh();
                     }
-                } else if !self.expanded && matches!(hit(), Some(Cmd::Tab(_) | Cmd::Toggle)) {
+                } else if !self.expanded
+                    && matches!(hit(), Some(Cmd::Tab(_) | Cmd::Toggle | Cmd::Open(_)))
+                {
                     self.preview = None;
                     self.page = Page::Tasks;
                     self.expanded = true;
@@ -2320,12 +2727,9 @@ impl App {
         }
         match m.message {
             CHANGE => self.update(m.wParam == 0),
-            TRAY => match m.lParam as u32 {
-                WM_LBUTTONUP | NIN_SELECT => self.alert_open(false),
-                NIN_BALLOONUSERCLICK => self.alert_open(true),
-                WM_RBUTTONUP | WM_CONTEXTMENU => self.popup(),
-                _ => {}
-            },
+            // Posted and synchronous callbacks both pass through WndProc.
+            TRAY => return false,
+            tray::OPEN_BALLOON => self.alert_open(true),
             REOPEN => self.alert_open(false),
             TRAY_LOST => {
                 self.tray(NIM_ADD, None);
@@ -2338,7 +2742,7 @@ impl App {
                 }
             }
             HIDE => self.act(Cmd::Hide),
-            POPUP => self.popup(),
+            POPUP => self.popup(m.wParam == 1),
             WM_KEYDOWN => return self.key(m),
             WM_MOUSEWHEEL
                 if m.hwnd == self.input
@@ -2414,6 +2818,21 @@ unsafe fn confirm(hwnd: HWND, text: &str) -> bool {
 }
 unsafe fn place_child(h: HWND, a: Area, d: i32) {
     let r = a.scaled(d);
+    let mut old = bounds(h);
+    MapWindowPoints(
+        null_mut(),
+        GetParent(h),
+        (&mut old as *mut RECT).cast::<POINT>(),
+        2,
+    );
+    if IsWindowVisible(h) != 0
+        && old.left == r.left
+        && old.top == r.top
+        && old.right == r.right
+        && old.bottom == r.bottom
+    {
+        return;
+    }
     SetWindowPos(
         h,
         null_mut(),
@@ -2421,8 +2840,9 @@ unsafe fn place_child(h: HWND, a: Area, d: i32) {
         r.top,
         r.right - r.left,
         r.bottom - r.top,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW | SWP_NOCOPYBITS,
     );
+    invalidate(h);
 }
 unsafe fn folder(hwnd: HWND) -> Option<String> {
     let mut name = [0u16; 260];
@@ -2499,7 +2919,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
             null(),
         )
     };
-    let hwnd = popup("AgentHub", 0);
+    let hwnd = popup("AgentHub", WS_EX_COMPOSITED);
     let pet = popup("AgentHub 桌面宠物", WS_EX_LAYERED | WS_EX_NOACTIVATE);
     if hwnd.is_null() || pet.is_null() {
         return None;
@@ -2567,6 +2987,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         pinned: true,
         offset: 0,
         quiet: false,
+        alerts: Alerts::default(),
         pet_on: demo_launch && !smoke,
         pet_frame: None,
         motion: motion::Motion::new(hwnd, smoke),
@@ -2581,6 +3002,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
             y: wa.bottom - 198,
         },
         balloon: None,
+        balloon_native: None,
         focused: None,
     };
     let handle = hwnd as usize;
@@ -2590,6 +3012,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         }
     });
     TASKBAR.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+    // Establish the baseline before init can publish a live pending form.
+    app.alerts.observe(&app.snapshot, true);
     if !smoke {
         if !demo_launch {
             app.operation(json!({"op":"init"}));
@@ -2599,8 +3023,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         }
         app.tray(NIM_ADD, None);
     }
-    app.snapshot();
-    app.refresh();
+    app.update(false);
     Some(app)
 }
 
@@ -2643,6 +3066,9 @@ pub fn run() {
             }
             if !app.smoke_actions() {
                 std::process::exit(4)
+            }
+            if !app.smoke_tray() {
+                std::process::exit(5)
             }
             DestroyWindow(app.hwnd);
         } else {

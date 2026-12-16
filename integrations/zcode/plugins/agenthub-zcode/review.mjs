@@ -1,7 +1,7 @@
 // ZCode's process hook is a separate, one-shot responder. No stdin data goes
 // on the command line; the host kills this process if its UI responds first.
 import { isAbsolute } from 'node:path';
-import { cardsFor, contentFor, answerFor, sensitive } from './interactions.mjs';
+import { cardsFor, contentFor, answerFor, sensitive, unanswered } from './interactions.mjs';
 import { connect } from './transport.mjs';
 
 const object = x => x && typeof x === 'object' && !Array.isArray(x);
@@ -43,8 +43,8 @@ export async function review(data, attach = connect) {
         const ask = toolName === 'AskUserQuestion';
         // No MCP forms, plan-mode transitions, full-access grants, edits of
         // existing answers, or approval of an operation we cannot render.
-        if (ask ? input.answers != null || input.annotations != null || input.sensitive ||
-            Object.keys(input).some(k => !['questions','metadata'].includes(k)) :
+        if (ask ? !unanswered(input) || input.sensitive ||
+            Object.keys(input).some(k => !['questions','metadata','answers','annotations'].includes(k)) :
             !allowedTool(toolName, input)) return {};
         const payload = ask ? { kind: 'userInput', toolName, questions: input.questions } :
             { kind: 'permission', toolName, summary: toolName + ' 请求本次授权', detail: input, reason: data.reason };

@@ -9,6 +9,10 @@ const plain = (value, max) => typeof value === 'string' && value.trim().length >
     value.length <= max && !hidden.test(value) && !privateText.test(value);
 const identifier = s => typeof s === 'string' && s.length > 0 && s.length <= 200 && !/[\s\u0000-\u001f]/.test(s);
 const record = x => x && typeof x === 'object' && !Array.isArray(x);
+// The list pump does not include project. Compare the entire host/task
+// address here; a submission must still match the catalog's full project.
+const address = ref => JSON.stringify([ref.kind, ref.sourceServerId, ref.workspacePath,
+    ref.workspaceIdentity, ref.sessionId]);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
 
 // Never forward a nested secret, including fields serialized as JSON where
@@ -20,6 +24,11 @@ export function sensitive(value, depth = 0) {
         /^(?:sensitive|isSecret)$/i.test(key) && child != null && child !== false ||
         /^(?:authorization|cookie|token|secret|api[_-]?key|password|passwd|access_?token|refresh_?token|client_?secret|access_?key|private_?key)$/i.test(key) ||
         sensitive(child, depth + 1));
+}
+
+export function unanswered(input) {
+    return record(input) && ['answers','annotations'].every(k =>
+        input[k] == null || (record(input[k]) && Object.keys(input[k]).length === 0));
 }
 
 // Use the host request identity, never the title or text, so both ways of
@@ -50,6 +59,10 @@ export function cardsFor(sessionId, requestId, toolCallId, payload) {
             canText: false, canSkip: false, questionIndex: 1, questionCount: 1 }];
     }
     if (payload.kind !== 'userInput' || payload.toolName !== 'AskUserQuestion') return;
+    // An unanswered form can contain empty annotation/answer objects.
+    // Do not overwrite prefilled answers or native per-question drafts.
+    if (payload.input && !unanswered(payload.input) || payload.answerDrafts &&
+        (!record(payload.answerDrafts) || Object.keys(payload.answerDrafts).length)) return;
     const { questions } = payload;
     if (!Array.isArray(questions) || !questions.length || questions.length > 4 ||
         new Set(questions.map(q => q?.question)).size !== questions.length) return;
@@ -138,7 +151,12 @@ function nativeReview(sessionId, item) {
 // This is an event subscription, never a poll of all the chat histories.
 // Stay within ZCode's limit of eight live session mirrors per plugin.
 export function subscriptions(api, wake, timers = globalThis) {
-    const active = new Map(), answered = new Set(), attention = new Set();
+    const active = new Map(), answered = new Set(), live = new Map();
+    const canReview = typeof api?.onDidChangeInteractions === 'function' &&
+        typeof api.resolveInteraction === 'function';
+    const status = item => item.status === 'needs_attention' ? item.status :
+        live.get(address(item.session)) ?? item.status;
+    const waiting = ref => live.get(address(ref)) === 'needs_attention';
     const list = {};
     let closed = false;
     const dispose = sub => { try { sub?.dispose(); } catch { /* already disposed */ } };
@@ -159,7 +177,10 @@ export function subscriptions(api, wake, timers = globalThis) {
         const fail = reason => {
             if (!valid()) return;
             stop(state);
-            if (state === list) attention.clear();
+            if (state === list) live.clear();
+            else state.reason = reason?.code === 'forbidden' ? 'projectRestricted' :
+                ['not-declared', 'incompatible'].includes(reason?.code) ? 'unsupported' :
+                reason?.code === 'invalid-input' ? 'incompatible' : 'unavailable';
             // Permission failures and bad protocol events need user or host
             // action. In particular, normal projects can return 'forbidden'.
             const attempt = state.attempt ?? 0;
@@ -191,14 +212,15 @@ export function subscriptions(api, wake, timers = globalThis) {
             if (!valid()) dispose(lease.subscription); // synchronous failure
         } catch (err) { fail(err); }
     }
-    function remove(id) {
+    function remove(ref) {
+        const id = ref.sessionId;
         const state = active.get(id);
-        if (state) {
+        if (state?.address === address(ref)) {
             active.delete(id);
             stop(state);
             wake();
         }
-        attention.delete(id);
+        live.delete(address(ref));
     }
     function changed(event, lease) {
         if (!event || !['snapshot', 'delta'].includes(event.kind)) return false;
@@ -206,17 +228,16 @@ export function subscriptions(api, wake, timers = globalThis) {
             if (event.rev <= lease.revision) return true;
             lease.revision = event.rev;
         }
-        const previous = new Set(attention);
-        if (event.kind === 'snapshot') attention.clear();
-        for (const ref of event.removed ?? []) remove(ref.sessionId);
+        const previous = new Map(live);
+        if (event.kind === 'snapshot') live.clear();
+        for (const ref of event.removed ?? []) if (ref?.sessionId) remove(ref);
         for (const row of (event.sessions ?? event.upserted ?? [])) {
-            const id = row?.session?.sessionId;
-            if (!id) continue;
-            if (row.archived || !['running', 'needs_attention'].includes(row.status)) remove(id);
-            else if (row.status === 'needs_attention') attention.add(id);
-            else attention.delete(id);
+            const ref = row?.session;
+            if (ref?.kind !== 'app' || !ref.sessionId) continue;
+            if (row.archived || !['running', 'needs_attention'].includes(row.status)) remove(ref);
+            else live.set(address(ref), row.status);
         }
-        if (attention.size !== previous.size || [...attention].some(id => !previous.has(id))) wake();
+        if (live.size !== previous.size || [...live].some(([k,v]) => previous.get(k) !== v)) wake();
         return true;
     }
     function observe(id, state) {
@@ -231,34 +252,40 @@ export function subscriptions(api, wake, timers = globalThis) {
                     incoming.sensitive, incoming.isSecret, incoming.payload]);
                 lease.epoch = event.logEpoch;
                 lease.revision = event.revision;
-                if (fingerprint === lease.fingerprint) return true;
+                if (fingerprint === lease.fingerprint && !state.reason) return true;
                 lease.fingerprint = fingerprint;
+                const oldReason = state.reason;
                 state.review = incoming && nativeReview(id, incoming);
+                state.reason = incoming && !state.review ? 'incompatible' : undefined;
                 if (state.review && answered.has(state.review.cards[0].id)) state.review = undefined;
-                if (old || state.review) wake();
+                if (old || state.review || oldReason !== state.reason) wake();
                 return true;
             });
     }
-    function sync(candidates, targetKey) {
-        if (closed || typeof api.onDidChangeInteractions !== 'function' ||
-            typeof api.resolveInteraction !== 'function') return;
+    function watchList() {
+        if (closed) return;
         if (typeof api.onDidChangeList === 'function') {
             subscribe(list, (update, fail) => api.onDidChangeList(update, fail), changed);
-            if (closed) return;
         }
-        const priority = row => row.status === 'needs_attention' || attention.has(row.session.sessionId);
-        const desired = new Map(candidates.filter(row => ['running', 'needs_attention'].includes(row.status))
+    }
+    function sync(candidates, targetKey) {
+        watchList();
+        if (closed || !canReview) return;
+        // listSessions reports persisted task state (often idle/unknown while
+        // the host is blocked). onDidChangeList is the live controller view.
+        // Treat its waiting signal as a reason to subscribe, never as an answer.
+        const priority = row => status(row) === 'needs_attention';
+        const desired = new Map(candidates.filter(row => ['running', 'needs_attention'].includes(status(row)))
             .sort((a,b) => Number(priority(b)) - Number(priority(a))).slice(0, 8)
-            .map(row => [row.session.sessionId, targetKey(row.session)]));
+            .map(row => [row.session.sessionId, row.session]));
         for (const [id, state] of active) {
-            if (state.key !== desired.get(id)) {
+            if (!desired.has(id) || state.key !== targetKey(desired.get(id))) {
                 active.delete(id);
                 stop(state);
-                if (!desired.has(id)) attention.delete(id);
             }
         }
-        for (const [id,key] of desired) {
-            if (!active.has(id)) active.set(id, { key });
+        for (const [id,ref] of desired) {
+            if (!active.has(id)) active.set(id, { key: targetKey(ref), address: address(ref) });
             observe(id, active.get(id));
         }
     }
@@ -305,7 +332,9 @@ export function subscriptions(api, wake, timers = globalThis) {
         stop(list);
         for (const state of active.values()) stop(state);
         active.clear();
-        attention.clear();
+        live.clear();
     }
-    return { sync, card, answer, close, waiting: id => attention.has(id) };
+    const reason = id => !canReview ? 'unsupported' :
+        active.has(id) ? active.get(id).reason ?? 'waiting' : 'unavailable';
+    return { sync, watchList, card, answer, close, waiting, status, reason };
 }

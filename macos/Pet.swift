@@ -177,7 +177,7 @@ enum PetArtwork {
 
 @MainActor
 struct Companion: View {
-    let hub: HubState
+    @ObservedObject var hub: HubState
     @ObservedObject var player: PetPlayer
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @State private var lifted = false
@@ -197,7 +197,10 @@ struct Companion: View {
                 .frame(width: 96, height: 96)
                 .offset(y: lifted && animate ? -4 : 0)
                 .animation(animate ? .easeOut(duration: 0.15) : nil, value: lifted)
-            if badge.count > 0 {
+            if badge.count > 0 && !hub.snapshot.options.showCounts {
+                Circle().fill(Color.honey).frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
+            } else if badge.count > 0 {
                 Text(badge.count > 99 ? "99+" : String(badge.count))
                     .font(.system(size: 12, weight: .bold)).monospacedDigit()
                     .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)

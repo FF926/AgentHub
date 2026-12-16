@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 
 pub(super) struct Motion {
     pub panel: Panel,
+    pub(super) fringe: Fringe,
     pub system_reduced: bool,
     pub system_eco: bool,
     power_notify: HPOWERNOTIFY,
@@ -39,6 +40,7 @@ impl Motion {
     pub unsafe fn new(hwnd: HWND, smoke: bool) -> Self {
         let mut state = Self {
             panel: Panel::new(),
+            fringe: Fringe::new(hwnd),
             system_reduced: false,
             system_eco: false,
             power_notify: RegisterPowerSettingNotification(
@@ -154,10 +156,18 @@ impl App {
                 self.refresh();
                 return;
             }
+        }
+        let pos = bounds(self.hwnd);
+        VIEW.with(|v| {
+            self.motion
+                .fringe
+                .present(&v.borrow(), self.hwnd, amount, pos.left, pos.top)
+        });
+        self.motion.fringe.show();
+        redraw_panel(self.hwnd);
+        if !panel.moving() {
             VIEW.with(|v| v.borrow_mut().cache_transition(false));
         }
-        VIEW.with(|v| v.borrow().region(self.hwnd, amount));
-        invalidate(self.hwnd);
     }
 
     pub(super) unsafe fn wake_pet(&mut self) {
@@ -209,6 +219,7 @@ impl App {
             x: clamp(self.pet_pos.x, r.left, r.right - w),
             y: clamp(self.pet_pos.y, r.top, r.bottom - h),
             count,
+            numbered: show_badge(&self.snapshot),
             sprite: self.motion.sprite,
             revision: n(pet, "revision"),
         };
@@ -217,7 +228,9 @@ impl App {
         }
         let mut frame = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
         frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
-        if count != 0 {
+        if count != 0 && !key.numbered {
+            frame.fill(Area(8, 7, 10, 10), 5, AMBER);
+        } else if count != 0 {
             let label = if count > 99 {
                 "99+".to_owned()
             } else {
@@ -292,34 +305,45 @@ impl App {
         self.pet_on = true;
         self.snapshot["pet"] = json!({"pose":1,"count":0,"revision":1,"mode":"reduced"});
         if !self.draw_pet(false) || self.pet_frame.is_none() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.draw_pet(false); // settle a per-monitor DPI change
         if (0..100).any(|_| self.draw_pet(false)) || !PET_VIEW.with(|v| v.borrow().smoke_sprite()) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         for pose in [2, 3, 4] {
             self.snapshot["pet"]["pose"] = json!(pose);
             if !self.draw_pet(false) || self.pet_frame.is_none_or(|f| f.sprite != (pose, 0)) {
-                return false;
+                return crate::windows::smoke_failure();
             }
         }
         self.snapshot["pet"]["count"] = json!(2);
         if !self.draw_pet(false) || self.draw_pet(false) {
-            return false;
+            return crate::windows::smoke_failure();
         }
+        let original_notifications = self.snapshot["notifications"].clone();
+        for numbered in [false, true] {
+            self.snapshot["notifications"]["showCounts"] = json!(numbered);
+            if !self.draw_pet(false)
+                || self.pet_frame.is_none_or(|f| f.numbered != numbered)
+                || self.draw_pet(false)
+            {
+                return crate::windows::smoke_failure();
+            }
+        }
+        self.snapshot["notifications"] = original_notifications;
         self.snapshot["pet"]["revision"] = json!(2);
         if !self.draw_pet(false) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.pet_frame.as_mut().unwrap().dpi += 1;
         if !self.draw_pet(false) {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.hidden = true;
         self.draw_pet(false);
         if self.pet_frame.is_some() || IsWindowVisible(self.pet) != 0 {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.hidden = false;
         self.snapshot();
@@ -330,16 +354,18 @@ impl App {
             .iter()
             .any(|(_, cmd)| *cmd == Cmd::Appearance)
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Appearance);
         self.act(Cmd::PetTheme("ocean"));
         self.act(Cmd::PetMode("eco"));
-        if self.snapshot["pet"]["theme"] != "ocean"
+        if !self.motion.fringe.smoke(self.hwnd)
+            || self.snapshot["pet"]["theme"] != "ocean"
             || self.snapshot["pet"]["mode"] != "eco"
             || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pet.bmp"))
+            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-edges.bmp"))
         {
-            return false;
+            return crate::windows::smoke_failure();
         }
         let old = self.dock;
         for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
@@ -347,7 +373,7 @@ impl App {
             for dpi in [96, 144, 192] {
                 let f = self.layout(dpi);
                 if !f.smoke_reveal() {
-                    return false;
+                    return crate::windows::smoke_failure();
                 }
                 for target in [
                     Cmd::Pet,
@@ -357,11 +383,11 @@ impl App {
                     Cmd::ResetSkin,
                 ] {
                     let Some((area, _)) = f.hits.iter().find(|(_, c)| *c == target) else {
-                        return false;
+                        return crate::windows::smoke_failure();
                     };
                     let hit = f.at(px(dpi, area.0 + area.2 / 2), px(dpi, area.1 + area.3 / 2));
                     if hit.is_none_or(|i| f.hits[i].1 != target) {
-                        return false;
+                        return crate::windows::smoke_failure();
                     }
                 }
             }
@@ -369,12 +395,12 @@ impl App {
         self.dock = old;
         self.act(Cmd::ResetSkin);
         if self.snapshot["pet"]["theme"] != "classic" || self.snapshot["pet"]["mode"] != "auto" {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Pet);
         self.act(Cmd::Back);
         if self.page != Page::Settings || self.pet_frame.is_some() {
-            return false;
+            return crate::windows::smoke_failure();
         }
         self.act(Cmd::Back);
         self.page == Page::Tasks

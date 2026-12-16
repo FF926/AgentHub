@@ -89,10 +89,16 @@ fn build(data: &Value) -> Option<Vec<Value>> {
         Some(())
     };
     if tool == "AskUserQuestion" {
+        // The native projection may include empty maps before the first
+        // answer. Never replace a populated or unrecognised host response.
         if input
             .as_object()?
-            .keys()
-            .any(|k| !matches!(k.as_str(), "questions" | "metadata"))
+            .iter()
+            .any(|(k, value)| match k.as_str() {
+                "questions" | "metadata" => false,
+                "answers" | "annotations" => value.as_object().is_none_or(|m| !m.is_empty()),
+                _ => true,
+            })
         {
             return None;
         }
@@ -288,6 +294,23 @@ fn begin(h: &mut Hub, event: &Value, native: bool) -> Option<Pending> {
     card["deadlineMs"] = json!(crate::bridge::deadline_ms(PAGE_LIMIT));
     merge(&mut row, &card, token.clone(), false);
     row["interactionId"] = json!(request);
+    // The process hook may follow an earlier list notification. This is
+    // the same wait, now with an authenticated answer channel.
+    if card["questionIndex"] == 1
+        && !h
+            .items
+            .values()
+            .any(|e| e.row["sourceId"] == key && e.sender.is_some())
+    {
+        if let Some(order) = h
+            .desktop
+            .live_zcode(&key)
+            .filter(|live| live["needsAttention"] == true && live["interaction"].is_null())
+            .and_then(|live| live["queueOrder"].as_u64())
+        {
+            row["queueOrder"] = json!(order);
+        }
+    }
     if h.hidden(&row) {
         return None;
     }
@@ -346,6 +369,7 @@ fn finish(
     } = pending;
     let current = h.items.remove(&conn.id);
     h.timeline.forget(&conn.id);
+    h.desktop.forget(&conn.id);
     h.changed();
     let request_id = string(event, "requestId");
     let key = format!("zcode:{}", string(event, "sessionId"));
@@ -389,6 +413,70 @@ mod tests {
             "toolInput":{"questions":[{"header":"更新","question":"如何处理？","options":[{"label":"保持现状","description":"不改动"}]},
             {"header":"其他","question":"还有建议吗？","options":[{"label":"稍后"}]}]}})
     }
+    #[test]
+    fn dual_named_permission_hook_upgrades_the_wait_and_answers_the_exact_question_once() {
+        let mut h = super::super::tests::fixture();
+        h.desktop.z_review = true;
+        let before = super::super::tests::attention(&mut h, Value::Null);
+        let question = "哪个更好笑？选完我接着往下编。";
+        let choice = "笑话 2《稳定运行》";
+        let input = json!({"questions":[{"question":question,"header":"选笑话","multiSelect":false,
+            "options":[{"label":"笑话 1《AI 懂我》","description":"AI 看家庭财政的眼神"},
+                       {"label":choice,"description":"三年不敢重启的服务器"}]}],
+            "metadata":{"source":"chat"},"answers":{},"annotations":{}});
+        let data = json!({"hookEventName":"PermissionRequest","hook_event_name":"PermissionRequest",
+            "cwd":std::env::current_dir().unwrap(),"requestId":"perm_10",
+            "sessionId":"sess_z01","session_id":"sess_z01","toolCallId":"call_10","tool_use_id":"call_10",
+            "toolName":"AskUserQuestion","tool_name":"AskUserQuestion","toolInput":input,"tool_input":input});
+        let result = respond(&data, |event| {
+            let pending = begin(&mut h, event, true)?;
+            let snapshot = h.snapshot();
+            let row = &snapshot["sessions"][0];
+            assert_eq!(row["sourceId"], before["sourceId"]);
+            assert_eq!(row["queueOrder"], before["queueOrder"]);
+            assert_eq!(row["liveHook"], true);
+            assert_eq!(row["canOpen"], true);
+            assert_eq!(row["canText"], true);
+            assert_eq!(row["readonly"], false);
+            assert_eq!(row["summary"], question);
+            assert_eq!(row["options"][1], choice);
+            assert_eq!(row["optionDescriptions"][1], "三年不敢重启的服务器");
+            assert_eq!(
+                snapshot["sessions"]
+                    .as_array()?
+                    .iter()
+                    .filter(|r| r["sourceId"] == before["sourceId"])
+                    .count(),
+                1
+            );
+            let answer = json!({"op":"send","id":row["id"],"request":row["request"],"text":choice});
+            h.submit(&answer).unwrap();
+            assert!(h.submit(&answer).is_err());
+            let action = pending.conn.rx.try_recv().unwrap();
+            Some(finish(&mut h, event, true, pending, Some(action), || true))
+        })
+        .unwrap();
+        let mut answered = input;
+        answered["answers"][question] = json!(choice);
+        assert_eq!(
+            result,
+            json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest",
+            "decision":{"behavior":"allow","updatedInput":answered}}})
+        );
+        assert!(h.desktop.jobs.is_empty());
+        assert!(begin(&mut h, &build(&data).unwrap()[0], true).is_none());
+        let mut different = data.clone();
+        different["tool_input"]["questions"][0]["question"] = json!("换了问题");
+        assert!(build(&different).is_none());
+        for map in ["answers", "annotations"] {
+            let mut existing = data.clone();
+            for alias in ["toolInput", "tool_input"] {
+                existing[alias][map][question] = json!("已有回复");
+            }
+            assert!(build(&existing).is_none());
+        }
+    }
+
     #[test]
     fn deadline_excludes_the_last_instant_and_late_wakes() {
         let now = Instant::now();

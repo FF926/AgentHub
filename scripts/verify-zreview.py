@@ -86,6 +86,27 @@ def check(bin_path, root, offline):
             for index, extra in enumerate([dict(isSecret=True), dict(sensitive=True), dict(nested=[dict(token='abc')])]):
                 assert response(event('Bash', 100 + index, dict(command='echo demo', **extra))) == {}
                 wait()
+            # ZCode's configured runner sends both the original tool properties
+            # and their hook aliases. Optional maps can be empty on first offer.
+            joke = dict(header='选笑话', question='哪个更好笑？选完我接着往下编。', multiSelect=False,
+                        options=[dict(label='笑话 1《AI 懂我》', description='AI 看家庭财政的眼神'),
+                                 dict(label='笑话 2《稳定运行》', description='三年不敢重启的服务器')])
+            form = dict(questions=[joke], answers={}, annotations={})
+            p = event('AskUserQuestion', 10, form, session_id='sess_ui.19', tool_name='AskUserQuestion',
+                      hook_event_name='PermissionRequest', tool_use_id='call_10', tool_input=form)
+            row = wait('question')
+            assert row['summary'] == joke['question'] and row['questionHeader'] == joke['header']
+            assert row['options'] == [v['label'] for v in joke['options']]
+            assert row['optionDescriptions'] == [v['description'] for v in joke['options']]
+            choice = row['options'][1]
+            act(row, 'send', text=choice)
+            assert response(p) == {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': {
+                'behavior': 'allow', 'updatedInput': dict(form, answers={joke['question']: choice})}}}
+            wait()
+            act(row, 'send', False, text=choice)
+            assert response(event('AskUserQuestion', 11, dict(form, answers={joke['question']: choice}))) == {}
+            assert response(event('AskUserQuestion', 12, form, tool_input=dict(questions=[q]))) == {}
+            wait()
             # Simulate an early answer by the host. Its child exits immediately.
             lost = event('AskUserQuestion', 1, dict(questions=[q]))
             expired = wait('question')

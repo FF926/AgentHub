@@ -36,7 +36,11 @@ enum Page: Equatable {
         didSet { UserDefaults.standard.set(pet, forKey: "pet"); layout() }
     }
     @Published var muted: Bool {
-        didSet { UserDefaults.standard.set(muted, forKey: "muted"); layout() }
+        didSet {
+            UserDefaults.standard.set(muted, forKey: "muted")
+            if muted { compact = nil }
+            layout()
+        }
     }
     init(muted: Bool = UserDefaults.standard.bool(forKey: "muted")) {
         _muted = Published(wrappedValue: muted)
@@ -61,10 +65,11 @@ enum Page: Equatable {
     }
     var stripWidth: CGFloat {
         let items = snapshot.stripAgents
-        return 84 + items.reduce(CGFloat(0)) { $0 + $1.stripWidth } + CGFloat(items.count - 1) * 5
+        return 84 + items.reduce(CGFloat(0)) { $0 + (snapshot.options.showUsage ? $1.stripWidth : 30) } + CGFloat(items.count - 1) * 5
     }
+    var railWidth: CGFloat { snapshot.options.showUsage ? 112 : 52 }
     var stripHeight: CGFloat { 84 + CGFloat(snapshot.stripAgents.count * 40) }
-    var stripGlow: Bool { snapshot.running > 0 || snapshot.pending > 0 }
+    var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
     @Published var choices: [RequestKey: Int] = [:]
     var layout: () -> Void = {}
@@ -78,10 +83,33 @@ enum Page: Equatable {
     private var dismissWork: DispatchWorkItem?
     private var hovering = false
     private var loaded = false
+    private var lastAlert: UInt64 = 0
+    @Published private(set) var compact: HubAlert?
+    @Published private(set) var unread: [RequestKey] = []
+    var playNotice: (_ waiting: Bool) -> Void = { _ in }
+    var badge: Snapshot.Badge {
+        var interactive = 0, native = 0
+        for row in snapshot.sessions where row.activeWaiting {
+            if row.interactive { interactive += 1 } else { native += 1 }
+        }
+        let count = interactive > 0 ? interactive : native
+        return Snapshot.Badge(count: count > 0 ? count : unread.count, waiting: count > 0)
+    }
+    var recent: Session? {
+        if case .detail(let key) = page, expanded, let row = snapshot.find(key) { return row }
+        if case .interaction(let key) = page, expanded, let row = snapshot.find(key) { return row }
+        return snapshot.nextWaiting ?? unread.first.flatMap { snapshot.find($0) }
+    }
     private var snapshotFailure: String?
     private var expiryWork: DispatchWorkItem?
     private var scheduledExpiry: TimeInterval?
     private var historyID: String?
+    private var replacement: (RequestKey, RequestKey)?
+    func replacementPrompt(_ key: RequestKey) -> Session? {
+        guard let replacement, replacement.0 == key,
+              let prompt = snapshot.find(replacement.1), prompt.activeWaiting else { return nil }
+        return prompt
+    }
     private var waitingReceipt: [String: RequestKey] = [:]
 
     func refresh(alert: Bool = true) {
@@ -104,7 +132,7 @@ enum Page: Equatable {
         }
     }
 
-    // Quota windows expire even if the Rust collector has no new events.
+    // Quotas and interactive requests can expire between collector events.
     // Read once at the nearest wall-clock boundary, without running any CLI.
     private func scheduleExpiry(_ next: Snapshot) {
         let now = Date().timeIntervalSince1970
@@ -126,34 +154,149 @@ enum Page: Equatable {
 
     func receive(_ next: Snapshot, alert: Bool) {
         let prior = snapshot
-        let notify = alert && loaded && !muted && prior.demo == next.demo
+        let continuous = loaded && prior.demo == next.demo
+        // A manual refresh or history fetch may consume the revision before
+        // the asynchronous wake. Consume sequence numbers on either path.
+        let events: [HubAlert]
+        if !continuous || next.alertSeq.map({ $0 < lastAlert }) == true {
+            events = []
+            replacement = nil
+            unread = []
+            compact = nil
+            lastAlert = 0
+        } else if let alerts = next.alerts {
+            events = next.demo ? [] : alerts.filter {
+                $0.seq > lastAlert && $0.seq <= (next.alertSeq ?? .max) && $0.resolve(next) != nil
+            }
+        } else if alert {
+            // Old clients have no event sequence. Only surface new live
+            // prompts, never infer completion from changing transcript text.
+            events = next.requests.compactMap { row in
+                if prior.find(row.key)?.interactive == true { return nil }
+                return HubAlert(id: row.id, request: row.request, kind: "waiting", seq: next.revision)
+            }
+        } else { events = [] }
+        lastAlert = max(lastAlert, next.alertSeq ?? next.alerts?.map(\.seq).max() ?? 0)
         loaded = true
         reconcile(previous: prior, next: next)
+        let follow = followPrompt(previous: prior, next: next)
         snapshot = next
+        if let compact, compact.resolve(next) == nil {
+            // When a list hint is replaced by a real form, the event is
+            // still the same. Retarget the visible toast without a new tone.
+            self.compact = next.alerts?.first(where: { candidate in
+                guard candidate.seq == compact.seq, candidate.kind == compact.kind,
+                      let old = prior.find(compact.key), let row = candidate.resolve(next) else { return false }
+                return row.sameConversation(as: old)
+            })
+        }
         scheduleExpiry(next)
         if case .detail(let key) = page, next.find(key) == nil { closeHistory() }
 
-        // Showing an alert only repositions the non-activating panel. A
-        // keyboard focus change requires an explicit click in the panel.
-        if notify && (!expanded || (page == .list && !hovering)) {
-            if let first = next.requests.first(where: { row in
-                guard let old = prior.find(row.key) else { return true }
-                return !old.interactive || old.status != row.status
-            }) {
-                open(.interaction(first.key))
-                return
-            }
-            if !expanded && next.sessions.contains(where: { item in
-                item.deservesAlert(previous: prior.sessions.first { $0.id == item.id })
-            }) {
-                page = .list
-                filter = 0
-                expanded = true
-                pinned = false
-                scheduleCollapse(after: 8)
+        var keys: [RequestKey] = unread.compactMap { key in
+            guard let old = prior.find(key),
+                  let current = next.sessions.first(where: { $0.id == old.id }),
+                  current.status == "done", current.sameConversation(as: old) else { return nil }
+            return current.key
+        }
+        for event in events.sorted(by: { $0.seq < $1.seq }) where !event.waiting {
+            keys.removeAll { $0 == event.key }
+            keys.insert(event.key, at: 0)
+        }
+        for row in next.sessions where row.nativeOpen == "accepted" {
+            guard let old = prior.find(row.key), old.nativeOpen == "pending",
+                  old.nativeKey == row.nativeKey else { continue }
+            keys.removeAll { $0 == row.key }
+            if compact?.key == row.key { compact = nil }
+        }
+        if expanded, case .detail(let key) = page { keys.removeAll { $0 == key } }
+        if unread != keys { unread = keys }
+
+        // Following the already open transcript is independent of notifying.
+        // It must still show a live question even while popups are disabled.
+        if let row = follow {
+            if expanded && !muted && !panelAsleep && next.options.popupWaiting && row.interactive {
+                page = .interaction(row.key)
+                closeHistory()
+            } else {
+                page = .detail(row.key)
+                if historyID != row.id { closeHistory() }
             }
         }
+        guard !muted, !panelAsleep, let event = events.first,
+              let row = event.resolve(next) else { layout(); return }
+        if next.options.sound { playNotice(event.waiting) }
+        if expanded && page == .interaction(row.key) { layout(); return }
+        let sameDetail = page == .detail(row.key)
+        let available = !expanded || (page == .list && !hovering) ||
+            (sameDetail && drafts[row.key]?.isEmpty != false)
+        let popup = event.waiting ? next.options.popupWaiting : next.options.popupDone
+        if popup && available {
+            compact = nil
+            if row.interactive {
+                // The non-activating panel stays in the background until clicked.
+                open(.interaction(row.key))
+            } else if !expanded || !sameDetail {
+                open(.detail(row.key), automatic: true)
+            } else { layout() }
+            return
+        }
+        // Never replace another open question, a user's draft or preferences.
+        if !expanded || (!sameDetail && page != .interaction(row.key)) {
+            compact = event
+        }
         layout()
+    }
+
+    private func followPrompt(previous: Snapshot, next: Snapshot) -> Session? {
+        guard previous.demo == next.demo, case .detail(let key) = page,
+              next.find(key) == nil else { return nil }
+        // Preserve the link to the latest form while leaving the user's
+        // original draft untouched, including across a hint → form upgrade.
+        let linked = replacement.flatMap { $0.0 == key ? previous.find($0.1) : nil }
+        guard let old = previous.find(key) ?? linked else { return nil }
+        let matches = next.sessions.filter { ($0.pending || old.nativePending == true) && $0.sameConversation(as: old) }
+        guard matches.count == 1, let row = matches.first else { return nil }
+        if drafts[key]?.isEmpty == false || choices[key] != nil {
+            replacement = (key, row.key)
+            return nil
+        }
+        return row
+    }
+
+    func closeCompact(_ event: HubAlert) {
+        guard compact == event else { return }
+        compact = nil
+        layout()
+    }
+
+    func openCompact(_ event: HubAlert) {
+        guard compact == event, let row = event.resolve(snapshot) else { return }
+        compact = nil
+        openSession(row)
+    }
+
+    @discardableResult
+    func openOriginal(_ item: Session) -> Bool {
+        guard !snapshot.demo, let row = snapshot.find(item.key),
+              row.canOpenOriginal, item.nativeKey == row.nativeKey,
+              let nativeKey = row.nativeKey else {
+            message = "原会话接入已变化，请重新核对。"
+            return false
+        }
+        guard perform("openOriginal", ["id": row.id, "nativeKey": nativeKey]) else { return false }
+        if snapshot.find(row.key)?.nativeOpen == nil {
+            // Immediate OS handoff. ZCode reports an asynchronous result,
+            // so keep its hint visible instead of dismissing it on enqueue.
+            markViewed(row.key)
+            layout()
+        }
+        return true
+    }
+
+    private func markViewed(_ key: RequestKey) {
+        if compact?.key == key { compact = nil }
+        if unread.contains(key) { unread.removeAll { $0 == key } }
     }
 
     // CLI verification and receipts change the request key asynchronously.
@@ -258,7 +401,12 @@ enum Page: Equatable {
         }
     }
 
-    func open(_ target: Page) {
+    func open(_ target: Page, automatic: Bool = false) {
+        replacement = nil
+        switch target {
+        case .detail(let key), .interaction(let key): markViewed(key)
+        default: break
+        }
         hoverWork?.cancel()
         dismissWork?.cancel()
         if target != .usage { usageAnchor = nil }
@@ -280,7 +428,7 @@ enum Page: Equatable {
         message = ""
         syncHistory()
         layout()
-        if case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
+        if !automatic, case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
            row.verifyError?.isEmpty != false {
             verify(key)
         }
@@ -317,10 +465,12 @@ enum Page: Equatable {
             activateEditor()
             return
         }
-        if let first = snapshot.requests.first {
+        if let first = snapshot.nextWaiting {
             openSession(first)
+        } else if let key = unread.first, let row = snapshot.find(key) {
+            openSession(row)
         } else {
-            filter = snapshot.pending > 0 ? 1 : 0
+            filter = 0
             open(.list)
         }
     }
@@ -368,6 +518,7 @@ enum Page: Equatable {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.hovering, self.hoverAgent == nil else { return }
                     self.expanded = true
+                    if case .detail(let key) = self.page { self.markViewed(key) }
                     self.syncHistory()
                     self.layout()
                 }

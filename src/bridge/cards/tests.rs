@@ -239,3 +239,36 @@ fn failed_resume_reports_the_problem_on_the_retryable_card() {
     assert_eq!(row["verifyError"], "找不到原会话");
     assert_eq!(row["canReply"], false);
 }
+
+#[test]
+fn ordinary_notification_and_failure_never_turn_an_old_done_card_into_a_new_completion() {
+    let mut h = Hub::default();
+    let mut alerts = crate::bridge::alerts::Stream::default();
+    let source = "claude:q";
+    seed(&mut h, "log", "Claude Code", source, true);
+    let mut snapshot = h.snapshot();
+    alerts.decorate(&mut snapshot, 1);
+    assert_eq!(snapshot["alertSeq"], 0);
+    for status in ["stale", "error"] {
+        h.notice_card(
+            "Claude Code",
+            "/work/gis",
+            "gis",
+            &json!({"sourceId":source,"status":status,"liveHook":true,"summary":"普通通知"}),
+        );
+        let mut snapshot = h.snapshot();
+        alerts.decorate(&mut snapshot, 1);
+        assert_eq!(snapshot["alertSeq"], 0);
+        assert!(snapshot["sessions"][0]["hookAt"].is_null());
+    }
+    h.notice_card("Claude Code","/work/gis","gis",&json!({"sourceId":source,"status":"stale","inputSignal":true,"liveHook":true,"summary":"等待输入"}));
+    let mut snapshot = h.snapshot();
+    alerts.decorate(&mut snapshot, 1);
+    assert_eq!(snapshot["alerts"][0]["kind"], "waiting");
+    let row = &snapshot["sessions"][0];
+    assert_eq!(row["status"], "question");
+    assert_eq!(row["nativePending"], true);
+    assert_eq!(row["request"], "");
+    assert_eq!(row["readonly"], true);
+    assert!(!review::actionable(row));
+}

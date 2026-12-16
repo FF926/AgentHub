@@ -138,7 +138,18 @@ impl Hub {
             }
             if let Some(at) = other["hookAt"].as_u64() {
                 // A log may already have announced this same completion.
-                if at > r["updated"].as_u64().unwrap_or(0).saturating_add(2) {
+                if other["inputSignal"] == true
+                    && !waiting(r)
+                    && r["liveHook"] != true
+                    && text(r, "cwd") == text(other, "cwd")
+                    && at > r["updated"].as_u64().unwrap_or(0)
+                {
+                    for field in ["inputSignal", "summary", "queueOrder"] {
+                        r[field] = other[field].clone();
+                    }
+                } else if status(other) == "done"
+                    && at > r["updated"].as_u64().unwrap_or(0).saturating_add(2)
+                {
                     r["liveHook"] = json!(true);
                     r["hookAt"] = json!(at);
                 }
@@ -252,6 +263,13 @@ impl Hub {
         );
         merge(&mut row, event, String::new(), true);
         row["hookAt"] = json!(at);
+        if event["inputSignal"] == true && status(event) == "stale" {
+            // A typed prompt from a read-only hook is a notice, not a
+            // response channel. The underlying card remains dismissible.
+            self.seq += 1;
+            row["inputSignal"] = json!(true);
+            row["queueOrder"] = json!(self.seq);
+        }
         self.timeline.invalidate(&id);
         self.items.insert(
             id,

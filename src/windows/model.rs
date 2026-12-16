@@ -8,6 +8,63 @@ pub struct Target {
     pub request: String,
 }
 
+// A navigation capability never authorizes a reply. Bind the HUD hit to
+// both the displayed request and the core's independently verified route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeLink {
+    pub key: Target,
+    native: String,
+}
+
+pub fn native_link(row: &Value) -> Option<NativeLink> {
+    (row["canOpen"] == true
+        && !s(row, "id").is_empty()
+        && !s(row, "nativeKey").is_empty()
+        && row["nativeOpen"] != "pending")
+        .then(|| NativeLink {
+            key: target(row),
+            native: s(row, "nativeKey").into(),
+        })
+}
+
+pub fn navigation_request(snapshot: &Value, link: &NativeLink) -> Option<Value> {
+    let row = resolve(snapshot, &link.key)?;
+    if snapshot["demo"] == true || native_link(row).as_ref() != Some(link) {
+        return None;
+    }
+    Some(json!({"op":"openOriginal","id":link.key.id,"nativeKey":link.native}))
+}
+
+// The badge, tray icon and companion must agree about the next
+// conversation. A passive observation must not eclipse a real unread reply.
+pub fn inbox_target(snapshot: &Value, alerts: &Alerts) -> Option<Target> {
+    sessions(snapshot)
+        .iter()
+        .filter(|t| waiting_notice(t))
+        .min_by_key(|t| queue_key(t))
+        .map(target)
+        .or_else(|| alerts.latest_unread(snapshot))
+}
+
+// A notification can carry a deep link to a completed task or to a native
+// prompt we cannot answer locally. Keep answerable prompts in the HUD.
+pub fn notification_link(
+    snapshot: &Value,
+    key: &Target,
+    link: Option<&NativeLink>,
+) -> Option<NativeLink> {
+    let link = link.filter(|l| &l.key == key)?;
+    let row = resolve(snapshot, key)?;
+    if (row["status"] == "done" || (row["nativePending"] == true && pending(row)))
+        && !actionable(row)
+        && navigation_request(snapshot, link).is_some()
+    {
+        Some(link.clone())
+    } else {
+        None
+    }
+}
+
 pub const PROMPT_DELAY: Duration = Duration::from_millis(360);
 
 /// The guard belongs to the displayed nonce, independently of the server's
@@ -872,4 +929,194 @@ pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) 
         return choices(row).get(i).copied();
     }
     (can_edit(row) && !typed.trim().is_empty()).then_some(typed)
+}
+
+// Notification policy is kept separate from the scrollable conversation list.
+// The core publishes durable event numbers. A task's "updated" timestamp or
+// receipt changing is not in itself a reason to ring or expand the panel.
+pub fn notice_option(snapshot: &Value, key: &str) -> bool {
+    snapshot["notifications"][key].as_bool().unwrap_or(matches!(
+        key,
+        "sound" | "popupWaiting" | "showCounts" | "showUsage"
+    ))
+}
+
+pub fn show_badge(snapshot: &Value) -> bool {
+    notice_option(snapshot, "showCounts")
+}
+
+pub fn strip_value(snapshot: &Value, provider: &Value, now: u64) -> String {
+    if notice_option(snapshot, "showUsage") {
+        pill_value(provider, now)
+    } else {
+        String::new()
+    }
+}
+
+pub fn waiting_notice(row: &Value) -> bool {
+    pending(row)
+        && (actionable(row) || row["nativePending"] == true)
+        && deadline_left(row, wall_ms()) != Some(0)
+}
+
+// A host may first report that it needs input, then supply the interactive
+// form. Follow that replacement only for the same client and conversation.
+// Never carry over answers, drafts or approval state to the new request.
+pub fn same_notice_thread(old: &Value, next: &Value) -> bool {
+    if s(old, "agent").is_empty() || old["agent"] != next["agent"] {
+        return false;
+    }
+    if s(old, "sourceId").is_empty() || s(next, "sourceId").is_empty() {
+        return !s(old, "id").is_empty()
+            && old["id"] == next["id"]
+            && old["sourceId"] == next["sourceId"]
+            && old["cwd"] == next["cwd"];
+    }
+    old["sourceId"] == next["sourceId"]
+        && old["agyOrigin"] == next["agyOrigin"]
+        && ["cwd", "sessionId"]
+            .iter()
+            .all(|k| s(old, k).is_empty() || s(next, k).is_empty() || old[*k] == next[*k])
+}
+pub fn follow_notice(before: &Value, after: &Value, current: &Target) -> Option<Target> {
+    let old = resolve(before, current)?;
+    if resolve(after, current).is_some() || before["demo"] != after["demo"] {
+        return None;
+    }
+    let mut possible = sessions(after).iter().filter(|row| {
+        (pending(row) || old["nativePending"] == true || row["status"] == "done")
+            && same_notice_thread(old, row)
+    });
+    let first = possible.next()?;
+    possible.next().is_none().then(|| target(first))
+}
+
+// A toast refers to a specific question. The host may have supplied its
+// interactive form after the toast appeared, but a later question in the
+// same conversation must never inherit that toast's click.
+pub fn follow_waiting_preview(before: &Value, after: &Value, key: &Target) -> Option<Target> {
+    fn event_seq(view: &Value, key: &Target) -> Option<u64> {
+        view["alerts"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["kind"] == "waiting" && target(entry) == *key)?["seq"]
+            .as_u64()
+            .filter(|seq| *seq != 0)
+    }
+    if resolve(before, key)?["nativePending"] != true {
+        return None;
+    }
+    let next = follow_notice(before, after, key)?;
+    let row = resolve(after, &next)?;
+    (actionable(row) && waiting_notice(row) && event_seq(before, key)? == event_seq(after, &next)?)
+        .then_some(next)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub key: Target,
+    pub waiting: bool,
+    pub sound: bool,
+    pub popup: bool,
+}
+
+#[derive(Default)]
+pub struct Alerts {
+    cursor: Option<(bool, u64)>,
+    unread: std::collections::HashMap<String, (u64, String)>,
+}
+
+impl Alerts {
+    pub fn observe(&mut self, snapshot: &Value, muted: bool) -> Option<Alert> {
+        let seq = n(snapshot, "alertSeq");
+        let demo = snapshot["demo"] == true;
+        // Move the cursor even while muted or on a synchronous settings read.
+        // Turning notifications back on must never replay stale decisions.
+        let (previous_demo, last) = self.cursor.replace((demo, seq))?;
+        if demo || previous_demo != demo || seq < last {
+            self.unread.clear();
+            return None;
+        }
+        self.unread.retain(|id, (_, source)| {
+            sessions(snapshot)
+                .iter()
+                .any(|r| s(r, "id") == id && s(r, "sourceId") == source && r["status"] == "done")
+        });
+        if seq == last {
+            return None;
+        }
+        let mut first = None;
+        for event in snapshot["alerts"].as_array().into_iter().flatten() {
+            let incoming = n(event, "seq");
+            if incoming <= last || incoming > seq || s(event, "id").is_empty() {
+                continue;
+            }
+            let key = target(event);
+            let Some(row) = resolve(snapshot, &key) else {
+                continue;
+            };
+            let waiting = match s(event, "kind") {
+                "waiting" if waiting_notice(row) => true,
+                "done" if row["status"] == "done" && row["delivery"] != "pending" => {
+                    let entry = self.unread.entry(key.id.clone()).or_default();
+                    if incoming > entry.0 {
+                        *entry = (incoming, s(row, "sourceId").into());
+                    }
+                    false
+                }
+                _ => continue,
+            };
+            // The core emits waiting before completion. Coalesce simultaneous
+            // events into one toast and one sound, retaining all unread badges.
+            if first.is_none() && !muted {
+                first = Some(Alert {
+                    key,
+                    waiting,
+                    sound: notice_option(snapshot, "sound"),
+                    popup: notice_option(
+                        snapshot,
+                        if waiting { "popupWaiting" } else { "popupDone" },
+                    ),
+                });
+            }
+        }
+        first
+    }
+
+    pub fn read(&mut self, key: &Target, snapshot: &Value) {
+        if resolve(snapshot, key).is_some_and(|r| r["status"] == "done") {
+            self.unread.remove(&key.id);
+        }
+    }
+
+    pub fn latest_unread(&self, snapshot: &Value) -> Option<Target> {
+        sessions(snapshot)
+            .iter()
+            .filter(|r| r["status"] == "done")
+            .filter_map(|r| {
+                let (seq, source) = self.unread.get(s(r, "id"))?;
+                (s(r, "sourceId") == source).then(|| (*seq, target(r)))
+            })
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, key)| key)
+    }
+
+    pub fn badge(&self, snapshot: &Value) -> (usize, bool) {
+        let mut requests = 0;
+        let mut native = 0;
+        for row in sessions(snapshot).iter().filter(|r| waiting_notice(r)) {
+            if actionable(row) {
+                requests += 1;
+            } else {
+                native += 1;
+            }
+        }
+        if requests > 0 {
+            (requests, true)
+        } else if native > 0 {
+            (native, true)
+        } else {
+            (self.unread.len(), false)
+        }
+    }
 }

@@ -446,6 +446,9 @@ async function mockQuestions() {
     assert.equal((await answer(uncertain, { text: '其他' })).status, 'unknown');
     assert.equal((await answer(uncertain, { text: '其他' })).status, 'rejected');
     for (const payload of [{ ...barrier.payload, sensitive: true },
+        { ...barrier.payload, input: { answers: { [decisionQ.question]: '已回答' } } },
+        { ...barrier.payload, input: { annotations: { [decisionQ.question]: '原窗口草稿' } } },
+        { ...barrier.payload, answerDrafts: { [decisionQ.question]: '原窗口草稿' } },
         { ...barrier.payload, toolName:'ExitPlanMode' },
         { ...barrier.payload, questions: [{ ...decisionQ, options: [{ label: 'A', isSecret: true }] }] },
         { ...approve.payload, detail: { file_path: 'private', isSecret: true } },
@@ -457,6 +460,7 @@ async function mockQuestions() {
         { ...approve.payload, options: [approve.payload.options[0], approve.payload.options[2]] },
         { ...approve.payload, detail: { file_path: 'private', token: 'Bearer secret' } }]) {
         assert.equal(await prompt({ kind: payload.kind, payload, interactionId:'perm_blocked' }), undefined);
+        assert.equal((await bridge.snapshot())[0].interactionState, 'incompatible');
     }
     assert.equal(control.sent.length, 0);
     assert.equal(host.accepted.length, 6);
@@ -506,9 +510,14 @@ async function mockQuestions() {
         assert.equal(decision.behavior, expected);
         assert.ok(!decision.permissionUpdates && !decision.updatedPermissions);
     }
+    const initialized = { ...input, toolInput: { ...input.toolInput, answers: {}, annotations: {} } };
+    const complete = await run(initialized, { text: '手动处理' });
+    assert.equal(complete.hookSpecificOutput.decision.updatedInput.answers[decisionQ.question], '手动处理');
     const empty = [ { ...input, requestId: null }, { ...input, agent_type: 'child' },
         { ...input, hookEventName: 'Stop' }, { ...input, session_id: 'sess_other' },
-        { ...input, toolName: 'ExitPlanMode' }, { ...input, toolInput: { ...input.toolInput, answers: {} } } ];
+        { ...input, toolName: 'ExitPlanMode' }, { ...input, toolInput: { ...input.toolInput, answers: { field: '回复' } } },
+        { ...input, toolInput: { ...input.toolInput, annotations: { field: { notes: '已填' } } } },
+        { ...input, toolInput: { ...input.toolInput, answers: [] } } ];
     const bash = { ...input, toolName: 'Bash', toolInput: { command: 'echo demo' } };
     empty.push({ ...bash, isSecret: true });
     for (const part of [{ isSecret: true }, { sensitive: true }, { nested: [{ token: 'abc' }] },
@@ -609,7 +618,7 @@ async function mockReconnect() {
     sync();
     assert.equal(lists.length, 2);
     lists[0].update({ kind: 'delta', rev: 3, upserted: [{ ...control.summary, status: 'needs_attention' }] });
-    assert.equal(bridge.waiting(sessionId), false);
+    assert.equal(bridge.waiting(control.ref), false);
     assert.equal(watches.length, 4);
     control.summary.status = 'running';
     sync();
@@ -651,7 +660,114 @@ async function mockReconnect() {
     console.log('PASS ZCode subscription backoff, stale callbacks, workspace change, idle, denied and no answer replay.');
 }
 
+// Reproduce ZCode's listSessions (storage) vs onDidChangeList (live
+// controller) disagreement. In 0.8 the UI said "completed" while waiting.
+async function questionOnIdleCatalog() {
+    const joke = {
+        header: '选笑话', question: '哪个更好笑？选完我接着往下编。', multiSelect: false,
+        options: [
+            { label: '笑话 1《AI 懂我》', description: 'AI 看穿家庭财政，丈夫输给了一个视频模型' },
+            { label: '笑话 2《稳定运行》', description: '三年不重启的服务器，最稳定的部件是怂' },
+        ],
+    };
+    const { ctx, control } = fixture();
+    const host = subscriptionHost(ctx, control);
+    const stored = structuredClone(control.summary);
+    const ask = { ...barrier, interactionId: 'req_joke', payload: { ...barrier.payload,
+        input: { questions: [joke], answers: {}, annotations: {} }, schema: { toolName: 'AskUserQuestion' },
+        questions: [{ ...joke, options: joke.options.map(opt => ({ ...opt, value: opt.label })) }] } };
+    const live = { ...control.ref };
+    delete live.project; // Real sessionListPump omits project.
+    let changed, revision = 0;
+    const snapshot = (address, status = 'needs_attention') => changed({
+        kind: 'snapshot', rev: ++revision, sessions: [{ session: address, status }] });
+    ctx.sessions.onDidChangeList = fn => {
+        changed = fn; snapshot(live);
+        return { dispose() {} };
+    };
+    let opened = [], receipt = { status: 'opened', uiTarget: 'window:1' };
+    ctx.sessions.openSession = async input => { opened.push(input); return receipt; };
+    control.summary.availableActions.push('openSession');
+    stored.availableActions.push('openSession');
+    control.visible = [...Array.from({ length: 36 }, (_, i) => ({ ...stored,
+        session: { ...control.ref, sessionId: 'sess_older' + i } })), stored];
+    host.update(ask);
+    const bridge = adapter(ctx, new AbortController().signal);
+    const current = async () => (await bridge.snapshot())[0];
+    const row = await current();
+    assert.equal(row.sessionId, sessionId);
+    assert.equal(row.canOpen, true);
+    assert.equal(row.status, 'running');
+    assert.equal(row.needsAttention, true);
+    assert.equal(row.interaction.summary, joke.question);
+    assert.deepEqual(row.interaction.options, joke.options.map(x => x.label));
+    assert.deepEqual(row.interaction.optionDescriptions, joke.options.map(x => x.description));
+    const answer = id => bridge.handle({ kind: 'answer', sessionId, requestId: id, targetKey: row.targetKey,
+        interactionId: row.interaction.id, offerId: row.interaction.offerId, text: row.interaction.options[1] });
+    assert.equal((await answer('select')).status, 'accepted');
+    assert.equal(host.accepted.length, 1);
+    assert.equal(host.accepted[0].interactionId, 'req_joke');
+    assert.equal(host.accepted[0].answer.content.answers[joke.question], joke.options[1].label);
+    assert.equal((await answer('again')).status, 'rejected');
+    assert.equal((await bridge.handle(message('stale-as-text'))).status, 'rejected');
+
+    // Same persisted ID in another source/workspace must not wake this task.
+    control.visible = [stored];
+    for (const patch of [{ workspacePath: resolve('other') }, { sourceServerId: 'other' },
+        { workspaceIdentity: 'another-id' }]) {
+        snapshot({ ...live, ...patch });
+        const stale = await current();
+        assert.equal(stale.needsAttention, undefined);
+        assert.equal(stale.status, 'done');
+    }
+    stored.status = 'unknown';
+    host.update({ ...ask, interactionId: 'req_denied' });
+    control.deny = true;
+    snapshot(live);
+    const restricted = await current();
+    assert.equal(restricted.interaction, undefined);
+    assert.equal(restricted.interactionState, 'projectRestricted');
+    assert.equal(restricted.needsAttention, true);
+    assert.equal(restricted.status, 'running');
+    const open = (requestId, extras = {}) => bridge.handle({ kind: 'open', sessionId,
+        targetKey: restricted.targetKey, requestId, ...extras });
+    assert.equal((await bridge.handle(message('as-text'))).status, 'rejected');
+    assert.equal((await open('jump')).status, 'accepted');
+    assert.deepEqual(opened, [{ session: control.ref }]);
+    assert.equal((await open('jump')).status, 'rejected');
+    for (const extras of [{ allow: true }, { text: 'no' }, { skip: true },
+        { returnNative: true }, { interactionId: 'req_denied' }, { targetKey: 'deadbeef' }]) {
+        assert.equal((await open('mixed-' + Object.keys(extras)[0], extras)).status, 'rejected');
+    }
+    control.summary.session = { ...control.ref, workspacePath: resolve('other') };
+    assert.equal((await open('moved')).status, 'rejected');
+    control.summary.session = control.ref;
+    control.summary.availableActions.pop();
+    assert.equal((await open('revoked')).status, 'rejected');
+    assert.equal(opened.length, 1);
+    control.summary.availableActions.push('openSession');
+    receipt = { status: 'unavailable' };
+    assert.equal((await open('missing')).status, 'rejected');
+    receipt = undefined;
+    assert.equal((await open('no-ack')).status, 'unknown');
+    assert.equal((await open('no-ack')).status, 'rejected');
+    assert.equal(opened.length, 3);
+    assert.equal(host.accepted.length, 1);
+    assert.equal(control.sent.length, 0);
+    bridge.close();
+
+    delete ctx.sessions.resolveInteraction;
+    const oldClient = adapter(ctx, new AbortController().signal);
+    const [old] = await oldClient.snapshot();
+    assert.equal(old.interactionState, 'unsupported');
+    assert.equal(old.status, 'running');
+    assert.equal(old.needsAttention, true);
+    oldClient.close();
+    console.log('PASS ZCode idle catalog plus live waiting, original Chinese choices, scope restriction and verified navigation.');
+}
+
 await mockApi();
+await questionOnIdleCatalog();
 await mockReconnect();
 await mockQuestions();
 await focusedCatalog();
@@ -682,6 +798,9 @@ async function integrated(hub) {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
     const { ctx, control } = fixture(home);
     const host = subscriptionHost(ctx, control);
+    const opened = [];
+    control.summary.availableActions.push('openSession');
+    ctx.sessions.openSession = async input => { opened.push(input); return { status: 'opened' }; };
     const call = async (op, args = {}, expected = true) => {
         child.stdin.write(JSON.stringify({ op, ...args }) + '\n');
         const line = (await lines.next()).value;
@@ -734,10 +853,23 @@ async function integrated(hub) {
         // The list and interaction subscriptions must wake an outstanding
         // desktop poll. Simulate the user clicking a question, then explicitly
         // rejecting an unrelated tool operation in the same original thread.
+        // Keep listSessions idle like the persisted task in ZCode. Only the
+        // live controller and the summary read reflect this question.
+        control.visible = [structuredClone(control.summary)];
         host.update(barrier);
         const q = await wait(row => row.status === 'question' && !row.readonly, 'live ZCode question');
         assert.equal(q.id, target.id);
         assert.equal(q.relay, 'interaction');
+        assert.equal(q.canOpen, true);
+        assert.ok(q.nativeKey);
+        await call('openOriginal', { id: q.id, nativeKey: q.nativeKey, text: 'not a reply' }, false);
+        await call('openOriginal', { id: q.id, nativeKey: q.nativeKey });
+        const navigated = await wait(row => row.nativeOpen === 'accepted', 'navigation to the original task');
+        assert.equal(navigated.request, q.request);
+        assert.deepEqual(opened, [{ session: control.ref }]);
+        assert.equal(host.accepted.length, 0);
+        assert.equal(control.sent.length, 1);
+        console.log('PASS ZCode openSession authenticated IPC during a live question, no reply or prompt.');
         assert.equal(q.canSkip, true);
         assert.match(q.skipHint, /全部跳过将拒绝/);
         assert.ok(!q.canReturn && !q.deadlineMs);

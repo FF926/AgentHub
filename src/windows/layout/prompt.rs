@@ -20,6 +20,14 @@ fn decision(f: &mut Frame, area: Area, title: &str, fg: u32, bg: u32, cmd: Cmd, 
     }
 }
 
+fn prompt_note<'a>(app: &'a App, row: &'a Value) -> &'a str {
+    if app.error.is_empty() && matches!(s(row, "nativeOpen"), "rejected" | "unknown") {
+        s(row, "nativeHint")
+    } else {
+        &app.error
+    }
+}
+
 pub(super) struct Prompt<'a> {
     key: &'a Target,
     row: &'a Value,
@@ -74,7 +82,11 @@ impl<'a> Prompt<'a> {
             body_height,
             top,
             input_height,
-            error_height: if app.error.is_empty() { 0 } else { 24 },
+            error_height: if prompt_note(app, row).is_empty() {
+                0
+            } else {
+                24
+            },
         })
     }
     pub(super) fn height(&self) -> i32 {
@@ -100,7 +112,13 @@ impl<'a> Prompt<'a> {
         } else {
             format!("{agent}  ·  {}", headline(row))
         };
-        f.text(Area(x + 67, top, 239, 32), title, -14, WHITE);
+        let linked = !app.demo() && origin_control(f, Area(x + 246, top, 98, 32), row);
+        f.text(
+            Area(x + 67, top, if linked { 173 } else { 239 }, 32),
+            title,
+            -14,
+            WHITE,
+        );
         if app.demo() {
             f.center(Area(x + 307, top, 37, 32), "演示", 12, AMBER);
         }
@@ -277,8 +295,9 @@ impl<'a> Prompt<'a> {
         }
         if self.error_height > 0 {
             let a = Area(x + GUTTER, line, W - 2 * GUTTER, self.error_height);
-            f.text(a, &app.error, 12, RED);
-            f.hit(a, Cmd::Notice(app.error.clone()));
+            let note = prompt_note(app, row);
+            f.text(a, note, 12, RED);
+            f.hit(a, Cmd::Notice(note.into()));
             line += self.error_height;
         }
         rule(f, x, line + 6);

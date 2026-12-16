@@ -129,13 +129,13 @@ private struct Quota: View {
         } label: {
             HStack(spacing: 6) {
                 Ring(item: item)
-                if let value = item.stripValue {
+                if hub.snapshot.options.showUsage, let value = item.stripValue {
                     Text(value).monospacedDigit().font(.system(size: 13, weight: .medium))
                         .foregroundColor(item.leading == nil ? .honey : readingTint(item.leading))
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .frame(width: item.stripWidth, height: 32)
+            .frame(width: hub.snapshot.options.showUsage ? item.stripWidth : 30, height: 32)
             .background(hover ? Color.white.opacity(0.11) : .clear, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -184,14 +184,15 @@ private struct Bar: View {
     @State private var messageHover = false
     @Environment(\.accessibilityReduceTransparency) private var opaque
     private func selectBubble() {
-        if hub.expanded && hub.pinned && hub.page == .list { hub.collapse() }
+        if hub.expanded && hub.pinned && hub.page == .list && hub.badge.count == 0 { hub.collapse() }
         else if case .interaction = hub.page, hub.expanded { hub.filter = 1; hub.open(.list) }
         else { hub.focusPending() }
     }
     private var badge: some View {
-        let pending = hub.snapshot.pending
-        let count = pending > 0 ? pending : hub.snapshot.running
-        let color: Color = pending > 0 ? .honey : .running
+        let badgeValue = hub.badge
+        let pending = badgeValue.waiting ? badgeValue.count : 0
+        let count = badgeValue.count
+        let color: Color = badgeValue.waiting ? .honey : .running
         return ZStack(alignment: .topTrailing) {
             Image(systemName: "bubble.left")
                 .font(.system(size: 17, weight: .medium))
@@ -199,7 +200,10 @@ private struct Bar: View {
                 .frame(width: 37, height: 37)
                 .background(messageHover ? Color.card : .shell, in: Circle())
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.11)))
-            if count > 0 {
+            if count > 0 && !hub.snapshot.options.showCounts {
+                Circle().fill(color).frame(width: 9, height: 9)
+                    .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
+            } else if count > 0 {
                 Text(count > 99 ? "99+" : "\(count)")
                     .font(.system(size: 10, weight: .bold)).monospacedDigit()
                     .foregroundColor(.black).padding(.horizontal, 4)
@@ -210,7 +214,7 @@ private struct Bar: View {
         .overlay(DragSurface(click: selectBubble, moved: { hub.moveHUD(false) }))
         .onHover { messageHover = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("会话，\(pending) 项待处理，\(hub.snapshot.running) 项运行中"))
+        .accessibilityLabel(Text("会话，\(pending) 项待处理，\(hub.unread.count) 项完成未读"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { selectBubble() }
         .help("点击查看会话，拖动气泡移动或吸附悬浮窗")
@@ -222,7 +226,7 @@ private struct Bar: View {
                 VStack(spacing: 8) {
                     ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
                 }
-                .frame(width: 98).padding(.vertical, 9)
+                .frame(width: hub.snapshot.options.showUsage ? 98 : 39).padding(.vertical, 9)
             } else {
                 HStack(spacing: 5) {
                     ForEach(hub.snapshot.stripAgents) { item in Quota(hub: hub, item: item) }
@@ -239,7 +243,7 @@ private struct Bar: View {
         Group {
             if vertical {
                 VStack(spacing: 9) { strip; badge }
-                    .frame(width: 112, height: hub.stripHeight)
+                    .frame(width: hub.railWidth, height: hub.stripHeight)
             } else {
                 HStack(spacing: 9) { strip; badge }
                     .frame(width: hub.stripWidth, height: 52)
@@ -371,6 +375,18 @@ private struct SessionList: View {
                         ForEach(rows) { row in
                             SessionCard(item: row, hasDraft: hub.drafts[row.key]?.isEmpty == false) {
                                 hub.openSession(row)
+                            }
+                            .contextMenu {
+                                Button("查看此会话") { hub.openSession(row) }
+                                if row.canOpenOriginal && !hub.snapshot.demo {
+                                    Button("回到原会话") { hub.openOriginal(row) }
+                                }
+                            }
+                            .overlay(alignment: .topLeading) {
+                                if hub.unread.contains(row.key) {
+                                    Circle().fill(Color.running).frame(width: 7, height: 7)
+                                        .offset(x: 1, y: 14).allowsHitTesting(false)
+                                }
                             }
                             if row.id != rows.last?.id { Divider().padding(.leading, 45) }
                         }
@@ -707,6 +723,12 @@ private struct Detail: View {
                         Spacer(minLength: 2)
                     }.font(.system(size: 12)).foregroundColor(.dim)
                 }
+                if row.nativeKey?.isEmpty == false && !hub.snapshot.demo {
+                    Button(row.nativeOpen == "pending" ? "打开中…" : "回原会话") {
+                        hub.openOriginal(row)
+                    }.buttonStyle(Chip(fg: .sky)).disabled(!row.canOpenOriginal)
+                        .fixedSize().help("在原客户端中打开此会话")
+                }
                 if row.pending && row.history?.isEmpty == false {
                     Button(showEarlierTurns ? "当前请求" : "历史记录") { showEarlierTurns.toggle() }
                         .buttonStyle(Chip(fg: .sky))
@@ -850,7 +872,19 @@ private struct Detail: View {
     }
 
     @ViewBuilder private func controls(_ row: Session) -> some View {
-        if row.sendingDesktop {
+        if row.nativePending == true {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(row.guidance).foregroundColor(.honey).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    if row.canOpenOriginal && !hub.snapshot.demo {
+                        Button("回到原会话作答") { hub.openOriginal(row) }
+                            .buttonStyle(Chip(fg: .black, bg: .sky))
+                    }
+                    Button("问答接入设置") { hub.open(.settings) }.buttonStyle(Chip())
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } else if row.sendingDesktop {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(row.guidance).foregroundColor(.dim).lineLimit(2).help(row.guidance)
@@ -939,6 +973,11 @@ private struct Detail: View {
                     AgyReview(hub: hub, row: row, draft: agyDraft) { self.agyDraft = nil }
                 } else {
                     identity(row)
+                    if let hint = row.nativeHint, !hint.isEmpty {
+                        Text(hint).font(.system(size: 12)).lineLimit(2).help(hint)
+                            .foregroundColor(row.nativeOpen == "accepted" ? .running : .honey)
+                            .padding(.horizontal, 8).padding(.bottom, 7)
+                    }
                     Divider()
                     if showEarlierTurns || (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
                         ConversationPane(hub: hub, row: row)
@@ -967,6 +1006,10 @@ private struct Detail: View {
                         if let old = hub.drafts[key], !old.isEmpty {
                             Text("原草稿仅供复制。").foregroundColor(.dim)
                             Text(old).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                        if let fresh = hub.replacementPrompt(key) {
+                            Button("查看当前请求") { hub.openSession(fresh) }
+                                .buttonStyle(Chip(fg: .black, bg: .sky))
                         }
                         Button("返回会话列表") { hub.open(.list) }.buttonStyle(Chip())
                     }.padding(12)
@@ -1369,9 +1412,9 @@ private struct Preferences: View {
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { hub.setPlacement($0) })) {
                     ForEach(Placement.allCases, id: \.self) { place in Text(place.rawValue).tag(place) }
                 }.pickerStyle(.segmented)
+                NoticePreferences(hub: hub)
                 Toggle("显示桌面宠物", isOn: $hub.pet)
                 PetPreferences(hub: hub)
-                Toggle("专注模式，仅保留待办计数", isOn: $hub.muted)
                 Divider()
                 Toggle("观察本机会话", isOn: Binding(
                     get: { hub.snapshot.watching },
@@ -1577,7 +1620,7 @@ private struct Cards: View {
         .padding(.horizontal, 10)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
         .background(Color.shell, in: surface)
-        .clipShape(surface)
+        .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.white.opacity(0.115), lineWidth: 1))
     }
 }

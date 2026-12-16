@@ -13,15 +13,17 @@ function Invoke-AgentHubSmoke {
     $start.ArgumentList.Add($Flag)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
+    $start.RedirectStandardError = $true
     if ($Screenshot) { $start.Environment['AGENTHUB_SCREENSHOT'] = $Screenshot }
     $process = [System.Diagnostics.Process]::Start($start)
     try {
+        $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(1000 * $SmokeTimeoutSeconds)) {
             $process.Kill($true)
             throw "$Flag timed out after $SmokeTimeoutSeconds s."
         }
         if ($process.ExitCode -ne 0) {
-            throw "$Flag failed with exit code $($process.ExitCode)."
+            throw "$Flag failed with exit code $($process.ExitCode). $($stderr.GetAwaiter().GetResult())"
         }
         Write-Host "$Flag passed."
     } finally {
@@ -41,7 +43,7 @@ try {
     $exe = Join-Path $staging 'AgentHub.exe'
     Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
     $screenshot = Join-Path $dist 'agenthub-windows.bmp'
-    $views = @('windows', 'detail', 'usage', 'pill', 'question', 'approval', 'pet') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
+    $views = @('windows', 'detail', 'usage', 'pill', 'question', 'approval', 'pet', 'notifications', 'edges', 'zcode') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
     foreach ($view in $views) {
         if (Test-Path -LiteralPath $view) { Remove-Item -LiteralPath $view -Force }
     }

@@ -19,7 +19,7 @@ pub(super) fn px(d: i32, x: i32) -> i32 {
     (d * x + 48) / 96
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Area(pub i32, pub i32, pub i32, pub i32);
 impl Area {
     pub fn contains(self, x: i32, y: i32) -> bool {
@@ -34,6 +34,246 @@ impl Area {
         }
     }
 }
+// A native EDIT/RichEdit needs a normal GDI parent. An owned, disabled and
+// click-through surface carries just the subpixel edge samples GDI regions
+// cannot express. Its content is reused across hover, typing and countdowns.
+#[derive(PartialEq, Eq)]
+struct Mask {
+    dpi: i32,
+    size: (i32, i32),
+    islands: [(Area, i32); 2],
+    panel: Option<Area>,
+    caps: [u32; 2],
+}
+
+pub(super) struct Fringe {
+    window: HWND,
+    mask: Option<Mask>,
+    origin: Option<(i32, i32)>,
+}
+impl Fringe {
+    pub unsafe fn new(owner: HWND) -> Self {
+        // Win32 destroys this owned popup together with the host. STATIC uses
+        // its own procedure, so it never enters the model or tray callbacks.
+        let window = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP | WS_DISABLED,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        Self {
+            window,
+            mask: None,
+            origin: None,
+        }
+    }
+    pub unsafe fn hide(&mut self) {
+        if !self.window.is_null() && self.mask.take().is_some() {
+            ShowWindow(self.window, SW_HIDE);
+        }
+        self.origin = None;
+    }
+    pub unsafe fn align(&mut self, x: i32, y: i32) {
+        if self.mask.is_some()
+            && self.origin != Some((x, y))
+            && SetWindowPos(
+                self.window,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+        {
+            self.origin = Some((x, y));
+        }
+    }
+    pub unsafe fn present(&mut self, frame: &Frame, hwnd: HWND, amount: f32, x: i32, y: i32) {
+        let mask = Mask::new(frame, amount);
+        if self.mask.as_ref() == Some(&mask) {
+            self.align(x, y);
+            return;
+        }
+        if !self.window.is_null() && mask.publish(self.window, hwnd, x, y) {
+            self.mask = Some(mask);
+            self.origin = Some((x, y));
+        } else {
+            // A remote or low-color display may not support layered alpha.
+            // Keep both the native panel and its click-through gaps usable.
+            self.hide();
+            frame.region(hwnd, amount);
+        }
+    }
+    pub unsafe fn smoke(&self, owner: HWND) -> bool {
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let a = bounds(owner);
+        let b = bounds(self.window);
+        self.mask.is_some()
+            && IsWindowVisible(self.window) != 0
+            && GetWindowLongPtrW(self.window, GWL_EXSTYLE) as u32 & style == style
+            && (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+    }
+    pub unsafe fn show(&self) {
+        if self.mask.is_some() && IsWindowVisible(self.window) == 0 {
+            ShowWindow(self.window, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+const EDGE_BLEND: BLENDFUNCTION = BLENDFUNCTION {
+    BlendOp: AC_SRC_OVER as u8,
+    BlendFlags: 0,
+    SourceConstantAlpha: 255,
+    AlphaFormat: AC_SRC_ALPHA as u8,
+};
+
+impl Mask {
+    fn new(frame: &Frame, amount: f32) -> Self {
+        let islands = frame.islands();
+        let mut hues = frame.ops.iter().filter_map(|op| match op {
+            Op::Badge(a, _, c) if islands[0].0.contains(a.0, a.1) && *c != FAINT => Some(*c),
+            _ => None,
+        });
+        let neutral = mix(BASE, 0x9a9aa0, 0.35);
+        let caps = if let Some(first) = hues.next() {
+            [
+                mix(BASE, first, 0.47),
+                mix(BASE, hues.next_back().unwrap_or(first), 0.47),
+            ]
+        } else {
+            [neutral; 2]
+        };
+        Self {
+            dpi: frame.dpi,
+            size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
+            islands,
+            panel: frame.visible_panel(amount),
+            caps,
+        }
+    }
+    unsafe fn raster(&self, surf: &mut Surface<'_>) -> HRGN {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return region;
+        }
+        let band = CreateRectRgn(0, 0, 0, 0);
+        let mut valid = !band.is_null();
+        let neutral = mix(BASE, 0x9a9aa0, 0.35);
+        for (index, (area, radius)) in self
+            .islands
+            .into_iter()
+            .chain(self.panel.map(|a| (a, 20)))
+            .enumerate()
+        {
+            let rect = area.scaled(self.dpi);
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            let colors = match index {
+                0 => self.caps,
+                1 => [neutral; 2],
+                _ => [0x303335; 2],
+            };
+            outline::rounded(
+                w,
+                h,
+                px(self.dpi, radius),
+                |inset, top| {
+                    valid = valid
+                        && SetRectRgn(
+                            band,
+                            rect.left + inset,
+                            rect.top + top,
+                            rect.right - inset,
+                            rect.bottom - top,
+                        ) != 0
+                        && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR;
+                },
+                |dx, dy, a| {
+                    let (x, y) = (rect.left + dx, rect.top + dy);
+                    if (0..surf.w).contains(&x) && (0..surf.h).contains(&y) {
+                        let trailing = if w >= h { 2 * dx >= w } else { 2 * dy >= h };
+                        surf.data[(y * surf.w + x) as usize] =
+                            outline::premultiply(colors[trailing as usize], a);
+                    }
+                },
+            );
+        }
+        if !band.is_null() {
+            DeleteObject(band);
+        }
+        if !valid {
+            DeleteObject(region);
+            return null_mut();
+        }
+        region
+    }
+    // Composite the same native region and premultiplied edge plane onto
+    // a white test canvas. This never reads pixels outside AgentHub.
+    unsafe fn on_white(&self, source: HDC) -> Option<Dib> {
+        let (w, h) = self.size;
+        let pad = px(self.dpi, 14);
+        let mut mat = Dib::new(w + 2 * pad, h + 2 * pad, 0xffffff)?;
+        let mut glass = Dib::new(w, h, 0)?;
+        let clip = self.raster(&mut glass.surface());
+        if clip.is_null() {
+            return None;
+        }
+        let ok = OffsetRgn(clip, pad, pad) != RGN_ERROR
+            && SelectClipRgn(mat.dc, clip) != RGN_ERROR
+            && BitBlt(mat.dc, pad, pad, w, h, source, 0, 0, SRCCOPY) != 0;
+        DeleteObject(clip);
+        if !ok
+            || SelectClipRgn(mat.dc, null_mut()) == RGN_ERROR
+            || AlphaBlend(mat.dc, pad, pad, w, h, glass.dc, 0, 0, w, h, EDGE_BLEND) == 0
+        {
+            return None;
+        }
+        mat.pending = true;
+        let pixels = mat.surface();
+        for c in pixels.data.iter_mut() {
+            *c &= 0xffffff;
+        }
+        Some(mat)
+    }
+    unsafe fn publish(&self, window: HWND, owner: HWND, x: i32, y: i32) -> bool {
+        let (cx, cy) = self.size;
+        let Some(mut dst) = Dib::new(cx, cy, 0) else {
+            return false;
+        };
+        let region = self.raster(&mut dst.surface());
+        if region.is_null() {
+            return false;
+        }
+        // The desktop compositor copies the bitmap. No full-size copy is
+        // retained by the app between frames.
+        if UpdateLayeredWindow(
+            window,
+            null_mut(),
+            &POINT { x, y },
+            &SIZE { cx, cy },
+            dst.dc,
+            &POINT::default(),
+            0,
+            &EDGE_BLEND,
+            ULW_ALPHA,
+        ) == 0
+            || SetWindowRgn(owner, region, 0) == 0
+        {
+            DeleteObject(region);
+            return false;
+        }
+        true
+    }
+}
+
 enum Op {
     Fill(Area, i32, u32),
     Text(Area, String, i32, u32, bool),
@@ -325,18 +565,47 @@ impl Frame {
         [(0., false, false), (0.5, true, false), (1., true, true)]
             .into_iter()
             .all(|(amount, a, b)| {
-                let region = self.build_region(amount);
-                if region.is_null() {
-                    return false;
+                let mask = Mask::new(self, amount);
+                let (w, h) = mask.size;
+                let mut pixels = vec![0; (w * h) as usize];
+                let outline = mask.raster(&mut Surface {
+                    data: &mut pixels,
+                    w,
+                    h,
+                });
+                let fallback = self.build_region(amount);
+                let Area(sx, sy, sw, sh) = mask.islands[0].0;
+                let gap = if sh > sw {
+                    (sx + sw / 2, sy + sh + 4)
+                } else {
+                    (sx + sw + 4, sy + sh / 2)
+                };
+                let check = |region: HRGN| {
+                    if region.is_null() {
+                        return false;
+                    }
+                    let inside = |(x, y)| PtInRegion(region, px(self.dpi, x), px(self.dpi, y)) != 0;
+                    inside(front) == a
+                        && inside(back) == b
+                        && !inside(gap)
+                        && mask
+                            .islands
+                            .into_iter()
+                            .all(|(r, _)| inside((r.0 + r.2 / 2, r.1 + r.3 / 2)))
+                };
+                let success = check(outline)
+                    && check(fallback)
+                    && pixels.iter().any(|p| (1..=254).contains(&(p >> 24)))
+                    && pixels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| **p != 0)
+                        .all(|(i, _)| PtInRegion(outline, i as i32 % w, i as i32 / w) == 0);
+                for handle in [outline, fallback] {
+                    if !handle.is_null() {
+                        DeleteObject(handle);
+                    }
                 }
-                let inside = |(x, y)| PtInRegion(region, px(self.dpi, x), px(self.dpi, y)) != 0;
-                let success = inside(front) == a
-                    && inside(back) == b
-                    && self
-                        .islands()
-                        .into_iter()
-                        .all(|(r, _)| inside((r.0 + r.2 / 2, r.1 + r.3 / 2)));
-                DeleteObject(region);
                 success
             })
     }
@@ -390,6 +659,13 @@ impl Frame {
             }
             child = GetWindow(child, GW_HWNDNEXT);
         }
+        if name == "agenthub-edges.bmp" {
+            let Some(composite) = Mask::new(self, 1.).on_white(dc) else {
+                return false;
+            };
+            dst = composite;
+        }
+        let (w, h) = (dst.width, dst.height);
         dst.pending = true;
         let surf = dst.surface();
         let mut ok = surf
@@ -487,8 +763,13 @@ impl Dib {
         }
         // Initialize the returned allocation before creating typed slices.
         let ptr = ptr.cast::<u32>();
-        for i in 0..(width * height) as usize {
-            ptr.add(i).write(background);
+        let len = (width * height) as usize;
+        if background == 0 {
+            ptr.write_bytes(0, len);
+        } else {
+            for i in 0..len {
+                ptr.add(i).write(background);
+            }
         }
         Some(Self {
             dc,

@@ -8,6 +8,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 mod diagnostics;
 mod interactions;
+mod navigation;
+pub(super) use navigation::open_session;
 mod setup;
 pub(super) mod zconfig;
 pub(crate) mod zreview;
@@ -37,6 +39,7 @@ struct Job {
     cwd: String,
     body: String,
     answer: Option<Value>,
+    open: Option<String>,
     limit: usize,
     issued: bool,
     until: Instant,
@@ -56,6 +59,7 @@ pub(super) struct State {
     reports: HashMap<String, diagnostics::Report>,
     jobs: VecDeque<Job>,
     receipts: HashMap<String, Receipt>,
+    openings: HashMap<String, navigation::ResultState>,
     suppressed: HashMap<String, u64>,
     pub(super) installed: bool,
     pub(super) agy_review: bool,
@@ -66,13 +70,18 @@ pub(super) struct State {
 }
 impl State {
     pub(super) fn pending(&self, id: &str) -> bool {
-        self.jobs.iter().any(|j| j.id == id && j.read.is_none())
+        self.jobs
+            .iter()
+            .any(|j| j.id == id && j.read.is_none() && j.open.is_none())
     }
     pub(super) fn sending(&self) -> bool {
-        self.jobs.iter().any(|j| j.read.is_none())
+        self.jobs
+            .iter()
+            .any(|j| j.read.is_none() && j.open.is_none())
     }
     pub(super) fn forget(&mut self, id: &str) {
         self.receipts.remove(id);
+        self.openings.remove(id);
     }
     pub(super) fn suppressed(&self, key: &str, src: &Value) -> bool {
         self.suppressed
@@ -152,6 +161,7 @@ impl State {
         self.reports.clear();
         self.jobs.clear();
         self.receipts.clear();
+        self.openings.clear();
         self.suppressed.clear();
     }
     fn online(&self, agent: &str) -> Option<&Peer> {
@@ -310,6 +320,7 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
         } else if let Some(note) = diagnostics::unavailable(h, &id, r) {
             r["replyHint"] = json!(note);
         }
+        navigation::decorate(h, &id, r);
         let prompt = interactions::decorate(h, &id, r);
         if prompt {
             if let Some(order) = d
@@ -365,6 +376,7 @@ fn make_job(
         read,
         body: body.into(),
         answer: None,
+        open: None,
     })
 }
 pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
@@ -405,6 +417,9 @@ pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
     Ok(())
 }
 fn matches_target(h: &Hub, j: &Job) -> bool {
+    if let Some(expected) = &j.open {
+        return navigation::matches(h, j, expected);
+    }
     target(h, &j.id).is_some_and(|(p, agent, sid, identity)| {
         p.client == j.client
             && j.agent == agent
@@ -416,6 +431,10 @@ fn matches_target(h: &Hub, j: &Job) -> bool {
 }
 fn finish(h: &mut Hub, job: Job, reply: &Value) {
     let valid = matches_target(h, &job);
+    if job.open.is_some() {
+        navigation::finish(h, &job, reply, valid);
+        return;
+    }
     if let Some(tx) = job.read {
         let page = if valid && reply["status"] == "accepted" {
             reply["messages"].as_array().map(|messages| {
@@ -559,8 +578,15 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
             json!("已连接原会话")
         };
         interactions::read(src, &mut row);
-        if row["interaction"].is_object() {
+        if src["canOpen"] == true {
+            row["canOpen"] = json!(true);
+        }
+        if row["needsAttention"] == true {
             row["batchOrder"] = json!(seen.len());
+            // Awaiting input is ongoing work even if the catalog still says
+            // idle. Only the attached live source can expose a form.
+            row["status"] = json!("running");
+            row["summary"] = json!("等待 ZCode 确认");
         }
         out.insert(sid.to_string(), row);
     }
@@ -569,7 +595,13 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
 fn sync_rows(h: &mut Hub, rows: &HashMap<String, Value>) {
     for src in rows.values() {
         let key = string(src, "sourceId");
-        if h.hidden_children.contains_key(key) || h.desktop.suppressed(key, src) {
+        if h.hidden_children.contains_key(key) {
+            continue;
+        }
+        if src["needsAttention"] == true {
+            // A new live prompt can arrive without changing the history date.
+            h.desktop.suppressed.remove(key);
+        } else if h.desktop.suppressed(key, src) {
             continue;
         }
         let id = h
@@ -667,6 +699,9 @@ fn take(h: &mut Hub, agent: &str, client: &str) -> Value {
         p.seen = Instant::now();
     }
     j.issued = true;
+    if j.open.is_some() {
+        return json!({"ok":true,"job":{"kind":"open","sessionId":j.sid,"requestId":j.request,"targetKey":j.key}});
+    }
     let kind = if j.read.is_some() { "history" } else { "send" };
     let mut payload = json!({"kind":kind,"sessionId":j.sid,"requestId":j.request,"text":j.body,"limit":j.limit,"targetKey":j.key});
     if let Some(a) = &j.answer {

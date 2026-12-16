@@ -1,7 +1,7 @@
 {
   "name": "agenthub-zcode",
   "description": "将本机 ZCode 桌面会话连接到 AgentHub。允许会话读写并开启本机观察后可回复原任务。包含 PermissionRequest 进程钩子，可在悬浮窗回答问题、确认本次操作。",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "hooks": {
     "PermissionRequest": [{
       "matcher": "AskUserQuestion|Bash|PowerShell|Read|Write|Edit",

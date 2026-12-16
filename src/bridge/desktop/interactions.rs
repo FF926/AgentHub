@@ -174,9 +174,32 @@ pub(super) fn card(v: &Value) -> Option<Value> {
 pub(super) fn read(src: &Value, dest: &mut Value) {
     if let Some(valid) = card(&src["interaction"]) {
         dest["interaction"] = valid;
+    } else if !src["interaction"].is_null() {
+        dest["interactionState"] = json!("incompatible");
+    } else if matches!(
+        string(src, "interactionState"),
+        "projectRestricted" | "unsupported" | "unavailable" | "waiting" | "incompatible"
+    ) {
+        dest["interactionState"] = src["interactionState"].clone();
     }
-    if src["needsAttention"] == true || !src["interaction"].is_null() {
+    if src["needsAttention"] == true
+        || src["status"] == "needs_attention"
+        || !src["interaction"].is_null()
+    {
         dest["needsAttention"] = json!(true);
+    }
+}
+fn waiting_hint(h: &Hub, live: &Value) -> &'static str {
+    match string(live, "interactionState") {
+        "incompatible" => "ZCode 正在等待确认。无法安全展示完整表单，请在原会话处理。",
+        "waiting" => "ZCode 正在等待确认。正在获取表单，也可回原会话作答。",
+        "projectRestricted" | "unsupported" | "" if !h.desktop.z_review => {
+            "ZCode 正在等待确认。请回原会话作答。可在设置中启用「ZCode 本机问答」，重启 ZCode 后接收后续提问。"
+        }
+        "projectRestricted" => {
+            "ZCode 正在等待确认。当前项目须通过本机钩子接收提问，本次未收到表单，请回原会话作答。"
+        }
+        _ => "ZCode 正在等待确认。尚未收到可应答的表单，请在原会话处理。",
     }
 }
 pub(super) fn remember(h: &mut Hub, id: &str) {
@@ -202,14 +225,21 @@ pub(super) fn decorate(h: &Hub, id: &str, row: &mut Value) -> bool {
         return false;
     };
     let card = &live["interaction"];
+    if card.is_null() {
+        // A verified attention signal can arrive before the host publishes
+        // the form. Keep it visible, without granting any decision capability.
+        invalidate(row);
+        row["status"] = json!("question");
+        row["nativePending"] = json!(true);
+        row["readonly"] = json!(true);
+        row["summary"] = json!("ZCode 正在等待确认");
+        row["replyHint"] = json!(waiting_hint(h, live));
+        return true;
+    }
     if h.desktop.pending(id) || blocked(h, string(card, "interactionId")) {
         invalidate(row);
         row["readonly"] = json!(true);
-        row["replyHint"] = json!(if card.is_null() {
-            "ZCode 正在等待确认。请回原窗口处理，普通消息无法回答本次问题。"
-        } else {
-            "本次交互已提交。请在 ZCode 确认进度。"
-        });
+        row["replyHint"] = json!("本次交互已提交。请在 ZCode 确认进度。");
         return false;
     }
     let token = string(row, "request").to_owned();

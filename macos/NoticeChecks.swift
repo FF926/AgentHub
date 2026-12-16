@@ -1,0 +1,140 @@
+import Foundation
+
+/// Invoked only by --smoke-test. The Rust core stays in demo, events are
+/// synthetic and the audio sink is a counter. Never opens an external session.
+@MainActor
+enum NoticeChecks {
+    static func run() throws -> (HubState, HubAlert) {
+        let fail = HubClient.Failure(message: "通知选项、点击定位或原会话切换异常。")
+        let demo = try HubClient.snapshot()
+        guard demo.demo, demo.alertSeq != nil, demo.alerts != nil, let saved = demo.notifications,
+              let done = demo.sessions.first(where: { $0.status == "done" }) else { throw fail }
+        let fields: [(String, KeyPath<NotificationOptions, Bool>)] = [
+            ("sound", \.sound), ("popupDone", \.popupDone), ("popupWaiting", \.popupWaiting),
+            ("showCounts", \.showCounts), ("showUsage", \.showUsage)
+        ]
+        for (name, path) in fields {
+            let original = saved[keyPath: path]
+            try HubClient.call("notificationSettings", [name: !original])
+            guard try HubClient.snapshot().options[keyPath: path] != original else { throw fail }
+            try HubClient.call("notificationSettings", [name: original])
+        }
+        guard try HubClient.snapshot().options == saved else { throw fail }
+        let data = try HubClient.call("snapshot")
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["sessions"] as? [[String: Any]],
+              var values = rows.first(where: { $0["agent"] as? String == "ZCode" }) else { throw fail }
+        func sample() throws -> Session {
+            try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: values))
+        }
+        values["sourceId"] = "zcode:session-for-notice-test"
+        values["request"] = "history-token"
+        let working = try sample()
+        values["status"] = "question"
+        values["request"] = ""
+        values["readonly"] = true
+        values["summary"] = "请选择一个笑话"
+        values["nativePending"] = true
+        values["nativeKey"] = "verified-test-key"
+        values["canOpen"] = true
+        let hint = try sample()
+        values["readonly"] = false
+        values["nativePending"] = false
+        values["request"] = "question-2"
+        values["options"] = ["笑话 1", "笑话 2"]
+        values["canText"] = true
+        values["relay"] = "interaction"
+        let live = try sample()
+        values["nativeKey"] = "replacement"
+        let rebound = try sample()
+        guard !hint.interactive, hint.activeWaiting, hint.canOpenOriginal,
+              live.interactive, live.sameConversation(as: hint) else { throw fail }
+
+        func feed(_ row: Session, seq: UInt64, events: [HubAlert],
+                  _ options: NotificationOptions = NotificationOptions()) -> Snapshot {
+            Snapshot(sessions: [row], notice: "", revision: seq, demo: false, watching: true,
+                     providers: demo.providers, notifications: options, alerts: events, alertSeq: seq)
+        }
+        func event(_ row: Session, _ seq: UInt64, _ kind: String) -> HubAlert {
+            HubAlert(id: row.id, request: row.request, kind: kind, seq: seq)
+        }
+        let baseline = feed(working, seq: 0, events: [])
+        var opt = NotificationOptions()
+        opt.popupWaiting = false
+        opt.showCounts = false
+        opt.showUsage = false
+        let probe = HubState(muted: false)
+        var tones: [Bool] = []
+        probe.playNotice = { tones.append($0) }
+        probe.receive(baseline, alert: false)
+        let wide = probe.stripWidth
+        probe.receive(feed(working, seq: 1, events: [event(working, 1, "done")]), alert: true)
+        guard tones.isEmpty, probe.compact == nil, !probe.expanded, probe.badge.count == 0 else { throw fail }
+        let pending = event(hint, 2, "waiting")
+        let ready = event(live, 2, "waiting")
+        // A direct read that happens before a wake still delivers once.
+        probe.receive(feed(hint, seq: 2, events: [pending], opt), alert: false)
+        guard probe.compact == pending, probe.badge.waiting, !probe.expanded, tones == [true],
+              probe.stripWidth < wide, !probe.snapshot.options.showCounts else { throw fail }
+        for _ in 0..<100 {
+            probe.receive(feed(live, seq: 2, events: [ready], opt), alert: true)
+        }
+        probe.openCompact(pending)
+        guard !probe.expanded, probe.compact == ready, tones == [true] else { throw fail }
+        probe.openCompact(ready)
+        guard probe.page == .interaction(live.key), probe.compact == nil else { throw fail }
+        probe.openOriginal(rebound)
+        guard probe.message.contains("已变化") else { throw fail }
+
+        // Simulate a history panel gaining the actual ZCode form. Opening
+        // history uses an existing demo id and touches no live client.
+        let detail = HubState(muted: false)
+        detail.open(.detail(working.key))
+        detail.receive(baseline, alert: false)
+        detail.receive(feed(hint, seq: 1, events: [event(hint, 1, "waiting")]), alert: true)
+        detail.receive(feed(live, seq: 1, events: [event(live, 1, "waiting")]), alert: true)
+        guard detail.page == .interaction(live.key), detail.answer(for: live) == nil else { throw fail }
+        let editing = HubState(muted: false)
+        editing.open(.detail(working.key))
+        editing.receive(baseline, alert: false)
+        editing.drafts[working.key] = "上一轮草稿"
+        editing.receive(feed(hint, seq: 2, events: [pending]), alert: true)
+        editing.receive(feed(live, seq: 2, events: [ready]), alert: true)
+        guard editing.page == .detail(working.key), editing.replacementPrompt(working.key)?.key == live.key,
+              editing.drafts[working.key] == "上一轮草稿", editing.answer(for: live) == nil else { throw fail }
+        editing.focusPending()
+        guard editing.page == .interaction(live.key), editing.compact == nil else { throw fail }
+
+        let completion = event(done, 3, "done")
+        probe.drafts[live.key] = "不应被另一条完成提醒覆盖"
+        opt.popupDone = true
+        probe.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard probe.badge.count == 1, !probe.badge.waiting, tones == [true, false],
+              probe.page == .interaction(live.key), probe.compact == completion,
+              probe.drafts[live.key]?.isEmpty == false else { throw fail }
+        probe.openCompact(completion)
+        guard probe.unread.isEmpty, probe.page == .detail(done.key) else { throw fail }
+        probe.collapse()
+        let quiet = HubState(muted: true)
+        quiet.playNotice = { tones.append($0) }
+        quiet.receive(baseline, alert: false)
+        quiet.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard !quiet.expanded, quiet.compact == nil, quiet.badge.count == 1,
+              tones == [true, false] else { throw fail }
+
+        opt.sound = false
+        let automatic = HubState(muted: false)
+        automatic.playNotice = { tones.append($0) }
+        automatic.receive(baseline, alert: false)
+        automatic.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard automatic.expanded, automatic.page == .detail(done.key),
+              automatic.compact == nil, tones == [true, false] else { throw fail }
+        automatic.collapse()
+        let compact = HubState(muted: false)
+        compact.receive(baseline, alert: false)
+        compact.receive(feed(done, seq: 3, events: [completion]), alert: true)
+        guard !compact.expanded, compact.compact == completion else { throw fail }
+        print("AgentHub macOS options, alert cursor, audio routing, unread, clicks and ZCode form promotion passed")
+        return (compact, completion)
+    }
+}

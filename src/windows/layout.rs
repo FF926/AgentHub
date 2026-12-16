@@ -1,4 +1,5 @@
 use super::*;
+mod notifications;
 mod prompt;
 pub(super) use prompt::GROUP;
 
@@ -104,6 +105,21 @@ fn tool(f: &mut Frame, x: i32, y: i32, icon: &'static str, color: u32, cmd: Cmd)
     f.glyph(Area(x + 6, y + 6, 20, 20), icon, color);
     f.hit(Area(x, y, 32, 32), cmd);
 }
+// Navigation is separate from approving or relinquishing a live form.
+// Keep the session identifier available for inspecting its full identity.
+fn origin_control(frame: &mut Frame, area: Area, row: &Value) -> bool {
+    if let Some(link) = native_link(row) {
+        frame.center(area, "回到原会话 ↗", -12, SKY);
+        frame.hit(area, Cmd::Jump(link));
+        true
+    } else if row["nativeOpen"] == "pending" {
+        frame.center(area, "正在打开…", 12, FAINT);
+        true
+    } else {
+        false
+    }
+}
+
 fn expanded_text_height(body: &str) -> i32 {
     // Weighted width estimate only controls panel height. The native, scrollable
     // read-only control always gets the full unabridged request.
@@ -132,6 +148,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, offset: usize, readin
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
+        Page::Notifications => 494,
         Page::Connections => 506,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
@@ -181,7 +198,7 @@ impl App {
             .into_iter()
             .map(|a| {
                 let v = provider(&self.snapshot, a);
-                let label = pill_value(v, now);
+                let label = strip_value(&self.snapshot, v, now);
                 let p = reading(v, false, now).or_else(|| reading(v, true, now));
                 let value_span = if label.is_empty() {
                     0
@@ -340,15 +357,14 @@ impl App {
             Area(strip.0 + extent - H, 0, H, H)
         };
         let (cx, cy) = (bubble.0 + bubble.2 / 2, bubble.1 + bubble.3 / 2);
-        let activity = if wait == 0 { running } else { wait };
+        let (activity, waiting) = self.alerts.badge(&self.snapshot);
+        let tint = if waiting { AMBER } else { MINT };
         f.glyph(Area(cx - 12, cy - 10, 22, 22), "bubble", WHITE);
-        if activity > 0 {
+        if activity > 0 && !show_badge(&self.snapshot) {
+            f.fill(Area(cx + 6, cy - 14, 9, 9), 5, tint);
+        } else if activity > 0 {
             let w = if activity > 9 { 22 } else { 16 };
-            f.fill(
-                Area(cx + 7 - w / 2, cy - 18, w, 16),
-                8,
-                if wait > 0 { AMBER } else { MINT },
-            );
+            f.fill(Area(cx + 7 - w / 2, cy - 18, w, 16), 8, tint);
             f.center(
                 Area(cx + 7 - w / 2, cy - 18, w, 16),
                 if activity > 99 {
@@ -360,14 +376,16 @@ impl App {
                 BASE,
             );
         }
-        f.hit(
-            Area(cx - 17, cy - 17, 34, 34),
-            if self.page == Page::Tasks && open && self.pinned {
-                Cmd::Fold
-            } else {
-                Cmd::Tab(0)
-            },
-        );
+        let inbox = inbox_target(&self.snapshot, &self.alerts)
+            .filter(|k| !open || self.page != Page::Detail(k.clone()));
+        let bubble_action = if let Some(key) = inbox {
+            Cmd::Open(key)
+        } else if self.page == Page::Tasks && open && self.pinned {
+            Cmd::Fold
+        } else {
+            Cmd::Tab(0)
+        };
+        f.hit(bubble, bubble_action);
         let Some(Area(x, y, ..)) = panel else {
             return f;
         };
@@ -388,6 +406,7 @@ impl App {
             Page::Start(agent) | Page::Project(agent, ..) => self.start(&mut f, x, y, agent),
             Page::Settings => self.settings(&mut f, x, y),
             Page::Appearance => self.appearance(&mut f, x, y),
+            Page::Notifications => self.notification_settings(&mut f, x, y),
             Page::Connections => self.connections(&mut f, x, y),
         }
         self.footer(&mut f, x, y + ph - FOOT, rows.len());
@@ -487,6 +506,7 @@ impl App {
                 Page::Usage => "用量与接入",
                 Page::Settings => "悬浮窗设置",
                 Page::Appearance => "水獭与动效",
+                Page::Notifications => "通知与数字",
                 Page::Connections => "问答接入",
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
                 Page::Project(..) => "独立新会话",
@@ -497,7 +517,18 @@ impl App {
                     .unwrap_or("会话详情"),
                 Page::Tasks => "会话",
             };
-            f.text(Area(x + 46, top, 285, 32), title, -16, WHITE);
+            let linked = matches!(&self.page, Page::Detail(key) if !self.demo()
+            && resolve(&self.snapshot,key).is_some_and(|row| {
+                // A read-only native prompt has a larger primary action below.
+                (row["nativePending"]!=true || self.reading)
+                    && origin_control(f,Area(x+269,top,99,32),row)
+            }));
+            f.text(
+                Area(x + 46, top, if linked { 216 } else { 285 }, 32),
+                title,
+                -16,
+                WHITE,
+            );
         }
         if !self.demo() {
             if matches!(self.page, Page::Usage | Page::Start(_) | Page::Project(..)) {
@@ -666,8 +697,14 @@ impl App {
                 indent = 114;
             }
             let warning = matches!(s(t, "delivery"), "rejected" | "unknown");
+            f.hit(
+                Area(x + 8, top + 2, W - 16, ROW - 4),
+                Cmd::Open(key.clone()),
+            );
+            let linked = !self.demo() && origin_control(f, Area(x + 280, top + 68, 95, 30), t);
+            let span = if linked { 218 } else { 312 };
             f.text(
-                Area(left + indent, top + 72, 312 - indent, 22),
+                Area(left + indent, top + 72, span - indent, 22),
                 summary,
                 12,
                 if pending(t) || warning { AMBER } else { FAINT },
@@ -692,7 +729,6 @@ impl App {
                 -12,
                 accent,
             );
-            f.hit(Area(x + 8, top + 2, W - 16, ROW - 4), Cmd::Open(key));
         }
     }
     fn usage(&self, f: &mut Frame, x: i32, y: i32, now: u64) {
@@ -916,7 +952,7 @@ impl App {
         }
         for (i, (label, on, cmd)) in [
             ("桌面宠物", self.pet_on, Cmd::Pet),
-            ("系统通知与问答弹窗", !self.quiet, Cmd::Quiet),
+            ("消息通知", !self.quiet, Cmd::Quiet),
             ("本机观察 · 发现会话并刷新用量", self.watching(), Cmd::Watch),
             ("隔离演示模式", self.demo(), Cmd::Demo),
         ]
@@ -942,16 +978,15 @@ impl App {
                 10,
                 WHITE,
             );
-            if cmd == Cmd::Pet {
-                f.hit(Area(x + 15, a + 3, 135, 35), Cmd::Pet);
-                f.hit(Area(x + 355, a + 3, 114, 35), Cmd::Pet);
-                f.button(
-                    Area(x + 169, a + 6, 137, 28),
-                    "主题与动效  ›",
-                    SKY,
-                    TILE,
-                    Cmd::Appearance,
-                );
+            if matches!(cmd, Cmd::Pet | Cmd::Quiet) {
+                let (title, open) = if cmd == Cmd::Pet {
+                    ("主题与动效  ›", Cmd::Appearance)
+                } else {
+                    ("通知与数字  ›", Cmd::Notifications)
+                };
+                f.hit(Area(x + 15, a + 3, 135, 35), cmd.clone());
+                f.hit(Area(x + 355, a + 3, 114, 35), cmd);
+                f.button(Area(x + 169, a + 6, 137, 28), title, SKY, TILE, open);
             } else {
                 f.hit(Area(x + 15, a + 3, W - 30, 35), cmd);
             }
@@ -1311,7 +1346,10 @@ impl App {
             x + 10,
             y + 6,
             "gear",
-            if matches!(self.page, Page::Settings | Page::Appearance) {
+            if matches!(
+                self.page,
+                Page::Settings | Page::Appearance | Page::Notifications
+            ) {
                 MINT
             } else {
                 FAINT
@@ -1351,7 +1389,13 @@ impl App {
             f.hit(Area(x + 50, y + 6, 104, 32), Cmd::Watch);
         } else if let Page::Detail(k) = &self.page {
             if let Some(t) = resolve(&self.snapshot, k) {
-                if matches!(s(t, "status"), "stale" | "done" | "error")
+                let failure = matches!(s(t, "nativeOpen"), "rejected" | "unknown");
+                let note = s(t, "nativeHint");
+                if failure && !note.is_empty() {
+                    let area = Area(x + 53, y + 7, span, 30);
+                    f.text(area, note, 12, AMBER);
+                    f.hit(area, Cmd::Notice(note.into()));
+                } else if matches!(s(t, "status"), "stale" | "done" | "error")
                     && t["delivery"] != "pending"
                     && (!can_draft(t) || local_composer(t))
                     && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
@@ -1374,6 +1418,7 @@ impl App {
                 Page::Settings => "Ctrl + U  查看用量     Ctrl + N  新建会话",
                 Page::Appearance if self.demo() => "演示仅供预览，退出后恢复原有外观。",
                 Page::Appearance => "恢复默认会保留已导入的主题。",
+                Page::Notifications => "未读角标仅保留到关闭应用。",
                 Page::Connections => "问答与审批仅响应你明确提交的请求。",
                 _ => "Ctrl + Enter  发送",
             };
@@ -1729,6 +1774,35 @@ impl App {
                 13,
                 SKY,
             );
+            return;
+        }
+        if t["nativePending"] == true && pending(t) {
+            let active = native_link(t).filter(|_| !self.demo());
+            let waiting = t["nativeOpen"] == "pending";
+            let area = Area(
+                x + 20,
+                form + 9,
+                if active.is_some() || waiting {
+                    291
+                } else {
+                    W - 40
+                },
+                34,
+            );
+            let hint = s(t, "replyHint");
+            let hint = if hint.is_empty() {
+                "请在原窗口处理本次请求。"
+            } else {
+                hint
+            };
+            f.text(area, hint, 12, AMBER);
+            f.hit(area, Cmd::Notice(hint.into()));
+            let open = Area(x + 322, form + 8, 143, 36);
+            if let Some(link) = active {
+                f.button(open, "回到原会话 ↗", BASE, MINT, Cmd::Jump(link));
+            } else if waiting {
+                f.center(open, "正在打开…", 13, FAINT);
+            }
             return;
         }
         if local_composer(t) {

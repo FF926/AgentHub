@@ -165,10 +165,20 @@ fn state(h: &Hub, agent: &str) -> (&'static str, String) {
         }
         let n = p.sessions.len();
         let total = report.map_or(0, |r| r.seen_count).max(n);
+        let pending = p
+            .sessions
+            .values()
+            .filter(|row| row["needsAttention"] == true && row["interaction"].is_null())
+            .count();
         return if n == 0 {
             (
                 "online",
                 "ZCode 已连接，暂未返回可写任务。请在 ZCode 打开原会话并核对读写授权。".into(),
+            )
+        } else if pending > 0 {
+            (
+                "online",
+                format!("ZCode 已连接，已核对 {n}/{total} 条任务，{pending} 条正在等待确认，插件暂未提供表单。"),
             )
         } else {
             (
