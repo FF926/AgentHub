@@ -64,6 +64,7 @@ struct Tool: View {
     let text: String
     var active = false
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
     var body: some View {
         Button(action: action) {
@@ -75,6 +76,7 @@ struct Tool: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain).help(text).accessibilityLabel(Text(text))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
         .onHover { hovered = $0 }
     }
 }
@@ -1671,6 +1673,8 @@ struct HUD: View {
                     Cards(hub: hub)
                 }
             }
+            .scaleEffect(motion.revealed ? 1 : 0.96, anchor:
+                hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
             .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)

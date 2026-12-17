@@ -109,11 +109,14 @@ enum FeedbackChecks {
         guard positions.first == 100, positions.last == 190, positions == positions.sorted(),
               positions[3] > 100, positions[3] < 190 else { throw fail }
         let current = positions[3]
-        let again = SessionWheel(from: current, delta: 30, limit: 600, prior: down, start: 0)
+        let again = SessionWheel(from: current, delta: 30, limit: 600, prior: down, start: 30_000_000)
         let up = SessionWheel(from: current, delta: -30, limit: 600, prior: again, start: 0)
         let top = SessionWheel(from: 30, delta: -200, limit: 100, prior: nil, start: 0)
         let bottom = SessionWheel(from: 30, delta: 200, limit: 100, prior: nil, start: 0)
-        guard again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,
+        let glide = (3...15).map { again.position(at: UInt64($0) * 10_000_000) }
+        guard abs(again.tangent(at: 30_000_000) - down.tangent(at: 30_000_000)) < 0.001,
+              glide == glide.sorted(), glide.last == 220,
+              again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,
               top.target == 0, bottom.target == 100,
               SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 217,
               SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 7,

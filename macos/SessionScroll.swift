@@ -56,6 +56,7 @@ struct SessionWheel {
     static let duration: UInt64 = 120_000_000
     let start: UInt64
     let from, target: CGFloat
+    private let slope: CGFloat
 
     init(from: CGFloat, delta: CGFloat, limit: CGFloat, prior: SessionWheel?, start: UInt64) {
         self.start = start
@@ -63,14 +64,27 @@ struct SessionWheel {
         let remainder = (prior?.target ?? from) - from
         let distance = (remainder * delta > 0 ? remainder : 0) + delta
         let cap = Self.row * 3
-        target = min(limit, max(0, from + min(cap, max(-cap, distance))))
+        let end = min(limit, max(0, from + min(cap, max(-cap, distance))))
+        target = end
+        // Carry the velocity of a same-direction gesture. Bounding the
+        // normalized tangent keeps the cubic monotone all the way to rest.
+        if let prior, remainder * delta > 0, end != from {
+            slope = min(3, max(0, prior.tangent(at: start) / (end - from)))
+        } else {
+            slope = 1.5
+        }
+    }
+
+    func tangent(at now: UInt64) -> CGFloat {
+        let t = min(1, CGFloat(max(now, start) - start) / CGFloat(Self.duration))
+        return (target - from) * (1 - t) * (slope + (6 - 3 * slope) * t)
     }
 
     func position(at now: UInt64) -> CGFloat {
         if now <= start { return from }
         if now - start >= Self.duration { return target }
         let decay = 1 - CGFloat(now - start) / CGFloat(Self.duration)
-        return target + (from - target) * decay * decay * decay
+        return target + (from - target) * decay * decay * (1 + (2 - slope) * (1 - decay))
     }
 
     static func anchor(y: CGFloat, old: [String], new: [String]) -> CGFloat? {
@@ -246,12 +260,17 @@ struct SessionWheel {
         let limit = view.contentView.documentRect.height - view.contentView.bounds.height
         guard limit > 0 else { stopWheel(); return false }
         let now = DispatchTime.now().uptimeNanoseconds
-        if let wheel { move(view, to: wheel.position(at: now)) }
-        let ease = SessionWheel(from: view.contentView.bounds.minY, delta: -event.scrollingDeltaY * 30,
+        let delta = -event.scrollingDeltaY * 30
+        if let wheel, (wheel.target - view.contentView.bounds.minY) * delta > 0 {
+            move(view, to: wheel.position(at: now))
+        }
+        let ease = SessionWheel(from: view.contentView.bounds.minY, delta: delta,
                                 limit: limit, prior: wheel, start: now)
         guard ease.from != ease.target else { stopWheel(); return true }
         wheel = ease
         if movement != nil { return true }
+        let fps = max(60, min(120, view.window?.screen?.maximumFramesPerSecond ?? 60))
+        let interval = UInt64(1_000_000_000 / fps)
         movement = Task { @MainActor [weak self, weak view] in
             while !Task.isCancelled {
                 guard let self, let view, self.enabled, let ease = self.wheel else {
@@ -261,7 +280,7 @@ struct SessionWheel {
                 let y = ease.position(at: DispatchTime.now().uptimeNanoseconds)
                 self.move(view, to: y)
                 if y == ease.target { self.wheel = nil; self.movement = nil; return }
-                do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: interval) } catch { return }
             }
         }
         return true

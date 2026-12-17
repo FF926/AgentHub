@@ -49,6 +49,12 @@
 以下对照使用同一份源码快照。AgentHub 独立绘制界面，并保留原生文本输入和可访问性。
 
 - [Mac 弹簧](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/NotchAnimation.swift#L3-L18)与[时间参数](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/NotchAnimationMetrics.swift#L21-L32)分别设定展开、收回和弹出。采用 0.42/0.82、0.38/1.0、0.30/0.65 的响应时间与阻尼比。外壳始终不透明。
-- [Windows 面板](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/windows/CodeIsland.Windows/MainWindow.xaml.cs#L320-L345)使用 240 毫秒展开、190 毫秒收回。AgentHub 使用相同时长，收起采用临界阻尼的裁剪，不淡出原生编辑器。
+- [Windows 面板](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/windows/CodeIsland.Windows/MainWindow.xaml.cs#L320-L345)使用 240 毫秒展开、190 毫秒收回。AgentHub 使用相同时长，展开和收起均使用三次缓出裁剪，不淡出原生编辑器。
 - [待办呼吸](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/NotchPanelView.swift#L984-L1002)只改变局部显示。按新事件启动，每秒一次，处理后停止。[会话滚动](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/NotchPanelView.swift#L4275-L4444)区分精确输入和滚轮，滚动期间减少文字和位置变化。
 - [屏幕检测](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/ScreenDetector.swift#L185-L195)与[窗口定位](https://github.com/wxtsky/CodeIsland/blob/cf5b429ca715d9240ca5fea9839d375c991733fb/Sources/CodeIsland/PanelWindowController.swift#L673-L707)依据显示器物理顶边和摄像头两侧辅助区域宽度。AgentHub 将状态和额度放在两翼，中央留给摄像头，侧边停靠则使用可用工作区。
+
+### 连续滚动与反向验证
+
+- Windows 每格滚轮按各自起始时刻缓动 155 毫秒。连续输入叠加，反向直接清除未走完的距离。精细滚动仍跟随输入。测试两次滚动中第一步按期结束、第二步保持进度，并检查首尾和点击中断。
+- Mac 鼠标滚轮在同方向输入时继承当前速度，反向时从实际可见位置出发。按显示器刷新率安排 60 至 120 Hz 的更新，触控板沿用 AppKit 的惯性。检查速度连续、位置单调、末端停止和反向响应。
+- Mac 卡片从 96% 尺寸轻弹展开，顶部工具按钮悬停以 120 毫秒缓出。收起时保持悬浮条和原生编辑区域的不透明背景。

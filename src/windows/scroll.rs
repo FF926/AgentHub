@@ -9,7 +9,7 @@ pub(super) const VISIBLE: usize = 4;
 pub(super) struct Scroll {
     shown: f64,
     destination: f64,
-    start: Option<(Instant, f64)>,
+    pulses: Vec<(Instant, f64)>,
 }
 
 fn limit(count: usize) -> f64 {
@@ -24,10 +24,10 @@ impl Scroll {
         (self.shown.round() as usize % TASK_ROW_HEIGHT as usize) as i32
     }
     pub fn moving(&self) -> bool {
-        self.start.is_some()
+        !self.pulses.is_empty()
     }
     pub fn stop(&mut self) {
-        self.start = None;
+        self.pulses.clear();
         self.destination = self.shown;
     }
     pub fn finish(&mut self) {
@@ -59,23 +59,38 @@ impl Scroll {
         if !direct && to == self.destination {
             return;
         }
+        if reverse || direct {
+            self.stop();
+        }
+        let step = to - self.destination;
         self.destination = to;
         if direct || to == self.shown {
             self.finish();
         } else {
-            self.start = Some((now, self.shown));
+            // Each notch finishes on its own clock. Merge input arriving in
+            // the same 4ms bucket, never restart an already visible glide.
+            if let Some((time, amount)) = self.pulses.last_mut() {
+                if now.saturating_duration_since(*time).as_millis() < 4 {
+                    *amount += step;
+                    return;
+                }
+            }
+            self.pulses.push((now, step));
         }
     }
 
     pub fn sample(&mut self, now: Instant) {
-        if let Some((start, from)) = self.start {
+        let mut remaining = 0.;
+        self.pulses.retain(|&(start, step)| {
             let t = now.saturating_duration_since(start).as_secs_f64() / 0.155;
             if t >= 1. {
-                self.finish();
-            } else {
-                self.shown = self.destination + (from - self.destination) * (1. - t).powi(3);
+                return false;
             }
-        }
+            // Cubic glide with zero terminal velocity and no overshoot.
+            remaining += step * (1. - t).powi(2) * (1. + 0.5 * t);
+            true
+        });
+        self.shown = self.destination - remaining;
     }
 }
 
@@ -123,6 +138,25 @@ mod tests {
         s.wheel(at(270), -120, 30, true);
         s.sample(at(500));
         assert_eq!((s.first(), s.shift()), (2, 0));
+    }
+
+    #[test]
+    fn new_notches_do_not_restart_the_first_or_advance_before_a_tick() {
+        let mut s = Scroll::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        s.wheel(now, -120, 20, true);
+        s.sample(at(40));
+        let first = s.shift();
+        s.wheel(at(60), -120, 20, true);
+        assert_eq!(s.shift(), first);
+        s.sample(at(155));
+        let mut second = Scroll::default();
+        second.wheel(at(60), -120, 20, true);
+        second.sample(at(155));
+        assert_eq!((s.first(), s.shift()), (1, second.shift()));
+        s.sample(at(215));
+        assert_eq!((s.first(), s.shift(), s.moving()), (2, 0, false));
     }
 
     #[test]

@@ -144,17 +144,9 @@ impl Panel {
             self.presented = end;
             return end;
         }
-        // CodeIsland Windows timings. Animate the anchored clip instead of
-        // the alpha of a window containing native edit controls. Match the
-        // critically damped close on Mac; normalize the tail to end exactly
-        // on the compact frame, without an exposed or transparent seam.
-        let eased = if self.open {
-            1. - (1. - t).powi(3)
-        } else {
-            let response =
-                |t: f32| 1. - (1. + std::f32::consts::TAU * t) * (-std::f32::consts::TAU * t).exp();
-            response(t) / response(1.)
-        };
+        // Match the CodeIsland Windows cubic ease-out in both directions.
+        // Animate the mask only so the native controls keep an opaque backing.
+        let eased = 1. - (1. - t).powi(3);
         self.presented = origin + (end - origin) * eased;
         self.presented
     }
@@ -308,7 +300,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, true);
         let mid = panel.position(at(75));
-        assert!((0.25..0.35).contains(&mid));
+        assert!((mid - (1_f32 - 75. / 190.).powi(3)).abs() < 0.0001);
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
         let mut previous = mid;
