@@ -1,3 +1,4 @@
+import UserNotifications
 import AppKit
 import SwiftUI
 
@@ -30,6 +31,7 @@ private func signalChange() { changes.add(data: 1) }
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hub = HubState()
+    private let systemNotices = SystemNotices()
     private var windows: Windows?
     private var statusItem: NSStatusItem?
     private var scheduled = false
@@ -55,6 +57,9 @@ private func signalChange() { changes.add(data: 1) }
             _ = hub.perform("demo", ["enabled": true])
         }
         hub.setDockVisible(hub.showInDock, persist: false)
+        systemNotices.hub = hub
+        UNUserNotificationCenter.current().delegate = systemNotices
+        hub.notifySystem = { [weak self] in self?.systemNotices.deliver($0,$1) }
         installMenu()
         hub.playNotice = { [weak self] waiting in
             guard let self else { return }
@@ -92,7 +97,7 @@ private func signalChange() { changes.add(data: 1) }
         let event = NSApp.currentEvent
         if NSApp.isHidden { NSApp.unhide(nil) }
         guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
-            hub.focusPending()
+            hub.openList(nil)
             hub.activateEditor()
             return
         }
@@ -190,7 +195,7 @@ private func signalChange() { changes.add(data: 1) }
         if button.imagePosition != position { button.imagePosition = position }
     }
 
-    @objc private func showList() { hub.filter = 0; hub.open(.list) }
+    @objc private func showList() { hub.openList(nil) }
     @objc private func start() { hub.open(hub.snapshot.demo ? .settings : .start) }
     @objc private func settings() { hub.open(.settings) }
     @objc private func togglePet() { hub.pet.toggle() }

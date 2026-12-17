@@ -43,7 +43,8 @@ impl Area {
 struct Mask {
     dpi: i32,
     size: (i32, i32),
-    islands: [(Area, i32); 2],
+    islands: [(Area, i32); 1],
+    notch: bool,
     panel: Option<Area>,
     caps: [u32; 2],
 }
@@ -161,6 +162,7 @@ impl Mask {
             dpi: frame.dpi,
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
             islands,
+            notch: frame.notch,
             panel: frame.visible_panel(amount),
             caps,
         }
@@ -172,7 +174,6 @@ impl Mask {
         }
         let band = CreateRectRgn(0, 0, 0, 0);
         let mut valid = !band.is_null();
-        let neutral = mix(BASE, 0x9a9aa0, 0.35);
         for (index, (area, radius)) in self
             .islands
             .into_iter()
@@ -183,7 +184,7 @@ impl Mask {
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let colors = match index {
                 0 => self.caps,
-                1 => [neutral; 2],
+
                 _ => [0x303335; 2],
             };
             outline::rounded(
@@ -195,13 +196,20 @@ impl Mask {
                         && SetRectRgn(
                             band,
                             rect.left + inset,
-                            rect.top + top,
+                            if self.notch && index == 0 {
+                                rect.top
+                            } else {
+                                rect.top + top
+                            },
                             rect.right - inset,
                             rect.bottom - top,
                         ) != 0
                         && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR;
                 },
                 |dx, dy, a| {
+                    if self.notch && index == 0 && dy < h / 2 {
+                        return;
+                    }
                     let (x, y) = (rect.left + dx, rect.top + dy);
                     if (0..surf.w).contains(&x) && (0..surf.h).contains(&y) {
                         let trailing = if w >= h { 2 * dx >= w } else { 2 * dy >= h };
@@ -309,7 +317,9 @@ pub(super) struct Frame {
     pub height: i32,
     pub strip: Area,
     pub lead_tint: Option<u32>,
-    inbox: inbox::Inbox,
+    inbox: Vec<inbox::Inbox>,
+    pub notch: bool,
+    pub material: usize,
     rows: Option<rows::Rows>,
     pub cue: attention::Cue,
     pub panel: Option<Area>,
@@ -419,13 +429,17 @@ impl Frame {
     /// Compare display operations, including removed items, instead of
     /// invalidating the full window on a model tick or preview change.
     pub unsafe fn invalidate_changes(&self, hwnd: HWND, old: &Self) {
+        if self.material != old.material || self.notch != old.notch {
+            invalidate(hwnd);
+            return;
+        }
         if self.input != old.input || self.detail != old.detail || self.chat != old.chat {
             invalidate(hwnd);
             return;
         }
         self.invalidate_rows(hwnd, old);
         if self.inbox != old.inbox || self.cue != old.cue {
-            self.damage(hwnd, self.islands()[1].0);
+            self.damage(hwnd, self.strip);
         }
         let common = self
             .ops
@@ -517,24 +531,16 @@ impl Frame {
             }))
     }
 
-    // The compact meter and the message button are separate islands. The gap
-    // must be click-through, even on monitors with fractional scaling.
-    fn islands(&self) -> [(Area, i32); 2] {
-        let Area(x, y, w, h) = self.strip;
-        if h > w {
-            [
-                (Area(x, y, w, h - w - 8), w / 2),
-                (Area(x, y + h - w, w, w), w / 2),
-            ]
-        } else {
-            [
-                (Area(x, y, w - h - 8, h), h / 2),
-                (Area(x + w - h, y, h, h), h / 2),
-            ]
-        }
+    fn islands(&self) -> [(Area, i32); 1] {
+        [(
+            self.strip,
+            if self.notch {
+                15
+            } else {
+                self.strip.2.min(self.strip.3) / 2
+            },
+        )]
     }
-    /// Reveal from the edge nearest the meter. All children keep their final
-    /// layout and the two meter islands retain their exact hit regions.
     fn visible_panel(&self, amount: f32) -> Option<Area> {
         let Area(x, y, w, h) = self.panel?;
         if amount <= 0. {
@@ -580,6 +586,14 @@ impl Frame {
                 DeleteObject(b);
             }
         }
+        if self.notch {
+            let r = self.strip.scaled(d);
+            let top = CreateRectRgn(r.left, r.top, r.right, (r.top + r.bottom) / 2);
+            if !top.is_null() {
+                CombineRgn(h, h, top, RGN_OR);
+                DeleteObject(top);
+            }
+        }
         h
     }
     pub unsafe fn region(&self, hwnd: HWND, amount: f32) {
@@ -592,23 +606,58 @@ impl Frame {
         let d = self.dpi;
         let mut surf = dst.surface();
         if !pet {
-            let [(meter, _), _] = self.islands();
+            let [(meter, _)] = self.islands();
             let hues: Vec<_> = self.meter_hues(meter).collect();
-            surf.pill(meter.scaled(d), d, &hues);
+            if self.notch || self.material != 0 {
+                let mut b = meter.scaled(d);
+                let c = match self.material {
+                    1 => 0x27313d,
+                    2 => 0x0d2341,
+                    _ => BASE,
+                };
+                let rad = if self.notch {
+                    b.top -= px(d, 16);
+                    px(d, 15)
+                } else {
+                    (b.bottom - b.top).min(b.right - b.left) / 2
+                };
+                surf.round(b, rad, c);
+            } else {
+                surf.pill(meter.scaled(d), d, &hues);
+            }
 
             if let Some(a) = self.panel {
                 let mut r = a.scaled(d);
                 surf.round(r, px(d, 20), 0x303335);
                 InflateRect(&mut r, -1, -1);
-                surf.round(r, px(d, 20) - 1, BASE);
+                let (top, base) = match self.material {
+                    1 => (0x36404c, 0x181e29),
+                    2 => (0x0b213c, 0x081324),
+                    _ => (BASE, BASE),
+                };
+                surf.round(r, px(d, 20) - 1, base);
+                if self.material != 0 {
+                    let height = (r.bottom - r.top).max(1);
+                    for yy in r.top.max(0)..r.bottom.min(surf.h) {
+                        let color = mix(top, base, (yy - r.top) as f32 / height as f32);
+                        for xx in r.left.max(0)..r.right.min(surf.w) {
+                            let p = &mut surf.data[(yy * surf.w + xx) as usize];
+                            if *p == base {
+                                *p = color;
+                            }
+                        }
+                    }
+                }
             }
-            self.draw_inbox(dst, self.cue, false);
         }
         if let Some(rows) = &self.rows {
             rows.paint(dst.dc, d);
             dst.pending = true;
         }
         Self::paint_ops(dst, d, &self.ops);
+        if !pet {
+            self.draw_inbox(dst, self.cue);
+        }
         for (idx, focus) in [(self.hover, false), (self.focus, true)] {
             if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
                 if matches!(cmd, Cmd::Toggle) {
@@ -686,7 +735,7 @@ impl Frame {
         if !dest.is_null() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
             let r = p.rcPaint;
-            if !pet && (self.paint_inbox(dest, r) || self.paint_rows(dest, r)) {
+            if !pet && self.paint_rows(dest, r) {
                 EndPaint(hwnd, &p);
                 return;
             }

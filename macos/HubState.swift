@@ -31,7 +31,68 @@ enum Page: Equatable {
         didSet { if panelAsleep { stopPulse() } }
     }
     @Published private(set) var pinned = false
-    @Published var filter = 0
+    @Published var filter = 0 { didSet { if expanded && page == .list { layout() } } }
+    @Published var scope: String?
+    private var meterWork: DispatchWorkItem?
+    private var resultWork: DispatchWorkItem?
+    var notifySystem: ((HubAlert, String) -> Void)?
+    func option(_ key: String) -> Int {
+        let fallback = ["notch","dots","enter","leave"].contains(key) ? 1 : 0
+        return min(4, max(0, snapshot.pet?.display?[key] ?? fallback))
+    }
+    var enterDelay: Double { [0.07,0.22,0.45,0.8][min(3,option("enter"))] }
+    var leaveDelay: Double { [0.15,0.38,0.8,1.5][min(3,option("leave"))] }
+    var scopedRows: [Session] { snapshot.sorted.filter { scope == nil || $0.agent == scope } }
+    var listRows: [Session] { scopedRows.filter { filter == 1 ? $0.pending : filter == 2 ? $0.status == "running" : true } }
+    func preferList(_ name: String?) {
+        scope = name
+        let rows = scopedRows
+        filter = rows.contains(where: { $0.pending }) ? 1 : rows.contains(where: { $0.status == "running" }) ? 2 : 0
+    }
+    func openList(_ name: String?, previewing: Bool = false) {
+        preferList(name)
+        open(.list)
+        if previewing { pinned = false }
+    }
+    func meterHover(_ name: String, inside: Bool) {
+        if !inside {
+            if hoveredMeter == name { meterWork?.cancel(); hoveredMeter = nil }
+            return
+        }
+        guard !expanded || (page == .list && !pinned && !listScrolling) else { return }
+        hoverWork?.cancel()
+        meterWork?.cancel()
+        hoveredMeter = name
+        let job = DispatchWorkItem { [weak self] in
+            guard let self, self.hoveredMeter == name, !self.panelAsleep,
+                  !self.expanded || (self.page == .list && !self.pinned && !self.listScrolling) else { return }
+            self.openList(name, previewing: true)
+        }
+        meterWork = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + enterDelay, execute: job)
+    }
+    func countFor(_ name: String) -> (Int, Bool) {
+        let items = snapshot.sessions.filter { $0.agent == name }
+        let pending = items.filter { $0.pending }.count
+        return (pending + items.filter { !$0.pending && unread.contains($0.key) }.count,pending > 0)
+    }
+    func cueFor(_ name: String) -> NoticePulse? {
+        guard let pulse, let alert = snapshot.alerts?.first(where: { $0.seq == pulse.seq }),
+              alert.resolve(snapshot)?.agent == name else { return nil }
+        return pulse
+    }
+    private func scheduleResultClose(_ key: RequestKey) {
+        let delay = [0,3,6,10][min(3,option("dismiss"))]
+        guard delay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.expanded, !self.hovering, self.pinned, self.page == .detail(key),
+                  self.snapshot.find(key)?.status == "done", self.drafts[key]?.isEmpty != false,
+                  self.choices[key] == nil else { return }
+            self.collapse()
+        }
+        resultWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
+    }
     @Published var message = ""
     @Published private(set) var configuringDesktop = false
     @Published private(set) var setupNotice = ""
@@ -281,6 +342,7 @@ enum Page: Equatable {
         guard !muted, !panelAsleep, let event = events.first,
               let row = event.resolve(next) else { layout(); return }
         remind(event)
+        if !next.demo && option("system") == 1 { notifySystem?(event,row.agent) }
         if expanded && page == .interaction(row.key) { layout(); return }
         let sameDetail = page == .detail(row.key)
         let available = !expanded || (page == .list && !hovering && !listScrolling) ||
@@ -293,6 +355,7 @@ enum Page: Equatable {
                 open(.interaction(row.key))
             } else if !expanded || !sameDetail {
                 open(.detail(row.key), automatic: true)
+                if !event.waiting { scheduleResultClose(row.key) }
             } else { layout() }
             return
         }
@@ -458,6 +521,7 @@ enum Page: Equatable {
 
     func open(_ target: Page, automatic: Bool = false) {
         replacement = nil
+        resultWork?.cancel()
         switch target {
         case .detail(let key), .interaction(let key): markViewed(key)
         default: break
@@ -490,6 +554,7 @@ enum Page: Equatable {
     }
 
     func collapse() {
+        resultWork?.cancel()
         hoverWork?.cancel()
         dismissWork?.cancel()
         pinned = false
@@ -593,12 +658,13 @@ enum Page: Equatable {
 
     func pin() {
         pinned.toggle()
-        if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: 0.38) }
+        if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: leaveDelay) }
     }
 
     private func resetPreview() {
         previewWork?.cancel()
         previewWork = nil
+        meterWork?.cancel()
         hoveredMeter = nil
         if hoverAgent != nil { hoverAgent = nil }
     }
@@ -642,25 +708,27 @@ enum Page: Equatable {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.hovering, !self.expanded, !self.panelAsleep,
                   self.hoveredMeter == nil, self.hoverAgent == nil else { return }
+            if self.page == .list { self.preferList(nil) }
             self.expanded = true
             if case .detail(let key) = self.page { self.markViewed(key) }
             self.syncHistory()
             self.layout()
         }
         hoverWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + enterDelay, execute: work)
     }
 
     func hover(_ inside: Bool) {
         guard hovering != inside else { return }
         hovering = inside
+        if inside { resultWork?.cancel() } else { meterWork?.cancel() }
         hoverWork?.cancel()
         if inside {
             dismissWork?.cancel()
             scheduleExpand()
         } else {
             if let agent = hoveredMeter { previewQuota(agent, inside: false) }
-            scheduleCollapse(after: 0.38)
+            scheduleCollapse(after: leaveDelay)
         }
     }
 

@@ -239,7 +239,7 @@ export function adapter(ctx, owner, wake = () => {}) {
                 project: projects.get(JSON.stringify([ref.sourceServerId, ref.project?.projectId])) ||
                     display(basename(cwd), 100) || 'ZCode',
                 updated: Math.max(0, Math.floor(Date.parse(item.updatedAt) / 1000) || 0),
-                status: ['running', 'needs_attention'].includes(reviews.status(item)) ? 'running' : 'done',
+                status: ['idle', 'done', 'completed', 'finished'].includes(reviews.status(item)) ? 'done' : 'running',
                 ...previews.get(sessionId)?.value,
             };
             if (canOpen(item)) row.canOpen = true;

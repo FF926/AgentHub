@@ -306,3 +306,40 @@ fn upgrade_from_partial_notification_profile_retains_opt_out() {
     assert_eq!(hub.pet()["theme"], "berry");
     hub.stop();
 }
+
+#[test]
+fn display_options_validate_and_survive_restart() {
+    let home = Home::new();
+    let mut hub = Hub::start(&home.0);
+    let mut display = hub.pet()["display"].take();
+    assert_eq!(display["notch"], 1);
+    assert_eq!(display["system"], 0);
+    for (key, value) in [
+        ("character", 4),
+        ("action", 2),
+        ("material", 1),
+        ("dots", 0),
+        ("notch", 0),
+        ("enter", 3),
+        ("leave", 2),
+        ("dismiss", 3),
+        ("system", 1),
+    ] {
+        hub.call(json!({"op":"displaySettings",key:value}), true);
+        display[key] = json!(value);
+    }
+    for (key, value) in [
+        ("character", 5),
+        ("material", 3),
+        ("system", 2),
+        ("leave", -1),
+        ("unknown", 0),
+    ] {
+        hub.call(json!({"op":"displaySettings",key:value}), false);
+    }
+    assert_eq!(hub.pet()["display"], display);
+    hub.stop();
+    let mut hub = Hub::start(&home.0);
+    assert_eq!(hub.pet()["display"], display);
+    hub.stop();
+}

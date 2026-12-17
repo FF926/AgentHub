@@ -89,6 +89,10 @@ pub(super) struct HoverExit(Option<Instant>);
 impl HoverExit {
     pub fn arm(&mut self, now: Instant, crossing: bool) -> u32 {
         let delay = if crossing { 680 } else { 340 };
+        self.arm_for(now, delay as u32)
+    }
+    pub fn arm_for(&mut self, now: Instant, ms: u32) -> u32 {
+        let delay = u64::from(ms);
         self.0 = Some(now + std::time::Duration::from_millis(delay));
         delay as u32
     }

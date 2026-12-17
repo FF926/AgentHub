@@ -22,7 +22,7 @@ struct TopBand: Equatable {
         let reserve = measured ? camera : (hardware ? min(248, w * 0.38) : 0)
         center = measured ? frame.minX + left + camera / 2 : frame.midX
         gap = reserve > 0 ? ceil(reserve) + 12 : 4
-        height = max(42, ceil(safeTop) + 5)
+        height = safeTop > 0 ? safeTop : 38
         let room = floor(min(center - frame.minX, frame.maxX - center) - gap / 2)
         let ideal: CGFloat = numbers ? 216 : 138
         wing = min(ideal, max(1,room))
@@ -78,10 +78,10 @@ struct TopSilhouette: Shape {
 }
 
 @MainActor
-struct NotchStrip<Inbox: View>: View {
+struct NotchStrip: View {
     @ObservedObject var hub: HubState
     let band: TopBand
-    let inbox: Inbox
+
 
     private var status: some View {
         let state = hub.strip.activity
@@ -102,14 +102,14 @@ struct NotchStrip<Inbox: View>: View {
         .frame(width: 54, height: 34)
         .contentShape(Rectangle())
         .overlay(DragSurface(click: {
-            if let state { hub.openIsland(state) } else { hub.open(.list) }
+            if let state { hub.openIsland(state) } else { hub.openList(nil) }
         }, moved: { hub.moveHUD(false) }))
         .help("点按查看会话，拖动可贴靠屏幕边缘")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(state?.phase.label ?? "显示会话"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
-            if let state { hub.openIsland(state) } else { hub.open(.list) }
+            if let state { hub.openIsland(state) } else { hub.openList(nil) }
         }
     }
 
@@ -130,10 +130,14 @@ struct NotchStrip<Inbox: View>: View {
                     Quota(hub: hub, item: item, width: band.slot)
                 }
                 Spacer(minLength: 0)
-                inbox
+                Button { hub.openList(nil) } label: {
+                    Image(systemName: "list.bullet").font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.78)).frame(width: 36,height: 26)
+                }.buttonStyle(.plain).help("全部智能体")
             }
             .padding(.trailing, 15).frame(width: band.wing,alignment: .leading)
         }
+        .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
         .background(Color.black,in: TopSilhouette())
         .contentShape(TopSilhouette())
@@ -156,7 +160,7 @@ enum DockChecks {
                     for extra: CGFloat in [0, 34, 514] {
                         let rect = band.frame(in: screen, cardWidth: extra > 0 ? 560 : 0, extraHeight: extra)
                         guard rect.maxY == screen.maxY, rect.midX == band.center,
-                              screen.contains(rect), band.height >= 36, band.wing >= 2 * band.slot + 80
+                              screen.contains(rect), band.height == (gap > 0 ? 36 : 38), band.wing >= 2 * band.slot + 80
                         else { throw fail }
                         if gap > 0 {
                             guard rect.midX - band.gap/2 <= screen.minX + left,

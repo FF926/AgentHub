@@ -26,7 +26,7 @@ impl App {
         );
         switch(f, x - 10, y + 74, active);
         f.hit(Area(x + 14, y + 57, W - 28, 57), Cmd::Quiet);
-        f.text(Area(x + 21, y + 124, 154, 30), "消息气泡动效", -14, WHITE);
+        f.text(Area(x + 21, y + 124, 154, 30), "图标提醒动效", -14, WHITE);
         f.fill(Area(x + 217, y + 121, 246, 36), 12, TILE);
         for (i, (key, label)) in [("off", "关闭"), ("bounce", "跳动"), ("breathe", "呼吸")]
             .into_iter()
@@ -46,7 +46,7 @@ impl App {
         let auto = notice_option(&self.snapshot, "popup");
         for (index, (key, name, note)) in [
             ("sound", "提示音", ""),
-            ("banner", "系统横幅", "未自动展开时显示"),
+            ("banner", "系统通知", "Windows 通知中心"),
             ("popup", "自动弹出对话框", ""),
             ("popupWaiting", "等待回复或审批", ""),
             ("popupDone", "任务完成", ""),
@@ -95,5 +95,54 @@ impl App {
                 f.hit(Area(x + 15, top, W - 30, 41), Cmd::Notification(key));
             }
         }
+    }
+}
+
+impl App {
+    pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
+        let fields: [(&str, &'static str, &[&str]); 8] = [
+            ("顶部外形", "notch", &["胶囊", "刘海"]),
+            ("界面主题", "material", &["深黑", "雾面玻璃", "深海蓝"]),
+            ("额度告警点", "dots", &["隐藏", "显示"]),
+            (
+                "悬停展开",
+                "enter",
+                &["70 ms", "220 ms", "450 ms", "800 ms"],
+            ),
+            (
+                "移出收起",
+                "leave",
+                &["150 ms", "380 ms", "800 ms", "1.5 秒"],
+            ),
+            ("完成后收起", "dismiss", &["手动", "3 秒", "6 秒", "10 秒"]),
+            (
+                "桌宠角色",
+                "character",
+                &["水獭", "大肥鱼", "小码", "橘团", "双星"],
+            ),
+            ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
+        ];
+        for (i, (name, key, labels)) in fields.into_iter().enumerate() {
+            let top = y + 62 + 49 * i as i32;
+            rule(f, x, top);
+            f.text(Area(x + 18, top + 8, 92, 32), name, -13, WHITE);
+            let span = 354 / labels.len() as i32;
+            for (j, label) in labels.iter().enumerate() {
+                let chosen = self.option(key) == j;
+                f.button(
+                    Area(x + 112 + j as i32 * span, top + 8, span - 4, 32),
+                    *label,
+                    if chosen { BASE } else { FAINT },
+                    if chosen { MINT } else { TILE },
+                    Cmd::Preference(key, j),
+                );
+            }
+        }
+        f.text(
+            Area(x + 20, y + 460, 448, 38),
+            "完成延时仅用于自动弹出的结果，待审批与编辑中不会自动关闭。",
+            12,
+            FAINT,
+        );
     }
 }

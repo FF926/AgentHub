@@ -753,6 +753,7 @@ pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
             v["detected"] == true
                 || v["canStart"] == true
                 || n(v, "sessions") > 0
+                || sessions(snapshot).iter().any(|r| r["agent"] == a)
                 || !usage_detail(v, now).is_empty()
                 || !pill_value(v, now).is_empty()
         })
@@ -1165,6 +1166,26 @@ impl Alerts {
             .map(|(_, key)| key)
     }
 
+    pub fn agent_badge(&self, snapshot: &Value, name: &str) -> (usize, bool) {
+        let mut count = 0;
+        let mut waiting = false;
+        for r in sessions(snapshot).iter().filter(|r| r["agent"] == name) {
+            if waiting_notice(r) {
+                waiting = true;
+                count += 1
+            } else if r["status"] == "done"
+                && self
+                    .unread
+                    .get(s(r, "id"))
+                    .is_some_and(|(_, src)| src == s(r, "sourceId"))
+            {
+                count += 1
+            }
+        }
+        (count, waiting)
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn badge(&self, snapshot: &Value) -> (usize, bool) {
         let mut requests = 0;
         let mut native = 0;

@@ -91,6 +91,7 @@ func readingTint(_ reading: QuotaReading?) -> Color {
 }
 
 private struct Ring: View {
+    let showDots: Bool
     let item: AgentInfo
     var body: some View {
         let reading = item.leading
@@ -110,7 +111,7 @@ private struct Ring: View {
         .overlay(alignment: .bottomTrailing) {
             // A real 0% has no arc. Keep the warning visible even with the
             // numbers hidden, without inventing remaining progress.
-            if let reading, reading.level != .regular {
+            if showDots, let reading, reading.level != .regular {
                 Circle().fill(tint).frame(width: 8, height: 8)
                     .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
             }
@@ -126,13 +127,19 @@ struct Quota: View {
     let width: CGFloat
     @State private var hover = false
     private func openQuota() {
-        hub.usageAnchor = item.agent
-        hub.open(.usage)
+        hub.openList(item.agent)
     }
     var body: some View {
         Button(action: openQuota) {
             HStack(spacing: width < 73 ? 3 : 6) {
-                Ring(item: item)
+                Ring(showDots: hub.option("dots") == 1,item: item)
+                    .overlay(alignment: .topTrailing) {
+                        let info = hub.countFor(item.agent)
+                        if info.0 > 0 {
+                            MeterBadge(count: info.0, waiting: info.1, numbers: hub.snapshot.options.showCounts, pulse: hub.cueFor(item.agent))
+                                .offset(x: 5, y: -2)
+                        }
+                    }
                 if width >= 52, hub.snapshot.options.showUsage, let value = item.stripValue {
                     Text(value).monospacedDigit().font(.system(size: width < 73 ? 11 : 13, weight: .medium))
                         .foregroundColor(readingTint(item.leading))
@@ -147,10 +154,10 @@ struct Quota: View {
         .overlay(DragSurface(click: openQuota, moved: { hub.moveHUD(false) }))
         .onHover { inside in
             hover = inside
-            hub.previewQuota(item.agent, inside: inside)
+            hub.meterHover(item.agent, inside: inside)
         }
         .accessibilityLabel(Text(item.summary))
-        .accessibilityHint("打开用量与接入")
+        .accessibilityHint("打开该智能体的会话与通知")
     }
 }
 
@@ -185,39 +192,7 @@ private struct Peek: View {
 struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
-    @State private var messageHover = false
     @Environment(\.accessibilityReduceTransparency) private var opaque
-    private func selectBubble() {
-        if hub.expanded && hub.pinned && hub.page == .list && hub.badge.count == 0 { hub.collapse() }
-        else if case .interaction = hub.page, hub.expanded { hub.filter = 1; hub.open(.list) }
-        else { hub.focusPending() }
-    }
-    private var badge: some View {
-        let badgeValue = hub.badge
-        let pending = badgeValue.waiting ? badgeValue.count : 0
-        let count = badgeValue.count
-        let color: Color = badgeValue.waiting ? (hub.snapshot.nextWaiting?.tint ?? .honey) : .running
-        return ZStack(alignment: .topTrailing) {
-            NoticeGlyph(pulse: hub.pulse, tint: color, hovering: messageHover)
-            if count > 0 && !hub.snapshot.options.showCounts {
-                Circle().fill(color).frame(width: 9, height: 9)
-                    .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
-            } else if count > 0 {
-                Text(count > 99 ? "99+" : "\(count)")
-                    .font(.system(size: 10, weight: .bold)).monospacedDigit()
-                    .foregroundColor(.black).padding(.horizontal, 4)
-                    .frame(minWidth: 16, minHeight: 16)
-                    .background(color, in: Capsule()).offset(x: 2, y: -2)
-            }
-        }
-        .overlay(DragSurface(click: selectBubble, moved: { hub.moveHUD(false) }))
-        .onHover { messageHover = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("会话，\(pending) 项待处理，\(hub.unread.count) 项完成未读"))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { selectBubble() }
-        .help("点击查看会话，拖动气泡移动或吸附悬浮窗")
-    }
     @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
         if let activity = metrics.activity {
             IslandChip(hub: hub, activity: activity, vertical: vertical)
@@ -252,12 +227,12 @@ struct Bar: View {
         let metrics = hub.strip
         return Group {
             if let band = hub.topBand, hub.placement == .top {
-                NotchStrip(hub: hub, band: band, inbox: badge)
+                NotchStrip(hub: hub, band: band)
             } else if vertical {
-                VStack(spacing: 9) { strip(metrics); badge }
+                VStack(spacing: 9) { strip(metrics) }
                     .frame(width: metrics.railWidth, height: metrics.railHeight)
             } else {
-                HStack(spacing: 9) { strip(metrics); badge }
+                HStack(spacing: 9) { strip(metrics) }
                     .frame(width: metrics.width, height: 52)
             }
         }
@@ -349,9 +324,7 @@ private struct SessionList: View {
     @ObservedObject var hub: HubState
     @StateObject private var order = SessionOrder()
     var body: some View {
-        let rows = order.arrange(hub.snapshot.sorted.filter {
-            hub.filter == 1 ? $0.pending : hub.filter == 2 ? $0.status == "running" : true
-        })
+        let rows = order.arrange(hub.listRows)
         let ids = rows.map(\.id)
         return Group {
             if rows.isEmpty {
@@ -1433,14 +1406,15 @@ private struct Preferences: View {
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 })) {
                     ForEach(Placement.allCases, id: \.self) { place in
-                        Text(place == .top && hub.snapshot.options.island ? "顶部灵动岛" : place.rawValue).tag(place)
+                        Text(place == .top && hub.option("notch") == 1 ? "顶部灵动岛" : place.rawValue).tag(place)
                     }
                 }.pickerStyle(.segmented)
-                Text("拖动图标或消息气泡到顶边、左边或右边自动吸附。顶部灵动岛为摄像头预留空间。")
+                Text("拖动智能体图标到顶边、左边或右边自动吸附。顶部灵动岛为摄像头预留空间。")
                     .font(.caption).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 Toggle("在 Dock 显示 AgentHub", isOn: Binding(
                     get: { hub.showInDock }, set: { hub.setDockVisible($0) }
                 )).help("关闭后仍可点击菜单栏中的水獭图标。")
+                DisplayChoices(hub: hub)
                 NoticePreferences(hub: hub)
                 Toggle("显示桌面宠物", isOn: $hub.pet)
                 PetPreferences(hub: hub)
@@ -1552,9 +1526,9 @@ private struct Cards: View {
     private var header: some View {
         HStack(spacing: 2) {
             if hub.page == .list {
-                tab("全部", count: hub.snapshot.sessions.count, index: 0)
-                tab("待处理", count: hub.snapshot.pending, index: 1)
-                tab("运行中", count: hub.snapshot.running, index: 2)
+                tab("待处理", count: hub.scopedRows.filter { $0.pending }.count, index: 1)
+                tab("运行中", count: hub.scopedRows.filter { $0.status == "running" }.count, index: 2)
+                tab("全部", count: hub.scopedRows.count, index: 0)
             } else {
                 Tool(system: "chevron.left", text: "返回会话") { hub.open(.list) }
                 Text(hub.page.title).font(.headline)
@@ -1574,7 +1548,7 @@ private struct Cards: View {
 
     @ViewBuilder private var bodyPage: some View {
         switch hub.page {
-        case .list: SessionList(hub: hub).id(hub.filter)
+        case .list: SessionList(hub: hub).id("\(hub.scope ?? "*")-\(hub.filter)")
         case .interaction:
             VStack(spacing: 16) {
                 Text("此请求已结束或已更新。").foregroundColor(.dim)
@@ -1595,12 +1569,15 @@ private struct Cards: View {
             Tool(system: "gearshape", text: "悬浮窗设置 ⌘,", active: hub.page == .settings) { hub.open(.settings) }
                 .keyboardShortcut(",", modifiers: .command)
             Spacer(minLength: 0)
-            if hub.snapshot.demo { Text("演示数据").foregroundColor(.honey) }
+            if let agent = hub.scope, hub.page == .list {
+                Button("\(agent) ×  全部智能体") { hub.openList(nil) }.buttonStyle(Chip(fg: .running))
+            } else if hub.snapshot.demo { Text("演示数据").foregroundColor(.honey) }
             else if let title = hub.snapshot.refreshTitle { Text(title) }
             else if hub.snapshot.running > 0 {
                 Text("\(hub.snapshot.running) 项运行中").monospacedDigit()
             }
             Button {
+                if hub.page == .list { hub.usageAnchor = hub.scope }
                 hub.open(hub.page == .usage ? .list : .usage)
             } label: {
                 Label(hub.page == .usage ? "返回会话" : "用量与接入",
@@ -1647,7 +1624,13 @@ private struct Cards: View {
         }
         .padding(.horizontal, 10)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(Color.shell, in: surface)
+        .background {
+            switch hub.option("material") {
+            case 1: Rectangle().fill(.ultraThinMaterial).overlay(Color.black.opacity(0.52))
+            case 2: LinearGradient(colors: [Color(rgb: 0x102945),Color(rgb: 0x061322)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            default: Color.shell
+            }
+        }
         .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.white.opacity(0.115), lineWidth: 1))
     }

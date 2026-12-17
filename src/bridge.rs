@@ -378,6 +378,15 @@ impl Hub {
         review::order(&mut result["sessions"]);
         result["pet"] = review::activity(&result["sessions"], crate::pet::skin::snapshot());
         self.timeline.decorate(&mut result);
+        if let Some(rows) = result["sessions"].as_array_mut() {
+            for row in rows {
+                for k in ["lastAssistant", "summary", "detail"] {
+                    if let Some(Value::String(t)) = row.get_mut(k) {
+                        timeline::strip_memory(t);
+                    }
+                }
+            }
+        }
         result
     }
     fn select_demo(&mut self, on: bool) -> Result<(), String> {
@@ -1092,6 +1101,10 @@ pub fn execute(j: Value) -> Result<Value, String> {
         h.alerts.decorate(&mut view, epoch);
         h.completion.decorate(&mut view);
         navigation::decorate(&mut view);
+        let action = view["pet"]["display"]["action"].as_u64().unwrap_or(0);
+        if (1..=3).contains(&action) && view["pet"]["pose"].as_u64().is_some_and(|v| v <= 3) {
+            view["pet"]["pose"] = json!(action);
+        }
         view["notifications"] = crate::pet::skin::notifications();
         return Ok(view);
     }
@@ -1104,7 +1117,10 @@ pub fn execute(j: Value) -> Result<Value, String> {
     if op == "historyDraft" {
         return timeline::draft(&j);
     }
-    if matches!(op, "petSettings" | "notificationSettings") {
+    if matches!(
+        op,
+        "petSettings" | "notificationSettings" | "displaySettings"
+    ) {
         crate::pet::skin::configure(&j)?;
         mutate(|h| h.changed());
     } else if op == "desktopRecheck" {

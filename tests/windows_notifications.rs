@@ -154,7 +154,13 @@ fn simultaneous_requests_use_one_toast_and_unread_badges_follow_live_cards() {
         {"seq":3,"id":"c","request":"c","kind":"done"},
         {"seq":2,"id":"b","request":"b","kind":"done"}
     ]});
+    batch["sessions"][0]["agent"] = json!("Codex");
+    batch["sessions"][1]["agent"] = json!("ZCode");
+    batch["sessions"][2]["agent"] = json!("ZCode");
     assert_eq!(inbox.observe(&batch, false).unwrap().key.id, "a");
+    assert_eq!(inbox.agent_badge(&batch, "Codex"), (1, true));
+    assert_eq!(inbox.agent_badge(&batch, "ZCode"), (2, false));
+    assert_eq!(inbox.agent_badge(&batch, "Claude"), (0, false));
     assert_eq!(inbox.badge(&batch), (1, true));
     assert_eq!(inbox_target(&batch, &inbox).unwrap().id, "a");
     batch["sessions"][0]["status"] = json!("running");
@@ -163,6 +169,8 @@ fn simultaneous_requests_use_one_toast_and_unread_badges_follow_live_cards() {
     assert_eq!(inbox_target(&batch, &inbox).unwrap().id, "c");
     inbox.read(&target(&batch["sessions"][2]), &batch);
     assert_eq!(inbox.latest_unread(&batch).unwrap().id, "b");
+    assert_eq!(inbox.agent_badge(&batch, "Codex"), (0, false));
+    assert_eq!(inbox.agent_badge(&batch, "ZCode"), (1, false));
     batch["sessions"][1]["sourceId"] = json!("Z:replacement");
     assert!(inbox.observe(&batch, false).is_none());
     assert_eq!(inbox.badge(&batch), (0, false));

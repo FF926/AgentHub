@@ -9,6 +9,13 @@ enum IslandChecks {
         guard demo.demo, let question = demo.nextWaiting,
               let first = IslandActivity(demo), first.phase == .question,
               first.key == question.key, let initialPet = demo.pet else { throw fail }
+        let check = HubState(muted: true)
+        check.receive(demo, alert: false)
+        check.preferList(question.agent)
+        guard check.filter == 1, !check.listRows.isEmpty,
+              check.listRows.allSatisfy({ $0.agent == question.agent && $0.pending }) else { throw fail }
+        check.preferList("Unavailable")
+        guard check.filter == 0, check.listRows.isEmpty else { throw fail }
         let probe = HubState(muted: true)
         let shown = StripMetrics(demo)
         var disabled = demo

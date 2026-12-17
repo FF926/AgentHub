@@ -527,7 +527,20 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
                 row.time = row.time.max(sec(s.n(2))).max(sec(s.n(4)));
                 row.status = if !s.text(5).is_empty() {
                     "error"
-                } else if role == "user" || s.text(3) == "tool-calls" || s.n(4) == 0 {
+                } else if role == "user"
+                    || matches!(
+                        s.text(3),
+                        "tool-calls"
+                            | "tool_calls"
+                            | "tool_use"
+                            | "thinking"
+                            | "reasoning"
+                            | "continue"
+                            | "in_progress"
+                            | "streaming"
+                    )
+                    || s.n(4) == 0
+                {
                     "running"
                 } else if s.text(3) == "error" {
                     "error"

@@ -177,6 +177,8 @@ pub(crate) fn notifications() -> Value {
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
+    display: DisplayOptions,
+    #[serde(default)]
     notifications: Notifications,
     version: u8,
     theme: Theme,
@@ -187,6 +189,7 @@ struct Settings {
 impl Settings {
     const DEFAULT: Self = Self {
         notifications: Notifications::DEFAULT,
+        display: DisplayOptions::DEFAULT,
         version: 1,
         theme: Theme::Classic,
         mode: Mode::Auto,
@@ -214,6 +217,9 @@ impl Settings {
         }
     }
     fn update(&mut self, request: &Value) -> Result<(), &'static str> {
+        if request["op"] == "displaySettings" {
+            return self.display.update(request);
+        }
         if request["op"] == "notificationSettings" {
             return self.notifications.update(request);
         }
@@ -232,6 +238,8 @@ impl Settings {
         } else if request["reset"] == true {
             self.theme = Theme::Classic;
             self.mode = Mode::Auto;
+            self.display.character = 0;
+            self.display.action = 0;
         } else {
             return Err(ONE);
         }
@@ -266,6 +274,61 @@ fn commit(s: &mut State, settings: Settings, palette: Skin) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DisplayOptions {
+    notch: u8,
+    dots: u8,
+    material: u8,
+    character: u8,
+    action: u8,
+    enter: u8,
+    leave: u8,
+    dismiss: u8,
+    system: u8,
+}
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+impl DisplayOptions {
+    const DEFAULT: Self = Self {
+        notch: 1,
+        dots: 1,
+        material: 0,
+        character: 0,
+        action: 0,
+        enter: 1,
+        leave: 1,
+        dismiss: 0,
+        system: 0,
+    };
+    fn update(&mut self, j: &Value) -> Result<(), &'static str> {
+        let bad = "未知的显示选项或超出范围。";
+        let obj = j.as_object().filter(|o| o.len() == 2).ok_or(bad)?;
+        let (k, v) = obj.iter().find(|(k, _)| k.as_str() != "op").ok_or(bad)?;
+        let (dest, max) = match k.as_str() {
+            "notch" => (&mut self.notch, 1),
+            "dots" => (&mut self.dots, 1),
+            "material" => (&mut self.material, 2),
+            "character" => (&mut self.character, 4),
+            "action" => (&mut self.action, 3),
+            "enter" => (&mut self.enter, 3),
+            "leave" => (&mut self.leave, 3),
+            "dismiss" => (&mut self.dismiss, 3),
+            "system" => (&mut self.system, 1),
+            _ => return Err(bad),
+        };
+        *dest = v.as_u64().filter(|n| *n <= max).ok_or(bad)? as u8;
+        Ok(())
+    }
+}
+
+pub(super) fn character() -> u8 {
+    state().current.display.character
+}
+
 pub(super) fn skin() -> Skin {
     state().palette
 }
@@ -273,7 +336,7 @@ pub(super) fn skin() -> Skin {
 pub(crate) fn snapshot() -> Value {
     let s = state();
     let p = &s.current;
-    json!({"theme":p.theme, "name":p.name(), "mode":p.mode, "revision":s.revision, "hasCustom":p.custom.is_some()})
+    json!({"display":p.display,"theme":p.theme, "name":p.name(), "mode":p.mode, "revision":s.revision, "hasCustom":p.custom.is_some()})
 }
 
 pub(crate) fn load() {

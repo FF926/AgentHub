@@ -6,6 +6,9 @@ use std::time::Instant;
 impl App {
     pub(super) fn task_rows(&self) -> Vec<&Value> {
         let mut rows = filtered(&self.snapshot, self.tab);
+        if let Some(name) = self.scope {
+            rows.retain(|r| r["agent"] == name);
+        }
         if !self.task_order.is_empty() {
             rows.sort_by_key(|t| {
                 self.task_order
@@ -17,6 +20,33 @@ impl App {
         rows
     }
 
+    pub(super) fn scope_list(&mut self, name: Option<&'static str>) {
+        self.scope = name;
+        let rows = || {
+            sessions(&self.snapshot)
+                .iter()
+                .filter(|r| name.is_none_or(|a| r["agent"] == a))
+        };
+        self.tab = if rows().any(pending) {
+            1
+        } else if rows().any(|r| r["status"] == "running") {
+            2
+        } else {
+            0
+        };
+        unsafe {
+            self.reset_list();
+        }
+    }
+    pub(super) fn option(&self, key: &str) -> usize {
+        self.snapshot["pet"]["display"][key]
+            .as_u64()
+            .unwrap_or(match key {
+                "notch" | "dots" | "enter" | "leave" => 1,
+                _ => 0,
+            })
+            .min(4) as usize
+    }
     pub(super) fn remember_list(&mut self) {
         self.task_order = self
             .task_rows()

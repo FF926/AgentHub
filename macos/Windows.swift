@@ -323,7 +323,7 @@ struct PanelReveal: Shape {
         }
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
-        let band = top && hub.snapshot.options.island ?
+        let band = top && hub.option("notch") == 1 ?
             TopBand(screen: screen, numbers: hub.snapshot.options.showUsage) : nil
         if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)
@@ -334,8 +334,7 @@ struct PanelReveal: Shape {
             width = min(available, 560)
             desired = hub.snapshot.find(key)?.interactionHeight(width: width) ?? 225
         case .list:
-            let count = hub.filter == 1 ? hub.snapshot.pending :
-                hub.filter == 2 ? hub.snapshot.running : hub.snapshot.sessions.count
+            let count = hub.listRows.count
             desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row)
         case .detail(let key):
             if let item = hub.snapshot.find(key) {

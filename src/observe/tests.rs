@@ -140,7 +140,9 @@ fn codex_cumulative_usage_plans_and_recent_quota() {
     feed(&mut r, Source::Codex, &[codex_event("task_started")]);
     let row = r.snapshot(Source::Codex, 2000000301).unwrap().1;
     assert_eq!(row["total"], 0);
-    assert_eq!(row["status"], "stale");
+    assert_eq!(row["status"], "running");
+    let old = r.snapshot(Source::Codex, 2000086401).unwrap().1;
+    assert_eq!(old["status"], "stale");
 }
 
 #[test]

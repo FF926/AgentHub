@@ -154,7 +154,7 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, reading: bool) -> i32
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
-        Page::Notifications => 554,
+        Page::Notifications | Page::Display => 554,
         Page::Connections => 506,
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
@@ -245,7 +245,7 @@ impl App {
             (true, true) => island::VERTICAL,
             (true, false) => island::LEAD,
         };
-        let available = (W - 14 - H - GAP - lead) / active.len().max(1) as i32;
+        let available = (W - 14 - lead) / active.len().max(1) as i32;
         let slots: Vec<_> = active
             .into_iter()
             .map(|a| {
@@ -277,10 +277,8 @@ impl App {
                     .iter()
                     .map(|v| if v.1.is_empty() { 38 } else { 55 })
                     .sum::<i32>()
-                    + SIDE
-                    + GAP
             } else {
-                14 + slots.iter().map(|v| 39 + v.3).sum::<i32>() + H + GAP
+                14 + slots.iter().map(|v| 39 + v.3).sum::<i32>()
             };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
@@ -330,6 +328,8 @@ impl App {
         let width = (strip.0 + strip.2).max(panel.map_or(0, |p| p.0 + p.2));
         let height = (strip.1 + strip.3).max(panel.map_or(0, |p| p.1 + p.3));
         let mut f = Frame::with_size(d, width, height, strip, panel);
+        f.notch = self.dock == Dock::Top && self.option("notch") == 1;
+        f.material = self.option("material");
         f.hit(strip, Cmd::Toggle);
         if let Some(row) = live {
             island::draw(&mut f, row, show_badge(&self.snapshot), side);
@@ -353,7 +353,21 @@ impl App {
                 f.ring(Area(x, y, 28, 28), percent, color);
                 f.logo(Area(x + 5, y + 5, 18, 18), name, true);
             }
-            quota_dot(&mut f, Area(x, y, 28, 28), p);
+            if self.option("dots") == 1 {
+                quota_dot(&mut f, Area(x, y, 28, 28), p);
+            }
+            let (count, waiting) = self.alerts.agent_badge(&self.snapshot, name);
+            if count > 0 {
+                f.inbox(
+                    Area(x, y, 28, 28),
+                    count,
+                    waiting,
+                    show_badge(&self.snapshot),
+                );
+            }
+            if open && self.page == Page::Tasks && self.scope == Some(name) {
+                f.fill(Area(x + 7, y + 30, 14, 2), 1, MINT);
+            }
             if side {
                 let dy = if label.is_empty() { 38 } else { 55 };
                 if !label.is_empty() {
@@ -381,23 +395,6 @@ impl App {
                 pos += 39 + span;
             }
         }
-        let bubble = if side {
-            Area(strip.0, strip.1 + extent - SIDE, SIDE, SIDE)
-        } else {
-            Area(strip.0 + extent - H, strip.1, H, H)
-        };
-        let (activity, waiting) = self.alerts.badge(&self.snapshot);
-        f.inbox(bubble, activity, waiting, show_badge(&self.snapshot));
-        let inbox = inbox_target(&self.snapshot, &self.alerts)
-            .filter(|k| !open || self.page != Page::Detail(k.clone()));
-        let bubble_action = if let Some(key) = inbox {
-            Cmd::Open(key)
-        } else if self.page == Page::Tasks && open && self.pinned {
-            Cmd::Fold
-        } else {
-            Cmd::Tab(0)
-        };
-        f.hit(bubble, bubble_action);
         let Some(Area(x, y, ..)) = panel else {
             return f;
         };
@@ -410,7 +407,17 @@ impl App {
             prompt.draw(self, &mut f, x, y);
             return f;
         }
-        self.header(&mut f, x, y, [data.len(), wait, running]);
+        let counts = if let Some(agent) = self.scope.filter(|_| self.page == Page::Tasks) {
+            let items = || data.iter().filter(|r| r["agent"] == agent);
+            [
+                items().count(),
+                items().filter(|r| pending(r)).count(),
+                items().filter(|r| r["status"] == "running").count(),
+            ]
+        } else {
+            [data.len(), wait, running]
+        };
+        self.header(&mut f, x, y, counts);
         match &self.page {
             Page::Tasks => self.tasks(&mut f, x, y, &rows),
             Page::Usage => self.usage(&mut f, x, y, now),
@@ -418,6 +425,7 @@ impl App {
             Page::Start(agent) | Page::Project(agent, ..) => self.start(&mut f, x, y, agent),
             Page::Settings => self.settings(&mut f, x, y),
             Page::Appearance => self.appearance(&mut f, x, y),
+            Page::Display => self.display_preferences(&mut f, x, y),
             Page::Notifications => self.notification_settings(&mut f, x, y),
             Page::Connections => self.connections(&mut f, x, y),
         }
@@ -491,8 +499,11 @@ impl App {
         if self.page == Page::Tasks {
             let left = x + 14;
             f.fill(Area(left, top, 246, 32), 16, TILE);
-            for (i, label) in ["全部", "待处理", "运行中"].into_iter().enumerate() {
-                let a = Area(left + 2 + i as i32 * 81, top + 2, 80, 28);
+            for (slot, (i, label)) in [(1, "待处理"), (2, "运行中"), (0, "全部")]
+                .into_iter()
+                .enumerate()
+            {
+                let a = Area(left + 2 + slot as i32 * 81, top + 2, 80, 28);
                 let selected = self.tab == i as u8;
                 if selected {
                     f.fill(a, 14, BTN);
@@ -517,7 +528,8 @@ impl App {
             let title = match &self.page {
                 Page::Usage => "用量与接入",
                 Page::Settings => "悬浮窗设置",
-                Page::Appearance => "水獭与动效",
+                Page::Appearance => "桌宠与动效",
+                Page::Display => "外观、桌宠与延时",
                 Page::Notifications => "通知与数字",
                 Page::Connections => "问答接入",
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
@@ -1250,6 +1262,13 @@ impl App {
             f.center(a, title, 13, if active { MINT } else { FAINT });
             f.hit(a, Cmd::PetMode(mode));
         }
+        f.button(
+            Area(x + 20, y + 399, 290, 32),
+            "角色、动作、刘海与窗口延时  ›",
+            MINT,
+            TILE,
+            Cmd::Display,
+        );
         let hint = match s(pet, "mode") {
             _ if self.motion.system_reduced => "Windows 已关闭动画，桌宠与悬浮窗保持静止。",
             "reduced" => "关闭动画，仍会显示任务状态和待办角标。",
@@ -1407,7 +1426,18 @@ impl App {
             &self.error
         };
         let span = if paged { 235 } else { 333 };
-        if !msg.is_empty() {
+        if let Some(name) = self
+            .scope
+            .filter(|_| self.page == Page::Tasks && self.error.is_empty())
+        {
+            f.button(
+                Area(x + 52, y + 6, span, 32),
+                format!("{name}   ×  全部智能体"),
+                MINT,
+                TILE,
+                Cmd::AllAgents,
+            );
+        } else if !msg.is_empty() {
             let color = if !self.error.is_empty() {
                 RED
             } else if self.demo() {

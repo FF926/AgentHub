@@ -11,7 +11,7 @@ use crate::usage::{self, event_time, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
-pub(super) const IDLE: u64 = 300;
+pub(super) const IDLE: u64 = 24 * 3600;
 const MAX_MESSAGES: usize = 256;
 
 #[derive(Default)]
@@ -516,7 +516,7 @@ impl Record {
         }
         if status == "running" && now.saturating_sub(self.updated) >= IDLE {
             status = "stale";
-            summary = "超过 5 分钟无新活动，状态待确认";
+            summary = "超过 24 小时无新活动，状态待确认";
         }
         let coverage = if self.partial {
             " · 近期日志节选"

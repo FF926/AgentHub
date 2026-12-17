@@ -333,6 +333,43 @@ fn append_live(log: &mut Vec<Value>, live: &[Value]) {
     }
     log.extend_from_slice(&live[j..]);
 }
+pub(super) fn strip_memory(text: &mut String) {
+    const START: &str = "<oai-mem-citation>";
+    const END: &str = "</oai-mem-citation>";
+    if !text.contains(START) {
+        return;
+    }
+    let mut rest = text.as_str();
+    let mut out = String::with_capacity(text.len());
+    while let Some((before, after)) = rest.split_once(START) {
+        out.push_str(before);
+        let Some((_, tail)) = after.split_once(END) else {
+            rest = "";
+            break;
+        };
+        rest = tail;
+    }
+    out.push_str(rest);
+    *text = out.trim_end().to_owned();
+}
+
+#[test]
+fn memory_trailers_do_not_leak_into_answers() {
+    for (input, want) in [
+        (
+            "已验证。
+<oai-mem-citation>MEMORY.md:34</oai-mem-citation>",
+            "已验证。",
+        ),
+        ("结果<oai-mem-citation>截断", "结果"),
+        ("前<oai-mem-citation>id</oai-mem-citation>后", "前后"),
+        ("普通 MEMORY.md", "普通 MEMORY.md"),
+    ] {
+        let mut t = input.to_string();
+        strip_memory(&mut t);
+        assert_eq!(t, want);
+    }
+}
 fn load(task: &Read) -> Page {
     let mut page = task
         .key
@@ -397,6 +434,13 @@ fn load(task: &Read) -> Page {
     if page.messages.len() > task.limit {
         page.more = true;
         page.messages.drain(..page.messages.len() - task.limit);
+    }
+    for msg in &mut page.messages {
+        if msg["role"] == "assistant" {
+            if let Some(Value::String(t)) = msg.get_mut("text") {
+                strip_memory(t);
+            }
+        }
     }
     // Markdown is compiled on the history worker, only for the open conversation.
     let mut remaining = 512 * 1024usize;

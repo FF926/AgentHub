@@ -44,6 +44,72 @@ impl Sprite<'_> {
         self.oval(x, y, w, h, INK);
         self.oval(x, y, w - 1, h - 1, c);
     }
+    // Distinct silhouettes, shared paws, keyboard and task signals.
+    fn companion(&mut self, kind: u8, y: i32, phase: i32, blink: bool, look: i32, s: Skin) {
+        let x = 22;
+        self.bun(x, 36, 12, 10, s.fur);
+        self.bun(15, 43, 5, 3, s.cream);
+        self.bun(29, 43, 5, 3, s.cream);
+        let mut eyes = INK;
+        match kind {
+            1 => {
+                self.bun(37, y + 6, 6, 4, s.fur);
+                self.bun(41, y + 2 + phase, 3, 5, s.fur);
+                self.bun(43, y + 8 + phase, 4, 2, s.fur);
+                self.bun(x - 1, y + 1, 17, 13, s.fur);
+                self.oval(x - 1, y + 7, 13, 6, s.cream);
+                self.oval(14, y - 6, 4, 1, 0x92DBFF);
+                self.bar(21, 5 + phase, 2, 4, 0x62CBFF);
+                self.oval(18, 4 + phase, 2, 1, 0x62CBFF);
+                self.oval(25, 4 + phase, 2, 1, 0x62CBFF);
+            }
+            2 => {
+                self.bar(21, y - 14, 2, 6, INK);
+                self.bun(22, y - 14 + phase, 3, 3, s.accent);
+                self.bun(22, y, 17, 9, 0x827CE5);
+                self.bun(22, y, 14, 12, s.fur);
+                self.bun(22, y, 12, 8, 0x252444);
+                eyes = 0x7CF9FF;
+            }
+            3 => {
+                for dx in [-12, -5, 4, 12] {
+                    self.bun(x + dx, y - 9 + phase, 4, 4, s.fur);
+                }
+                self.bar(6, y - 9, 33, 19, INK);
+                self.bar(7, y - 8, 31, 17, s.fur);
+                self.bar(10, y + 8, 25, 3, s.fur);
+                self.bar(10, y - 6, 9, 1, s.cream);
+                for dx in [-17, 16] {
+                    self.bar(x + dx, y + 2, 3, 5, INK);
+                }
+            }
+            _ => {
+                for i in -16i32..=16 {
+                    let w = (16 - i.abs()).pow(2) / 18 + 2;
+                    self.bar(x - w, y + i, 2 * w + 1, 1, INK);
+                    if i.abs() < 16 {
+                        self.bar(
+                            x - w + 1,
+                            y + i,
+                            2 * w - 1,
+                            1,
+                            shade(s.fur, 0xFFA5D3, ((i + 16) / 4) as u32),
+                        );
+                    }
+                }
+                self.bun(x, y, 12, 9, 0x5144AD);
+                eyes = PAPER;
+                self.star(7, y - 9 - phase, 0xA4E8FF);
+                self.star(37, y + 8 + phase, 0xFFDA81);
+            }
+        }
+        for dx in [-6, 6] {
+            self.oval(x + dx + look, y, 1, if blink { 0 } else { 2 }, eyes);
+            self.oval(x + dx * 3 / 2, y + 3, 2, 1, ROSE);
+        }
+        self.bar(20, y + 3, 5, 1, eyes);
+        self.bar(21, y + 4, 3, 1, eyes);
+    }
     fn body(&mut self, s: Skin, sway: i32) {
         let shade_fur = shade(s.fur, INK, 2);
         self.bun(12, 42, 10, 3, shade_fur);
@@ -299,8 +365,20 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
         2..=4 | 7 => 1,
         _ => 0,
     };
-    a.body(s, phase);
-    a.head(s, height, look, p == 6 || f == 7, p == 5);
+    let mut s = s;
+    let kind = super::skin::character();
+    if kind == 0 {
+        a.body(s, phase);
+        a.head(s, height, look, p == 6 || f == 7, p == 5);
+    } else {
+        s.fur = match kind {
+            1 => 0x438BFF,
+            2 => 0xECF1FF,
+            3 => 0xFF9264,
+            _ => 0x75B6FF,
+        };
+        a.companion(kind, height, phase, p == 6 || f == 7, look, s);
+    }
     a.hands(s, p, f);
     // This is a keyboard light, not a measured progress bar. Return it
     // smoothly instead of blanking the entire stripe at each loop.

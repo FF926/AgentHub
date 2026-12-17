@@ -55,6 +55,7 @@ const HIDE: u32 = CHANGE + 3;
 const POPUP: u32 = CHANGE + 4;
 const REOPEN: u32 = CHANGE + 5;
 const TRAY_LOST: u32 = CHANGE + 6;
+const FINISHED_CLOSE: usize = 66;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
 const INBOX_ANIM: usize = 58;
@@ -82,6 +83,7 @@ enum Page {
     Settings,
     Appearance,
     Notifications,
+    Display,
     Connections,
     Usage,
     Start(&'static str),
@@ -136,6 +138,9 @@ enum Cmd {
     Pet,
     Appearance,
     Notifications,
+    Display,
+    Preference(&'static str, usize),
+    AllAgents,
     Notification(&'static str),
     Effect(&'static str),
     PreviewSound,
@@ -208,6 +213,8 @@ struct App {
     choice_base: usize,
     dock: Dock,
     tab: u8,
+    scope: Option<&'static str>,
+    dismiss_at: Option<(Target, std::time::Instant)>,
     preview: Option<&'static str>,
     hover_exit: kinetics::HoverExit,
     expanded: bool,
@@ -432,7 +439,7 @@ impl App {
     unsafe fn apply_snapshot(&mut self, next: Value) -> Value {
         let before = std::mem::replace(&mut self.snapshot, next);
         self.arm_expiry();
-        let count = filtered(&self.snapshot, self.tab).len();
+        let count = self.task_rows().len();
         self.scroll.clamp(count);
         if !self.task_order.is_empty() {
             self.remember_list();
@@ -594,8 +601,18 @@ impl App {
             return;
         }
         if event.popup && popup_allowed {
-            self.navigate(Page::Detail(event.key), false);
-            return;
+            self.navigate(Page::Detail(event.key.clone()), false);
+            let ms = [0, 3000, 6000, 10000][self.option("dismiss").min(3)];
+            if !event.waiting && ms > 0 {
+                self.dismiss_at = Some((
+                    event.key.clone(),
+                    std::time::Instant::now() + std::time::Duration::from_millis(ms as u64),
+                ));
+                SetTimer(self.hwnd, FINISHED_CLOSE, ms, None);
+            }
+            if !notice_option(&self.snapshot, "banner") {
+                return;
+            }
         }
         if self.demo() || !notice_option(&self.snapshot, "banner") {
             return;
@@ -633,6 +650,8 @@ impl App {
         self.navigate(p, true);
     }
     unsafe fn navigate(&mut self, p: Page, focus: bool) {
+        self.dismiss_at = None;
+        KillTimer(self.hwnd, FINISHED_CLOSE);
         self.save_draft();
         self.page = p;
         self.chat.source = false;
@@ -1099,6 +1118,8 @@ impl App {
     }
 
     unsafe fn act(&mut self, c: Cmd) {
+        self.dismiss_at = None;
+        KillTimer(self.hwnd, FINISHED_CLOSE);
         // Check here too. Ctrl+Enter, queued key events and stale mouse
         // captures must obey the same guard as a fresh hit on a button.
         let handling_prompt = match &c {
@@ -1137,6 +1158,9 @@ impl App {
         match c {
             Cmd::Toggle | Cmd::Fold => {
                 if self.hidden || !self.expanded || (c == Cmd::Toggle && !self.pinned) {
+                    if !self.expanded && self.page == Page::Tasks {
+                        self.scope_list(None);
+                    }
                     self.hidden = false;
                     self.pinned = true;
                     self.expanded = true
@@ -1327,7 +1351,21 @@ impl App {
                 }
                 self.page(next);
             }
-            Cmd::Usage | Cmd::Meter(_) => {
+            Cmd::Meter(name) => {
+                self.scope_list(Some(name));
+                self.page(Page::Tasks);
+            }
+            Cmd::AllAgents => {
+                self.scope_list(None);
+                self.page(Page::Tasks);
+            }
+            Cmd::Display => self.page(Page::Display),
+            Cmd::Preference(key, index) => {
+                if self.page == Page::Display {
+                    self.operation(json!({"op":"displaySettings",(key):index}));
+                }
+            }
+            Cmd::Usage => {
                 self.reset_list();
                 self.page(Page::Usage)
             }
@@ -1407,7 +1445,7 @@ impl App {
             Cmd::Back => {
                 if matches!(
                     self.page,
-                    Page::Connections | Page::Appearance | Page::Notifications
+                    Page::Connections | Page::Appearance | Page::Notifications | Page::Display
                 ) {
                     self.page(Page::Settings);
                 } else if self.reading {
@@ -2410,7 +2448,7 @@ impl App {
         }
         commands.extend(
             [
-                ("显示会话", Cmd::Tab(0)),
+                ("显示会话", Cmd::AllAgents),
                 ("查看用量", Cmd::Usage),
                 ("悬浮窗设置", Cmd::Settings),
                 ("通知设置", Cmd::Notifications),
@@ -2548,7 +2586,7 @@ impl App {
         } else {
             let cmd = key
                 .filter(|k| resolve(&self.snapshot, k).is_some())
-                .map_or(Cmd::Tab(0), Cmd::Open);
+                .map_or(Cmd::AllAgents, Cmd::Open);
             self.act(cmd);
         }
         SetForegroundWindow(self.hwnd);
@@ -2564,7 +2602,7 @@ impl App {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE | TME_HOVER,
             hwndTrack: self.hwnd,
-            dwHoverTime: 210,
+            dwHoverTime: [70, 220, 450, 800][self.option("enter").min(3)],
         };
         TrackMouseEvent(&mut tm);
     }
@@ -2590,7 +2628,11 @@ impl App {
         }
         ScreenToClient(self.hwnd, &mut pt);
         let crossing = VIEW.with(|v| v.borrow().crossing(pt));
-        let delay = self.hover_exit.arm(std::time::Instant::now(), crossing);
+        let ms = [150, 380, 800, 1500][self.option("leave").min(3)];
+        let delay = self.hover_exit.arm_for(
+            std::time::Instant::now(),
+            if crossing { ms.max(680) } else { ms },
+        );
         SetTimer(self.hwnd, AUTO_CLOSE, delay, None);
     }
     fn can_auto_fold(&self) -> bool {
@@ -2747,7 +2789,16 @@ impl App {
                 }
                 // Hover does not grab focus or expose a previous draft.
                 if let Some(Cmd::Meter(name)) = hit() {
-                    if self.preview != Some(name) {
+                    if !self.expanded
+                        || (!self.pinned && self.page == Page::Tasks && self.scope != Some(name))
+                    {
+                        self.scope_list(Some(name));
+                        self.preview = None;
+                        self.page = Page::Tasks;
+                        self.expanded = true;
+                        self.pinned = false;
+                        self.refresh();
+                    } else if self.preview != Some(name) {
                         self.preview = Some(name);
                         self.refresh();
                     }
@@ -2755,6 +2806,7 @@ impl App {
                     && matches!(hit(), Some(Cmd::Tab(_) | Cmd::Toggle | Cmd::Open(_)))
                 {
                     self.preview = None;
+                    self.scope_list(None);
                     self.page = Page::Tasks;
                     self.expanded = true;
                     self.pinned = false;
@@ -3006,6 +3058,31 @@ impl App {
                     self.refresh();
                 }
             }
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == FINISHED_CLOSE => {
+                if self
+                    .dismiss_at
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| std::time::Instant::now() < *deadline)
+                {
+                    return true;
+                }
+                KillTimer(self.hwnd, FINISHED_CLOSE);
+                if let Some((key, _)) = self.dismiss_at.take() {
+                    let under = WindowFromPoint(cursor());
+                    if self.expanded
+                        && self.page == Page::Detail(key.clone())
+                        && resolve(&self.snapshot, &key).is_some_and(|r| r["status"] == "done")
+                        && self.press.is_none()
+                        && self.pinned
+                        && under != self.hwnd
+                        && IsChild(self.hwnd, under) == 0
+                        && GetWindowTextLengthW(self.input) == 0
+                        && GetFocus() != self.input
+                    {
+                        self.act(Cmd::Fold);
+                    }
+                }
+            }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == AUTO_CLOSE => {
                 // KillTimer doesn't retract a WM_TIMER already in the queue.
                 if !self.hover_exit.expired(std::time::Instant::now()) {
@@ -3214,6 +3291,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         choice_base: 0,
         dock: Dock::Free,
         tab: 0,
+        scope: None,
+        dismiss_at: None,
         preview: None,
         hover_exit: kinetics::HoverExit::default(),
         expanded: true,

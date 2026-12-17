@@ -1,3 +1,4 @@
+import UserNotifications
 import AppKit
 import SwiftUI
 
@@ -38,32 +39,103 @@ struct NoticePulse: Equatable {
     }
 }
 
-/// Animate only the symbol and its highlight. The surrounding circle, count,
-/// hit target, drag surface and panel geometry stay fixed and opaque.
-struct NoticeGlyph: View {
+struct MeterBadge: View {
+    let count: Int
+    let waiting, numbers: Bool
     let pulse: NoticePulse?
-    let tint: Color
-    let hovering: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func symbol(_ sample: NoticePulse.Sample) -> some View {
-        Image(systemName: "bubble.left")
-            .font(.system(size: 17, weight: .medium))
-            .foregroundColor(hovering ? .running : .white)
-            .offset(y: -sample.lift)
-            .frame(width: 37, height: 37)
-            .background(Circle().fill(tint.opacity(sample.glow * 0.30)))
-            .background(hovering ? Color.card : .shell, in: Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.11)))
-            .overlay(Circle().strokeBorder(tint.opacity(sample.glow * 0.95), lineWidth: 1.6))
+        let tint: Color = waiting ? .honey : .running
+        return Text(numbers ? (count > 99 ? "99+" : String(count)) : "")
+            .font(.system(size: 9, weight: .bold)).monospacedDigit()
+            .foregroundColor(Color.black).padding(.horizontal, numbers ? 3 : 0)
+            .frame(minWidth: numbers ? 13 : 7, minHeight: numbers ? 13 : 7)
+            .background(tint, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.shell, lineWidth: 0.75))
+            .shadow(color: tint.opacity(sample.glow), radius: 4)
+            .offset(y: -min(sample.lift, 2)).allowsHitTesting(false)
     }
-
     var body: some View {
         if let pulse, !reduceMotion {
             TimelineView(.animation(minimumInterval: pulse.effect == "bounce" ? 1.0 / 60 : 1.0 / 24)) { _ in
                 symbol(pulse.sample(at: DispatchTime.now().uptimeNanoseconds))
             }
         } else { symbol(.init()) }
+    }
+}
+
+@MainActor
+struct DisplayChoices: View {
+    @ObservedObject var hub: HubState
+    private func field(_ key: String) -> Binding<Int> {
+        Binding(get: { hub.option(key) }, set: { index in
+            _ = hub.perform("displaySettings", [key: index])
+        })
+    }
+    private func picker(_ title: String, _ key: String, _ labels: [String]) -> some View {
+        HStack {
+            Text(title).frame(width: 86, alignment: .leading)
+            Picker(title, selection: field(key)) {
+                ForEach(labels.indices, id: \.self) { i in Text(labels[i]).tag(i) }
+            }.labelsHidden().pickerStyle(.segmented)
+        }
+    }
+    var body: some View {
+        VStack(alignment: .leading,spacing: 10) {
+            picker("顶部外形", "notch", ["胶囊", "刘海"])
+            picker("界面主题", "material", ["深黑", "毛玻璃", "深海蓝"])
+            picker("额度告警点", "dots", ["隐藏", "显示"])
+            picker("悬停展开", "enter", ["70 ms","220 ms","450 ms","800 ms"])
+            picker("移出收起", "leave", ["150 ms","380 ms","800 ms","1.5 秒"])
+            picker("完成后收起", "dismiss", ["手动","3 秒","6 秒","10 秒"])
+            picker("桌宠角色", "character", ["水獭","大肥鱼","小码","橘团","双星"])
+            picker("桌宠动作", "action", ["跟随任务","打字","巡视","忙碌"])
+            Text("仅自动弹出的完成结果会定时收起。提问和审批保持可见。").font(.caption).foregroundColor(.dim)
+            Toggle("系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
+                if !enabled || hub.snapshot.demo {
+                    field("system").wrappedValue = enabled ? 1 : 0
+                } else {
+                    UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
+                        DispatchQueue.main.async {
+                            if allowed { _ = hub.perform("displaySettings", ["system": 1]) }
+                            else { hub.message = "请在系统设置的通知中允许 AgentHub 发出提醒。" }
+                        }
+                    }
+                }
+            }))
+        }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+// Keep conversation text and request identifiers out of Notification Center.
+@MainActor
+final class SystemNotices: NSObject, UNUserNotificationCenterDelegate {
+    weak var hub: HubState?
+    private var routes: [String: HubAlert] = [:]
+    func deliver(_ event: HubAlert, _ agent: String) {
+        let content = UNMutableNotificationContent()
+        content.title = agent
+        content.body = event.waiting ? "有一项提问或审批等待处理" : "本轮任务已完成"
+        let id = UUID().uuidString
+        if routes.count >= 64, let first = routes.min(by: { $0.value.seq < $1.value.seq })?.key {
+            routes.removeValue(forKey: first)
+        }
+        routes[id] = event
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler complete: @escaping (UNNotificationPresentationOptions) -> Void) {
+        complete([.banner, .list])
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler complete: @escaping () -> Void) {
+        let id = response.notification.request.identifier
+        DispatchQueue.main.async { [weak self] in
+            defer { complete() }
+            guard let self, let hub = self.hub else { return }
+            if let event = self.routes.removeValue(forKey: id), let row = event.resolve(hub.snapshot) {
+                hub.openSession(row)
+            } else { hub.openList(nil) }
+        }
     }
 }
 
@@ -78,7 +150,7 @@ struct NoticePreferences: View {
 
     private var behavior: String {
         if hub.muted { return "专注模式已开启。只保留待答和未读标记，关闭时不补播通知。" }
-        return "仅在待回复、待审批或任务完成时提醒。关闭对话框和轻提醒后，可点击消息气泡查看。"
+        return "仅在待回复、待审批或任务完成时提醒。关闭对话框和轻提醒后，可点击智能体图标查看。"
     }
 
     var body: some View {

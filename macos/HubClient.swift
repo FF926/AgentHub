@@ -449,6 +449,7 @@ struct AgentInfo: Decodable, Identifiable {
 
 /// Stable core projection. It contains no task text or message history.
 struct PetStatus: Decodable, Equatable {
+    var display: [String:Int]? = nil
     let pose: UInt8
     let cue: String
     let count, running: Int
@@ -513,7 +514,7 @@ struct StripMetrics {
         let activity = snapshot.options.island ? IslandActivity(snapshot) : nil
         let labels = snapshot.options.showUsage
         let gaps = CGFloat(max(0, items.count - 1)) * 5
-        let base: CGFloat = 84 + gaps + (activity == nil ? 0 : Self.islandWidth + 5)
+        let base: CGFloat = 22 + gaps + (activity == nil ? 0 : Self.islandWidth + 5)
         let limit = floor((478 - base) / CGFloat(max(1, items.count)))
         agents = items
         self.activity = activity
@@ -521,7 +522,7 @@ struct StripMetrics {
         self.limit = limit
         width = base + items.reduce(CGFloat(0)) { $0 + (labels ? min(limit, $1.stripWidth) : 30) }
         railWidth = labels ? 112 : 52
-        railHeight = 84 + CGFloat(items.count * 40) + (activity == nil ? 0 : 41)
+        railHeight = 22 + CGFloat(items.count * 40) + (activity == nil ? 0 : 41)
     }
 
     func quotaWidth(_ item: AgentInfo, vertical: Bool) -> CGFloat {
