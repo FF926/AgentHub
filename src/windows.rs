@@ -2434,6 +2434,19 @@ impl App {
             }
         }
         let active = self.page.clone();
+        // Selection and top scroll anchor must survive changes to the width,
+        // including the transition to a two-column layout.
+        SendMessageW(self.chat.hwnd, EM_SETSEL, 0, 1);
+        self.chat.scroll(-1024);
+        for index in [0, 1, 2] {
+            self.act(Cmd::Preference("theme",index));
+            let mut selection = [0u32; 2];
+            SendMessageW(self.chat.hwnd, windows_sys::Win32::UI::Controls::EM_GETSEL,
+                selection.as_mut_ptr() as usize, selection.as_mut_ptr().add(1) as isize);
+            if self.chat.first()!=0 || selection!=[0,1] || self.page!=active
+                || read_text(self.input)!=example { return smoke_failure(); }
+        }
+        self.chat.bottom();
         self.dock = Dock::Taskbar;
         for (index, name) in ["lake","porcelain","twilight"].iter().enumerate() {
             self.act(Cmd::Preference("theme",index));

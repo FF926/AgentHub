@@ -199,7 +199,14 @@ struct ConversationText: NSViewRepresentable {
                     }
                     let style = NSMutableParagraphStyle()
                     style.textBlocks = [cell]
-                    if numeric[column] { style.alignment = .right }
+                    if numeric[column] {
+                        style.alignment = .right
+                        if column + 1 < first.count && !numeric[column + 1] {
+                            // Adjacent right/left aligned content needs a real gutter.
+                            cell.setWidth(first.count <= 3 ? 20 : 11, type: .absoluteValueType,
+                                          for: .padding, edge: .maxX)
+                        }
+                    }
                     style.lineSpacing = 2
                     style.lineBreakMode = .byCharWrapping
                     let range = NSRange(location: start + pair[0], length: pair[1] - pair[0])
@@ -251,19 +258,23 @@ struct ConversationText: NSViewRepresentable {
             result.beginEditing()
             for entry in entries {
                 starts.append(result.length)
-                let header = NSMutableParagraphStyle()
-                header.paragraphSpacing = 5
-                header.paragraphSpacingBefore = starts.count == 1 ? 0 : 13
-                let label = entry.mine ? "你" : agent
-                result.append(NSAttributedString(string: label, attributes: [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                    .foregroundColor: entry.mine ? mine : other, .paragraphStyle: header
-                ]))
-                let stamp = entry.displayTime.map { "    " + $0 } ?? ""
-                result.append(NSAttributedString(string: stamp + "\n", attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                    .foregroundColor: clock, .paragraphStyle: header
-                ]))
+                // A single reply already has its author in the enclosing
+                // header or focused strip. Keep attribution on conversations.
+                if entries.count > 1 || entry.mine || entry.displayTime != nil {
+                    let header = NSMutableParagraphStyle()
+                    header.paragraphSpacing = 5
+                    header.paragraphSpacingBefore = starts.count == 1 ? 0 : 13
+                    let label = entry.mine ? "你" : agent
+                    result.append(NSAttributedString(string: label, attributes: [
+                        .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                        .foregroundColor: entry.mine ? mine : other, .paragraphStyle: header
+                    ]))
+                    let stamp = entry.displayTime.map { "    " + $0 } ?? ""
+                    result.append(NSAttributedString(string: stamp + "\n", attributes: [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                        .foregroundColor: clock, .paragraphStyle: header
+                    ]))
+                }
                 let markup = source ? nil : entry.md
                 let start = result.length
                 let display = markup?.text.isEmpty == false ? markup?.text ?? entry.text : entry.text

@@ -402,7 +402,7 @@ struct PanelReveal: Shape {
             if let item = hub.snapshot.find(key) {
                 let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
                 if item.externalAgy || item.originalDesktop || item.history?.isEmpty == false || item.historyLoading == true {
-                    desired = hub.theme.detailHeight(width: width)
+                    desired = hub.theme.detailHeight(width: width, session: item)
                 } else if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
                     desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
                 } else { desired = 512 }

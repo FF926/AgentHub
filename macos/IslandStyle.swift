@@ -42,7 +42,16 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         }
     }
     var detailWidth: CGFloat { self == .dusk ? 586 : 478 }
-    func detailHeight(width: CGFloat) -> CGFloat {
+    func detailHeight(width: CGFloat, session: Session) -> CGFloat {
+        let concise = session.history?.count == 1 &&
+            (session.history?.first?.text.utf8.count ?? 1024) <= 500 && !session.pending
+        if concise {
+            switch self {
+            case .lake: return 448
+            case .porcelain: return 360
+            case .dusk: return width < 560 ? 370 : 346
+            }
+        }
         switch self {
         case .lake: return 554
         case .porcelain: return 450
@@ -91,14 +100,13 @@ struct HubSurface: View {
                                                 startPoint: .top, endPoint: .bottom))
                         .accessibilityHidden(true)
                 }
+            } else if theme == .dusk {
+                // Opaque color underneath always shields the desktop.
+                wash.opacity(opaque ? 0.78 : 1)
             } else if !opaque {
-                if theme == .dusk {
-                    wash
-                } else {
-                    RadialGradient(colors: [(theme == .lake ? Color(rgb: 0x3fada1) : Color(rgb: 0x8dc1fc))
-                        .opacity(theme == .lake ? 0.18 : 0.12), .clear],
-                        center: .topLeading, startRadius: 0, endRadius: 345)
-                }
+                RadialGradient(colors: [(theme == .lake ? Color(rgb: 0x3fada1) : Color(rgb: 0x8dc1fc))
+                    .opacity(theme == .lake ? 0.18 : 0.12), .clear],
+                    center: .topLeading, startRadius: 0, endRadius: 345)
             }
         }
         .allowsHitTesting(false)

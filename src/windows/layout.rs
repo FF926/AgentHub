@@ -1618,6 +1618,15 @@ impl App {
         let editable = can_draft(t);
         let chat = shows_history(self, t);
         let agent = s(t, "agent");
+        let column = draw::theme() == 2 && chat && !pending(t) && !self.chat.source
+            && !local_composer(t) && history(t).last().is_some_and(|message| {
+                if s(message,"text").len() > 960 { return false; }
+                if island_progress(t).is_some() { return true; }
+                let Some(tables) = message["md"]["tables"].as_array() else { return false };
+                let [table] = tables.as_slice() else { return false };
+                table.as_array().is_some_and(|rows| rows.len() <= 5 && rows.first()
+                    .and_then(Value::as_array).is_some_and(|head| head.len() <= 3))
+            });
         let cover = draw::theme() == 0 && chat && !pending(t);
         let mut top = y + if cover { COVER_HEIGHT } else { DETAIL_HEAD };
         if cover {
@@ -1647,7 +1656,7 @@ impl App {
                 f.text(Area(x + 53, y + 12, right - 53, 36), headline(t), -18, WHITE);
             } else {
                 f.logo(Area(x + 52, y + 16, 28, 28), agent, false);
-                let subtitle = if cover || self.dock == Dock::Taskbar {
+                let subtitle = if cover || column || self.dock == Dock::Taskbar {
                     age(t)
                 } else if headline(t) != agent {
                     headline(t).to_owned()
@@ -1680,7 +1689,41 @@ impl App {
         let form = foot - form_height(t, lines);
         if chat {
             let end = if pending(t) { foot - 60 } else { form };
-            f.chat = Some(Area(x + 24, top, W - 48, end - top - 16));
+            // Dusk can pair a short result with its real task identity.
+            // Never derive totals by adding arbitrary Markdown cells.
+            let inset = if column && end-top >= 174 {
+                let left = x+24;
+                let mut yy = top+6;
+                let name = s(t,"project");
+                if !name.is_empty() && name!=headline(t) && name!=agent {
+                    f.text(Area(left,yy,104,22),name,12,FAINT);
+                    yy += 26;
+                }
+                let mut title = headline(t).trim();
+                for line in 0..3 {
+                    if title.is_empty() {break;}
+                    let mut units = 0;
+                    let split = if line==2 {title.len()} else {
+                        title.char_indices().find_map(|(i,ch)| {
+                            units += if ch.is_ascii() {1} else {2};
+                            (units>10 || ch=='\n').then_some(i)
+                        }).unwrap_or(title.len())
+                    };
+                    f.text(Area(left,yy,105,26), &title[..split], -18, WHITE);
+                    title=title[split..].trim_start();
+                    yy+=25;
+                }
+                let (state,ink,_)=status(t);
+                if let Some(value)=island_progress(t) {
+                    f.text(Area(left,yy+8,102,36), format!("{value}%"), -26, WHITE);
+                    f.fill(Area(left,yy+51,90,3),1,BTN);
+                    if value>0 {f.fill(Area(left,yy+51,(90*value/100).max(2),3),1,SKY);}
+                } else {
+                    f.text(Area(left,yy+8,103,23),state,13,ink);
+                }
+                118
+            } else { 0 };
+            f.chat = Some(Area(x + 24 + inset, top, W - 48 - inset, end - top - 16));
             if pending(t) {
                 f.button(
                     Area(x + 326, foot - 52, 137, 34),

@@ -118,16 +118,33 @@ struct NotchStrip: View {
         let split = agents.count / 2
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
-                status
-                ForEach(Array(agents.prefix(split))) { item in
-                    Quota(hub: hub, item: item, width: band.slot)
+                if let row = hub.focusedConversation {
+                    HStack(spacing: 8) {
+                        AgentLogo(agent: row.agent, side: 19)
+                        Text(row.agent).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    }
+                    .padding(.trailing, 9)
+                    .overlay(DragSurface(click: { hub.collapse() }, moved: { hub.moveHUD(false) }))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAction { hub.collapse() }
+                } else {
+                    status
+                    ForEach(Array(agents.prefix(split))) { item in
+                        Quota(hub: hub, item: item, width: band.slot)
+                    }
                 }
             }
             .padding(.leading, 12).frame(width: band.wing,alignment: .trailing)
             Color.clear.frame(width: band.gap).allowsHitTesting(false)
             HStack(spacing: 4) {
-                ForEach(Array(agents.dropFirst(split))) { item in
-                    Quota(hub: hub, item: item, width: band.slot)
+                if let row = hub.focusedConversation {
+                    Label(row.statusTitle, systemImage: row.symbol)
+                        .font(.system(size: 12, weight: .medium)).foregroundColor(row.tint)
+                        .lineLimit(1).padding(.leading, 9)
+                } else {
+                    ForEach(Array(agents.dropFirst(split))) { item in
+                        Quota(hub: hub, item: item, width: band.slot)
+                    }
                 }
                 Spacer(minLength: 0)
                 Button { hub.openList(nil) } label: {
@@ -141,6 +158,7 @@ struct NotchStrip: View {
         .frame(width: band.width,height: band.height)
         // Keep a physical camera cutout continuous, even in the light theme.
         .background(band.gap > 4 ? Color.black : hub.theme.backdrop, in: TopSilhouette())
+        .foregroundColor(band.gap > 4 ? Color.white : hub.theme.ink)
         .environment(\.colorScheme, band.gap > 4 ? .dark : hub.theme.scheme)
         .overlay(IslandRim(hub: hub, shape: TopSilhouette()))
         .contentShape(TopSilhouette())

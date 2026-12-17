@@ -688,7 +688,7 @@ private func signalChange() { changes.add(data: 1) }
         for theme in HubTheme.allCases {
             hub.chooseTheme(theme, persist: false)
             hub.panelWidth = min(610, theme.detailWidth)
-            hub.cardHeight = theme.detailHeight(width: hub.panelWidth)
+            hub.cardHeight = theme.detailHeight(width: hub.panelWidth, session: row)
             panel.appearance = NSAppearance(named: theme == .porcelain ? .aqua : .darkAqua)
             panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
             host.layoutSubtreeIfNeeded()

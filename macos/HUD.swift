@@ -461,7 +461,7 @@ private struct ReplyEditor: View {
                 .accessibilityHidden(true)
                 .overlay(alignment: .topLeading) {
                     TextEditor(text: $text).focused($focused)
-                        .font(.system(size: 14)).scrollContentBackground(.hidden)
+                        .font(.system(size: 14)).scrollContentBackground(.hidden).scrollIndicators(.hidden)
                         .accessibilityLabel(Text(placeholder))
                         .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
                     if text.isEmpty {
@@ -681,7 +681,8 @@ private struct Detail: View {
     @State private var resetCopy: DispatchWorkItem?
 
     private var sideTitle: Bool {
-        hub.theme == .dusk && hub.panelWidth >= 560 && hub.cardHeight >= 340
+        hub.theme == .dusk && !source && hub.panelWidth >= 560 && hub.cardHeight >= 340
+            && (hub.focusedConversation?.history?.last?.text.utf8.count ?? 0) <= 960
     }
     private func reply(_ row: Session) -> String? {
         row.history?.last { $0.role == "assistant" && !$0.text.isEmpty }?.text
