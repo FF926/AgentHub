@@ -76,6 +76,7 @@ thread_local! {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dock {
+    Taskbar,
     Free,
     Top,
     Left,
@@ -2542,6 +2543,7 @@ impl App {
                     Cmd::Quiet,
                 ),
                 ("自由悬浮", Cmd::Dock(Dock::Free)),
+                ("任务栏上方", Cmd::Dock(Dock::Taskbar)),
                 ("顶部吸附", Cmd::Dock(Dock::Top)),
                 ("左侧停靠", Cmd::Dock(Dock::Left)),
                 ("右侧停靠", Cmd::Dock(Dock::Right)),

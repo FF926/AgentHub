@@ -1,5 +1,18 @@
 import SwiftUI
 
+extension IslandActivity {
+    static func accent(_ agent: String) -> Color {
+        switch agent {
+        case "Codex": return Color(rgb: 0x65dfc6)
+        case "Claude Code", "Claude": return Color(rgb: 0xff996f)
+        case "Antigravity": return Color(rgb: 0xb2a0ff)
+        case "ZCode": return Color(rgb: 0x70b5ff)
+        default: return Color(rgb: 0x9fc9ff)
+        }
+    }
+    var accent: Color { Self.accent(agent) }
+}
+
 extension IslandActivity.Phase {
     var tint: Color {
         switch self {
@@ -30,7 +43,12 @@ struct IslandChip: View {
     @State private var highlighted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var tint: Color { activity.phase.tint }
+    private var tint: Color { activity.accent }
+    private var caption: String {
+        guard !vertical, activity.phase == .running,
+              let row = hub.snapshot.find(activity.key), !row.updatePreview.isEmpty else { return activity.agent }
+        return row.updatePreview
+    }
     private var narrow: Bool { vertical && !hub.snapshot.options.showUsage }
     private var width: CGFloat {
         if vertical { return narrow ? 33 : 94 }
@@ -49,9 +67,7 @@ struct IslandChip: View {
                     .stroke(tint, style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-            Image(systemName: activity.phase.symbol)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(tint)
+            AgentLogo(agent: activity.agent, side: 18)
         }
         .frame(width: 26, height: 26)
     }
@@ -68,8 +84,8 @@ struct IslandChip: View {
                             Text(fraction).font(.system(size: 10, weight: .medium)).monospacedDigit()
                         }
                     }
-                    .foregroundColor(tint)
-                    Text(activity.agent).font(.system(size: 10, weight: .medium))
+                    .foregroundColor(activity.phase.tint)
+                    Text(caption).font(.system(size: 10, weight: .medium))
                         .foregroundColor(.white.opacity(0.85))
                 }
                 .lineLimit(1).minimumScaleFactor(0.74)
@@ -82,6 +98,16 @@ struct IslandChip: View {
             colors: [tint.opacity(highlighted ? 0.23 : 0.13), tint.opacity(highlighted ? 0.12 : 0.035)],
             startPoint: .leading, endPoint: .trailing)))
         .overlay(Capsule().strokeBorder(tint.opacity(highlighted ? 0.38 : 0.13), lineWidth: 0.75))
+        .overlay(alignment: .bottom) {
+            if let progress = activity.progress, !vertical {
+                Capsule().fill(tint.opacity(0.22))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(tint).frame(width: (width - 48) * CGFloat(progress))
+                    }
+                    .frame(width: width - 48, height: 2).offset(x: 10, y: -1)
+            }
+        }
+        .animation(active ? .easeInOut(duration: 0.32) : nil, value: activity.agent)
         .animation(active ? .easeOut(duration: 0.16) : nil, value: activity.progress)
         .animation(active ? .easeOut(duration: 0.12) : nil, value: highlighted)
         .overlay(DragSurface(click: { hub.openIsland(activity) }, moved: { hub.moveHUD(false) }))

@@ -320,7 +320,7 @@ struct InteractionCard: View {
         }
         .padding(.horizontal, 13)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(HubSurface(material: hub.option("material"))).clipShape(shape)
+        .background(HubSurface(material: hub.option("material"), accent: IslandActivity.accent(row.agent))).clipShape(shape)
         .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
         .simultaneousGesture(TapGesture().onEnded {
             if hub.expanded && hub.page == .interaction(key) { hub.activateEditor() }

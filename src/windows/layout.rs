@@ -194,6 +194,7 @@ impl App {
                 self.position.x - w / 2,
                 self.position.y - if up { px(d, MAX_HEIGHT - H) } else { 0 },
             ),
+            Dock::Taskbar => (r.left + px(d, 12), r.bottom - h - px(d, 6)),
             Dock::Top => ((r.left + r.right - w) / 2, r.top),
             Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
             Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
@@ -205,7 +206,7 @@ impl App {
         } else {
             W / 2
         };
-        let frame = self.compose(d, Some((center, up)));
+        let frame = self.compose(d, Some((center, up || self.dock == Dock::Taskbar)));
         (
             frame,
             RECT {
@@ -280,6 +281,8 @@ impl App {
             } else {
                 14 + slots.iter().map(|v| 39 + v.3).sum::<i32>()
             };
+        let capsule = self.dock == Dock::Taskbar;
+        let extent = if capsule { 328 } else { extent };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
         let card = if open {
@@ -317,7 +320,7 @@ impl App {
                 card.map_or(extent, |(w, _)| w.max(extent))
             };
             let (center, up) = anchor.unwrap_or((width / 2, false));
-            let x = |w| clamp(center - w / 2, 0, width - w);
+            let x = |w| if capsule { 0 } else { clamp(center - w / 2, 0, width - w) };
             let strip = Area(x(extent), if up { MAX_HEIGHT - H } else { 0 }, extent, H);
             let panel =
                 card.map(|(w, h)| Area(x(w), if up { strip.1 - GAP - h } else { H + GAP }, w, h));
@@ -331,68 +334,72 @@ impl App {
         f.notch = self.dock == Dock::Top && self.option("notch") == 1;
         f.material = self.option("material");
         f.hit(strip, Cmd::Toggle);
-        if let Some(row) = live {
-            island::draw(&mut f, row, show_badge(&self.snapshot), side);
-        }
-        let mut pos = lead + if side { strip.1 + 8 } else { strip.0 + 7 };
-        for (name, label, p, span) in slots {
-            let color = reading_color(p);
-            let (x, y) = if side {
-                (strip.0 + 14, pos + 4)
-            } else {
-                (pos + 5, strip.1 + 8)
-            };
-            if matches!(p, Some(Reading::Amount(_))) {
-                f.logo(Area(x + 2, y + 2, 24, 24), name, false);
-            } else {
-                let percent = if let Some(Reading::Percent(p)) = p {
-                    p
+        if capsule {
+            island::capsule(&mut f, live, self.quiet, show_badge(&self.snapshot), running, wait);
+        } else {
+            if let Some(row) = live {
+                island::draw(&mut f, row, show_badge(&self.snapshot), side);
+            }
+            let mut pos = lead + if side { strip.1 + 8 } else { strip.0 + 7 };
+            for (name, label, p, span) in slots {
+                let color = reading_color(p);
+                let (x, y) = if side {
+                    (strip.0 + 14, pos + 4)
                 } else {
-                    0
+                    (pos + 5, strip.1 + 8)
                 };
-                f.ring(Area(x, y, 28, 28), percent, color);
-                f.logo(Area(x + 5, y + 5, 18, 18), name, true);
-            }
-            if self.option("dots") == 1 {
-                quota_dot(&mut f, Area(x, y, 28, 28), p);
-            }
-            let (count, waiting) = self.alerts.agent_badge(&self.snapshot, name);
-            if count > 0 {
-                f.inbox(
-                    Area(x, y, 28, 28),
-                    count,
-                    waiting,
-                    show_badge(&self.snapshot),
-                );
-            }
-            if open && self.page == Page::Tasks && self.scope == Some(name) {
-                f.fill(Area(x + 7, y + 30, 14, 2), 1, MINT);
-            }
-            if side {
-                let dy = if label.is_empty() { 38 } else { 55 };
-                if !label.is_empty() {
-                    let size = if label.len() > 9 { -10 } else { -12 };
-                    f.center(
-                        Area(strip.0 + 2, pos + 34, SIDE - 4, 17),
-                        label,
-                        size,
-                        color,
+                if matches!(p, Some(Reading::Amount(_))) {
+                    f.logo(Area(x + 2, y + 2, 24, 24), name, false);
+                } else {
+                    let percent = if let Some(Reading::Percent(p)) = p {
+                        p
+                    } else {
+                        0
+                    };
+                    f.ring(Area(x, y, 28, 28), percent, color);
+                    f.logo(Area(x + 5, y + 5, 18, 18), name, true);
+                }
+                if self.option("dots") == 1 {
+                    quota_dot(&mut f, Area(x, y, 28, 28), p);
+                }
+                let (count, waiting) = self.alerts.agent_badge(&self.snapshot, name);
+                if count > 0 {
+                    f.inbox(
+                        Area(x, y, 28, 28),
+                        count,
+                        waiting,
+                        show_badge(&self.snapshot),
                     );
                 }
-                f.hit(Area(strip.0 + 5, pos, 46, dy), Cmd::Meter(name));
-                pos += dy;
-            } else {
-                if !label.is_empty() {
-                    let area = Area(x + 31, strip.1, span, H);
-                    if live.is_some() {
-                        island::caption(&mut f, area, &label, color);
-                    } else {
-                        let size = if label.len() >= 7 { -12 } else { -13 };
-                        f.center(area, label, size, color);
-                    }
+                if open && self.page == Page::Tasks && self.scope == Some(name) {
+                    f.fill(Area(x + 7, y + 30, 14, 2), 1, MINT);
                 }
-                f.hit(Area(pos + 1, strip.1 + 5, 37 + span, 34), Cmd::Meter(name));
-                pos += 39 + span;
+                if side {
+                    let dy = if label.is_empty() { 38 } else { 55 };
+                    if !label.is_empty() {
+                        let size = if label.len() > 9 { -10 } else { -12 };
+                        f.center(
+                            Area(strip.0 + 2, pos + 34, SIDE - 4, 17),
+                            label,
+                            size,
+                            color,
+                        );
+                    }
+                    f.hit(Area(strip.0 + 5, pos, 46, dy), Cmd::Meter(name));
+                    pos += dy;
+                } else {
+                    if !label.is_empty() {
+                        let area = Area(x + 31, strip.1, span, H);
+                        if live.is_some() {
+                            island::caption(&mut f, area, &label, color);
+                        } else {
+                            let size = if label.len() >= 7 { -12 } else { -13 };
+                            f.center(area, label, size, color);
+                        }
+                    }
+                    f.hit(Area(pos + 1, strip.1 + 5, 37 + span, 34), Cmd::Meter(name));
+                    pos += 39 + span;
+                }
             }
         }
         let Some(Area(x, y, ..)) = panel else {
@@ -402,6 +409,9 @@ impl App {
             self.preview_quota(&mut f, x, y, name, now);
             f.hit(Area(x + 11, y + 5, TIP - 22, H - 10), Cmd::Usage);
             return f;
+        }
+        if let Page::Detail(key) = &self.page {
+            f.card_tint = resolve(&self.snapshot, key).map(|row| island::accent(s(row, "agent")));
         }
         if let Some(prompt) = prompt {
             prompt.draw(self, &mut f, x, y);
@@ -980,11 +990,12 @@ impl App {
             ("顶部", Dock::Top),
             ("左侧", Dock::Left),
             ("右侧", Dock::Right),
+            ("任务栏", Dock::Taskbar),
         ]
         .into_iter()
         .enumerate()
         {
-            let a = Area(x + 110 + i as i32 * 89, y + 63, 87, 30);
+            let a = Area(x + 110 + i as i32 * 71, y + 63, 69, 30);
             if self.dock == dock {
                 f.fill(a, 15, BTN);
             }

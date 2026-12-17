@@ -19,11 +19,55 @@ pub(super) fn style(state: &str) -> Option<(&'static str, &'static str, u32, u32
     }
 }
 
+pub(super) fn accent(agent: &str) -> u32 {
+    match agent {
+        "Codex" => 0x65dfc6,
+        "Claude Code" | "Claude" => 0xff996f,
+        "Antigravity" => 0xb2a0ff,
+        "ZCode" => 0x70b5ff,
+        _ => 0x9fc9ff,
+    }
+}
+
+pub(super) fn capsule(f: &mut Frame, live: Option<&Value>, quiet: bool, counts: bool, running: usize, wait: usize) {
+    let Area(x, y, w, _) = f.strip;
+    if let Some(row) = live {
+        let agent = s(row, "agent");
+        let hue = accent(agent);
+        f.lead_tint = Some(hue);
+        let (state, ink, _) = status(row);
+        f.fill(Area(x+6,y+5,34,34),17,mix(BASE,hue,0.19));
+        f.logo(Area(x+11,y+10,24,24),agent,false);
+        f.text(Area(x+49,y+3,116,17),agent,-12,hue);
+        let progress = island_progress(row);
+        let label = match progress {
+            Some(p) if counts => format!("{state}  {p}%"),
+            _ => state.to_owned(),
+        };
+        f.center(Area(x+169,y+3,91,17),label,-11,ink);
+        let line = task_summary(row).chars().take(256).collect::<String>()
+            .split_whitespace().collect::<Vec<_>>().join(" ");
+        f.text(Area(x+49,y+19,210,17),if line.is_empty(){headline(row)}else{line.as_str()},12,WHITE);
+        if let Some(p) = progress {
+            f.fill(Area(x+49,y+37,208,2),1,mix(BASE,hue,0.24));
+            if p > 0 { f.fill(Area(x+49,y+37,208*p/100,2),1,hue); }
+        }
+        f.hit(Area(x+4,y+3,256,H-6),Cmd::Open(target(row)));
+    } else {
+        f.glyph(Area(x+14,y+12,20,20),"pulse",SKY);
+        f.text(Area(x+46,y,85,H),"AgentHub",-14,WHITE);
+        let label = if counts { format!("{wait} 待处理 · {running} 运行中") } else { "查看会话".to_owned() };
+        f.text(Area(x+132,y,132,H),label,12,FAINT);
+    }
+    let button = Area(x+w-60,y+8,52,28);
+    f.button(button,if quiet {"恢复"} else {"静音"},if quiet {AMBER} else {WHITE},BTN,Cmd::Quiet);
+}
+
 pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
     let Some((title, glyph, ink, tint)) = style(s(row, "status")) else {
         return;
     };
-    f.lead_tint = Some(ink);
+    f.lead_tint = Some(accent(s(row, "agent")));
     let Area(x, y, ..) = f.strip;
     let agent = s(row, "agent");
     let progress = island_progress(row);
@@ -129,7 +173,7 @@ impl App {
                     let Some((chip, cmd)) = frame.hits.get(1) else {
                         return smoke_failure();
                     };
-                    if frame.lead_tint != style(state).map(|v| v.2)
+                    if frame.lead_tint != Some(accent(s(row, "agent")))
                         || *cmd != open
                         || !hit(*chip, cmd)
                         || frame.width > W
@@ -156,6 +200,13 @@ impl App {
                         return smoke_failure();
                     }
                 }
+            }
+            self.dock = Dock::Taskbar;
+            let bar = self.layout(144);
+            if bar.strip.2 != 328 || !bar.hits.iter().any(|(_, c)| *c == open)
+                || !bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
+                || (state == "running" && !bar.smoke_named(self.hwnd, "agenthub-taskbar.bmp")) {
+                return smoke_failure();
             }
             self.dock = Dock::Free;
             self.snapshot["notifications"]["island"] = json!(false);

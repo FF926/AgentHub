@@ -330,6 +330,7 @@ pub(super) struct Frame {
     pub height: i32,
     pub strip: Area,
     pub lead_tint: Option<u32>,
+    pub card_tint: Option<u32>,
     inbox: Vec<inbox::Inbox>,
     pub notch: bool,
     pub material: usize,
@@ -473,6 +474,9 @@ impl Frame {
         if dirty.clone().count() > 32 {
             invalidate(hwnd);
             return;
+        }
+        if old.lead_tint != self.lead_tint || old.card_tint != self.card_tint {
+            if let Some(panel) = self.panel { self.damage(hwnd, panel); }
         }
         if old.lead_tint != self.lead_tint || dirty.clone().any(|op| matches!(op, Op::Badge(..))) {
             self.damage(hwnd, self.strip);
@@ -644,14 +648,19 @@ impl Frame {
                 surf.round(r, px(d, 20), hairline);
                 InflateRect(&mut r, -1, -1);
                 surf.round(r, px(d, 20) - 1, base);
-                if top != base {
+                let accent = self.card_tint.or(self.lead_tint);
+                if top != base || accent.is_some() {
                     let height = (r.bottom - r.top).max(1);
                     for yy in r.top.max(0)..r.bottom.min(surf.h) {
                         let color = mix(top, base, (yy - r.top) as f32 / height as f32);
                         for xx in r.left.max(0)..r.right.min(surf.w) {
                             let p = &mut surf.data[(yy * surf.w + xx) as usize];
                             if *p == base {
-                                *p = color;
+                                *p = if let Some(hue) = accent {
+                                    let u = (xx-r.left) as f32 / (r.right-r.left).max(1) as f32;
+                                    let v = (yy-r.top) as f32 / height as f32;
+                                    mix(color, hue, 0.19 * (1.0-u) * (1.0-v).powi(3))
+                                } else { color };
                             }
                         }
                     }
@@ -1188,7 +1197,9 @@ impl Surface<'_> {
                 let alpha = (0.12 + level * 0.39) * falloff * falloff
                     + (0.08 + level * 0.24) * (1. - inset / (scale * 1.6)).max(0.);
                 let pixel = &mut self.data[(y * self.w + x) as usize];
-                *pixel = mix(*pixel, ink, alpha);
+                let u = (x-r.left) as f32 / (r.right-r.left).max(1) as f32;
+                let glint = (1.0 - (u - 0.15 - 0.7 * level).abs() * 3.0).max(0.);
+                *pixel = mix(*pixel, mix(ink, WHITE, 0.28 * glint), alpha * (0.72 + 0.48 * glint));
             }
         }
     }

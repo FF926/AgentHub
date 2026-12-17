@@ -3,6 +3,7 @@ import SwiftUI
 /// Shared material for the strip, the inbox, compact notices and decisions.
 struct HubSurface: View {
     let material: Int
+    var accent: Color? = nil
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
     static func strip(_ material: Int) -> Color {
@@ -27,6 +28,9 @@ struct HubSurface: View {
             if glass { Rectangle().fill(.ultraThinMaterial) }
             LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
                 .opacity(glass ? 0.82 : 1)
+            if let accent {
+                RadialGradient(colors: [accent.opacity(0.23), .clear], center: .topLeading, startRadius: 0, endRadius: 355)
+            }
         }
     }
 }
@@ -62,6 +66,9 @@ struct IslandRim<S: Shape>: View {
                 shape.stroke(tint.opacity(0.22 + 0.53 * level), lineWidth: spread)
                     .blur(radius: spread * 0.42)
                 shape.stroke(tint.opacity(0.16 + 0.46 * level), lineWidth: 2)
+                shape.stroke(RadialGradient(colors: [Color.white.opacity(0.51), tint.opacity(0)],
+                                            center: UnitPoint(x: CGFloat(0.15 + level * 0.7), y: 1),
+                                            startRadius: 0, endRadius: 78), lineWidth: 2)
             }
             .clipShape(shape)
             .overlay(shape.stroke(tint.opacity(min(1, power * (0.12 + level * 0.48))), lineWidth: 2)
@@ -74,9 +81,9 @@ struct IslandRim<S: Shape>: View {
 
     var body: some View {
         if power > 0, !hub.expanded, !hub.muted, !hub.panelAsleep, !reduceMotion, hub.rimMotionAllowed,
-           let phase = hub.strip.activity?.phase,
-           let radius = phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) {
-            edge(phase.tint, radius)
+           let activity = hub.strip.activity,
+           let radius = activity.phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) {
+            edge(activity.accent, radius)
         }
     }
 }

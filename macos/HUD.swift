@@ -1653,6 +1653,12 @@ private struct Cards: View {
         .font(.system(size: 12)).foregroundColor(.dim).frame(height: 39)
     }
 
+    private var cardAccent: Color? {
+        if case .detail(let key) = hub.page, let row = hub.snapshot.find(key) {
+            return IslandActivity.accent(row.agent)
+        }
+        return hub.strip.activity?.accent
+    }
     private var displayFooter: Bool {
         if case .detail = hub.page { return false }
         return true
@@ -1688,7 +1694,7 @@ private struct Cards: View {
         }
         .padding(.horizontal, 10)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(HubSurface(material: hub.option("material")))
+        .background(HubSurface(material: hub.option("material"), accent: cardAccent))
         .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.white.opacity(0.115), lineWidth: 1))
     }
