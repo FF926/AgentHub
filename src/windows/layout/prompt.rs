@@ -5,8 +5,8 @@ use super::*;
 pub(crate) const GROUP: usize = 4;
 const OPTION: i32 = 54;
 const GUTTER: i32 = 16;
-const ACCENT: u32 = 0x162332;
-const MUTED: u32 = 0x8c96a1;
+const ACCENT: u32 = 0x233247;
+const MUTED: u32 = 0xa5b1c3;
 const FORM_TOP: i32 = 82;
 
 // Disabled decisions have no hit region. A press that starts while the
@@ -226,7 +226,7 @@ impl<'a> Prompt<'a> {
         for (i, &label) in self.labels.iter().enumerate().skip(self.top).take(GROUP) {
             let active = app.choice == Some(i);
             let area = Area(x + GUTTER, line, W - 2 * GUTTER, OPTION - 5);
-            f.fill(area, 11, if active { 0x12342b } else { TILE });
+            f.fill(area, 11, if active { 0x1b3a37 } else { TILE });
             f.fill(
                 Area(x + 27, line + 13, 23, 23),
                 7,

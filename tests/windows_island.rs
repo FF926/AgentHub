@@ -72,3 +72,33 @@ fn progress_is_bounded_measured_and_never_inferred_from_time() {
     row["status"] = json!("approval");
     assert_eq!(island_progress(&row), None);
 }
+
+#[test]
+fn rim_tracks_live_activity_and_has_a_smooth_repeatable_cycle() {
+    for (phase, enabled) in [
+        ("question", vec![1, 3]),
+        ("approval", vec![1, 3]),
+        ("running", vec![2, 3]),
+        ("done", vec![]),
+        ("idle", vec![]),
+    ] {
+        let mut v = view(phase);
+        for when in 0..=4 {
+            for (size, radius) in [4, 8, 13].into_iter().enumerate() {
+                assert_eq!(
+                    breath_radius(&v, when, size),
+                    enabled.contains(&when).then_some(radius)
+                );
+            }
+        }
+        v["notifications"] = json!({"island":false});
+        assert_eq!(breath_radius(&v, 3, 1), None);
+    }
+    assert_eq!(breath_level(0), 0);
+    assert_eq!(breath_level(1400), 255);
+    for ms in 0..1400 {
+        assert!(breath_level(ms) <= breath_level(ms + 1));
+        assert_eq!(breath_level(ms), breath_level(ms + 2800));
+        assert!(breath_level(ms).abs_diff(breath_level(2800 - ms)) <= 1);
+    }
+}

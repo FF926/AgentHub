@@ -217,6 +217,8 @@ struct PanelReveal: Shape {
     private var preferredScreen: NSScreen?
     private var freeTopCenter: NSPoint?
     private var petPosition: NSPoint?
+    private var outsideMonitor: Any?
+    private var localMonitor: Any?
     private var displayAsleep = false
     private var asleep: Bool { displayAsleep || NSApp.isHidden }
     var onChange: () -> Void = {}
@@ -292,7 +294,38 @@ struct PanelReveal: Shape {
         visibilityChanged()
     }
 
+    // Nonactivating panels can already be in the background when a prompt
+    // appears. A resign-key notification alone misses the next desktop click.
+    private func watchOutsideClicks() {
+        guard !asleep && (hub.expanded || hub.compact != nil) else {
+            if let token = outsideMonitor { NSEvent.removeMonitor(token); outsideMonitor = nil }
+            if let token = localMonitor { NSEvent.removeMonitor(token); localMonitor = nil }
+            return
+        }
+        let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if outsideMonitor == nil {
+            outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: buttons) { [weak self] _ in
+                self?.dismissOutside()
+            }
+        }
+        if localMonitor == nil {
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: buttons) { [weak self] event in
+                guard let self, let window = event.window else { return event }
+                if window === self.companion { self.dismissOutside() }
+                if window === self.panel, let event = self.hub.compact { self.hub.closeCompact(event) }
+                return event
+            }
+        }
+    }
+
+    private func dismissOutside() {
+        guard !asleep, !panel.draggingHUD, NSApp.modalWindow == nil, panel.attachedSheet == nil else { return }
+        if let event = hub.compact { hub.closeCompact(event) }
+        if hub.expanded { hub.collapse() }
+    }
+
     func visibilityChanged() {
+        watchOutsideClicks()
         hub.panelAsleep = asleep
         if asleep {
             motion.settle(hub.expanded)
@@ -305,10 +338,12 @@ struct PanelReveal: Shape {
     }
 
     func place() {
+        watchOutsideClicks()
         onChange()
         guard !asleep, !panel.draggingHUD, let screen = preferredScreen ?? defaultDisplay() else { return }
         preferredScreen = screen
         let policy = MotionPolicy.current(hub.snapshot.pet)
+        if hub.rimMotionAllowed != (policy == .normal) { hub.rimMotionAllowed = policy == .normal }
         if policy != .normal { hub.stopPulse() }
         motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal) {
             [weak self] in self?.place()

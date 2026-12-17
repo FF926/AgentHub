@@ -35,6 +35,14 @@ enum IslandChecks {
             guard let activity = metrics.activity, activity.key == row.key,
                   activity.phase.rawValue == state, activity.agent == row.agent,
                   metrics.width == shown.width, metrics.railHeight == shown.railHeight else { throw fail }
+            for mode in 0...3 {
+                let active = (state == "running" && [2, 3].contains(mode)) ||
+                    (["question", "approval"].contains(state) && [1, 3].contains(mode))
+                for (size, width) in [4, 8, 13].enumerated() {
+                    let radius = activity.phase.breathRadius(when: mode, size: size)
+                    guard radius == (active ? CGFloat(width) : nil) else { throw fail }
+                }
+            }
             if state == "running" {
                 guard activity.fraction == "3/5", activity.progress == 0.6 else { throw fail }
             } else if activity.fraction != nil || activity.progress != nil { throw fail }

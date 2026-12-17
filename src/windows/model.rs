@@ -1249,3 +1249,19 @@ pub fn notice_motion(style: &str, millis: u128, dpi: i32, sustained: bool) -> Op
         _ => None,
     }
 }
+
+/// A breathing rim is independent of short notification badge animations.
+/// Follow the displayed state only, never old events or transcript content.
+pub fn breath_radius(view: &Value, when: usize, size: usize) -> Option<u8> {
+    let active = match s(island_row(view)?, "status") {
+        "question" | "approval" => matches!(when, 1 | 3),
+        "running" => matches!(when, 2 | 3),
+        _ => false,
+    };
+    active.then(|| [4, 8, 13][size.min(2)])
+}
+
+pub fn breath_level(ms: u128) -> u8 {
+    let phase = std::f32::consts::TAU * (ms % 2800) as f32 / 2800.;
+    (127.5 * (1. - phase.cos())).round() as u8
+}

@@ -1,4 +1,4 @@
-//! Only the inbox symbol animates. Neither the hit area nor the badge moves.
+//! One timer for the inbox cue and the island rim. Hit targets stay fixed.
 use super::*;
 use std::time::Instant;
 
@@ -12,6 +12,8 @@ pub(super) fn style(snapshot: &Value) -> &'static str {
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Cue {
+    pub rim: u8,
+    pub radius: u8,
     pub lift: i32,
     pub glow: u8,
     pub waiting: bool,
@@ -19,6 +21,8 @@ pub(super) struct Cue {
 
 #[derive(Default)]
 pub(super) struct Animation {
+    rim: Option<(Instant, u8)>,
+    interval: u32,
     start: Option<Instant>,
     waiting: bool,
     hold: Option<u64>,
@@ -45,17 +49,10 @@ impl App {
                 waiting && !self.expanded && effect == "breathe" && !auto_open(&self.snapshot, true)
             })
             .and_then(|k| waiting_seq(&self.snapshot, k));
-        let interval = if effect == "bounce" { 16 } else { 50 };
-        if SetTimer(self.hwnd, INBOX_ANIM, interval, None) == 0 {
-            self.stop_attention();
-            return;
-        }
-        self.attention = Animation {
-            start: Some(Instant::now()),
-            waiting,
-            hold,
-            effect,
-        };
+        self.attention.start = Some(Instant::now());
+        self.attention.waiting = waiting;
+        self.attention.hold = hold;
+        self.attention.effect = effect;
         self.inbox_tick();
     }
 
@@ -66,14 +63,7 @@ impl App {
             && style(&self.snapshot) != "off"
     }
 
-    unsafe fn stop_attention(&mut self) {
-        KillTimer(self.hwnd, INBOX_ANIM);
-        self.attention = Animation::default();
-        VIEW.with(|v| v.borrow_mut().set_cue(self.hwnd, Cue::default()));
-    }
-
-    // Revalidate the event only when the model or visible page changes.
-    // The animation timer itself does not scan sessions or call the bridge.
+    // Revalidate only on state changes. No polling the bridge while idle.
     pub(super) unsafe fn reconcile_attention(&mut self) {
         if self.attention.start.is_some()
             && (!self.attention_allowed()
@@ -83,27 +73,63 @@ impl App {
                     .hold
                     .is_some_and(|seq| self.expanded || !live_pulse(&self.snapshot, seq)))
         {
-            self.stop_attention();
+            self.attention.start = None;
+            self.attention.hold = None;
         }
+        let radius =
+            if self.expanded || self.hidden || self.quiet || self.mode() != kinetics::Mode::Auto {
+                None
+            } else {
+                breath_radius(
+                    &self.snapshot,
+                    self.option("breath_when"),
+                    self.option("breath_size"),
+                )
+            };
+        let prior = self.attention.rim;
+        self.attention.rim = radius.map(|r| (prior.map_or_else(Instant::now, |v| v.0), r));
+        self.inbox_tick();
     }
+
     pub(super) unsafe fn inbox_tick(&mut self) {
-        let Some(start) = self.attention.start else {
-            return;
+        let a = &mut self.attention;
+        let mut cue = Cue::default();
+        if let Some(start) = a.start {
+            if let Some((lift, glow)) = notice_motion(
+                a.effect,
+                start.elapsed().as_millis(),
+                self.dpi,
+                a.hold.is_some(),
+            ) {
+                cue.lift = lift;
+                cue.glow = glow;
+                cue.waiting = a.waiting;
+            } else {
+                a.start = None;
+                a.hold = None;
+            }
+        }
+        if let Some((start, radius)) = a.rim {
+            cue.rim = breath_level(start.elapsed().as_millis());
+            cue.radius = radius;
+        }
+        let interval = if a.start.is_some() && a.effect == "bounce" {
+            16
+        } else if a.start.is_some() || a.rim.is_some() {
+            42
+        } else {
+            0
         };
-        let Some((lift, glow)) = notice_motion(
-            self.attention.effect,
-            start.elapsed().as_millis(),
-            self.dpi,
-            self.attention.hold.is_some(),
-        ) else {
-            self.stop_attention();
-            return;
-        };
-        let cue = Cue {
-            lift,
-            glow,
-            waiting: self.attention.waiting,
-        };
+        if interval != a.interval {
+            a.interval = interval;
+            if interval == 0 {
+                KillTimer(self.hwnd, INBOX_ANIM);
+            } else if SetTimer(self.hwnd, INBOX_ANIM, interval, None) == 0 {
+                KillTimer(self.hwnd, INBOX_ANIM);
+                *a = Animation::default();
+                cue = Cue::default();
+            }
+        }
         VIEW.with(|v| v.borrow_mut().set_cue(self.hwnd, cue));
     }
 }

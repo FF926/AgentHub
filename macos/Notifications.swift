@@ -84,14 +84,17 @@ struct DisplayChoices: View {
     var body: some View {
         VStack(alignment: .leading,spacing: 10) {
             picker("顶部外形", "notch", ["胶囊", "刘海"])
-            picker("界面主题", "material", ["深黑", "毛玻璃", "深海蓝"])
+            picker("界面主题", "material", ["石墨", "雾银", "靛蓝"])
+            picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
+            picker("光晕大小", "breath_size", ["小", "中", "大"])
+                .disabled(hub.option("breath_when") == 0)
             picker("额度告警点", "dots", ["隐藏", "显示"])
             picker("悬停展开", "enter", ["70 ms","220 ms","450 ms","800 ms"])
             picker("移出收起", "leave", ["150 ms","380 ms","800 ms","1.5 秒"])
             picker("完成后收起", "dismiss", ["手动","3 秒","6 秒","10 秒"])
             picker("桌宠角色", "character", ["水獭","大肥鱼","小码","橘团","双星"])
             picker("桌宠动作", "action", ["跟随任务","打字","巡视","忙碌"])
-            Text("仅自动弹出的完成结果会定时收起。提问和审批保持可见。").font(.caption).foregroundColor(.dim)
+            Text("呼吸仅在灵动岛收起时显示。完成延时仅用于自动弹出的结果。").font(.caption).foregroundColor(.dim)
             Toggle("系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
                 if !enabled || hub.snapshot.demo {
                     field("system").wrappedValue = enabled ? 1 : 0
@@ -164,7 +167,7 @@ struct NoticePreferences: View {
             Text(behavior).font(.callout).foregroundColor(.dim)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 9) {
-                Picker("消息动效", selection: Binding(
+                Picker("角标动效", selection: Binding(
                     get: { hub.snapshot.options.effect },
                     set: { _ = hub.perform("notificationSettings", ["effect": $0]) }
                 )) {
@@ -236,7 +239,7 @@ struct NoticeView: View {
                 }
                 .padding(.leading, 14).padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.shell, in: surface)
+                .background(HubSurface(material: hub.option("material"))).clipShape(surface)
                 .overlay(surface.strokeBorder(color.opacity(0.34), lineWidth: 1))
                 .environment(\.colorScheme, .dark)
                 .onHover { hovering = $0 }

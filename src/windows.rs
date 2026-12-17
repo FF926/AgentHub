@@ -17,6 +17,7 @@ mod list;
 mod model;
 mod motion;
 mod outline;
+mod outside;
 mod scroll;
 mod tray;
 use draw::*;
@@ -217,6 +218,7 @@ struct App {
     dismiss_at: Option<(Target, std::time::Instant)>,
     preview: Option<&'static str>,
     hover_exit: kinetics::HoverExit,
+    watching_outside: bool,
     expanded: bool,
     pinned: bool,
     scroll: scroll::Scroll,
@@ -574,15 +576,12 @@ impl App {
                 }
             }
         }
-        let mut popup_allowed = !busy
+        let mut popup_allowed = !submitted
+            && !busy
             && !self.hidden
             && self.error.is_empty()
             && (!self.expanded || self.page == Page::Tasks || resolved);
-        if (submitted || resolved)
-            && popup_allowed
-            && !self.quiet
-            && auto_open(&self.snapshot, true)
-        {
+        if resolved && popup_allowed && !self.quiet && auto_open(&self.snapshot, true) {
             if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
                 self.navigate(Page::Detail(next), false);
                 popup_allowed = false;
@@ -646,6 +645,25 @@ impl App {
             }
         }
     }
+    unsafe fn fold(&mut self) {
+        self.save_draft();
+        self.cancel_exit();
+        self.dismiss_at = None;
+        KillTimer(self.hwnd, FINISHED_CLOSE);
+        self.preview = None;
+        self.expanded = false;
+        self.pinned = false;
+    }
+
+    unsafe fn finish_submission(&mut self) {
+        self.fold();
+        self.page = Page::Tasks;
+        self.choice = None;
+        self.choice_base = 0;
+        self.reading = false;
+        self.focused = None;
+    }
+
     unsafe fn page(&mut self, p: Page) {
         self.navigate(p, true);
     }
@@ -724,6 +742,7 @@ impl App {
             && deadline_left(row, wall_ms()) != Some(0)
     }
     unsafe fn refresh(&mut self) {
+        self.watch_outside();
         if self.hidden || !self.expanded || self.page != Page::Tasks {
             self.stop_list();
             self.task_order.clear();
@@ -1039,12 +1058,12 @@ impl App {
                 {
                     self.awaiting
                         .insert(key.id.clone(), s(t, "sourceId").into());
-                    self.save_draft();
+                    self.finish_submission();
                     return;
                 }
             }
             if native {
-                self.save_draft();
+                self.finish_submission();
                 return;
             }
             if let Page::Project(_, original, ..) = &p {
@@ -1055,7 +1074,7 @@ impl App {
             SetWindowTextW(self.input, wide("").as_ptr());
             self.tab = 0;
             self.reset_list();
-            self.page(Page::Tasks);
+            self.finish_submission();
         }
     }
     // Switching a draft's directory or provider only updates the explicitly
@@ -1122,7 +1141,11 @@ impl App {
         KillTimer(self.hwnd, FINISHED_CLOSE);
         // Check here too. Ctrl+Enter, queued key events and stale mouse
         // captures must obey the same guard as a fresh hit on a button.
-        let handling_prompt = match &c {
+        let submitting = matches!(
+            &c,
+            Cmd::Approve(..) | Cmd::Skip(_) | Cmd::ReturnNative(_) | Cmd::Send(_) | Cmd::Jump(_)
+        );
+        match &c {
             Cmd::Approve(k, _)
             | Cmd::Skip(k)
             | Cmd::ReturnNative(k)
@@ -1131,10 +1154,9 @@ impl App {
                 if live.is_some_and(|row| !self.can_decide(k, row)) {
                     return;
                 }
-                live.is_some()
             }
-            _ => false,
-        };
+            _ => (),
+        }
         let handoff = matches!(&c, Cmd::ReturnNative(_));
         let resuming = self.quiet && c == Cmd::Quiet;
         let preview_effect = matches!(c, Cmd::Effect(_)) && self.page == Page::Notifications;
@@ -1165,9 +1187,7 @@ impl App {
                     self.pinned = true;
                     self.expanded = true
                 } else {
-                    self.save_draft();
-                    self.expanded = false;
-                    self.pinned = false;
+                    self.fold();
                 }
             }
             Cmd::Tab(t) => {
@@ -1197,6 +1217,7 @@ impl App {
                 self.save_draft();
                 if request.is_some_and(|j| self.operation(j)) {
                     self.alerts.read(&link.key, &self.snapshot);
+                    self.fold();
                 } else {
                     if self.error.is_empty() {
                         self.error = "原会话已变化，请重新选择。".into();
@@ -1498,7 +1519,7 @@ impl App {
                     if self.operation(op) {
                         self.bound = None;
                         self.drafts.remove(&self.page);
-                        self.page(Page::Tasks);
+                        self.finish_submission();
                     }
                 } else if handoff {
                     self.error = "请求已变更或不支持交回原客户端。".into();
@@ -1527,7 +1548,7 @@ impl App {
                         if self.operation(
                             json!({"op":"approve","id":k.id,"request":k.request,"allow":allow}),
                         ) {
-                            self.page(Page::Tasks);
+                            self.finish_submission();
                         }
                     } else {
                         self.error = "请求已变更，请重新核对。".into();
@@ -1624,11 +1645,7 @@ impl App {
             }
         }
         let before = self.snapshot();
-        self.deliver_notices(
-            &before,
-            handling_prompt && self.page == Page::Tasks,
-            resuming,
-        );
+        self.deliver_notices(&before, submitting && !self.expanded, resuming);
         if preview_effect && self.error.is_empty() {
             self.start_attention(true, None);
         }
@@ -1669,7 +1686,7 @@ impl App {
                 .hits
                 .iter()
                 .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
-            if choices.clone().count() != 28
+            if choices.clone().count() != 35
                 || choices.into_iter().any(|(a, c)| {
                     frame
                         .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
@@ -2380,7 +2397,11 @@ impl App {
         self.act(Cmd::Open(q.clone()));
         let draft = "先重试 3 次，仍然失败就记录图幅编号。";
         SetWindowTextW(self.input, wide(draft).as_ptr());
-        self.act(Cmd::Fold);
+        self.outside_click(self.input);
+        if !self.expanded {
+            return smoke_failure();
+        }
+        self.outside_click(GetDesktopWindow());
         if self.expanded || resolve(&self.snapshot, &q).is_none() {
             return crate::windows::smoke_failure();
         }
@@ -2423,10 +2444,13 @@ impl App {
         self.act(Cmd::Send(Page::Detail(q.clone())));
         if !self.error.is_empty()
             || resolve(&self.snapshot, &q).is_some()
-            || self.page != Page::Detail(a.clone())
+            || self.expanded
+            || self.page != Page::Tasks
+            || resolve(&self.snapshot, &a).is_none()
         {
             return crate::windows::smoke_failure();
         }
+        self.act(Cmd::Open(a.clone()));
         if !self.smoke_approval(&a) {
             return crate::windows::smoke_failure();
         }
@@ -2439,7 +2463,7 @@ impl App {
         self.detail_value.clear();
         self.refresh();
         self.act(Cmd::Approve(a.clone(), false));
-        self.error.is_empty() && resolve(&self.snapshot, &a).is_none()
+        !self.expanded && self.error.is_empty() && resolve(&self.snapshot, &a).is_none()
     }
     unsafe fn tray_menu(&self, context: Option<Target>) -> Option<(HMENU, Vec<(String, Cmd)>)> {
         let menu = CreatePopupMenu();
@@ -3035,6 +3059,11 @@ impl App {
             return true;
         }
         match m.message {
+            WM_INPUT if m.hwnd == self.hwnd => {
+                self.outside_input(m);
+                // Foreground raw input still needs DefWindowProc cleanup.
+                return false;
+            }
             CHANGE => self.update(m.wParam == 0),
             // Posted and synchronous callbacks both pass through WndProc.
             TRAY => return false,
@@ -3322,6 +3351,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         dismiss_at: None,
         preview: None,
         hover_exit: kinetics::HoverExit::default(),
+        watching_outside: false,
         expanded: true,
         pinned: true,
         scroll: scroll::Scroll::default(),

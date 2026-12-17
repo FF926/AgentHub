@@ -94,11 +94,13 @@ impl Frame {
             lift: 3,
             glow: 0,
             waiting: first.waiting,
+            ..Cue::default()
         });
         let glow = render(Cue {
             lift: 0,
             glow: 255,
             waiting: first.waiting,
+            ..Cue::default()
         });
         base != jump && base != glow && base == render(Cue::default())
     }
