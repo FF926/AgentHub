@@ -15,6 +15,7 @@ private extension HubTheme {
         case .lake: return NSColor(srgbRed: 0.57, green: 0.95, blue: 0.85, alpha: 1)
         case .porcelain: return NSColor(srgbRed: 0.02, green: 0.32, blue: 0.78, alpha: 1)
         case .dusk: return NSColor(srgbRed: 0.82, green: 0.78, blue: 1, alpha: 1)
+        case .obsidian: return NSColor(srgbRed: 0.64, green: 0.82, blue: 1, alpha: 1)
         }
     }
 }

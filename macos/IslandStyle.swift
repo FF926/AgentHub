@@ -1,10 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// The three designs are local presentation preferences. A theme change must
+/// Visual themes are local presentation preferences. A theme change must
 /// not re-open a thread or send an operation through a provider's bridge.
 enum HubTheme: Int, CaseIterable, Identifiable {
-    case lake = 0, porcelain, dusk
+    case lake = 0, porcelain, dusk, obsidian
 
     var id: Int { rawValue }
     static let storageKey = "appearanceThemeV1"
@@ -17,6 +17,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return "湖光"
         case .porcelain: return "瓷白"
         case .dusk: return "暮色"
+        case .obsidian: return "黑曜"
         }
     }
     var scheme: ColorScheme { self == .porcelain ? .light : .dark }
@@ -25,6 +26,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x101f26)
         case .porcelain: return Color(rgb: 0xf6f9fe)
         case .dusk: return Color(rgb: 0x22212d)
+        case .obsidian: return Color(rgb: 0x17181b)
         }
     }
     var base: Color {
@@ -32,6 +34,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x0c171e)
         case .porcelain: return Color(rgb: 0xffffff)
         case .dusk: return Color(rgb: 0x191920)
+        case .obsidian: return Color(rgb: 0x0d0e10)
         }
     }
     var send: Color {
@@ -39,6 +42,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x9df1cc)
         case .porcelain: return Color(rgb: 0x0066ee)
         case .dusk: return Color(rgb: 0xf8f8fb)
+        case .obsidian: return Color(rgb: 0xf7f8fa)
         }
     }
     var detailWidth: CGFloat { self == .dusk ? 586 : 478 }
@@ -53,13 +57,13 @@ enum HubTheme: Int, CaseIterable, Identifiable {
             let tableRoom = min(80, CGFloat(rows) * 16)
             switch self {
             case .lake: return 448 + max(0, tableRoom - 48)
-            case .porcelain: return 360 + tableRoom
+            case .porcelain, .obsidian: return 360 + tableRoom
             case .dusk: return (width < 560 ? 370 : 346) + tableRoom
             }
         }
         switch self {
         case .lake: return 554
-        case .porcelain: return 450
+        case .porcelain, .obsidian: return 450
         case .dusk: return width < 560 ? 468 : 402
         }
     }
@@ -74,14 +78,80 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     }()
 }
 
-/// One clipped material below the content. The photographic portion sits
-/// entirely inside the header so a transcript never scrolls over imagery.
+/// AppKit owns the live blur. No desktop captures or screen-reading
+/// permissions are involved, and the foreground always stays sharp.
+@MainActor
+private struct GlassMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView(frame: .zero)
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        return view
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+@MainActor
+private struct BlackGlass: View {
+    @ObservedObject private var pictures = ThemePictures.shared
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    let compact: Bool
+
+    init(compact: Bool = false) { self.compact = compact }
+
+    var body: some View {
+        ZStack {
+            if opaque {
+                HubTheme.obsidian.base
+            } else {
+                GlassMaterial()
+                // Give the material a neutral black tint on bright desktops.
+                Color.black.opacity(compact ? 0.61 : 0.55)
+            }
+            if let image = pictures.pictures[.obsidian] {
+                GeometryReader { geo in
+                    let radius: CGFloat = compact ? 9 : 20
+                    Image(nsImage: image).resizable().scaledToFill()
+                        .frame(width: geo.size.width + radius * 4, height: geo.size.height + radius * 4)
+                        .clipped().blur(radius: radius)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped().opacity(opaque ? 0.14 : 0.32)
+                }
+                Color.black.opacity(0.25)
+            }
+            LinearGradient(colors: [.white.opacity(0.065), .clear, .black.opacity(0.15)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+@MainActor
+struct HubBarSurface: View {
+    let theme: HubTheme
+    var body: some View {
+        if theme == .obsidian { BlackGlass(compact: true) }
+        else { theme.backdrop }
+    }
+}
+
+/// One material beneath the header, content and controls. The crisp lake
+/// image stays inside the header. Only defocused artwork sits behind text.
 @MainActor
 struct HubSurface: View {
     let theme: HubTheme
+    @ObservedObject private var pictures = ThemePictures.shared
     var accent: Color? = nil
     var coverHeight: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    init(theme: HubTheme, accent: Color? = nil, coverHeight: CGFloat = 0) {
+        self.theme = theme
+        self.accent = accent
+        self.coverHeight = coverHeight
+    }
 
     private var light: Color { accent ?? Color(rgb: 0xb99aea) }
     private var wash: some View {
@@ -94,24 +164,27 @@ struct HubSurface: View {
     }
     var body: some View {
         ZStack(alignment: .top) {
-            LinearGradient(colors: [theme.backdrop, theme.base],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-            if theme == .lake, coverHeight > 0, let image = HubTheme.scenery {
-                GeometryReader { geometry in
-                    Image(nsImage: image).resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: coverHeight)
-                        .clipped()
-                        .overlay(LinearGradient(colors: [.black.opacity(0.68), .black.opacity(0.28), theme.backdrop],
-                                                startPoint: .top, endPoint: .bottom))
-                        .accessibilityHidden(true)
+            if theme == .obsidian {
+                BlackGlass()
+            } else {
+                LinearGradient(colors: [theme.backdrop, theme.base],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                if theme == .lake, coverHeight > 0,
+                   let image = pictures.pictures[.lake] ?? HubTheme.scenery {
+                    GeometryReader { geometry in
+                        Image(nsImage: image).resizable().scaledToFill()
+                            .frame(width: geometry.size.width, height: coverHeight)
+                            .clipped()
+                            .overlay(LinearGradient(colors: [.black.opacity(0.72), .black.opacity(0.36), theme.backdrop],
+                                                    startPoint: .top, endPoint: .bottom))
+                    }
+                } else if theme == .dusk {
+                    wash.opacity(opaque ? 0.78 : 1)
+                } else if !opaque {
+                    RadialGradient(colors: [(theme == .lake ? Color(rgb: 0x3fada1) : Color(rgb: 0x8dc1fc))
+                        .opacity(theme == .lake ? 0.18 : 0.12), .clear],
+                        center: .topLeading, startRadius: 0, endRadius: 345)
                 }
-            } else if theme == .dusk {
-                // Opaque color underneath always shields the desktop.
-                wash.opacity(opaque ? 0.78 : 1)
-            } else if !opaque {
-                RadialGradient(colors: [(theme == .lake ? Color(rgb: 0x3fada1) : Color(rgb: 0x8dc1fc))
-                    .opacity(theme == .lake ? 0.18 : 0.12), .clear],
-                    center: .topLeading, startRadius: 0, endRadius: 345)
             }
         }
         .allowsHitTesting(false)
@@ -122,30 +195,58 @@ struct HubSurface: View {
 @MainActor
 struct ThemeChoices: View {
     @ObservedObject var hub: HubState
-    var body: some View {
-        HStack(spacing: 12) {
-            ForEach(HubTheme.allCases) { theme in
-                let chosen = hub.theme == theme
-                let tile = RoundedRectangle(cornerRadius: 13, style: .continuous)
-                Button { hub.chooseTheme(theme) } label: {
-                    HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0)
-                        .frame(maxWidth: .infinity).frame(height: 78)
-                        .overlay(alignment: .bottomLeading) {
-                            HStack {
-                                Text(theme.name).font(.system(size: 14, weight: .semibold))
-                                Spacer()
-                                if chosen { Image(systemName: "checkmark.circle.fill") }
-                            }.foregroundColor(theme.ink).padding(12)
-                        }
-                        .clipShape(tile)
-                        .overlay(tile.strokeBorder(chosen ? Color.blue : Color.primary.opacity(0.12),
-                                                   lineWidth: chosen ? 2 : 1))
-                        .contentShape(tile)
+    @ObservedObject private var pictures = ThemePictures.shared
+
+    init(hub: HubState) { self.hub = hub }
+
+    private func swatch(_ theme: HubTheme) -> some View {
+        let chosen = hub.theme == theme
+        let tile = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button { hub.chooseTheme(theme) } label: {
+            HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0)
+                .frame(maxWidth: .infinity).frame(height: 78)
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 4) {
+                        Text(theme.name).font(.system(size: 14, weight: .semibold))
+                        Spacer(minLength: 0)
+                        if chosen { Image(systemName: "checkmark.circle.fill") }
+                    }.foregroundColor(theme.ink).padding(10)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(theme.name))
-                .accessibilityAddTraits(chosen ? .isSelected : [])
+                .clipShape(tile)
+                .overlay(tile.strokeBorder(chosen ? Color.blue : Color.primary.opacity(0.12),
+                                           lineWidth: chosen ? 2 : 1))
+                .contentShape(tile)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(theme.name))
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                ForEach(HubTheme.allCases) { theme in swatch(theme) }
             }
+            if hub.theme == .lake || hub.theme == .obsidian {
+                HStack(spacing: 10) {
+                    Text(hub.theme == .lake ? "封面图片" : "毛玻璃背景")
+                    Spacer()
+                    if pictures.importing { ProgressView().controlSize(.small) }
+                    if pictures.pictures[hub.theme] != nil {
+                        Button("恢复默认") { pictures.reset(hub.theme) }.buttonStyle(.link)
+                    }
+                    Button("选择图片…") { pictures.choose(hub.theme) }
+                }
+                .disabled(pictures.importing)
+            }
+        }
+        .alert("图片未更新", isPresented: Binding(
+            get: { pictures.failure != nil },
+            set: { if !$0 { pictures.failure = nil } }
+        )) {
+            Button("好", role: .cancel) { pictures.failure = nil }
+        } message: {
+            Text(pictures.failure ?? "")
         }
     }
 }

@@ -637,6 +637,7 @@ private func signalChange() { changes.add(data: 1) }
     /// Same inert fixture in each style. Capture only the presentation in
     /// memory, never the desktop or a real user's conversation.
     private func checkThemes(_ key: RequestKey, in panel: FloatingPanel) throws {
+        try ThemePictures.smokeCheck()
         let fail = HubClient.Failure(message: "主题切换、会话草稿或湖光资源异常。")
         guard hub.snapshot.demo, hub.page == .detail(key), HubTheme.scenery?.isValid == true else { throw fail }
         let previous = hub.snapshot, original = hub.theme
@@ -707,7 +708,7 @@ private func signalChange() { changes.add(data: 1) }
                 try? bytes.write(to: path, options: .atomic)
             }
         }
-        print("AgentHub macOS three themes, bundled cover, active thread and draft continuity passed")
+        print("AgentHub macOS four themes, custom pictures, bundled cover, active thread and draft continuity passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.

@@ -221,9 +221,14 @@ struct PanelReveal: Shape {
     private func showSettings() {
         if preferences == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 790, height: 610),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
             window.title = "AgentHub 设置"
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.titlebarSeparatorStyle = .none
+            window.isOpaque = false
+            window.backgroundColor = .clear
             window.appearance = NSAppearance(named: hub.theme == .porcelain ? .aqua : .darkAqua)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: SettingsPane(hub: hub))

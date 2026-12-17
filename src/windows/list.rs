@@ -139,7 +139,63 @@ impl App {
 }
 
 impl App {
+    // No provider calls, fixture data is rendered directly into offscreen
+    // frames. A header filter must stay reachable at fractional DPI even
+    // while the session footer owns notice or paging actions.
+    unsafe fn smoke_scoped_list(&mut self) -> bool {
+        let snapshot = self.snapshot.clone();
+        let (scope, tab, dock, theme) = (self.scope, self.tab, self.dock, draw::theme());
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+        let row = json!({
+            "id":"fixture-01", "request":"q1", "agent":"Codex", "project":"new-chat",
+            "status":"running", "title":"排查问题原因", "summary":"正在检查音频设备的连接状态",
+            "canOpen":true, "nativeKey":"fixture-only", "updated":now
+        });
+        let second = json!({
+            "id":"fixture-02", "agent":"Antigravity", "status":"running", "project":"设计系统",
+            "title":"检查组件库 **@example/ui**", "summary":"正在核对按钮的字号与间距",
+            "step":3, "total":5, "updated":now.saturating_sub(120)
+        });
+        self.snapshot = json!({
+            "sessions":[row, second], "watching":true,
+            "pet":{"id":"fixture-01", "request":"q1", "state":"running"}
+        });
+        self.tab = 2;
+        self.scope = Some("Codex");
+        let mut passed = true;
+        for position in [Dock::Free, Dock::Top, Dock::Taskbar, Dock::Left, Dock::Right] {
+            self.dock = position;
+            for dpi in [96, 120, 144, 192] {
+                let f = self.layout(dpi);
+                for command in [
+                    Cmd::Tab(0), Cmd::Tab(1), Cmd::Tab(2), Cmd::AllAgents, Cmd::New,
+                    Cmd::Pin, Cmd::Fold, Cmd::Usage, Cmd::Settings,
+                    Cmd::Open(target(&row)), Cmd::Jump(native_link(&row).unwrap()),
+                ] {
+                    passed &= f.hits.iter().any(|(area, c)| {
+                        c == &command && f.at(px(dpi, area.0 + area.2 / 2), px(dpi, area.1 + area.3 / 2))
+                            .is_some_and(|i| f.hits[i].1 == command)
+                    });
+                }
+            }
+        }
+        self.dock = Dock::Free;
+        for (material, name) in [(0, "agenthub-scoped.bmp"), (3, "agenthub-scoped-glass.bmp"),
+                                 (2, "agenthub-sessions.bmp")] {
+            draw::set_theme(material);
+            self.scope = (material != 2).then_some("Codex");
+            passed &= self.layout(144).smoke_named(self.hwnd, name);
+        }
+        self.snapshot = snapshot;
+        (self.scope, self.tab, self.dock) = (scope, tab, dock);
+        draw::set_theme(theme);
+        passed
+    }
+
     pub(super) unsafe fn smoke_list(&mut self) -> bool {
+        if !self.smoke_scoped_list() {
+            return smoke_failure();
+        }
         let original = self.snapshot.clone();
         let policy = (self.motion.system_reduced, self.motion.system_eco);
         (self.motion.system_reduced, self.motion.system_eco) = (false, false);

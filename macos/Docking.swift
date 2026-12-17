@@ -157,7 +157,10 @@ struct NotchStrip: View {
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
         // Keep a physical camera cutout continuous, even in the light theme.
-        .background(band.gap > 4 ? Color.black : hub.theme.backdrop, in: TopSilhouette())
+        .background {
+            if band.gap > 4 { Color.black.clipShape(TopSilhouette()) }
+            else { HubBarSurface(theme: hub.theme).clipShape(TopSilhouette()) }
+        }
         .foregroundColor(band.gap > 4 ? Color.white : hub.theme.ink)
         .environment(\.colorScheme, band.gap > 4 ? .dark : hub.theme.scheme)
         .overlay(IslandRim(hub: hub, shape: TopSilhouette()))

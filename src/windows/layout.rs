@@ -115,7 +115,7 @@ fn tool(f: &mut Frame, x: i32, y: i32, icon: &'static str, color: u32, cmd: Cmd)
 // Keep the session identifier available for inspecting its full identity.
 fn origin_control(frame: &mut Frame, area: Area, row: &Value) -> bool {
     if let Some(link) = native_link(row) {
-        frame.center(area, "回到原会话 ↗", -12, SKY);
+        frame.center(area, "回到原会话 ↗", 12, SKY);
         frame.hit(area, Cmd::Jump(link));
         true
     } else if row["nativeOpen"] == "pending" {
@@ -124,6 +124,26 @@ fn origin_control(frame: &mut Frame, area: Area, row: &Value) -> bool {
     } else {
         false
     }
+}
+
+// Compact previews use the same Markdown parser as the transcript. Keep
+// the original request untouched and cap the work for a long streamed reply.
+fn list_line(raw: &str) -> String {
+    let line = raw.chars().take(320).collect::<String>();
+    let doc;
+    let text: &str = if line.contains(['*', '`', '#', '~', '[']) || line.contains("__") {
+        doc = agenthub::markdown(&line);
+        doc["text"].as_str().unwrap_or(&line)
+    } else {
+        &line
+    };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn list_line_cleans_markdown_without_removing_identifiers() {
+    assert_eq!(list_line("组件库 **@example/ui**\n`ui_item`"), "组件库 @example/ui ui_item");
+    assert_eq!(list_line("2 * 3 = 6"), "2 * 3 = 6");
 }
 
 fn expanded_text_height(body: &str) -> i32 {
@@ -161,10 +181,10 @@ fn panel_size(app: &App, count: usize) -> i32 {
         Page::Project(..) => 402,
         Page::Detail(k) => resolve(&app.snapshot, k).map_or(224, |t| {
             if shows_history(app, t) || (t["historyLoading"] == true && !pending(t)) {
-                // Allocate the cover its own room. The other two themes show
-                // the same scrollable conversation in a shorter desktop panel.
+                // Reserve room for artwork without shrinking the transcript.
                 return match draw::theme() {
                     0 => PANEL_MAX,
+                    3 if draw::lake::custom(3) && !pending(t) => 504,
                     1 => 468,
                     _ => 428,
                 };
@@ -528,31 +548,33 @@ impl App {
     fn header(&self, f: &mut Frame, x: i32, y: i32, counts: [usize; 3]) {
         let top = y + 9;
         if self.page == Page::Tasks {
-            let left = x + 16;
-            f.fill(Area(left, top, 255, 32), 9, TILE);
-            for (slot, (i, label)) in [(1, "待处理"), (2, "运行中"), (0, "全部")]
-                .into_iter()
-                .enumerate()
-            {
-                let a = Area(left + 2 + slot as i32 * 84, top + 2, 83, 28);
+            // Keep the status tabs fixed when switching scope. A single
+            // selection tint leaves the surrounding material uninterrupted.
+            let mut left = x + 14;
+            for (i, label, width) in [(1, "待处理", 82), (2, "运行中", 82), (0, "全部", 70)] {
+                let a = Area(left, top, width, 32);
                 let selected = self.tab == i as u8;
                 if selected {
-                    f.fill(a, 7, SELECTED);
+                    f.fill(Area(left + 1, top + 1, width - 2, 30), 12, draw::mix(BASE, WHITE, 0.13));
                 }
-                let c = if selected {
-                    WHITE
-                } else if i == 1 && counts[i] > 0 {
-                    AMBER
-                } else {
-                    FAINT
+                let color = if selected { WHITE } else if i == 1 && counts[i] > 0 { AMBER } else { FAINT };
+                let caption = match counts[i] {
+                    0 => label.to_owned(),
+                    1000.. => format!("{label}  999+"),
+                    n => format!("{label}  {n}"),
                 };
-                f.center(
-                    a,
-                    format!("{label}  {}", counts[i]),
-                    if selected { -13 } else { 13 },
-                    c,
-                );
+                f.center(a, caption, if selected { -13 } else { 13 }, color);
                 f.hit(a, Cmd::Tab(i as u8));
+                left += width;
+            }
+            if let Some(name) = self.scope {
+                // Remove the filter with one tap even when the footer is
+                // showing a notice, a quota preview, or paging controls.
+                let width = if matches!(name, "Codex" | "ZCode") { 70 } else { 102 };
+                let start = x + 359 - width;
+                f.center(Area(start, top, width - 20, 32), name, 12, SKY);
+                f.glyph(Area(x + 338, top + 9, 14, 14), "close", SKY);
+                f.hit(Area(start, top, width, 32), Cmd::AllAgents);
             }
         } else {
             tool(f, x + 9, top, "back", WHITE, Cmd::Back);
@@ -585,7 +607,7 @@ impl App {
                     SKY,
                 );
             } else if self.page == Page::Tasks {
-                tool(f, x + 369, top, "plus", WHITE, Cmd::New);
+                tool(f, x + 369, top, "plus", FAINT, Cmd::New);
             }
         }
         tool(
@@ -596,8 +618,10 @@ impl App {
             if self.pinned { SKY } else { FAINT },
             Cmd::Pin,
         );
-        tool(f, x + 441, top, "down", WHITE, Cmd::Fold);
-        rule(f, x, y + HEAD - 1);
+        tool(f, x + 441, top, "down", FAINT, Cmd::Fold);
+        if self.page != Page::Tasks {
+            rule(f, x, y + HEAD - 1);
+        }
     }
 
     fn tasks(&self, f: &mut Frame, x: i32, y: i32, rows: &[&Value]) {
@@ -647,10 +671,10 @@ impl App {
             } else {
                 f.button(
                     Area(x + 177, y + 163, 130, 35),
-                    "全部会话",
+                    if self.scope.is_some() { "全部智能体" } else { "全部会话" },
                     WHITE,
                     BTN,
-                    Cmd::Tab(0),
+                    if self.scope.is_some() { Cmd::AllAgents } else { Cmd::Tab(0) },
                 );
             }
             return;
@@ -680,53 +704,70 @@ impl App {
             let title = headline(t);
             let user = s(t, "lastUser").trim();
             let summary = task_summary(t).trim();
+            // task_summary can strip leading Markdown markers for the
+            // island. Restore the balanced pair when using the parser here.
+            let assistant = s(t, "lastAssistant").trim();
+            let summary = if !assistant.is_empty() && !summary.is_empty()
+                && assistant.trim_start_matches(['#', '*', ' ', '\t', '\r', '\n']) == summary {
+                assistant
+            } else { summary };
             let warning = matches!(s(t, "delivery"), "rejected" | "unknown");
-            let left = x + 66;
-            if i > 0 { f.fill(Area(left, top, W - 88, 1), 0, DIVIDER); }
-            f.logo(Area(x + 21, top + 18, 30, 30), agent, false);
+            let left = x + 64;
+            if i > 0 {
+                f.fill(Area(left, top, W - 84, 1), 0, draw::mix(BASE, WHITE, 0.09));
+            }
+            f.logo(Area(x + 20, top + 16, 30, 30), agent, false);
             let heading = if !user.is_empty() && (title == agent || title == project) {
                 user
             } else { title };
-            f.text(Area(left, top + 12, 314, 24), heading, -16, WHITE);
-            f.center(Area(x + 387, top + 13, 81, 22), age(t), 12, SUBTLE);
+            f.text(Area(left, top + 12, 324, 24), list_line(heading), -16, WHITE);
+            f.center(Area(x + 399, top + 13, 69, 22), age(t), 12, SUBTLE);
             let preview = if !summary.is_empty() && summary != heading {
                 summary
             } else if user != heading { user } else { "" };
-            let preview = preview.chars().take(280).collect::<String>();
-            let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-            f.text(Area(left, top + 38, W - 90, 23), preview, 14,
+            f.text(Area(left, top + 38, W - 88, 23), list_line(preview), 14,
                 if warning { AMBER } else { 0xdadadf });
-            f.hit(Area(x + 8, top + 2, W - 16, ROW - 4), Cmd::Open(key.clone()));
+            f.hit(Area(x + 8, top + 3, W - 16, ROW - 6), Cmd::Open(key.clone()));
 
-            // Keep all status detail on one baseline without repeating the
-            // action implied by selecting the row (e.g. "查看请求").
-            let draft = t["delivery"] != "pending" && self.drafts.contains_key(&Page::Detail(key));
-            let progress = island_progress(t);
-            let context = if draft { format!("{agent}  ·  草稿") }
-                else if project.is_empty() || project == agent || project == heading {
-                    agent.to_owned()
-                } else { format!("{agent}  ·  {project}") };
-            let linked = !self.demo() && origin_control(f, Area(x + 263, top + 64, 106, 30), t);
-            let compact = linked && progress.is_some();
-            f.text(Area(left, top + 68, if compact { 93 } else { 158 }, 22), context, 12,
-                if draft { AMBER } else { FAINT });
-            if let Some(p) = progress {
-                let (start, width) = if compact { (x + 166, 49) } else { (x + 230, 82) };
-                f.fill(Area(start, top + 77, width, 4), 2, BTN);
-                if p > 0 {
-                    f.fill(Area(start, top + 77, (width * p / 100).max(2), 4), 2, SKY);
-                }
-                if show_badge(&self.snapshot) {
-                    f.text(Area(start + width + 6, top + 68, 42, 22), format!("{p}%"), 12, FAINT);
-                }
-            }
+            // The status anchors the left edge. The only action on this
+            // baseline is the optional jump back to the native session.
             let state = match card_action(t) {
                 action @ ("已排队" | "发送中" | "连接中") => action,
                 _ => state,
             };
-            f.fill(Area(x + 384, top + 76, 6, 6), 3, ink);
-            f.text(Area(x + 397, top + 68, 51, 22), state, 12, if pending(t) { ink } else { FAINT });
-            f.glyph(Area(x + 451, top + 72, 14, 14), "right", SUBTLE);
+            f.fill(Area(left, top + 76, 6, 6), 3, ink);
+            f.text(Area(left + 13, top + 68, 49, 22), state, 12, if pending(t) { ink } else { FAINT });
+            let draft = t["delivery"] != "pending" && self.drafts.contains_key(&Page::Detail(key));
+            let mut context = Vec::new();
+            if draft { context.push("草稿"); }
+            if self.scope.is_none() { context.push(agent); }
+            if !project.is_empty() && project != agent && project != heading
+                && !project.eq_ignore_ascii_case("new-chat") {
+                context.push(project);
+            }
+            let linked = !self.demo() && origin_control(f, Area(x + 368, top + 64, 102, 30), t);
+            let mut end = if linked { x + 356 } else { x + 430 };
+            if !linked {
+                f.glyph(Area(x + 449, top + 72, 14, 14), "right", SUBTLE);
+            }
+            if let Some(p) = island_progress(t) {
+                let number = show_badge(&self.snapshot);
+                let width = if linked { 58 } else { 82 };
+                let start = end - width - if number { 44 } else { 0 };
+                f.fill(Area(start, top + 77, width, 4), 2, BTN);
+                if p > 0 {
+                    f.fill(Area(start, top + 77, (width * p / 100).max(2), 4), 2, SKY);
+                }
+                if number {
+                    f.text(Area(start + width + 6, top + 68, 38, 22), format!("{p}%"), 12, FAINT);
+                }
+                end = start - 10;
+            }
+            if !context.is_empty() {
+                let start = left + 67;
+                f.text(Area(start, top + 68, end - start, 22), context.join("  ·  "), 12,
+                    if draft { AMBER } else { FAINT });
+            }
         }
     }
 
@@ -935,16 +976,11 @@ impl App {
 
     fn settings(&self, f: &mut Frame, x: i32, y: i32) {
         let desk = &self.snapshot["desktop"];
-        let status = match self.dock {
-            Dock::Taskbar => self.band.status(),
-            Dock::Free => "自由悬浮",
-            Dock::Top => "顶部吸附",
-            Dock::Left => "左侧停靠",
-            Dock::Right => "右侧停靠",
-        };
         f.fill(Area(x + 16, y + 58, W - 32, 84), 12, TILE);
         f.text(Area(x + 30, y + 63, 105, 30), "显示位置", -14, WHITE);
-        f.center(Area(x + 220, y + 63, 234, 30), status, 13, FAINT);
+        if self.dock == Dock::Taskbar {
+            f.center(Area(x + 164, y + 63, 290, 30), self.band.status(), 13, FAINT);
+        }
         f.fill(Area(x + 30, y + 98, 424, 32), 8, BASE);
         for (i, (label, dock)) in [
             ("任务栏", Dock::Taskbar), ("顶部", Dock::Top), ("左侧", Dock::Left),
@@ -966,15 +1002,22 @@ impl App {
             f.text(Area(x + 30, top, 148, 42), label, 14, WHITE);
             f.fill(Area(x + 414, top + 9, 40, 24), 12, if on { PRIMARY } else { SELECTED });
             f.fill(Area(x + if on { 432 } else { 416 }, top + 11, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
-            f.hit(Area(x + 18, top + 1, 448, 40), cmd);
+            if i == 0 {
+                f.hit(Area(x + 18, top + 1, 448, 40), cmd);
+            } else {
+                f.hit(Area(x + 18, top + 1, 284, 40), cmd.clone());
+                f.hit(Area(x + 400, top + 1, 66, 40), cmd);
+            }
             if i != 0 {
                 let a = Area(x + 302, top + 5, 98, 32);
-                f.center(a, if i == 1 { "宠物设置  ›" } else { "通知设置  ›" }, 13, SKY);
+                f.center(a, "设置", 13, SKY);
+                f.glyph(Area(x + 371, top + 14, 14, 14), "right", SKY);
                 f.hit(a, if i == 1 { Cmd::Appearance } else { Cmd::Notifications });
             }
         }
         f.text(Area(x + 22, y + 283, 146, 30), "会话接入", -13, FAINT);
-        f.center(Area(x + 343, y + 283, 125, 30), "问答与审批  ›", 13, SKY);
+        f.text(Area(x + 366, y + 283, 75, 30), "问答与审批", 13, SKY);
+        f.glyph(Area(x + 440, y + 291, 14, 14), "right", SKY);
         f.hit(Area(x + 343, y + 283, 125, 30), Cmd::Connections);
         f.fill(Area(x + 16, y + 316, 452, 86), 12, TILE);
         f.fill(Area(x + 30, y + 359, 424, 1), 0, BTN);
@@ -1071,10 +1114,10 @@ impl App {
         f.center(copy, if self.feedback == Some(Feedback::Diagnostic) { "已复制" } else { "复制诊断" }, 13, SKY);
         f.hit(copy, Cmd::CopyDiagnostic);
         rule(f, x, y + 444);
-        f.button(Area(x + 16, y + 454, 129, 32),
+        f.button(Area(x + 16, y + 454, 144, 32),
             if self.demo() { "退出演示" } else { "演示模式" }, WHITE, TILE, Cmd::Demo);
-        f.button(Area(x + 208, y + 454, 133, 32), "隐藏到托盘", WHITE, TILE, Cmd::Hide);
-        f.button(Area(x + 353, y + 454, 115, 32), "退出应用", RED, TILE, Cmd::Quit);
+        f.button(Area(x + 170, y + 454, 144, 32), "隐藏到托盘", WHITE, TILE, Cmd::Hide);
+        f.button(Area(x + 324, y + 454, 144, 32), "退出应用", RED, TILE, Cmd::Quit);
     }
 
     fn appearance(&self, f: &mut Frame, x: i32, y: i32) {
@@ -1305,22 +1348,26 @@ impl App {
     }
 
     fn footer(&self, f: &mut Frame, x: i32, y: i32, count: usize) {
-        rule(f, x, y);
-        tool(
-            f,
-            x + 10,
-            y + 6,
-            "gear",
-            if matches!(
-                self.page,
-                Page::Settings | Page::Appearance | Page::Notifications | Page::Display
-            ) {
-                MINT
-            } else {
-                FAINT
-            },
-            Cmd::Settings,
-        );
+        let list = self.page == Page::Tasks;
+        if list {
+            f.fill(Area(x + 20, y, W - 40, 1), 0, draw::mix(BASE, WHITE, 0.10));
+        } else {
+            rule(f, x, y);
+        }
+        let setting = matches!(self.page, Page::Settings | Page::Appearance | Page::Notifications | Page::Display);
+        let msg = if self.error.is_empty() {
+            if self.demo() { "" } else { s(&self.snapshot, "notice") }
+        } else {
+            &self.error
+        };
+        let watch = msg.is_empty() && !self.watching() && !self.demo()
+            && matches!(self.page, Page::Tasks | Page::Usage);
+        let labels = list && self.preview.is_none() && msg.is_empty() && !watch;
+        f.glyph(Area(x + 20, y + 13, 18, 18), "gear", if setting { MINT } else { FAINT });
+        if labels {
+            f.text(Area(x + 46, y + 6, 36, 32), "设置", 13, FAINT);
+        }
+        f.hit(Area(x + 12, y + 6, if labels { 72 } else { 34 }, 32), Cmd::Settings);
         if let Some(name) = self.preview {
             let now = std::time::UNIX_EPOCH
                 .elapsed()
@@ -1330,46 +1377,19 @@ impl App {
             tool(f, x + 437, y + 6, "stats", FAINT, Cmd::Usage);
             return;
         }
-        let paged = self.page == Page::Tasks && count > 4;
-        let msg = if self.error.is_empty() {
-            if self.demo() { "" } else { s(&self.snapshot, "notice") }
-        } else {
-            &self.error
-        };
-        let span = if paged { 235 } else { 333 };
-        if let Some(name) = self
-            .scope
-            .filter(|_| self.page == Page::Tasks && self.error.is_empty())
-        {
-            f.button(
-                Area(x + 52, y + 6, span, 32),
-                format!("{name}   ×  全部智能体"),
-                MINT,
-                TILE,
-                Cmd::AllAgents,
-            );
-        } else if !msg.is_empty() {
-            let color = if !self.error.is_empty() {
-                RED
-            } else if self.demo() {
-                AMBER
-            } else {
-                FAINT
-            };
-            let a = Area(x + 53, y + 7, span, 30);
-            f.text(a, msg, 12, color);
+        let paged = list && count > scroll::VISIBLE;
+        if !msg.is_empty() {
+            let a = Area(x + 54, y + 7, if paged { 218 } else { 332 }, 30);
+            f.text(a, msg, 12, if self.error.is_empty() { FAINT } else { RED });
             f.hit(a, Cmd::Notice(msg.into()));
-        } else if !self.watching() && !self.demo() && matches!(self.page, Page::Tasks | Page::Usage)
-        {
+        } else if watch {
             f.text(Area(x + 54, y + 6, 170, 32), "开启本机观察", 13, MINT);
             f.hit(Area(x + 50, y + 6, 104, 32), Cmd::Watch);
-        } else if self.page == Page::Tasks && !paged {
-            f.text(Area(x + 50, y + 6, 130, 32), "设置", 13, FAINT);
-            f.hit(Area(x + 43, y + 6, 50, 32), Cmd::Settings);
         }
         if paged {
+            let start = x + if labels { 176 } else { 290 };
             f.center(
-                Area(x + 338, y + 6, 58, 32),
+                Area(start + 32, y + 6, 68, 32),
                 format!(
                     "{}–{}",
                     self.scroll.first() + 1,
@@ -1378,19 +1398,22 @@ impl App {
                 12,
                 FAINT,
             );
-            f.center(Area(x + 305, y + 6, 32, 32), "↑", 21, WHITE);
-            f.hit(Area(x + 305, y + 6, 32, 32), Cmd::Scroll(false));
-            f.center(Area(x + 395, y + 6, 32, 32), "↓", 21, WHITE);
-            f.hit(Area(x + 395, y + 6, 32, 32), Cmd::Scroll(true));
+            for (dx, symbol, next) in [(0, "↑", false), (100, "↓", true)] {
+                let button = Area(start + dx, y + 6, 32, 32);
+                f.center(button, symbol, 18, FAINT);
+                f.hit(button, Cmd::Scroll(next));
+            }
         }
         if self.page == Page::Usage {
             tool(f, x + 441, y + 6, "back", WHITE, Cmd::AllAgents);
         } else {
-            if !paged {
-                f.text(Area(x + 386, y + 6, 54, 32), "用量", 13, FAINT);
-                f.hit(Area(x + 382, y + 6, 55, 32), Cmd::Usage);
+            f.glyph(Area(x + 403 + if paged && !labels { 43 } else { 0 }, y + 13, 18, 18), "stats", FAINT);
+            if !paged || labels {
+                f.text(Area(x + 429, y + 6, 39, 32), "用量", 13, FAINT);
+                f.hit(Area(x + 394, y + 6, 78, 32), Cmd::Usage);
+            } else {
+                f.hit(Area(x + 438, y + 6, 34, 32), Cmd::Usage);
             }
-            tool(f, x + 437, y + 6, "stats", FAINT, Cmd::Usage);
         }
     }
 
@@ -1627,10 +1650,12 @@ impl App {
                 table.as_array().is_some_and(|rows| rows.len() <= 5 && rows.first()
                     .and_then(Value::as_array).is_some_and(|head| head.len() <= 3))
             });
-        let cover = draw::theme() == 0 && chat && !pending(t);
-        let mut top = y + if cover { COVER_HEIGHT } else { DETAIL_HEAD };
+        let photo = draw::theme() == 3 && draw::lake::custom(3);
+        let cover = (draw::theme() == 0 || photo) && chat && !pending(t);
+        let head = if !cover { DETAIL_HEAD } else if photo { 128 } else { COVER_HEIGHT };
+        let mut top = y + head;
         if cover {
-            f.cover = Some(Area(x, y, W, COVER_HEIGHT));
+            f.cover = Some(Area(x, y, W, head));
             f.text(Area(x + 24, top - 53, W - 48, 36), headline(t), -22, WHITE);
         }
         tool(f, x + W - 51, y + 14, "more", WHITE, Cmd::DetailMenu(key.clone()));
@@ -1900,61 +1925,67 @@ fn send_button(f: &mut Frame, x: i32, y: i32, label: &str, cmd: Cmd) {
 }
 impl App {
     pub(super) fn preferences_frame(&self, d: i32) -> Frame {
-        let mut f = Frame::with_size(d, 664, 562, Area(0, 0, 1, 1), None);
-        f.fill(Area(0, 0, 664, 562), 0, BASE);
-        f.fill(Area(0, 0, 168, 562), 0, 0x252527);
-        f.fill(Area(167, 0, 1, 562), 0, BTN);
-        f.text(Area(19, 13, 135, 36), "AgentHub", -19, WHITE);
+        use preferences::{CLOSE, HEIGHT, MINIMIZE, WIDTH};
+        let mut f = Frame::with_size(d, WIDTH, HEIGHT, Area(0, 0, 1, 1), None);
+        f.fill(Area(0, 0, WIDTH, HEIGHT), 0, BASE);
+        let sidebar = mix(BASE, 0x252527, 0.75);
+        f.fill(Area(0, 0, 168, HEIGHT), 0, sidebar);
+        f.fill(Area(167, 0, 1, HEIGHT), 0, mix(sidebar, FAINT, 0.13));
+        f.text(Area(21, 12, 135, 36), "AgentHub", -17, WHITE);
         let pages = [
-            ("通用与位置", "gear", 0x71717a),
-            ("外观与交互", "sliders", 0x0071e3),
-            ("透明度与呼吸", "pulse", 0x7851d3),
-            ("通知与声音", "bell", 0xd63a36),
-            ("桌面宠物", "pet", 0xb96624),
-            ("问答与审批", "bubble", 0x248748),
+            ("通用与位置", "gear"),
+            ("外观与交互", "sliders"),
+            ("透明度与呼吸", "pulse"),
+            ("通知与声音", "bell"),
+            ("桌面宠物", "pet"),
+            ("问答与审批", "bubble"),
         ];
         let tab = self.prefs.tab.min(pages.len() - 1);
-        for (i, (label, icon, color)) in pages.into_iter().enumerate() {
+        for (i, (label, icon)) in pages.into_iter().enumerate() {
             let y = 62 + i as i32 * 42;
-            let a = Area(9, y, 149, 38);
-            if i == tab { f.fill(a, 8, PRIMARY); }
-            f.fill(Area(17, y + 7, 24, 24), 6, color);
-            f.glyph(Area(20, y + 10, 18, 18), icon, ON_COLOR);
-            f.text(Area(50, y, 104, 38), label, if i == tab { -14 } else { 14 }, if i == tab { ON_PRIMARY } else { WHITE });
+            let a = Area(10, y, 148, 38);
+            let active = i == tab;
+            if active { f.fill(a, 10, mix(sidebar, SKY, 0.16)); }
+            f.glyph(Area(21, y + 9, 20, 20), icon, if active { SKY } else { FAINT });
+            f.text(Area(51, y, 101, 38), label, if active { -14 } else { 14 }, WHITE);
             f.hit(a, Cmd::Preference("section", i));
         }
-        f.text(Area(20, 516, 132, 28), concat!("版本 ", env!("CARGO_PKG_VERSION")), 12, FAINT);
-        f.text(Area(186, 14, 428, 36), pages[tab].0, -19, WHITE);
+        f.text(Area(21, 516, 132, 28), concat!("版本 ", env!("CARGO_PKG_VERSION")), 12, FAINT);
+        f.text(Area(191, 12, 358, 36), pages[tab].0, -19, WHITE);
+        f.fill(Area(MINIMIZE.0 + 13, MINIMIZE.1 + 18, 12, 1), 0, WHITE);
+        f.glyph(Area(CLOSE.0 + 9, CLOSE.1 + 8, 20, 20), "close", WHITE);
+        f.hit(MINIMIZE, Cmd::Preference("minimize", 0));
+        f.hit(CLOSE, Cmd::Preference("close", 0));
         match tab {
-            0 => self.settings(&mut f, 168, 4),
-            1 => self.display_preferences(&mut f, 168, 4),
-            3 => self.notification_settings(&mut f, 168, 4),
-            4 => self.appearance(&mut f, 168, 4),
-            5 => self.connections(&mut f, 168, 4),
+            0 => self.settings(&mut f, 174, 4),
+            1 => self.display_preferences(&mut f, 174, 4),
+            3 => self.notification_settings(&mut f, 174, 4),
+            4 => self.appearance(&mut f, 174, 4),
+            5 => self.connections(&mut f, 174, 4),
             _ => {
                 for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期"].iter().enumerate() {
                     let y = 62 + i as i32 * 108;
-                    f.fill(Area(184, y, 452, 96), 12, TILE);
-                    f.text(Area(198, y + 5, 380, 34), *label, -14, WHITE);
-                    f.fill(Area(198, y + 44, 424, 34), 9, BASE);
+                    f.fill(Area(190, y, 452, 96), 12, TILE);
+                    f.text(Area(204, y + 5, 380, 34), *label, -14, WHITE);
+                    f.fill(Area(204, y + 44, 424, 34), 9, BASE);
                     for j in 0..5 {
                         let title = match i {
                             2 => ["关闭","25%","50%","75%","100%"][j],
                             3 => ["1.6 秒","2.8 秒","3.6 秒","4.8 秒","6 秒"][j],
                             _ => ["40%","55%","70%","85%","100%"][j]
                         };
-                        let a = Area(200 + j as i32 * 84, y + 46, 84, 30);
+                        let a = Area(206 + j as i32 * 84, y + 46, 84, 30);
                         let active = self.prefs.values[i] == j as u8;
                         if active { f.fill(a, 7, SELECTED); }
                         f.center(a, title, 13, if active { WHITE } else { FAINT });
                         f.hit(a, Cmd::Preference("appearance-local", 5 * i + j));
                     }
                 }
-                f.button(Area(184, 495, 184, 34), "呼吸条件与范围  ›", SKY, TILE, Cmd::Display);
+                f.button(Area(190, 495, 184, 34), "呼吸条件与范围  ›", SKY, TILE, Cmd::Display);
             }
         }
         if !self.error.is_empty() {
-            let a = Area(185, 533, 448, 24);
+            let a = Area(191, 533, 448, 24);
             f.text(a, &self.error, 12, RED);
             f.hit(a, Cmd::Notice(self.error.clone()));
         }

@@ -2,7 +2,7 @@
 //! Metrics in this module are device independent pixels, except inside paint().
 use super::*;
 mod inbox;
-mod lake;
+pub(super) mod lake;
 mod rows;
 pub(super) const BASE: u32 = 0x1c1c1e;
 pub(super) const TILE: u32 = 0x2c2c2e;
@@ -29,7 +29,7 @@ pub(super) fn theme() -> usize {
     ACTIVE_THEME.get()
 }
 pub(super) fn set_theme(value: usize) {
-    ACTIVE_THEME.set(value.min(2));
+    ACTIVE_THEME.set(if value <= 3 { value } else { 2 });
 }
 
 // Only semantic colours from the display list and native text controls
@@ -40,34 +40,34 @@ pub(super) fn themed(token: u32) -> u32 {
         return token & 0xffffff;
     }
     let colors = match token {
-        //                       Lake       Porcelain  Twilight
-        BASE                => [0x101c24, 0xf9fbff, 0x21212b],
-        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b],
-        INPUT               => [0x20333d, 0xebf0f7, 0x21212b],
-        BTN                 => [0x31454d, 0xdde4ee, 0x40404d],
-        SELECTED            => [0x445860, 0xcdd9e9, 0x555566],
-        PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc],
-        ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923],
-        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff],
-        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0],
-        MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9],
-        AMBER               => [0xffc47d, 0x864400, 0xffbb95],
-        RED                 => [0xff8f88, 0xb02c30, 0xff969a],
-        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff],
-        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50], // divider
-        0x252527            => [0x182831, 0xe9eef5, 0x282836], // sidebar
-        0x32353d            => [0x34454e, 0xd8dee8, 0x414150], // meter track
-        0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb],
-        0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5],
-        0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf], // table header
-        0xc1dfff            => [0xc1f3e6, 0x154c8e, 0xddd6ff], // inline code
-        0x283240            => [0x243b44, 0xe1eaf8, 0x363448],
-        0x14263e            => [0x1a383d, 0xe4effc, 0x393650],
-        0x38281c            => [0x3b2f24, 0xffefdc, 0x493539],
-        0x103329 | 0x18321f => [0x153b31, 0xdff4ed, 0x1e3a36],
-        0x3b2020            => [0x40262a, 0xffe8e7, 0x472a35],
-        layout::QUOTA_RED   => [0xff7778, 0xb22c34, 0xff7778],
-        layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f],
+        //                       Lake       Porcelain  Twilight   Obsidian
+        BASE                => [0x101c24, 0xf9fbff, 0x21212b, 0x101113],
+        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x212226],
+        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x242529],
+        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x333438],
+        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x414247],
+        PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc, 0xf9f9fa],
+        ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923, 0x141519],
+        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf5f5f7],
+        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xc0c1c6],
+        MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9, 0x9ae3bf],
+        AMBER               => [0xffc47d, 0x864400, 0xffbb95, 0xffca84],
+        RED                 => [0xff8f88, 0xb02c30, 0xff969a, 0xff9898],
+        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff, 0xb5d8ff],
+        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x323338], // divider
+        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x1a1b1e], // sidebar
+        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x38393d], // meter track
+        0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb, 0xe1e2e4],
+        0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5, 0xc5c6ca],
+        0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf, 0xcaccd1], // table header
+        0xc1dfff            => [0xc1f3e6, 0x154c8e, 0xddd6ff, 0xd7e5ff], // inline code
+        0x283240            => [0x243b44, 0xe1eaf8, 0x363448, 0x282b31],
+        0x14263e            => [0x1a383d, 0xe4effc, 0x393650, 0x212d3b],
+        0x38281c            => [0x3b2f24, 0xffefdc, 0x493539, 0x362a20],
+        0x103329 | 0x18321f => [0x153b31, 0xdff4ed, 0x1e3a36, 0x18352d],
+        0x3b2020            => [0x40262a, 0xffe8e7, 0x472a35, 0x382426],
+        layout::QUOTA_RED   => [0xff7778, 0xb22c34, 0xff7778, 0xff8184],
+        layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f, 0xffd56c],
         other => return other,
     };
     colors[theme()]
@@ -77,7 +77,7 @@ pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(themed(bg), themed(fg), alpha) | RESOLVED
 }
 fn hairline() -> u32 {
-    [0x39494e, 0xffffff, 0x555464][theme()]
+    [0x39494e, 0xffffff, 0x555464, 0x494a4d][theme()]
 }
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
@@ -503,7 +503,12 @@ impl Frame {
     /// Compare display operations, including removed items, instead of
     /// invalidating the full window on a model tick or preview change.
     pub unsafe fn invalidate_changes(&self, hwnd: HWND, old: &Self) {
-        if self.material != old.material || self.notch != old.notch || self.cover != old.cover {
+        // Switching from an empty filter to a populated list also changes
+        // the header fade, even when the outer panel has the same size.
+        if self.material != old.material || self.notch != old.notch || self.cover != old.cover
+            || self.rows.as_ref().map(|r| r.top(self.dpi))
+                != old.rows.as_ref().map(|r| r.top(old.dpi))
+        {
             invalidate(hwnd);
             return;
         }
@@ -704,11 +709,18 @@ impl Frame {
                 if let Some(cover) = self.cover.filter(|_| theme() == 0) {
                     lake::paint(&mut surf, cover.scaled(d), d);
                 } else {
-                    // Fade to exactly the native RichEdit background. Stopping
-                    // early also keeps row scroll and typing costs bounded.
-                    let end = self.chat.map_or(r.bottom, |area| area.scaled(d).top);
-                    let hue = self.card_tint.or(self.lead_tint);
-                    surf.ambient(r, end.min(r.top + px(d, 220)), hue);
+                    // Both the scroll sheet and native RichEdit own opaque
+                    // backgrounds. Fade to their exact colour *before* either
+                    // surface starts, including fractional-DPI pixel rounding.
+                    let chat = self.chat.map_or(r.bottom, |a| a.scaled(d).top);
+                    let end = self.rows.as_ref().map_or(chat, |rows| rows.top(d).min(chat));
+                    if theme() != 3 || !lake::glass(&mut surf, r, end) {
+                        let hue = self.card_tint.or(self.lead_tint);
+                        // On the list, keep the selected tab brighter than
+                        // its neighbours even with a very bright agent hue.
+                        let weight = if self.rows.is_some() { 0.48 } else { 1. };
+                        surf.ambient(r, end.min(r.top + px(d, 220)), hue, weight);
+                    }
                 }
             }
         }
@@ -1151,7 +1163,7 @@ fn blend(bg: u32, fg: u32, alpha: f32) -> u32 {
 impl Surface<'_> {
     // Lighting is sampled only within the header. Compute a local wash
     // along the top, then attenuate it to a solid body with zero end slope.
-    fn ambient(&mut self, r: RECT, end: i32, hue: Option<u32>) {
+    fn ambient(&mut self, r: RECT, end: i32, hue: Option<u32>, weight: f32) {
         let end = end.min(r.bottom);
         if end <= r.top || r.right <= r.left {
             return;
@@ -1159,11 +1171,14 @@ impl Surface<'_> {
         let base = themed(BASE);
         let variant = theme();
         let (top, tint, strength) = match variant {
-            0 => (0x18323b, 0x47debe, 0.16),
+            0 => (0x172b33, 0x47debe, 0.13),
             1 => (0xffffff, 0x7eaff5, 0.12),
-            _ => (0x29293a, 0xb295f3, 0.43),
+            3 => (0x1b1c1e, 0xe5e7eb, 0.085),
+            _ => (0x29293a, 0xb295f3, 0.34),
         };
-        let accent = blend(tint, hue.unwrap_or(tint), 0.58);
+        // Obsidian stays neutral as sessions change. Agent colours remain
+        // visible on the logo, attention rim and progress marks.
+        let accent = if variant == 3 { tint } else { blend(tint, hue.unwrap_or(tint), 0.58) };
         let from = r.left.max(0);
         let to = r.right.min(self.w);
         if from >= to { return; }
@@ -1172,14 +1187,14 @@ impl Surface<'_> {
             let glow = (1. - ((u - 0.09) * 1.75).powi(2)).max(0.);
             let wash = blend(top, accent, glow.powi(3) * strength);
             if variant == 2 {
-                blend(wash, 0xf38b86, 0.46 * (1. - 4. * u).max(0.).powi(2))
+                blend(wash, 0xf38b86, 0.32 * (1. - 3. * u).max(0.).powi(2))
             } else {
                 wash
             }
         }).collect();
         for y in r.top.max(0)..end.min(self.h) {
             let t = (y - r.top) as f32 / (end - r.top) as f32;
-            let intensity = (1. - t).powi(2) * (1. + 2. * t);
+            let intensity = weight * (1. - t).powi(2) * (1. + 2. * t);
             let offset = (y * self.w + from) as usize;
             for (pixel, &color) in self.data[offset..offset + header.len()].iter_mut().zip(&header) {
                 if *pixel == base {
@@ -1662,7 +1677,7 @@ mod tests {
             };
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         };
-        for id in 0..3 {
+        for id in 0..4 {
             set_theme(id);
             assert_eq!(Frame::with_size(96, 1, 1, Area::default(), None).material, id);
             for (fg, bg) in [
@@ -1687,17 +1702,44 @@ mod tests {
     #[test]
     fn header_light_fades_before_the_native_transcript() {
         let saved = theme();
-        for id in 0..3 {
+        for id in 0..4 {
             set_theme(id);
             let base = themed(BASE);
             let mut pixels = [base; 80 * 50];
             pixels[0] = KEY;
             let mut surf = Surface { w: 80, h: 50, data: &mut pixels };
-            surf.ambient(Area(0, 0, 80, 50).scaled(96), 24, Some(0xb2a0ff));
+            surf.ambient(Area(0, 0, 80, 50).scaled(96), 24, Some(0xb2a0ff), 1.);
             assert_eq!(pixels[0], KEY);
             assert_ne!(pixels[5], base);
             assert_ne!(pixels[5], pixels[75]);
             assert!(pixels[24 * 80..].iter().all(|&p| p == base));
+        }
+        set_theme(saved);
+    }
+
+    #[test]
+    fn list_material_meets_the_opaque_scroll_sheet_without_a_colour_step() {
+        let saved = theme();
+        for id in 0..4 {
+            set_theme(id);
+            for dpi in [96, 120, 144, 168, 192] {
+                let panel = Area(0, 53, 176, 142);
+                let viewport = Area(1, 53 + 51, 174, 54);
+                let mut frame = Frame::with_size(dpi, 176, 195, Area(16, 0, 144, 44), Some(panel));
+                frame.rows(viewport, Frame::default(), 0, 0);
+                // Render only a blank row sheet in memory. A cropped header
+                // without the fade would leave a visible band on this edge.
+                let mut dst = unsafe { Dib::new(px(dpi, 176), px(dpi, 195), KEY).unwrap() };
+                unsafe { frame.render(&mut dst, false) };
+                let surface = dst.surface();
+                let edge = viewport.scaled(dpi).top;
+                for y in [edge - 1, edge] {
+                    for x in [24, 87, 151] {
+                        let pixel = surface.data[(y * surface.w + px(dpi, x)) as usize];
+                        assert_eq!(pixel & 0xffffff, themed(BASE), "theme {id} dpi {dpi}");
+                    }
+                }
+            }
         }
         set_theme(saved);
     }

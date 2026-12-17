@@ -34,11 +34,12 @@ fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
 
 fn segments(
     f: &mut Frame,
-    Area(x, y, w, _): Area,
+    Area(x, y, w, height): Area,
     labels: &[&str],
     selected: usize,
     command: impl Fn(usize) -> Cmd,
 ) {
+    let y = y + (height - 42) / 2;
     let count = labels.len() as i32;
     let width = if count <= 3 { count * 76 } else { 320 };
     let left = x + w - INSET - width;
@@ -49,7 +50,7 @@ fn segments(
         let end = left + width * (i as i32 + 1) / count;
         let area = Area(start, y + 6, end - start, 30);
         if i == selected {
-            f.fill(Area(start + 2, y + 8, end - start - 4, 26), 6, 0x545458);
+            f.fill(Area(start + 2, y + 8, end - start - 4, 26), 6, SELECTED);
         }
         f.center(area, label, 13, if i == selected { WHITE } else { FAINT });
         f.hit(Area(start, y + 3, end - start, 36), command(i));
@@ -109,9 +110,44 @@ impl App {
     }
 
     pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
-        let items = rows(f, x, y, [5, 3, 2]);
-        let fields: [(&str, &'static str, &[&str]); 10] = [
-            ("主题", "theme", &preferences::THEMES),
+        let selected = draw::theme();
+        let pictures = matches!(selected, 0 | 3);
+        let top = y + 58;
+        let panel = Area(x + 16, top, W - 32, if pictures { 88 } else { 52 });
+        f.fill(panel, 12, TILE);
+
+        // All four swatches share the same hit box at every display scale.
+        for (i, label) in preferences::THEMES.iter().enumerate() {
+            let left = x + 30 + 106 * i as i32;
+            let area = Area(left, top + 8, 106, 36);
+            let active = selected == i;
+            if active { f.fill(area, 9, mix(TILE, SKY, 0.17)); }
+            let (ink, check) = [
+                (0x31776d, 0xf3fff9),
+                (0xfafcff, 0x1c3553),
+                (0x78639d, 0xfdf9ff),
+                (0x111216, 0xfcfcfe),
+            ][i];
+            f.fill(Area(left + 21, top + 15, 22, 22), 11, mix(TILE, FAINT, 0.54));
+            f.fill(Area(left + 22, top + 16, 20, 20), 10, ink);
+            if active { f.glyph(Area(left + 24, top + 18, 16, 16), "check", check); }
+            f.text(Area(left + 51, top + 8, 51, 36), *label, if active { -14 } else { 14 }, WHITE);
+            f.hit(area, Cmd::Preference("theme", i));
+        }
+        if pictures {
+            let custom = draw::lake::custom(selected);
+            let name = if selected == 3 { "毛玻璃背景" } else { "会话封面" };
+            f.text(Area(x + 30, top + 46, 178, 36), name, 14, WHITE);
+            if custom {
+                let clear = Area(x + 242, top + 49, 98, 30);
+                f.center(clear, "恢复默认", 13, SKY);
+                f.hit(clear, Cmd::Preference("photo", 1));
+            }
+            f.button(Area(x + 350, top + 49, 104, 30),
+                if custom { "更换图片…" } else { "选择图片…" }, SKY, BTN, Cmd::Preference("photo", 0));
+        }
+
+        let fields: [(&str, &'static str, &[&str]); 9] = [
             ("顶部样式", "notch", &["胶囊", "刘海"]),
             ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
             ("光晕大小", "breath_size", &["小", "中", "大"]),
@@ -122,21 +158,20 @@ impl App {
             ("桌宠角色", "character", &["水獭", "大肥鱼", "小码", "橘团", "双星"]),
             ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
         ];
-        for (row, (name, key, labels)) in items.into_iter().zip(fields) {
-            f.text(Area(row.0 + INSET, row.1, 98, LINE), name, 14, WHITE);
-            let selected = if key == "theme" { draw::theme() } else { self.option(key) };
-            if key == "theme" {
-                for (i,label) in labels.iter().enumerate() {
-                    let area=Area(row.0+row.2-INSET-294+i as i32*98,row.1+5,96,32);
-                    if selected==i { f.fill(area,9,SELECTED); }
-                    f.fill(Area(area.0+10,area.1+9,14,14),7,[0x17776e,0xffffff,0xa78ace][i]);
-                    f.center(Area(area.0+24,area.1,62,32),*label,
-                        if i==selected { -14 } else { 14 },WHITE);
-                    f.hit(area, Cmd::Preference(key,i));
-                }
+        let height = if pictures { 39 } else { 42 };
+        let mut top = panel.1 + panel.3;
+        for (i, (name, key, labels)) in fields.into_iter().enumerate() {
+            if matches!(i, 0 | 4 | 7) {
+                top += 10;
+                let group = match i { 0 => 4, 4 => 3, _ => 2 };
+                f.fill(Area(x + 16, top, W - 32, height * group), 12, TILE);
             } else {
-                segments(f, row, labels, selected, |j| Cmd::Preference(key, j));
+                f.fill(Area(x + 30, top, W - 60, 1), 0, mix(TILE, FAINT, 0.16));
             }
+            let row = Area(x + 16, top, W - 32, height);
+            f.text(Area(row.0 + INSET, top, 98, height), name, 14, WHITE);
+            segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j));
+            top += height;
         }
     }
 }

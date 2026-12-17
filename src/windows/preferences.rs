@@ -5,6 +5,7 @@ extern "system" {
     fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
 }
 thread_local! {
+    static SCALE: Cell<i32> = const { Cell::new(96) };
     static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
 }
 pub(super) struct Preferences {
@@ -12,12 +13,11 @@ pub(super) struct Preferences {
     pub tab: usize,
     pub values: [u8;4],
     pub smoke: bool,
-    dpi: i32,
     pressed: Option<Cmd>,
 }
 
-pub(super) const THEMES: [&str;3] = ["湖光", "瓷白", "暮色"];
-const IDS: [&str;3] = ["lake", "porcelain", "twilight"];
+pub(super) const THEMES: [&str;4] = ["湖光", "瓷白", "暮色", "黑曜"];
+const IDS: [&str;4] = ["lake", "porcelain", "twilight", "obsidian"];
 
 fn selected(value: Option<&str>) -> usize {
     IDS.iter().position(|&id| Some(id) == value.map(str::trim)).unwrap_or(2)
@@ -30,8 +30,48 @@ fn theme_path() -> Option<std::path::PathBuf> {
 fn path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentHub").join("appearance-v1"))
 }
+pub(super) const WIDTH: i32 = 664;
+pub(super) const HEIGHT: i32 = 562;
+pub(super) const MINIMIZE: Area = Area(570, 12, 38, 36);
+pub(super) const CLOSE: Area = Area(610, 12, 38, 36);
+
+fn scale(dpi: i32, screen: RECT) -> i32 {
+    dpi.clamp(72, 480)
+        .min((screen.right - screen.left) * 96 / (WIDTH + 32))
+        .min((screen.bottom - screen.top) * 96 / (HEIGHT + 32))
+        .max(48)
+}
+
+fn caption(dpi: i32, p: POINT) -> bool {
+    let inside = |a: Area| {
+        let r = a.scaled(dpi);
+        (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
+    };
+    inside(Area(0, 0, WIDTH, 56)) && !inside(MINIMIZE) && !inside(CLOSE)
+}
+
 unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
+        // The caption and its two controls live in the same client surface
+        // as the sidebar. Windows still owns the drag loop and Alt+F4.
+        WM_NCHITTEST => {
+            let mut p = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+            ScreenToClient(hwnd, &mut p);
+            if caption(SCALE.get(), p) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT }
+        }
+        WM_DPICHANGED if l != 0 => {
+            let r = &*(l as *const RECT);
+            let screen = work(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+            let d = scale((w & 0xffff) as i32, screen);
+            let (width, height) = (px(d, WIDTH), px(d, HEIGHT));
+            SCALE.set(d);
+            CONTENT.with(|v| v.borrow_mut().dpi = d);
+            SetWindowPos(hwnd, null_mut(), r.left.min(screen.right - width).max(screen.left),
+                r.top.min(screen.bottom - height).max(screen.top), width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            invalidate(hwnd);
+            0
+        }
         WM_PAINT => { CONTENT.with(|f|f.borrow().paint(hwnd,false)); 0 }
         WM_CLOSE => { ShowWindow(hwnd,SW_HIDE); 0 }
         WM_ERASEBKGND => 1,
@@ -40,6 +80,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
 }
 impl Preferences {
     pub fn new(smoke:bool)->Self {
+        draw::lake::init(smoke);
         let mut values=[4,4,4,1];
         if !smoke {
             if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|v.len()==4 && v.iter().all(|n|*n<=4)) {
@@ -51,7 +92,7 @@ impl Preferences {
             theme_path().and_then(|p| std::fs::read_to_string(p).ok())
         };
         draw::set_theme(selected(saved.as_deref()));
-        Self{hwnd:null_mut(),tab:0,values,smoke,dpi:96,pressed:None}
+        Self{hwnd:null_mut(),tab:0,values,smoke,pressed:None}
     }
 }
 impl App {
@@ -80,21 +121,41 @@ impl App {
         if self.prefs.hwnd.is_null() {
             let class=wide("AgentHub.Preferences");
             let instance=GetModuleHandleW(null());
-            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(settings_proc),hInstance:instance,lpszClassName:class.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..Default::default()});
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(settings_proc),
+                hInstance: instance,
+                hIcon: self.icon,
+                lpszClassName: class.as_ptr(),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                ..Default::default()
+            });
             let r=work(cursor());
-            let d=(GetDpiForWindow(self.hwnd) as i32).max(96).min((r.right-r.left)*96/700).min((r.bottom-r.top)*96/650).max(48);
-            self.prefs.dpi=d;
-            let style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
-            let mut b=RECT{left:0,top:0,right:px(d,664),bottom:px(d,562)};
-            AdjustWindowRectExForDpi(&mut b,style,0,0,d as u32);
-            let (w,h)=(b.right-b.left,b.bottom-b.top);
-            self.prefs.hwnd=CreateWindowExW(0,class.as_ptr(),wide("AgentHub 设置").as_ptr(),style,
+            let d = scale(GetDpiForWindow(self.hwnd) as i32, r);
+            SCALE.set(d);
+            let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+            let (w, h) = (px(d, WIDTH), px(d, HEIGHT));
+            self.prefs.hwnd=CreateWindowExW(WS_EX_APPWINDOW,class.as_ptr(),wide("AgentHub 设置").as_ptr(),style,
                 (r.left+r.right-w)/2,(r.top+r.bottom-h)/2,w,h,null_mut(),null_mut(),instance,null());
+            // The tray and the current HUD may be on monitors of different scale.
+            let hwnd = self.prefs.hwnd;
+            if !hwnd.is_null() {
+                let local = scale(GetDpiForWindow(hwnd) as i32, r);
+                if local != d {
+                    SCALE.set(local);
+                    let (width, height) = (px(local, WIDTH), px(local, HEIGHT));
+                    SetWindowPos(hwnd, null_mut(), (r.left + r.right - width) / 2,
+                        (r.top + r.bottom - height) / 2, width, height,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
         }
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null(){self.page(Page::Settings);self.refresh();return}
         let enabled = i32::from(draw::theme()!=1);
-        // Immersive dark caption, with the system default on older builds.
+        // Request native corner clipping when supported. There is no second
+        // system title or disabled maximize button above the custom header.
+        let round = 2i32;
+        DwmSetWindowAttribute(hwnd, 33, &round, size_of::<i32>() as u32);
         DwmSetWindowAttribute(hwnd, 20, &enabled, size_of::<i32>() as u32);
         ShowWindow(hwnd,SW_RESTORE);
         self.paint_settings();
@@ -103,7 +164,7 @@ impl App {
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null() || IsWindowVisible(hwnd)==0{return}
-        let mut next=self.preferences_frame(self.prefs.dpi);
+        let mut next=self.preferences_frame(SCALE.get());
         CONTENT.with(|v| {
             let mut old=v.borrow_mut();
             next.inherit_hover(&old,0,0);
@@ -146,10 +207,21 @@ impl App {
                 _=>None,
             }
         });
-        if m.message==WM_LBUTTONDOWN { self.prefs.pressed=hit;return true }
-        if m.message==WM_LBUTTONUP && self.prefs.pressed.take()!=hit{return true}
+        if m.message == WM_LBUTTONDOWN {
+            self.prefs.pressed = hit;
+            if self.prefs.pressed.is_some() { SetCapture(m.hwnd); }
+            return true;
+        }
+        if m.message == WM_LBUTTONUP {
+            let pressed = self.prefs.pressed.take();
+            if GetCapture() != m.hwnd { return true; }
+            ReleaseCapture();
+            if pressed != hit { return true; }
+        }
         let Some(c)=hit else{return false};
         match c {
+            Cmd::Preference("minimize", _) => { ShowWindow(m.hwnd, SW_MINIMIZE); return true; }
+            Cmd::Preference("close", _) => { ShowWindow(m.hwnd, SW_HIDE); return true; }
             Cmd::Preference("section",i)=>self.prefs.tab=i,
             Cmd::Preference("appearance-local",i)=>{
                 self.prefs.values[i/5]=(i%5) as u8;
@@ -180,6 +252,19 @@ impl App {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+    #[test]
+    fn the_title_drags_except_for_its_controls_at_each_scale() {
+        for dpi in [72, 96, 120, 144, 192, 240] {
+            let point = |x, y| POINT { x: px(dpi, x), y: px(dpi, y) };
+            assert!(caption(dpi, point(64, 30)));
+            assert!(caption(dpi, point(420, 20)));
+            assert!(!caption(dpi, point(90, 62)));
+            for button in [MINIMIZE, CLOSE] {
+                assert!(!caption(dpi, point(button.0 + 10, button.1 + 10)));
+            }
+        }
+    }
+
     #[test]
     fn existing_opacity_settings_do_not_determine_the_theme() {
         for (i,id) in IDS.iter().enumerate() {

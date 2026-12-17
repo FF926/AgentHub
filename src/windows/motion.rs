@@ -173,6 +173,7 @@ impl App {
                 .present(&v.borrow(), self.hwnd, amount, pos.left, pos.top)
         });
         self.motion.fringe.show();
+        self.backdrop.follow(self.hwnd);
         if known
             && GetWindowRgn(self.hwnd, next) != RGN_ERROR
             && CombineRgn(next, next, prev, RGN_DIFF) != RGN_ERROR

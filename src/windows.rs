@@ -11,6 +11,7 @@ mod chat;
 mod document;
 mod draw;
 mod fold_checks;
+mod glass;
 mod kinetics;
 mod layout;
 mod list;
@@ -232,6 +233,7 @@ struct App {
     band: taskbar::Band,
     prefs: preferences::Preferences,
     alpha: u8,
+    backdrop: glass::Backdrop,
     expanded: bool,
     pinned: bool,
     scroll: scroll::Scroll,
@@ -806,6 +808,7 @@ impl App {
             return;
         };
         let alpha=[102,140,179,217,255][self.prefs.values[self.expanded as usize] as usize];
+        let alpha = self.backdrop.configure(draw::theme() == 3 && !self.prefs.smoke && !self.hidden, alpha);
         if alpha!=self.alpha {
             let style=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,style | WS_EX_LAYERED as isize);
@@ -941,6 +944,7 @@ impl App {
         if self.hidden {return}
         if self.show_band() {
             self.motion.fringe.hide();
+            self.backdrop.hide();
             ShowWindow(self.hwnd,SW_HIDE);
             ShowWindow(self.input,SW_HIDE);
             ShowWindow(self.detail,SW_HIDE);
@@ -965,6 +969,7 @@ impl App {
             );
         }
         self.motion.fringe.show();
+        self.backdrop.follow(self.hwnd);
         if defer_hide {
             ShowWindow(self.input, SW_HIDE);
             ShowWindow(self.detail, SW_HIDE);
@@ -1447,6 +1452,12 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Display => self.page(Page::Display),
+            Cmd::Preference("photo", action) => {
+                if action <= 1 && (self.in_preferences() || self.page == Page::Display) {
+                    self.change_photo(action == 1);
+                }
+                return;
+            }
             Cmd::Preference("theme", index) => {
                 self.choose_theme(index);
                 return;
@@ -1773,13 +1784,16 @@ impl App {
             return smoke_failure();
         }
         self.act(Cmd::Display);
-        for dpi in [96, 120, 144, 192] {
+        let initial = draw::theme();
+        for style in 0..preferences::THEMES.len() {
+          draw::set_theme(style);
+          for dpi in [96, 120, 144, 192] {
             let frame = self.layout(dpi);
             let choices = frame
                 .hits
                 .iter()
                 .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
-            if choices.clone().count() != 35
+            if choices.clone().count() != 36 + usize::from(matches!(style, 0 | 3))
                 || choices.into_iter().any(|(a, c)| {
                     frame
                         .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
@@ -1788,7 +1802,9 @@ impl App {
             {
                 return smoke_failure();
             }
+          }
         }
+        draw::set_theme(initial);
         for style in [0, 1] {
             self.act(Cmd::Preference("notch", style));
             if self.option("notch") != style {
@@ -1796,7 +1812,9 @@ impl App {
             }
         }
         self.prefs.tab=1;
+        draw::set_theme(3);
         if !self.preferences_frame(96).smoke_named(self.hwnd,"agenthub-themes.bmp") {return smoke_failure();}
+        draw::set_theme(initial);
         self.prefs.tab=0;
         self.act(Cmd::Settings);
         if !self
@@ -2228,6 +2246,7 @@ impl App {
     // two equal project names, a hidden draft, readback, and a single approval.
     unsafe fn smoke_actions(&mut self) -> bool {
         if !self.demo()
+            || !draw::lake::smoke()
             || !self.smoke_pet()
             || !self.smoke_notifications()
             || !self.smoke_zcode_notice()
@@ -2438,7 +2457,7 @@ impl App {
         // including the transition to a two-column layout.
         SendMessageW(self.chat.hwnd, EM_SETSEL, 0, 1);
         self.chat.scroll(-1024);
-        for index in [0, 1, 2] {
+        for index in 0..preferences::THEMES.len() {
             self.act(Cmd::Preference("theme",index));
             let mut selection = [0u32; 2];
             SendMessageW(self.chat.hwnd, windows_sys::Win32::UI::Controls::EM_GETSEL,
@@ -2448,7 +2467,7 @@ impl App {
         }
         self.chat.bottom();
         self.dock = Dock::Taskbar;
-        for (index, name) in ["lake","porcelain","twilight"].iter().enumerate() {
+        for (index, name) in ["lake","porcelain","twilight","obsidian"].iter().enumerate() {
             self.act(Cmd::Preference("theme",index));
             if draw::theme()!=index || self.page!=active || read_text(self.input)!=example
                 || read_fixture(self.chat.hwnd)!=formatted
@@ -2458,6 +2477,7 @@ impl App {
                         && f.smoke_named(self.hwnd,&format!("agenthub-{name}.bmp"))
                 }) { return smoke_failure(); }
         }
+        self.act(Cmd::Preference("theme", 2));
         self.dock = old_dock;
         self.refresh();
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
@@ -2908,6 +2928,7 @@ impl App {
                             self.motion
                                 .fringe
                                 .align(p.origin.left + dx, p.origin.top + dy);
+                            self.backdrop.follow(self.hwnd);
                         }
                     }
                 } else if !pet {
@@ -3540,6 +3561,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         band: taskbar::Band::default(),
         prefs: preferences::Preferences::new(smoke),
         alpha: 255,
+        backdrop: glass::Backdrop::default(),
         expanded: dock != Dock::Taskbar,
         pinned: dock != Dock::Taskbar,
         scroll: scroll::Scroll::default(),

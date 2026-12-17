@@ -15,6 +15,12 @@ pub(super) struct Rows {
 }
 
 impl Rows {
+    // The row cache paints an opaque solid sheet. The background wash
+    // above it must have reached this exact base colour by its first pixel.
+    pub(super) fn top(&self, dpi: i32) -> i32 {
+        self.viewport.scaled(dpi).top
+    }
+
     fn visible(&self) -> impl Iterator<Item = (Area, Cmd)> + '_ {
         let Area(x, y, _, h) = self.viewport;
         self.hits.iter().filter_map(move |(a, cmd)| {

@@ -122,6 +122,10 @@ jobs:
             dist/agenthub-lake.bmp
             dist/agenthub-porcelain.bmp
             dist/agenthub-twilight.bmp
+            dist/agenthub-obsidian.bmp
+            dist/agenthub-scoped.bmp
+            dist/agenthub-scoped-glass.bmp
+            dist/agenthub-sessions.bmp
             dist/agenthub-themes.bmp
             dist/agenthub-usage.bmp
             dist/agenthub-question.bmp
