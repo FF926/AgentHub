@@ -46,10 +46,15 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         let concise = session.history?.count == 1 &&
             (session.history?.first?.text.utf8.count ?? 1024) <= 500 && !session.pending
         if concise {
+            // TextKit tables have cell insets and a terminating paragraph.
+            // Budget for them before anchoring the transcript to its end,
+            // so that a short summary above a small table stays in view.
+            let rows = session.history?.first?.md?.tables?.reduce(0) { $0 + $1.count } ?? 0
+            let tableRoom = min(80, CGFloat(rows) * 16)
             switch self {
-            case .lake: return 448
-            case .porcelain: return 360
-            case .dusk: return width < 560 ? 370 : 346
+            case .lake: return 448 + max(0, tableRoom - 48)
+            case .porcelain: return 360 + tableRoom
+            case .dusk: return (width < 560 ? 370 : 346) + tableRoom
             }
         }
         switch self {
