@@ -139,7 +139,8 @@ struct NotchStrip: View {
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
-        .background(Color.black,in: TopSilhouette())
+        .background(HubSurface.strip(hub.option("material")), in: TopSilhouette())
+        .overlay(IslandRim(hub: hub, shape: TopSilhouette()))
         .contentShape(TopSilhouette())
     }
 }

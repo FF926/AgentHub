@@ -42,7 +42,7 @@ impl App {
         self.snapshot["pet"]["display"][key]
             .as_u64()
             .unwrap_or(match key {
-                "notch" | "dots" | "enter" | "leave" => 1,
+                "notch" | "dots" | "enter" | "leave" | "breath_size" | "breath_when" => 1,
                 _ => 0,
             })
             .min(4) as usize

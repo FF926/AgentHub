@@ -27,6 +27,7 @@ enum Page: Equatable {
     @Published private(set) var expanded = false {
         didSet { if expanded && pulse?.sustained == true { stopPulse() } }
     }
+    @Published var rimMotionAllowed = false
     @Published var panelAsleep = false {
         didSet { if panelAsleep { stopPulse() } }
     }
@@ -37,7 +38,7 @@ enum Page: Equatable {
     private var resultWork: DispatchWorkItem?
     var notifySystem: ((HubAlert, String) -> Void)?
     func option(_ key: String) -> Int {
-        let fallback = ["notch","dots","enter","leave"].contains(key) ? 1 : 0
+        let fallback = ["notch","dots","enter","leave","breath_size","breath_when"].contains(key) ? 1 : 0
         return min(4, max(0, snapshot.pet?.display?[key] ?? fallback))
     }
     var enterDelay: Double { [0.07,0.22,0.45,0.8][min(3,option("enter"))] }
@@ -324,6 +325,7 @@ enum Page: Equatable {
                   old.nativeKey == row.nativeKey else { continue }
             keys.removeAll { $0 == row.key }
             if compact?.key == row.key { compact = nil }
+            if expanded && (page == .detail(row.key) || page == .interaction(row.key)) { collapse() }
         }
         if expanded, case .detail(let key) = page { keys.removeAll { $0 == key } }
         if unread != keys { unread = keys }
@@ -407,7 +409,7 @@ enum Page: Equatable {
             // Immediate OS handoff. ZCode reports an asynchronous result,
             // so keep its hint visible instead of dismissing it on enqueue.
             markViewed(row.key)
-            layout()
+            collapse()
         }
         return true
     }
@@ -766,8 +768,7 @@ enum Page: Equatable {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         if perform("start", ["agent": selectedAgent, "cwd": folder, "text": prompt]) {
             prompts.removeValue(forKey: selectedAgent)
-            filter = 0
-            open(.list)
+            finishSubmission()
         }
     }
 
@@ -842,8 +843,7 @@ enum Page: Equatable {
             return
         }
         if perform("start", ["agent": "Antigravity", "cwd": directory, "text": text]) {
-            filter = 0
-            open(.list)
+            finishSubmission()
         }
     }
 
@@ -913,42 +913,37 @@ enum Page: Equatable {
         }
         if item.relay == "enqueue" || item.originalDesktop {
             waitingReceipt[key.id] = key
-            if !perform(op, fields) { waitingReceipt.removeValue(forKey: key.id) }
+            if perform(op, fields) {
+                // Keep the draft until an exact asynchronous receipt arrives.
+                finishSubmission()
+            } else { waitingReceipt.removeValue(forKey: key.id) }
             return
         }
-        if perform(op, fields) { finishResponse(key, interactive: item.interactive) }
+        if perform(op, fields) { finishSubmission(key) }
     }
 
     func skip(_ key: RequestKey) {
         guard let row = snapshot.find(key), row.canSkipQuestion, canDecide(row) else { return }
         if perform("skip", ["id": key.id, "request": key.request]) {
-            finishResponse(key, interactive: true)
+            finishSubmission(key)
         }
     }
 
     func returnNative(_ key: RequestKey) {
         guard let row = snapshot.find(key), row.canReturn == true, canDecide(row) else { return }
         if perform("returnNative", ["id": key.id, "request": key.request]) {
-            finishResponse(key, interactive: true)
+            finishSubmission(key)
         }
     }
 
-    private func finishResponse(_ key: RequestKey, interactive: Bool) {
-        drafts.removeValue(forKey: key)
-        choices.removeValue(forKey: key)
-        filter = 0
-        if interactive {
-            if let next = snapshot.requests.first(where: { $0.key != key }) {
-                open(.interaction(next.key))
-                return
-            }
-            if page == .interaction(key) {
-                page = .list
-                collapse()
-                return
-            }
+    private func finishSubmission(_ key: RequestKey? = nil) {
+        if let key {
+            drafts.removeValue(forKey: key)
+            choices.removeValue(forKey: key)
         }
-        open(.list)
+        collapse()
+        page = .list
+        filter = 0
     }
 
     func cancelQueue(_ key: RequestKey) {

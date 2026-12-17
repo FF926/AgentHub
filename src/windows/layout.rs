@@ -1264,7 +1264,7 @@ impl App {
         }
         f.button(
             Area(x + 20, y + 399, 290, 32),
-            "角色、动作、刘海与窗口延时  ›",
+            "界面主题、刘海呼吸与窗口延时  ›",
             MINT,
             TILE,
             Cmd::Display,

@@ -67,13 +67,14 @@ pub(super) fn open(j: &Value) -> Result<Value, String> {
 fn launch(url: &str) -> bool {
     use windows_sys::Win32::UI::{
         Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW},
-        WindowsAndMessaging::SW_SHOWNORMAL,
+        WindowsAndMessaging::SW_SHOW,
     };
     let link: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         lpFile: link.as_ptr(),
-        nShow: SW_SHOWNORMAL,
+        // Activate at the current size. SHOWNORMAL restores maximized windows.
+        nShow: SW_SHOW,
         fMask: SEE_MASK_FLAG_NO_UI,
         ..Default::default()
     };

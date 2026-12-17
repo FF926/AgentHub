@@ -3,16 +3,25 @@
 use super::*;
 mod inbox;
 mod rows;
-pub(super) const BASE: u32 = 0x040507;
-pub(super) const TILE: u32 = 0x101114;
-pub(super) const WHITE: u32 = 0xf4f5f6;
-pub(super) const FAINT: u32 = 0xa7aab2;
-pub(super) const AMBER: u32 = 0xffca56;
-pub(super) const MINT: u32 = 0x40edaa;
-pub(super) const SKY: u32 = 0x85bdff;
-pub(super) const RED: u32 = 0xff827d;
-pub(super) const BTN: u32 = 0x1c1d21;
-pub(super) const INPUT: u32 = 0x16181c;
+pub(super) const BASE: u32 = 0x0d1016;
+pub(super) const TILE: u32 = 0x1b202b;
+pub(super) const WHITE: u32 = 0xf3f6fc;
+pub(super) const FAINT: u32 = 0xaeb9ca;
+pub(super) const AMBER: u32 = 0xffc17a;
+pub(super) const MINT: u32 = 0x65dbbc;
+pub(super) const SKY: u32 = 0x91beff;
+pub(super) const RED: u32 = 0xff918e;
+pub(super) const BTN: u32 = 0x2a3242;
+pub(super) const INPUT: u32 = 0x202735;
+// Strip, top of panel, foot of panel, hairline. Keep readable contrast
+// on opaque Win32 surfaces and match the three AppKit palettes.
+fn palette(material: usize) -> (u32, u32, u32, u32) {
+    match material {
+        1 => (0x242c36, 0x303947, 0x161d27, 0x4a5565),
+        2 => (0x151932, 0x222948, 0x101527, 0x3d476b),
+        _ => (BASE, 0x161b24, BASE, 0x333b49),
+    }
+}
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
     (hex >> 16) | (hex & 0xff00) | ((hex & 255) << 16)
@@ -47,6 +56,7 @@ struct Mask {
     notch: bool,
     panel: Option<Area>,
     caps: [u32; 2],
+    hairline: u32,
 }
 
 pub(super) struct Fringe {
@@ -150,7 +160,9 @@ impl Mask {
         let islands = frame.islands();
         let mut hues = frame.meter_hues(islands[0].0);
         let neutral = mix(BASE, 0x9a9aa0, 0.35);
-        let caps = if let Some(first) = hues.next() {
+        let caps = if frame.notch || frame.material != 0 {
+            [palette(frame.material).0; 2]
+        } else if let Some(first) = hues.next() {
             [
                 mix(BASE, first, 0.47),
                 mix(BASE, hues.next_back().unwrap_or(first), 0.47),
@@ -165,6 +177,7 @@ impl Mask {
             notch: frame.notch,
             panel: frame.visible_panel(amount),
             caps,
+            hairline: palette(frame.material).3,
         }
     }
     unsafe fn raster(&self, surf: &mut Surface<'_>) -> HRGN {
@@ -185,7 +198,7 @@ impl Mask {
             let colors = match index {
                 0 => self.caps,
 
-                _ => [0x303335; 2],
+                _ => [self.hairline; 2],
             };
             outline::rounded(
                 w,
@@ -486,7 +499,7 @@ impl Frame {
         self.ops.push(Op::Text(r, s.into(), n, col, true))
     }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
-        self.fill(r, (r.3 / 2).min(13), bg);
+        self.fill(r, (r.3 / 2).min(9), bg);
         self.center(r, s, 13, col);
         self.hit(r, c);
     }
@@ -610,11 +623,7 @@ impl Frame {
             let hues: Vec<_> = self.meter_hues(meter).collect();
             if self.notch || self.material != 0 {
                 let mut b = meter.scaled(d);
-                let c = match self.material {
-                    1 => 0x27313d,
-                    2 => 0x0d2341,
-                    _ => BASE,
-                };
+                let c = palette(self.material).0;
                 let rad = if self.notch {
                     b.top -= px(d, 16);
                     px(d, 15)
@@ -626,17 +635,16 @@ impl Frame {
                 surf.pill(meter.scaled(d), d, &hues);
             }
 
+            if let Some(ink) = self.lead_tint.filter(|_| self.cue.radius > 0) {
+                surf.rim(meter.scaled(d), d, self.notch, ink, self.cue);
+            }
             if let Some(a) = self.panel {
                 let mut r = a.scaled(d);
-                surf.round(r, px(d, 20), 0x303335);
+                let (_, top, base, hairline) = palette(self.material);
+                surf.round(r, px(d, 20), hairline);
                 InflateRect(&mut r, -1, -1);
-                let (top, base) = match self.material {
-                    1 => (0x36404c, 0x181e29),
-                    2 => (0x0b213c, 0x081324),
-                    _ => (BASE, BASE),
-                };
                 surf.round(r, px(d, 20) - 1, base);
-                if self.material != 0 {
+                if top != base {
                     let height = (r.bottom - r.top).max(1);
                     for yy in r.top.max(0)..r.bottom.min(surf.h) {
                         let color = mix(top, base, (yy - r.top) as f32 / height as f32);
@@ -1144,6 +1152,43 @@ impl Surface<'_> {
                     let tint = mix(BASE, hue, strength * t * t * t);
                     *pixel = mix(*pixel, tint, edge + 0.5);
                 }
+            }
+        }
+    }
+    // Signed distance to the inside edge. Fade toward the centre without
+    // scaling the strip, its labels, or the opaque input region.
+    fn rim(&mut self, r: RECT, dpi: i32, notch: bool, ink: u32, cue: attention::Cue) {
+        let level = cue.rim as f32 / 255.;
+        let scale = dpi as f32 / 96.;
+        let spread = scale * cue.radius as f32 * (0.52 + 0.48 * level);
+        let radius = if notch {
+            15. * scale
+        } else {
+            (r.right - r.left).min(r.bottom - r.top) as f32 / 2.
+        };
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let dy = if notch {
+                r.bottom - y - 1
+            } else {
+                (r.bottom - y - 1).min(y - r.top)
+            };
+            let dy = radius - dy as f32 - 0.5;
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let dx = radius - (x - r.left).min(r.right - x - 1) as f32 - 0.5;
+                let inset = radius
+                    - if dx > 0. && dy > 0. {
+                        (dx * dx + dy * dy).sqrt()
+                    } else {
+                        dx.max(dy)
+                    };
+                if inset < 0. || inset >= spread {
+                    continue;
+                }
+                let falloff = 1. - inset / spread;
+                let alpha = (0.12 + level * 0.39) * falloff * falloff
+                    + (0.08 + level * 0.24) * (1. - inset / (scale * 1.6)).max(0.);
+                let pixel = &mut self.data[(y * self.w + x) as usize];
+                *pixel = mix(*pixel, ink, alpha);
             }
         }
     }

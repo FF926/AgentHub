@@ -735,7 +735,8 @@ private func signalChange() { changes.add(data: 1) }
         hub.drafts[question.key] = "仅供本地验证"
         guard hub.interactionKey(code: 36, number: nil, editing: false, repeated: false),
               hub.snapshot.find(question.key) == nil, hub.snapshot.find(approval.key) != nil,
-              hub.page == .interaction(approval.key) else { throw fail }
+              !hub.expanded, hub.page == .list else { throw fail }
+        hub.open(.interaction(approval.key))
         hub.submit(approval.key, allow: false)
         guard hub.snapshot.pending == 0 && hub.message.isEmpty && !hub.expanded,
               hub.snapshot.sessions.contains(where: { $0.id == approval.id && $0.summary.contains("拒绝") }) else { throw fail }
@@ -749,8 +750,9 @@ private func signalChange() { changes.add(data: 1) }
         hub.open(.interaction(another.key))
         hub.skip(another.key)
         guard hub.snapshot.find(another.key) == nil, hub.snapshot.pending == 1,
-              let native = hub.snapshot.requests.first, hub.page == .interaction(native.key),
+              let native = hub.snapshot.requests.first, !hub.expanded, hub.page == .list,
               hub.snapshot.sessions.contains(where: { $0.id == another.id && $0.summary.contains("跳过") }) else { throw fail }
+        hub.open(.interaction(native.key))
         hub.returnNative(native.key)
         guard hub.snapshot.pending == 0, !hub.expanded,
               hub.snapshot.sessions.contains(where: { $0.id == native.id && $0.summary.contains("交回") }) else { throw fail }
@@ -760,7 +762,7 @@ private func signalChange() { changes.add(data: 1) }
         guard let allowed = hub.snapshot.requests.first(where: { $0.status == "approval" }) else { throw fail }
         hub.open(.interaction(allowed.key))
         hub.submit(allowed.key, allow: true)
-        guard hub.snapshot.pending == 1,
+        guard hub.snapshot.pending == 1, !hub.expanded,
               hub.snapshot.sessions.contains(where: { $0.id == allowed.id && $0.summary.contains("允许") }) else { throw fail }
         print("AgentHub macOS original request answer, allow, decline, collapse, skip and return passed")
         try HubClient.call("demo", ["enabled": false])

@@ -314,10 +314,14 @@ fn display_options_validate_and_survive_restart() {
     let mut display = hub.pet()["display"].take();
     assert_eq!(display["notch"], 1);
     assert_eq!(display["system"], 0);
+    assert_eq!(display["breath_size"], 1);
+    assert_eq!(display["breath_when"], 1);
     for (key, value) in [
         ("character", 4),
         ("action", 2),
         ("material", 1),
+        ("breath_size", 2),
+        ("breath_when", 3),
         ("dots", 0),
         ("notch", 0),
         ("enter", 3),
@@ -331,6 +335,8 @@ fn display_options_validate_and_survive_restart() {
     for (key, value) in [
         ("character", 5),
         ("material", 3),
+        ("breath_size", 3),
+        ("breath_when", 4),
         ("system", 2),
         ("leave", -1),
         ("unknown", 0),

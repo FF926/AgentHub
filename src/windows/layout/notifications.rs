@@ -100,9 +100,15 @@ impl App {
 
 impl App {
     pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
-        let fields: [(&str, &'static str, &[&str]); 8] = [
+        let fields: [(&str, &'static str, &[&str]); 10] = [
             ("顶部外形", "notch", &["胶囊", "刘海"]),
-            ("界面主题", "material", &["深黑", "雾面玻璃", "深海蓝"]),
+            ("界面主题", "material", &["石墨", "雾银", "靛蓝"]),
+            (
+                "刘海呼吸",
+                "breath_when",
+                &["关闭", "待处理", "运行中", "两者"],
+            ),
+            ("光晕大小", "breath_size", &["小", "中", "大"]),
             ("额度告警点", "dots", &["隐藏", "显示"]),
             (
                 "悬停展开",
@@ -123,24 +129,24 @@ impl App {
             ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
         ];
         for (i, (name, key, labels)) in fields.into_iter().enumerate() {
-            let top = y + 62 + 49 * i as i32;
+            let top = y + 54 + 41 * i as i32;
             rule(f, x, top);
-            f.text(Area(x + 18, top + 8, 92, 32), name, -13, WHITE);
+            f.text(Area(x + 18, top + 5, 92, 31), name, -13, WHITE);
             let span = 354 / labels.len() as i32;
             for (j, label) in labels.iter().enumerate() {
                 let chosen = self.option(key) == j;
                 f.button(
-                    Area(x + 112 + j as i32 * span, top + 8, span - 4, 32),
+                    Area(x + 112 + j as i32 * span, top + 5, span - 4, 31),
                     *label,
-                    if chosen { BASE } else { FAINT },
-                    if chosen { MINT } else { TILE },
+                    if chosen { WHITE } else { FAINT },
+                    if chosen { mix(BTN, SKY, 0.25) } else { TILE },
                     Cmd::Preference(key, j),
                 );
             }
         }
         f.text(
-            Area(x + 20, y + 460, 448, 38),
-            "完成延时仅用于自动弹出的结果，待审批与编辑中不会自动关闭。",
+            Area(x + 20, y + 464, 448, 36),
+            "呼吸仅在灵动岛收起时显示。完成延时仅用于自动弹出的结果。",
             12,
             FAINT,
         );

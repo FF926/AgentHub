@@ -7,13 +7,13 @@ extension Color {
         self.init(.sRGB, red: Double((value >> 16) & 255) / 255,
                   green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255, opacity: 1)
     }
-    static let shell = Color(rgb: 0x050507)
-    static let card = Color(rgb: 0x17171b)
-    static let dim = Color(rgb: 0xb4b4be)
-    static let sky = Color(rgb: 0x8cbfff)
-    static let honey = Color(rgb: 0xffb45b)
-    static let running = Color(rgb: 0x4befb0)
-    static let coral = Color(rgb: 0xff8b87)
+    static let shell = Color(rgb: 0x0d1016)
+    static let card = Color(rgb: 0x1b202b)
+    static let dim = Color(rgb: 0xaeb9ca)
+    static let sky = Color(rgb: 0x91beff)
+    static let honey = Color(rgb: 0xffc17a)
+    static let running = Color(rgb: 0x65dbbc)
+    static let coral = Color(rgb: 0xff918e)
 }
 
 extension Session {
@@ -52,8 +52,10 @@ struct Chip: ButtonStyle {
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 11).padding(.vertical, 7)
             .foregroundColor(fg)
-            .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .opacity(configuration.isPressed ? 0.6 : 1)
+            .background(bg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.white.opacity(configuration.isPressed ? 0.18 : 0.07), lineWidth: 0.75))
+            .opacity(configuration.isPressed ? 0.72 : 1)
             .contentShape(Rectangle())
     }
 }
@@ -218,10 +220,11 @@ struct Bar: View {
                 .padding(.horizontal, 10).frame(height: 39)
             }
         }
-        .background(Color.shell, in: background)
-        .overlay(background.strokeBorder(lit ? accent.opacity(0.45) : Color.white.opacity(0.14),
+        .background(HubSurface.strip(hub.option("material")), in: background)
+        .overlay(IslandRim(hub: hub, shape: background))
+        .overlay(background.strokeBorder(lit ? accent.opacity(0.23) : Color.white.opacity(0.14),
                                          lineWidth: 0.85))
-        .shadow(color: lit && !opaque ? accent.opacity(0.32) : .clear, radius: 6, y: 1)
+        .shadow(color: lit && !opaque ? accent.opacity(0.15) : .clear, radius: 5, y: 1)
     }
     var body: some View {
         let metrics = hub.strip
@@ -1624,13 +1627,7 @@ private struct Cards: View {
         }
         .padding(.horizontal, 10)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background {
-            switch hub.option("material") {
-            case 1: Rectangle().fill(.ultraThinMaterial).overlay(Color.black.opacity(0.52))
-            case 2: LinearGradient(colors: [Color(rgb: 0x102945),Color(rgb: 0x061322)], startPoint: .topLeading, endPoint: .bottomTrailing)
-            default: Color.shell
-            }
-        }
+        .background(HubSurface(material: hub.option("material")))
         .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.white.opacity(0.115), lineWidth: 1))
     }
