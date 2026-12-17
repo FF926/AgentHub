@@ -233,13 +233,16 @@ export function adapter(ctx, owner, wake = () => {}) {
         for (const item of candidates) {
             const ref = item.session;
             const { sessionId, workspacePath: cwd } = ref;
+            const state = reviews.status(item);
             const row = {
                 sessionId, cwd, targetKey: targetKey(ref),
                 title: display(item.title, 160),
                 project: projects.get(JSON.stringify([ref.sourceServerId, ref.project?.projectId])) ||
                     display(basename(cwd), 100) || 'ZCode',
                 updated: Math.max(0, Math.floor(Date.parse(item.updatedAt) / 1000) || 0),
-                status: ['idle', 'done', 'completed', 'finished'].includes(reviews.status(item)) ? 'done' : 'running',
+                status: ['idle', 'done', 'completed', 'finished'].includes(state) ? 'done' :
+                    ['error', 'failed'].includes(state) ? 'error' :
+                    ['cancelled', 'canceled', 'aborted', 'interrupted'].includes(state) ? 'stale' : 'running',
                 ...previews.get(sessionId)?.value,
             };
             if (canOpen(item)) row.canOpen = true;

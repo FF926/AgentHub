@@ -556,8 +556,14 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
         {
             continue;
         }
+        let state = match string(src, "status") {
+            "done" => "done",
+            "error" => "error",
+            "stale" => "stale",
+            _ => "running",
+        };
         let mut row = json!({"targetKey":binding, "cwd":cwd,"agent":ZC,"sessionId":sid,"sourceId":format!("zcode:{sid}"),
-            "status":if src["status"]=="running"{"running"}else{"done"},
+            "status":state,
             "updated":src["updated"].as_u64().unwrap_or(0).min(now())});
         for (key, n) in [
             ("title", 96),
@@ -570,7 +576,11 @@ fn ztargets(rows: &Value) -> Option<HashMap<String, Value>> {
                 row[key] = json!(v)
             }
         }
-        row["summary"] = if row["status"] == "running" {
+        row["summary"] = if state == "error" {
+            json!("ZCode 本轮出现错误")
+        } else if state == "stale" {
+            json!("ZCode 本轮已中止")
+        } else if state == "running" {
             json!("ZCode 正在处理")
         } else if row["lastAssistant"].is_string() {
             row["lastAssistant"].clone()

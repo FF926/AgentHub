@@ -551,3 +551,18 @@ fn private_form_is_only_an_attention_notice_and_does_not_leak_its_fields() {
     assert!(string(&r, "replyHint").contains("无法安全展示"));
     assert!(!h.snapshot().to_string().contains("private-form-"));
 }
+
+#[test]
+fn adapter_requires_an_explicit_completion() {
+    for (phase, expected) in [
+        ("thinking", "running"),
+        ("streaming", "running"),
+        ("running", "running"),
+        ("error", "error"),
+        ("stale", "stale"),
+        ("done", "done"),
+    ] {
+        let rows = ztargets(&json!([{"sessionId":ID,"targetKey":"a".repeat(32),"cwd":std::env::current_dir().unwrap(),"status":phase}])).unwrap();
+        assert_eq!(rows[ID]["status"], expected);
+    }
+}

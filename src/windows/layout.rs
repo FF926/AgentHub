@@ -1402,7 +1402,7 @@ impl App {
             "gear",
             if matches!(
                 self.page,
-                Page::Settings | Page::Appearance | Page::Notifications
+                Page::Settings | Page::Appearance | Page::Notifications | Page::Display
             ) {
                 MINT
             } else {
@@ -1506,7 +1506,7 @@ impl App {
             f.hit(Area(x + 395, y + 6, 32, 32), Cmd::Scroll(true));
         }
         if self.page == Page::Usage {
-            tool(f, x + 441, y + 6, "bubble", WHITE, Cmd::Tab(0));
+            tool(f, x + 441, y + 6, "back", WHITE, Cmd::AllAgents);
         } else {
             if !paged {
                 f.text(Area(x + 386, y + 6, 54, 32), "用量", 12, FAINT);

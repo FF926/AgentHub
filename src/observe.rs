@@ -34,6 +34,8 @@ use std::{
 };
 pub(crate) use transcript::history;
 
+// Apply the same inactivity limit to all local logs. Live adapters report their own state.
+pub(crate) const RUNNING_TTL: u64 = 24 * 3600;
 const MAX_FILES: usize = 48;
 const MAX_AGE: u64 = 7 * 24 * 3600;
 const TAIL: u64 = 256 * 1024;

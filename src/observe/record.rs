@@ -11,7 +11,7 @@ use crate::usage::{self, event_time, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
-pub(super) const IDLE: u64 = 24 * 3600;
+use super::RUNNING_TTL;
 const MAX_MESSAGES: usize = 256;
 
 #[derive(Default)]
@@ -514,7 +514,7 @@ impl Record {
                 _ => summary,
             };
         }
-        if status == "running" && now.saturating_sub(self.updated) >= IDLE {
+        if status == "running" && now.saturating_sub(self.updated) >= RUNNING_TTL {
             status = "stale";
             summary = "超过 24 小时无新活动，状态待确认";
         }

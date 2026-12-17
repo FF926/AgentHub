@@ -1658,6 +1658,33 @@ impl App {
     }
 
     unsafe fn smoke_notifications(&mut self) -> bool {
+        self.act(Cmd::Appearance);
+        if !self.layout(96).hits.iter().any(|(_, c)| *c == Cmd::Display) {
+            return smoke_failure();
+        }
+        self.act(Cmd::Display);
+        for dpi in [96, 120, 144, 192] {
+            let frame = self.layout(dpi);
+            let choices = frame
+                .hits
+                .iter()
+                .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
+            if choices.clone().count() != 28
+                || choices.into_iter().any(|(a, c)| {
+                    frame
+                        .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
+                        .is_none_or(|i| &frame.hits[i].1 != c)
+                })
+            {
+                return smoke_failure();
+            }
+        }
+        for style in [0, 1] {
+            self.act(Cmd::Preference("notch", style));
+            if self.option("notch") != style {
+                return smoke_failure();
+            }
+        }
         self.act(Cmd::Settings);
         if !self
             .layout(96)

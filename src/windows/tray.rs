@@ -66,7 +66,8 @@ impl App {
                 };
                 let count = GetMenuItemCount(menu);
                 DestroyMenu(menu);
-                if count != entries.len() as i32 || !entries.iter().any(|(_, c)| *c == Cmd::Tab(0))
+                if count != entries.len() as i32
+                    || !entries.iter().any(|(_, c)| *c == Cmd::AllAgents)
                 {
                     return crate::windows::smoke_failure();
                 }
@@ -104,6 +105,30 @@ impl App {
     fn smoke_navigation(&mut self) -> bool {
         let old = self.snapshot.take();
         let previous = self.page.clone();
+        // Choosing the tray list clears a provider filter and prefers pending
+        // work. Each provider gets its own best nonempty tab.
+        self.snapshot = json!({"sessions":[
+            {"id":"a","agent":"Codex","status":"running"},
+            {"id":"b","agent":"ZCode","status":"question"},
+            {"id":"c","agent":"Antigravity","status":"done"}
+        ]});
+        for (name, tab, count) in [
+            (Some("Codex"), 2, 1),
+            (Some("ZCode"), 1, 1),
+            (Some("Antigravity"), 0, 1),
+            (None, 1, 1),
+        ] {
+            self.scope_list(name);
+            if self.tab != tab
+                || self.task_rows().len() != count
+                || self
+                    .task_rows()
+                    .iter()
+                    .any(|r| name.is_some_and(|a| r["agent"] != a))
+            {
+                return crate::windows::smoke_failure();
+            }
+        }
         let row = json!({
             "id":"read-only","request":"","status":"question","nativePending":true,
             "agent":"ZCode","readonly":true,"summary":"正在询问","canOpen":true,

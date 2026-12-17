@@ -352,7 +352,7 @@ impl Session {
             &self.project
         };
         let status = match self.status {
-            "running" if now.saturating_sub(self.time) < 300 => "running",
+            "running" if now.saturating_sub(self.time) < crate::observe::RUNNING_TTL => "running",
             "done" => "done",
             "error" => "error",
             _ => "stale",
@@ -945,6 +945,22 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows["ses_same"].tokens, 35);
         assert_eq!(rows["ses_same"].cost, None);
+    }
+    #[test]
+    fn passive_activity_does_not_expire_during_long_thinking() {
+        let row = Session {
+            status: "running",
+            time: 100,
+            ..Default::default()
+        };
+        for provider in ["ZCode", "Antigravity", "OpenCode"] {
+            for (age, status) in [(301, "running"), (3600, "running"), (86400, "stale")] {
+                assert_eq!(
+                    row.row(provider, "session-id", 100 + age).unwrap().1["status"],
+                    status
+                );
+            }
+        }
     }
     #[test]
     fn antigravity_filters_prompt_and_duplicate_step() {

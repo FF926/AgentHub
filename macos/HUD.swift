@@ -1581,7 +1581,7 @@ private struct Cards: View {
                 hub.open(hub.page == .usage ? .list : .usage)
             } label: {
                 Label(hub.page == .usage ? "返回会话" : "用量与接入",
-                      systemImage: hub.page == .usage ? "bubble.left" : "chart.bar.fill")
+                      systemImage: hub.page == .usage ? "list.bullet" : "chart.bar.fill")
                     .foregroundColor(.white).frame(height: 29).padding(.horizontal, 5)
                     .contentShape(Rectangle())
             }.buttonStyle(.plain)
