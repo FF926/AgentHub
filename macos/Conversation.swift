@@ -1,6 +1,24 @@
 import AppKit
 import SwiftUI
 
+// The system appearance can differ from the panel's selected theme.
+// Pass explicit colours to TextKit, including literal Markdown and tables.
+private extension HubTheme {
+    var transcriptInk: NSColor {
+        NSColor(white: self == .porcelain ? 0.09 : 0.97, alpha: 1)
+    }
+    var transcriptSecondary: NSColor {
+        NSColor(white: self == .porcelain ? 0.33 : 0.79, alpha: 1)
+    }
+    var transcriptLink: NSColor {
+        switch self {
+        case .lake: return NSColor(srgbRed: 0.57, green: 0.95, blue: 0.85, alpha: 1)
+        case .porcelain: return NSColor(srgbRed: 0.02, green: 0.32, blue: 0.78, alpha: 1)
+        case .dusk: return NSColor(srgbRed: 0.82, green: 0.78, blue: 1, alpha: 1)
+        }
+    }
+}
+
 /// Uses the native text system so that selection, copy, VoiceOver, inertial
 /// scrolling and large multiline replies work without one UI object per line.
 @MainActor
@@ -9,6 +27,7 @@ struct ConversationText: NSViewRepresentable {
     let rows: [HistoryMessage]
     let jump: Int
     var source = false
+    var theme: HubTheme = .dusk
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -20,7 +39,6 @@ struct ConversationText: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        scroll.scrollerKnobStyle = .light
         if let text = scroll.documentView as? NSTextView {
             text.isEditable = false
             text.isSelectable = true
@@ -41,7 +59,7 @@ struct ConversationText: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, source: source)
+        context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, source: source, theme: theme)
     }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
@@ -50,6 +68,7 @@ struct ConversationText: NSViewRepresentable {
         private var jump: Int?
         private var generation = 0
         private var source = false
+        private var theme: HubTheme = .dusk
 
         // The standard copy item retains the user's current selection. This
         // additional item always copies the entire original message as text.
@@ -85,9 +104,14 @@ struct ConversationText: NSViewRepresentable {
             let quote = flags & 64 != 0
             let table = flags & 256 != 0
             let weight: NSFont.Weight = strong || heading ? .semibold : .regular
-            let font: NSFont = inline || block ?
-                .monospacedSystemFont(ofSize: 12.5, weight: weight) :
-                .systemFont(ofSize: heading ? 16 : 14, weight: weight)
+            let font: NSFont
+            if inline || block {
+                font = .monospacedSystemFont(ofSize: 13, weight: weight)
+            } else if table {
+                font = .monospacedDigitSystemFont(ofSize: 14, weight: weight)
+            } else {
+                font = .systemFont(ofSize: heading ? 18 : 14, weight: weight)
+            }
             let style = NSMutableParagraphStyle()
             style.lineSpacing = block || table ? 1 : 3
             style.paragraphSpacing = block || table ? 1 : (heading ? 6 : 3)
@@ -99,17 +123,17 @@ struct ConversationText: NSViewRepresentable {
             if block || table { style.lineBreakMode = .byCharWrapping }
             var result: [NSAttributedString.Key: Any] = [
                 .font: font, .paragraphStyle: style,
-                .foregroundColor: NSColor(white: quote ? 0.78 : 0.94, alpha: 1)
+                .foregroundColor: quote ? theme.transcriptSecondary : theme.transcriptInk
             ]
             if inline || block {
-                result[.backgroundColor] = NSColor(white: 1, alpha: 0.075)
-                result[.foregroundColor] = NSColor(srgbRed: 0.76, green: 0.91, blue: 0.99, alpha: 1)
+                result[.backgroundColor] = theme.transcriptInk.withAlphaComponent(0.065)
+                result[.foregroundColor] = theme.transcriptLink
             }
             if flags & 2 != 0 { result[.obliqueness] = 0.16 }
             if flags & 128 != 0 { result[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if link {
                 result[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                result[.foregroundColor] = NSColor(srgbRed: 0.55, green: 0.77, blue: 1, alpha: 1)
+                result[.foregroundColor] = theme.transcriptLink
             }
             return result
         }
@@ -145,17 +169,37 @@ struct ConversationText: NSViewRepresentable {
                 // Bound repeated header text for adversarially long cells.
                 let headerUnits = first.reduce(0) { $0 + $1[1] - $1[0] }
                 if wide && headerUnits * (rows.count - 1) > 65536 { continue }
-                func append(_ pair: [Int], row: Int, column: Int, header: Bool, shaded: Bool) {
+                // Align the entire column, including its heading, when all
+                // populated values begin with a number (units may follow).
+                let numeric = first.indices.map { column -> Bool in
+                    guard !wide, rows.count > 1 else { return false }
+                    var populated = false
+                    for fields in rows.dropFirst() {
+                        let pair = fields[column]
+                        guard pair[1] > pair[0] else { continue }
+                        let range = NSRange(location: start + pair[0], length: pair[1] - pair[0])
+                        let raw = (result.string as NSString).substring(with: range)
+                        let body = raw.drop(while: { $0.isWhitespace || "+-−".contains($0) })
+                        guard body.first?.isNumber == true else { return false }
+                        populated = true
+                    }
+                    return populated
+                }
+                func append(_ pair: [Int], row: Int, column: Int, header: Bool) {
                     let cell = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1,
                                                 startingColumn: column, columnSpan: 1)
                     let width: CGFloat = wide ? (column == 0 ? 32 : 68) : 100 / CGFloat(first.count)
                     cell.setContentWidth(width, type: .percentageValueType)
-                    cell.setWidth(5, type: .absoluteValueType, for: .padding)
-                    cell.setWidth(0.5, type: .absoluteValueType, for: .border)
-                    cell.setBorderColor(NSColor(white: 1, alpha: 0.10))
-                    cell.backgroundColor = NSColor(white: 1, alpha: header ? 0.11 : (shaded ? 0.055 : 0.02))
+                    cell.setWidth(4, type: .absoluteValueType, for: .padding)
+                    cell.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minY)
+                    cell.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxY)
+                    if !wide || (row + 1) % first.count == 0 {
+                        cell.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                        cell.setBorderColor(theme.transcriptInk.withAlphaComponent(0.2))
+                    }
                     let style = NSMutableParagraphStyle()
                     style.textBlocks = [cell]
+                    if numeric[column] { style.alignment = .right }
                     style.lineSpacing = 2
                     style.lineBreakMode = .byCharWrapping
                     let range = NSRange(location: start + pair[0], length: pair[1] - pair[0])
@@ -164,8 +208,8 @@ struct ConversationText: NSViewRepresentable {
                     let full = NSRange(location: 0, length: value.length)
                     value.addAttribute(.paragraphStyle, value: style, range: full)
                     if header {
-                        value.addAttribute(.font, value: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                                           range: full)
+                        value.addAttributes([.font: NSFont.systemFont(ofSize: 13, weight: .medium),
+                                             .foregroundColor: theme.transcriptSecondary], range: full)
                     }
                     output.append(value)
                 }
@@ -173,14 +217,14 @@ struct ConversationText: NSViewRepresentable {
                     for (index, fields) in rows.dropFirst().enumerated() {
                         for col in fields.indices {
                             let line = index * first.count + col
-                            append(first[col], row: line, column: 0, header: true, shaded: false)
-                            append(fields[col], row: line, column: 1, header: false, shaded: index % 2 == 0)
+                            append(first[col], row: line, column: 0, header: true)
+                            append(fields[col], row: line, column: 1, header: false)
                         }
                     }
                 } else {
                     for (index, fields) in rows.enumerated() {
                         for col in fields.indices {
-                            append(fields[col], row: index, column: col, header: index == 0, shaded: index % 2 == 0)
+                            append(fields[col], row: index, column: col, header: index == 0)
                         }
                     }
                 }
@@ -195,13 +239,13 @@ struct ConversationText: NSViewRepresentable {
 
         private func render(_ entries: [HistoryMessage], agent: String) -> NSAttributedString {
             let result = NSMutableAttributedString(string: "")
-            let mine = NSColor(srgbRed: 0.55, green: 0.77, blue: 1, alpha: 1)
-            let other = NSColor(srgbRed: 0.31, green: 0.92, blue: 0.70, alpha: 1)
-            let clock = NSColor(white: 0.67, alpha: 1)
+            let mine = theme.transcriptSecondary
+            let other = theme.transcriptLink
+            let clock = theme.transcriptSecondary
             var byStyle = [0: attributes(0)]
             let literal: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
-                .foregroundColor: NSColor(white: 0.93, alpha: 1)
+                .foregroundColor: theme.transcriptInk
             ]
             starts = []
             result.beginEditing()
@@ -247,16 +291,34 @@ struct ConversationText: NSViewRepresentable {
         }
 
         func display(_ scroll: NSScrollView, agent: String, rows: [HistoryMessage], jump: Int,
-                     source: Bool = false) {
+                     source: Bool = false, theme: HubTheme = .dusk) {
             let toggled = self.source != source
-            guard self.jump != jump || previous != rows || toggled,
+            let restyle = self.theme != theme
+            let changed = previous != rows
+            guard self.jump != jump || changed || toggled || restyle,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }
             let viewport = scroll.contentView.bounds
-            let atBottom = self.jump != jump || previous.isEmpty || text.bounds.height - viewport.maxY < 16
+            let themeOnly = restyle && !changed && !toggled && self.jump == jump
+            let atBottom = self.jump != jump || previous.isEmpty ||
+                text.bounds.height - viewport.maxY < (themeOnly ? 1 : 16)
             self.jump = jump
+            scroll.scrollerKnobStyle = theme == .porcelain ? .dark : .light
+            // Switching to a narrower layout can rewrap a long reply. Anchor
+            // the visible character and its fractional offset within a line.
+            var anchor: (character: Int, delta: CGFloat)?
+            if themeOnly, !atBottom, viewport.minY > 0 {
+                let point = NSPoint(x: container.lineFragmentPadding + 1,
+                                    y: max(0, viewport.minY - text.textContainerOrigin.y + 1))
+                let glyph = manager.glyphIndex(for: point, in: container)
+                if glyph < manager.numberOfGlyphs {
+                    let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                    anchor = (manager.characterIndexForGlyph(at: glyph),
+                              viewport.minY - text.textContainerOrigin.y - line.minY)
+                }
+            }
             var position: (index: Int, delta: CGFloat, selection: NSRange)?
-            if !atBottom, !previous.isEmpty {
+            if !themeOnly, !atBottom, !previous.isEmpty {
                 // Anchor the visible line, not the absolute y of the document.
                 // Older pages can arrive while the user is reading or selecting.
                 let top = starts.indices.last { y($0, manager) <= viewport.minY } ?? 0
@@ -269,9 +331,15 @@ struct ConversationText: NSViewRepresentable {
                     position = (found, viewport.minY - y(top, manager), selected)
                 }
             }
-            if previous != rows || toggled {
+            if changed || toggled || restyle {
+                // Styling changes retain all selected UTF-16 ranges, even
+                // when pinned to the end of the document. Restore before the
+                // deferred layout pass so rapid switches see the same range.
+                let saved = themeOnly ? text.selectedRanges : nil
+                self.theme = theme
                 self.source = source
                 text.textStorage?.setAttributedString(render(rows, agent: agent))
+                if let saved { text.selectedRanges = saved }
                 previous = rows
             }
             generation += 1
@@ -280,13 +348,20 @@ struct ConversationText: NSViewRepresentable {
             DispatchQueue.main.async { [weak self, weak scroll, weak text] in
                 guard let self, let scroll, let text, self.generation == expected else { return }
                 scroll.layoutSubtreeIfNeeded()
+                if text.frame.width != scroll.contentSize.width {
+                    text.setFrameSize(NSSize(width: scroll.contentSize.width, height: text.frame.height))
+                }
                 manager.ensureLayout(for: container)
                 let height = max(scroll.contentSize.height, ceil(manager.usedRect(for: container).height)
                                  + 2 * text.textContainerInset.height)
                 text.setFrameSize(NSSize(width: scroll.contentSize.width, height: height))
                 let bottom = max(0, height - scroll.contentSize.height)
                 var target = atBottom ? bottom : viewport.minY
-                if let position {
+                if let anchor, anchor.character < text.string.utf16.count {
+                    let glyph = manager.glyphIndexForCharacter(at: anchor.character)
+                    let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                    target = text.textContainerOrigin.y + line.minY + anchor.delta
+                } else if let position {
                     target = self.y(position.index, manager) + position.delta
                     let selected = position.selection
                     if selected.location != NSNotFound && selected.length > 0 {

@@ -46,9 +46,9 @@ impl Frame {
             if active {
                 OffsetRect(&mut r, 0, -cue.lift.min(px(d, 2)));
             }
-            let c = if item.waiting { AMBER } else { MINT };
+            let c = themed(if item.waiting { AMBER } else { MINT });
             let tint = if active {
-                mix(c, WHITE, cue.glow as f32 / 370.)
+                blend(c, themed(WHITE), cue.glow as f32 / 370.)
             } else {
                 c
             };
@@ -57,7 +57,7 @@ impl Frame {
                 let font = make_font(d, -10, true);
                 let old = SelectObject(dst.dc, font);
                 SetBkMode(dst.dc, TRANSPARENT as i32);
-                SetTextColor(dst.dc, rgb(BASE));
+                SetTextColor(dst.dc, rgb(themed(BASE)));
                 let mut label = wide(&if item.count > 99 {
                     "99+".into()
                 } else {

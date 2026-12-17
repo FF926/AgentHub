@@ -49,10 +49,10 @@ struct MeterBadge: View {
         let tint: Color = waiting ? .honey : .running
         return Text(numbers ? (count > 99 ? "99+" : String(count)) : "")
             .font(.system(size: 9, weight: .bold)).monospacedDigit()
-            .foregroundColor(Color.black).padding(.horizontal, numbers ? 3 : 0)
+            .foregroundColor(Color.onAccent).padding(.horizontal, numbers ? 3 : 0)
             .frame(minWidth: numbers ? 13 : 7, minHeight: numbers ? 13 : 7)
             .background(tint, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.shell, lineWidth: 0.75))
+            .overlay(Capsule().strokeBorder(Color.onAccent, lineWidth: 0.75))
             .shadow(color: tint.opacity(sample.glow), radius: 4)
             .offset(y: -min(sample.lift, 2)).allowsHitTesting(false)
     }
@@ -86,7 +86,6 @@ struct DisplayChoices: View {
         VStack(alignment: .leading,spacing: 10) {
             if section <= 0 {
             picker("顶部外形", "notch", ["胶囊", "刘海"])
-            picker("界面主题", "material", ["石墨", "雾银", "靛蓝"])
             picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
             picker("光晕大小", "breath_size", ["小", "中", "大"])
                 .disabled(hub.option("breath_when") == 0)
@@ -221,7 +220,7 @@ struct NoticeView: View {
                             AgentLogo(agent: row.agent, side: 23)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {
-                                    Text(row.agent).foregroundColor(.white)
+                                    Text(row.agent).foregroundColor(hub.theme.ink)
                                     Text(event.waiting ? row.statusTitle : "任务完成")
                                         .foregroundColor(color)
                                 }.font(.system(size: 13, weight: .semibold))
@@ -244,9 +243,9 @@ struct NoticeView: View {
                 }
                 .padding(.leading, 14).padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(HubSurface(material: hub.option("material"))).clipShape(surface)
+                .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(surface)
                 .overlay(surface.strokeBorder(color.opacity(0.34), lineWidth: 1))
-                .environment(\.colorScheme, .dark)
+                .environment(\.colorScheme, hub.theme.scheme)
                 .onHover { hovering = $0 }
                 .task(id: hovering) {
                     guard !hovering else { return }

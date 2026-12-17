@@ -28,8 +28,8 @@ fn rows(f: &mut Frame, x: i32, y: i32, groups: [usize; 3]) -> [Area; 10] {
 fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
     let left = x + w - INSET - 40;
     let top = y + (h - 24) / 2;
-    f.fill(Area(left, top, 40, 24), 12, if on { 0x0066cc } else { 0x545458 });
-    f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, WHITE);
+    f.fill(Area(left, top, 40, 24), 12, if on { PRIMARY } else { SELECTED });
+    f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
 }
 
 fn segments(
@@ -111,8 +111,8 @@ impl App {
     pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
         let items = rows(f, x, y, [5, 3, 2]);
         let fields: [(&str, &'static str, &[&str]); 10] = [
+            ("主题", "theme", &preferences::THEMES),
             ("顶部样式", "notch", &["胶囊", "刘海"]),
-            ("主题", "material", &["石墨", "雾银", "靛蓝"]),
             ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
             ("光晕大小", "breath_size", &["小", "中", "大"]),
             ("额度提醒点", "dots", &["隐藏", "显示"]),
@@ -124,7 +124,19 @@ impl App {
         ];
         for (row, (name, key, labels)) in items.into_iter().zip(fields) {
             f.text(Area(row.0 + INSET, row.1, 98, LINE), name, 14, WHITE);
-            segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j));
+            let selected = if key == "theme" { draw::theme() } else { self.option(key) };
+            if key == "theme" {
+                for (i,label) in labels.iter().enumerate() {
+                    let area=Area(row.0+row.2-INSET-294+i as i32*98,row.1+5,96,32);
+                    if selected==i { f.fill(area,9,SELECTED); }
+                    f.fill(Area(area.0+10,area.1+9,14,14),7,[0x17776e,0xffffff,0xa78ace][i]);
+                    f.center(Area(area.0+24,area.1,62,32),*label,
+                        if i==selected { -14 } else { 14 },WHITE);
+                    f.hit(area, Cmd::Preference(key,i));
+                }
+            } else {
+                segments(f, row, labels, selected, |j| Cmd::Preference(key, j));
+            }
         }
     }
 }

@@ -148,8 +148,8 @@ fn options(t: &Value) -> Vec<&str> {
     }
 }
 
-fn panel_size(page: &Page, snapshot: &Value, count: usize, reading: bool) -> i32 {
-    match page {
+fn panel_size(app: &App, count: usize) -> i32 {
+    match &app.page {
         Page::Tasks => panel_height(count),
         Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
         Page::Settings => 534,
@@ -159,15 +159,19 @@ fn panel_size(page: &Page, snapshot: &Value, count: usize, reading: bool) -> i32
         Page::Start(_) => 402,
         Page::Project(_, _, _, true) => 492,
         Page::Project(..) => 402,
-        Page::Detail(k) => resolve(snapshot, k).map_or(274, |t| {
-            if (!history(t).is_empty() && (reading || !pending(t)))
-                || t["historyLoading"] == true && !pending(t)
-            {
-                return 554;
+        Page::Detail(k) => resolve(&app.snapshot, k).map_or(224, |t| {
+            if shows_history(app, t) || (t["historyLoading"] == true && !pending(t)) {
+                // Allocate the cover its own room. The other two themes show
+                // the same scrollable conversation in a shorter desktop panel.
+                return match draw::theme() {
+                    0 => PANEL_MAX,
+                    1 => 468,
+                    _ => 428,
+                };
             }
             let body = expanded_text_height(&disclosure(t));
-            let form = form_height(t);
-            HEAD + 44 + body + 32 + form + FOOT
+            let note = if app.detail_warning(t).is_some() { 28 } else { 0 };
+            DETAIL_HEAD + note + body + 34 + form_height(t, app.draft_lines())
         }),
     }
 }
@@ -237,7 +241,7 @@ impl App {
         let rows = self.task_rows();
         let prompt = prompt::Prompt::new(self);
         let ph = prompt.as_ref().map_or_else(
-            || panel_size(&self.page, &self.snapshot, rows.len(), self.reading),
+            || panel_size(self, rows.len()),
             prompt::Prompt::height,
         );
         let wait = data.iter().filter(|t| pending(t)).count();
@@ -339,11 +343,17 @@ impl App {
         let height = (strip.1 + strip.3).max(panel.map_or(0, |p| p.1 + p.3));
         let mut f = Frame::with_size(d, width, height, strip, panel);
         f.notch = self.dock == Dock::Top && self.option("notch") == 1;
-        f.material = self.option("material");
-        f.hit(strip, Cmd::Toggle);
         if capsule {
-            island::capsule(&mut f, live, show_badge(&self.snapshot), running, wait);
+            // Keep the taskbar label paired with the conversation being read.
+            // Notifications may select a different live row while it is open.
+            let selected = match &self.page {
+                Page::Detail(k) if open => resolve(&self.snapshot, k),
+                _ => None,
+            };
+            f.hit(strip, if selected.is_some() { Cmd::Fold } else { Cmd::Toggle });
+            island::capsule(&mut f, selected.or(live), show_badge(&self.snapshot), running, wait, selected.is_some());
         } else {
+            f.hit(strip, Cmd::Toggle);
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);
             }
@@ -424,6 +434,10 @@ impl App {
             prompt.draw(self, &mut f, x, y);
             return f;
         }
+        if let Page::Detail(key) = &self.page {
+            self.detail(&mut f, x, y, ph, key);
+            return f;
+        }
         let counts = if let Some(agent) = self.scope.filter(|_| self.page == Page::Tasks) {
             let items = || data.iter().filter(|r| r["agent"] == agent);
             [
@@ -438,7 +452,7 @@ impl App {
         match &self.page {
             Page::Tasks => self.tasks(&mut f, x, y, &rows),
             Page::Usage => self.usage(&mut f, x, y, now),
-            Page::Detail(key) => self.detail(&mut f, x, y, ph, key),
+            Page::Detail(_) => unreachable!(),
             Page::Start(agent) | Page::Project(agent, ..) => self.start(&mut f, x, y, agent),
             Page::Settings => self.settings(&mut f, x, y),
             Page::Appearance => self.appearance(&mut f, x, y),
@@ -552,24 +566,10 @@ impl App {
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
                 Page::Project(..) => "独立新会话",
                 Page::Start(_) => "新建会话",
-                Page::Detail(k) => resolve(&self.snapshot, k)
-                    .map(headline)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("会话详情"),
+                Page::Detail(_) => unreachable!(),
                 Page::Tasks => "会话",
             };
-            let linked = matches!(&self.page, Page::Detail(key) if !self.demo()
-            && resolve(&self.snapshot,key).is_some_and(|row| {
-                // A read-only native prompt has a larger primary action below.
-                (row["nativePending"]!=true || self.reading)
-                    && origin_control(f,Area(x+269,top,99,32),row)
-            }));
-            f.text(
-                Area(x + 46, top, if linked { 216 } else { 285 }, 32),
-                title,
-                -16,
-                WHITE,
-            );
+            f.text(Area(x + 46, top, 260, 32), title, -17, WHITE);
         }
         if !self.demo() {
             if matches!(self.page, Page::Usage | Page::Start(_) | Page::Project(..)) {
@@ -585,21 +585,8 @@ impl App {
                     SKY,
                 );
             } else if self.page == Page::Tasks {
-                f.glyph(Area(x + 341, top + 6, 20, 20), "plus", SKY);
-                f.text(Area(x + 364, top, 38, 32), "新建", -13, SKY);
-                f.hit(Area(x + 337, top, 66, 32), Cmd::New);
-            } else if let Page::Detail(k) = &self.page {
-                // A separate conversation is only accessible via the explicit
-                // plus action. The reply editor must never start a session.
-                let cmd = match resolve(&self.snapshot, k) {
-                    Some(t) if can_copy_context(&self.snapshot, t) => Cmd::WithContext(k.clone()),
-                    Some(t) if project_agent(t).is_some() => Cmd::Project(k.clone()),
-                    _ => Cmd::New,
-                };
-                tool(f, x + 371, top, "plus", SKY, cmd);
+                tool(f, x + 369, top, "plus", WHITE, Cmd::New);
             }
-        } else {
-            f.center(Area(x + 334, top, 66, 32), "演示", 12, AMBER);
         }
         tool(
             f,
@@ -694,48 +681,52 @@ impl App {
             let user = s(t, "lastUser").trim();
             let summary = task_summary(t).trim();
             let warning = matches!(s(t, "delivery"), "rejected" | "unknown");
-            let left = x + 62;
-            if i > 0 { f.fill(Area(left, top, W - 82, 1), 0, DIVIDER); }
-            let icon = Area(x + 17, top + 14, 34, 34);
-            f.fill(icon, 11, mix(TILE, island::accent(agent), 0.10));
-            f.logo(Area(x + 22, top + 19, 24, 24), agent, false);
-            // Put the title first. Fall back to user text when no separate
-            // session title exists, without repeating it in the preview.
+            let left = x + 66;
+            if i > 0 { f.fill(Area(left, top, W - 88, 1), 0, DIVIDER); }
+            f.logo(Area(x + 21, top + 18, 30, 30), agent, false);
             let heading = if !user.is_empty() && (title == agent || title == project) {
                 user
             } else { title };
-            f.text(Area(left, top + 10, 314, 23), heading, -16, WHITE);
-            f.center(Area(x + 389, top + 11, 77, 21), age(t), 12, SUBTLE);
-            let context = if project.is_empty() || project == agent || project == heading {
-                agent.to_owned()
-            } else { format!("{agent}  ·  {project}") };
-            f.text(Area(left, top + 34, 318, 19), context, 12, FAINT);
-            f.fill(Area(x + 404, top + 41, 6, 6), 3, ink);
-            f.text(Area(x + 417, top + 33, 51, 21), state, 12, ink);
+            f.text(Area(left, top + 12, 314, 24), heading, -16, WHITE);
+            f.center(Area(x + 387, top + 13, 81, 22), age(t), 12, SUBTLE);
             let preview = if !summary.is_empty() && summary != heading {
                 summary
             } else if user != heading { user } else { "" };
             let preview = preview.chars().take(280).collect::<String>();
             let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-            f.text(Area(left, top + 55, 399, 21), preview, 14, if warning { AMBER } else { 0xdadadf });
+            f.text(Area(left, top + 38, W - 90, 23), preview, 14,
+                if warning { AMBER } else { 0xdadadf });
             f.hit(Area(x + 8, top + 2, W - 16, ROW - 4), Cmd::Open(key.clone()));
-            if let Some(progress) = island_progress(t) {
-                let hue = island::accent(agent);
-                f.fill(Area(left, top + 86, 104, 4), 2, BTN);
-                if progress > 0 {
-                    f.fill(Area(left, top + 86, (104 * progress / 100).max(2), 4), 2, hue);
+
+            // Keep all status detail on one baseline without repeating the
+            // action implied by selecting the row (e.g. "查看请求").
+            let draft = t["delivery"] != "pending" && self.drafts.contains_key(&Page::Detail(key));
+            let progress = island_progress(t);
+            let context = if draft { format!("{agent}  ·  草稿") }
+                else if project.is_empty() || project == agent || project == heading {
+                    agent.to_owned()
+                } else { format!("{agent}  ·  {project}") };
+            let linked = !self.demo() && origin_control(f, Area(x + 263, top + 64, 106, 30), t);
+            let compact = linked && progress.is_some();
+            f.text(Area(left, top + 68, if compact { 93 } else { 158 }, 22), context, 12,
+                if draft { AMBER } else { FAINT });
+            if let Some(p) = progress {
+                let (start, width) = if compact { (x + 166, 49) } else { (x + 230, 82) };
+                f.fill(Area(start, top + 77, width, 4), 2, BTN);
+                if p > 0 {
+                    f.fill(Area(start, top + 77, (width * p / 100).max(2), 4), 2, SKY);
                 }
                 if show_badge(&self.snapshot) {
-                    f.text(Area(left + 112, top + 77, 72, 21), format!("{progress}%"), 12, FAINT);
+                    f.text(Area(start + width + 6, top + 68, 42, 22), format!("{p}%"), 12, FAINT);
                 }
             }
-            if !self.demo() { origin_control(f, Area(x + 265, top + 75, 105, 27), t); }
-            let draft = t["delivery"] != "pending" && self.drafts.contains_key(&Page::Detail(key));
-            let action = if draft { "草稿" } else { card_action(t) };
-            if !matches!(action, "查看详情" | "查看对话" | "已提交") {
-                f.center(Area(x + 376, top + 75, 72, 26), action, 12, if draft { AMBER } else { SKY });
-            }
-            f.glyph(Area(x + 450, top + 81, 14, 14), "right", FAINT);
+            let state = match card_action(t) {
+                action @ ("已排队" | "发送中" | "连接中") => action,
+                _ => state,
+            };
+            f.fill(Area(x + 384, top + 76, 6, 6), 3, ink);
+            f.text(Area(x + 397, top + 68, 51, 22), state, 12, if pending(t) { ink } else { FAINT });
+            f.glyph(Area(x + 451, top + 72, 14, 14), "right", SUBTLE);
         }
     }
 
@@ -974,7 +965,7 @@ impl App {
             if i > 0 { f.fill(Area(x + 30, top, 424, 1), 0, BTN); }
             f.text(Area(x + 30, top, 148, 42), label, 14, WHITE);
             f.fill(Area(x + 414, top + 9, 40, 24), 12, if on { PRIMARY } else { SELECTED });
-            f.fill(Area(x + if on { 432 } else { 416 }, top + 11, 20, 20), 10, WHITE);
+            f.fill(Area(x + if on { 432 } else { 416 }, top + 11, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
             f.hit(Area(x + 18, top + 1, 448, 40), cmd);
             if i != 0 {
                 let a = Area(x + 302, top + 5, 98, 32);
@@ -1372,30 +1363,6 @@ impl App {
         {
             f.text(Area(x + 54, y + 6, 170, 32), "开启本机观察", 13, MINT);
             f.hit(Area(x + 50, y + 6, 104, 32), Cmd::Watch);
-        } else if let Page::Detail(k) = &self.page {
-            if let Some(t) = resolve(&self.snapshot, k) {
-                let failure = matches!(s(t, "nativeOpen"), "rejected" | "unknown");
-                let note = s(t, "nativeHint");
-                if failure && !note.is_empty() {
-                    let area = Area(x + 53, y + 7, span, 30);
-                    f.text(area, note, 12, AMBER);
-                    f.hit(area, Cmd::Notice(note.into()));
-                } else if matches!(s(t, "status"), "stale" | "done" | "error")
-                    && t["delivery"] != "pending"
-                    && (!can_draft(t) || local_composer(t))
-                    && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
-                {
-                    f.text(Area(x + 53, y + 7, 130, 30), "从列表移除", 12, FAINT);
-                    f.hit(Area(x + 49, y + 7, 98, 30), Cmd::Dismiss(k.clone()));
-                } else if n(t, "tokens") > 0 {
-                    f.text(
-                        Area(x + 53, y + 7, span, 30),
-                        format!("{} tokens", token_text(n(t, "tokens"))),
-                        12,
-                        FAINT,
-                    );
-                }
-            }
         } else if self.page == Page::Tasks && !paged {
             f.text(Area(x + 50, y + 6, 130, 32), "设置", 13, FAINT);
             f.hit(Area(x + 43, y + 6, 50, 32), Cmd::Settings);
@@ -1551,7 +1518,83 @@ impl App {
         }
     }
 
+    // Keep all secondary actions bound to the same session and request as
+    // the visible transcript. The popup never includes a decision or a send.
+    pub(super) fn detail_actions(&self, key: &Target) -> Vec<(String, Cmd)> {
+        if !self.expanded || self.hidden || self.page != Page::Detail(key.clone()) {
+            return Vec::new();
+        }
+        let Some(t) = resolve(&self.snapshot, key) else { return Vec::new() };
+        let mut items: Vec<(String, Cmd)> = Vec::new();
+        if !self.demo() {
+            if let Some(link) = native_link(t) {
+                items.push(("回到原会话".into(), Cmd::Jump(link)));
+            }
+        }
+        if shows_history(self, t) {
+            if latest_reply(t).is_some() {
+                items.push(("复制最新回复".into(), Cmd::Export(key.clone(), false)));
+                items.push(("导出最新回复…".into(), Cmd::Export(key.clone(), true)));
+            }
+            let toggle = if self.chat.source { "预览 Markdown" } else { "查看 Markdown 原文" };
+            items.push((toggle.into(), Cmd::Markdown(key.clone(), !self.chat.source)));
+            if history_request(t, true).is_some() {
+                items.push(("加载更早消息".into(), Cmd::LoadEarlier(key.clone())));
+            }
+            items.push(("回到最新消息".into(), Cmd::Latest(key.clone())));
+        }
+        if !self.demo() {
+            let new = if can_copy_context(&self.snapshot, t) {
+                ("带上下文新建会话…", Cmd::WithContext(key.clone()))
+            } else if project_agent(t).is_some() {
+                ("在此项目新建会话…", Cmd::Project(key.clone()))
+            } else {
+                ("新建会话…", Cmd::New)
+            };
+            items.push((new.0.into(), new.1));
+        }
+        let identity = [s(t, "sessionId"), s(t, "sourceId"), s(t, "id")]
+            .into_iter().find(|v| !v.is_empty()).unwrap_or("");
+        let mut info = format!(
+            "{}  ·  {}\r\n{}\r\n{}\r\n\r\n会话  {}\r\n\r\n{}",
+            s(t, "agent"), s(t, "project"), headline(t), s(t, "cwd"), identity, s(t, "summary"),
+        );
+        if n(t, "tokens") > 0 {
+            info.push_str(&format!("\r\n{} tokens", token_text(n(t, "tokens"))));
+        }
+        if !s(t, "historyHint").is_empty() {
+            info.push_str("\r\n");
+            info.push_str(s(t, "historyHint"));
+        }
+        items.push(("会话信息…".into(), Cmd::Notice(info)));
+        items.push(("用量与接入".into(), Cmd::Usage));
+        items.push(("设置…".into(), Cmd::Settings));
+        let pin = if self.pinned { "取消固定" } else { "固定窗口" };
+        items.push((pin.into(), Cmd::Pin));
+        items.push(("收起窗口".into(), Cmd::Fold));
+        if matches!(s(t, "status"), "stale" | "done" | "error")
+            && t["delivery"] != "pending" && (!can_draft(t) || local_composer(t))
+            && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
+        {
+            items.push(("从列表移除".into(), Cmd::Dismiss(key.clone())));
+        }
+        items
+    }
+
+    fn detail_warning<'a>(&'a self, t: &'a Value) -> Option<(&'a str, u32)> {
+        if !self.error.is_empty() {
+            Some((&self.error, RED))
+        } else if matches!(s(t, "nativeOpen"), "rejected" | "unknown")
+            && !s(t, "nativeHint").is_empty()
+        {
+            Some((s(t, "nativeHint"), AMBER))
+        } else {
+            None
+        }
+    }
+
     fn detail(&self, f: &mut Frame, x: i32, y: i32, ph: i32, key: &Target) {
+        tool(f, x + 12, y + 14, "back", WHITE, Cmd::Back);
         let Some(t) = resolve(&self.snapshot, key) else {
             f.text(
                 Area(x + 20, y + 66, W - 40, 28),
@@ -1571,135 +1614,73 @@ impl App {
             }
             return;
         };
-        let (label, color, _) = status(t);
         let relay = s(t, "relay");
         let editable = can_draft(t);
-        let meta = y + HEAD;
+        let chat = shows_history(self, t);
         let agent = s(t, "agent");
-        f.logo(Area(x + 18, meta + 9, 22, 22), agent, true);
-        f.text(Area(x + 49, meta + 6, 93, 28), agent, -13, WHITE);
-        f.fill(Area(x + 151, meta + 17, 7, 7), 4, color);
-        f.text(Area(x + 164, meta + 6, 56, 28), label, 12, color);
-        let has_chat = !history(t).is_empty();
-        if pending(t) && has_chat {
-            f.text(
-                Area(x + 232, meta + 6, 120, 28),
-                if self.reading {
-                    "返回当前请求  ›"
-                } else {
-                    "历史消息  ›"
-                },
-                12,
-                SKY,
-            );
-            f.hit(
-                Area(x + 224, meta + 6, 123, 28),
-                Cmd::HistoryView(key.clone()),
-            );
+        let cover = draw::theme() == 0 && chat && !pending(t);
+        let mut top = y + if cover { COVER_HEIGHT } else { DETAIL_HEAD };
+        if cover {
+            f.cover = Some(Area(x, y, W, COVER_HEIGHT));
+            f.text(Area(x + 24, top - 53, W - 48, 36), headline(t), -22, WHITE);
         }
-        f.center(Area(x + 363, meta + 6, 105, 28), "会话信息  ›", 12, FAINT);
-        let full = s(t, "sessionId");
-        let path = s(t, "cwd");
-        let origin = if full.is_empty() {
-            s(t, "sourceId")
+        tool(f, x + W - 51, y + 14, "more", WHITE, Cmd::DetailMenu(key.clone()));
+
+        // Hovering a meter temporarily replaces the header only. This leaves
+        // the native editor, caret, selection, and scroll position untouched.
+        if let Some(name) = self.preview {
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+            self.preview_quota(f, x + 55, y + 8, name, now);
+            f.hit(Area(x + 55, y + 8, 347, 44), Cmd::Usage);
         } else {
-            full
-        };
-        let info = format!(
-            "{agent}  ·  {}\r\n{}\r\n{path}\r\n\r\n会话  {}\r\n\r\n{}",
-            s(t, "project"),
-            headline(t),
-            if origin.is_empty() {
-                s(t, "id")
-            } else {
-                origin
-            },
-            s(t, "summary")
-        );
-        f.hit(Area(x + 358, meta + 4, 112, 32), Cmd::Notice(info));
-        let top = meta + 42;
-        let foot = y + ph - FOOT;
-        let form = foot - form_height(t);
-        if has_chat && (self.reading || !pending(t)) {
-            let end = if pending(t) { foot - 60 } else { form };
-            f.fill(Area(x + 17, top, W - 34, end - top - 12), 14, TILE);
-            let count = history(t).len();
-            let earlier = history_request(t, true).is_some();
-            let label = if t["historyLoading"] == true {
-                "读取中…".into()
-            } else if earlier {
-                "更早消息".into()
-            } else if count >= 256 {
-                "最近 256 条".into()
-            } else {
-                format!("{count} 条消息")
+            let feedback = match self.feedback {
+                Some(Feedback::Markdown) => "已复制",
+                Some(Feedback::Saved) => "已保存",
+                _ if t["historyLoading"] == true => "读取中…",
+                _ if chat && self.chat.source => "原文",
+                _ if pending(t) => status(t).0,
+                _ => "",
             };
-            let note = s(t, "historyHint");
-            let info = if !note.is_empty() && !earlier {
-                format!("{count} 条  ⓘ")
+            let history_link = pending(t) && !chat && !history(t).is_empty();
+            let right = if history_link { 333 } else if !feedback.is_empty() { 358 } else { 423 };
+            if draw::theme() == 1 {
+                f.text(Area(x + 53, y + 12, right - 53, 36), headline(t), -18, WHITE);
             } else {
-                label
-            };
-            f.text(
-                Area(x + 29, top + 3, 90, 29),
-                info,
-                12,
-                if earlier || !note.is_empty() {
-                    SKY
+                f.logo(Area(x + 52, y + 16, 28, 28), agent, false);
+                let subtitle = if cover || self.dock == Dock::Taskbar {
+                    age(t)
+                } else if headline(t) != agent {
+                    headline(t).to_owned()
                 } else {
-                    FAINT
-                },
-            );
-            if earlier {
-                f.hit(Area(x + 23, top + 3, 91, 29), Cmd::LoadEarlier(key.clone()));
-            } else if !note.is_empty() {
-                f.hit(Area(x + 23, top + 3, 91, 29), Cmd::Notice(note.into()));
+                    String::new()
+                };
+                let label = if subtitle.is_empty() {
+                    agent.to_owned()
+                } else {
+                    format!("{agent}  ·  {subtitle}")
+                };
+                f.text(Area(x + 91, y + 12, right - 91, 36), label, -16, WHITE);
             }
-            f.fill(Area(x + 114, top + 5, 106, 25), 7, BASE);
-            for (i, label) in ["预览", "原文"].into_iter().enumerate() {
-                let raw = i == 1;
-                let box_area = Area(x + 116 + i as i32 * 51, top + 7, 51, 21);
-                let active = self.chat.source == raw;
-                if active {
-                    f.fill(box_area, 5, SELECTED);
-                }
-                f.center(box_area, label, 12, if active { WHITE } else { FAINT });
-                f.hit(
-                    Area(box_area.0, top + 3, 51, 29),
-                    Cmd::Markdown(key.clone(), raw),
-                );
+            if history_link {
+                let area = Area(x + 340, y + 14, 84, 32);
+                f.center(area, "历史消息", 13, SKY);
+                f.hit(area, Cmd::HistoryView(key.clone()));
+            } else if !feedback.is_empty() {
+                f.center(Area(x + 362, y + 14, 64, 32), feedback, 12, FAINT);
             }
-            if latest_reply(t).is_some() {
-                for (i, (label, ack)) in [
-                    ("复制回复", Feedback::Markdown),
-                    ("导出", Feedback::Saved),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let a = Area(x + 226 + i as i32 * 76, top + 3, 76, 29);
-                    let ok = self.feedback.as_ref() == Some(&ack);
-                    f.center(
-                        a,
-                        if ok {
-                            if i == 0 {
-                                "已复制 ✓"
-                            } else {
-                                "已保存 ✓"
-                            }
-                        } else {
-                            label
-                        },
-                        12,
-                        if ok { MINT } else { SKY },
-                    );
-                    f.hit(a, Cmd::Export(key.clone(), i == 1));
-                }
-            }
-            f.center(Area(x + 381, top + 3, 78, 29), "最新 ↓", 12, SKY);
-            f.hit(Area(x + 381, top + 3, 78, 29), Cmd::Latest(key.clone()));
-            f.fill(Area(x + 29, top + 34, W - 58, 1), 0, DIVIDER);
-            f.chat = Some(Area(x + 30, top + 45, W - 60, end - top - 64));
+        }
+        if let Some((note, ink)) = self.detail_warning(t) {
+            let area = Area(x + 24, top - 4, W - 48, 26);
+            f.text(area, note, 13, ink);
+            f.hit(area, Cmd::Notice(note.into()));
+            top += 28;
+        }
+        let foot = y + ph;
+        let lines = self.draft_lines();
+        let form = foot - form_height(t, lines);
+        if chat {
+            let end = if pending(t) { foot - 60 } else { form };
+            f.chat = Some(Area(x + 24, top, W - 48, end - top - 16));
             if pending(t) {
                 f.button(
                     Area(x + 326, foot - 52, 137, 34),
@@ -1801,67 +1782,77 @@ impl App {
             FAINT
         };
         if editable {
-            f.fill(
-                Area(x + 17, form, W - 34, 108),
-                16,
-                BTN,
-            );
-            f.fill(Area(x + 18, form + 1, W - 36, 106), 15, INPUT);
-            let show_note = matches!(s(t, "delivery"), "unknown" | "rejected")
-                || !s(t, "verifyError").is_empty() || matches!(relay, "resume" | "queue");
-            if show_note {
-                let note_area = Area(x + 29, form + 4, W - 58, 22);
+            let extra = (lines - 1) * 22;
+            let field = form + composer_note_height(t);
+            if field > form {
+                let verify = verify_command(t).is_some() && matches!(relay, "resume" | "queue");
+                let note_area = Area(x + 24, form - 4, W - 48 - if verify { 113 } else { 0 }, 24);
                 f.text(note_area, hint, 12, hint_color);
                 f.hit(note_area, Cmd::Notice(hint.into()));
+                if verify {
+                    let link = Area(x + W - 129, form - 6, 105, 27);
+                    f.center(link, "连接原会话  ›", 12, SKY);
+                    f.hit(link, Cmd::Verify(key.clone()));
+                }
             }
-            let inset = if show_note { 30 } else { 11 };
-            f.input = Some(Area(x + 29, form + inset, W - 58, 65 - inset));
-            let button_y = form + 68;
-            if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
-                f.text(Area(x + 30, button_y, 175, 31), "连接原会话  ›", 12, SKY);
-                f.hit(Area(x + 27, button_y, 110, 31), Cmd::Verify(key.clone()));
-            }
-            if relay == "verifying" {
-                f.center(Area(x + 326, button_y, 128, 32), "连接中…", 13, FAINT);
-            } else if relay == "verify" {
-                f.button(
-                    Area(x + 326, button_y, 128, 32),
-                    "连接原会话",
-                    BASE,
-                    MINT,
-                    Cmd::Verify(key.clone()),
-                );
+            let left = if draw::theme() == 2 {
+                f.fill(Area(x + 23, field, W - 46, 1), 0, DIVIDER);
+                f.glyph(Area(x + 24, field + 18, 20, 20), "reply", FAINT);
+                57
             } else {
-                let title = match relay {
-                    "enqueue" | "desktop" => "发到原会话",
-                    "resume" => "继续原会话",
-                    "queue" => "排队回复",
-                    "steer" => "追加指令",
-                    _ if t["status"] == "done" => "发送下一条",
-                    _ => "提交回答",
-                };
-                send_button(f, x + 326, button_y, title, Cmd::Send(self.page.clone()));
+                let radius = if draw::theme() == 0 { 26 } else { 16 };
+                f.fill(Area(x + 16, field, W - 32, 52 + extra), radius, BTN);
+                f.fill(Area(x + 17, field + 1, W - 34, 50 + extra), radius - 1, INPUT);
+                34
+            };
+            let action_space = if matches!(relay, "verify" | "verifying") { 137 } else { 70 };
+            f.input = Some(Area(x + left, field + 15, W - left - action_space, 24 + extra));
+            let button_y = field + 9 + extra;
+            if relay == "verifying" {
+                f.center(Area(x + W - 128, button_y, 104, 34), "连接中…", 13, FAINT);
+            } else if relay == "verify" {
+                f.button(Area(x + W - 128, button_y, 104, 34), "连接原会话",
+                    BASE, MINT, Cmd::Verify(key.clone()));
+            } else {
+                let action = Area(x + W - 58, button_y, 34, 34);
+                f.fill(action, 17, PRIMARY);
+                f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", ON_PRIMARY);
+                f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
             }
         } else {
-            f.text(Area(x + 20, form + 8, W - 40, 34), hint, 12, hint_color);
+            f.text(Area(x + 24, form + 6, W - 48, 34), hint, 13, hint_color);
         }
     }
 }
-fn form_height(t: &Value) -> i32 {
+
+const DETAIL_HEAD: i32 = 64;
+const COVER_HEIGHT: i32 = 162;
+fn shows_history(app: &App, t: &Value) -> bool {
+    !history(t).is_empty() && (app.reading || !pending(t))
+}
+
+fn composer_note_height(t: &Value) -> i32 {
+    if matches!(s(t, "delivery"), "unknown" | "rejected")
+        || !s(t, "verifyError").is_empty()
+        || matches!(s(t, "relay"), "resume" | "queue")
+    { 28 } else { 0 }
+}
+
+fn form_height(t: &Value, lines: i32) -> i32 {
     if t["delivery"] == "pending" {
         60
     } else if local_composer(t) {
         138
     } else if can_draft(t) {
-        120
+        68 + 22 * (lines - 1) + composer_note_height(t)
     } else {
         60
     }
 }
 fn send_button(f: &mut Frame, x: i32, y: i32, label: &str, cmd: Cmd) {
     f.fill(Area(x, y, 128, 32), 9, PRIMARY);
-    f.glyph(Area(x + 13, y + 7, 18, 18), "send", WHITE);
-    f.center(Area(x + 30, y, 88, 32), label, -13, WHITE);
+    f.glyph(Area(x + 13, y + 7, 18, 18), "send", ON_PRIMARY);
+    f.center(Area(x + 30, y, 88, 32), label, -13, ON_PRIMARY);
     f.hit(Area(x, y, 128, 32), cmd);
 }
 impl App {
@@ -1885,8 +1876,8 @@ impl App {
             let a = Area(9, y, 149, 38);
             if i == tab { f.fill(a, 8, PRIMARY); }
             f.fill(Area(17, y + 7, 24, 24), 6, color);
-            f.glyph(Area(20, y + 10, 18, 18), icon, WHITE);
-            f.text(Area(50, y, 104, 38), label, if i == tab { -14 } else { 14 }, WHITE);
+            f.glyph(Area(20, y + 10, 18, 18), icon, ON_COLOR);
+            f.text(Area(50, y, 104, 38), label, if i == tab { -14 } else { 14 }, if i == tab { ON_PRIMARY } else { WHITE });
             f.hit(a, Cmd::Preference("section", i));
         }
         f.text(Area(20, 516, 132, 28), concat!("版本 ", env!("CARGO_PKG_VERSION")), 12, FAINT);

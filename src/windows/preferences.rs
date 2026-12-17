@@ -16,6 +16,17 @@ pub(super) struct Preferences {
     pressed: Option<Cmd>,
 }
 
+pub(super) const THEMES: [&str;3] = ["湖光", "瓷白", "暮色"];
+const IDS: [&str;3] = ["lake", "porcelain", "twilight"];
+
+fn selected(value: Option<&str>) -> usize {
+    IDS.iter().position(|&id| Some(id) == value.map(str::trim)).unwrap_or(2)
+}
+
+fn theme_path() -> Option<std::path::PathBuf> {
+    Some(path()?.with_file_name("theme-v1"))
+}
+
 fn path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentHub").join("appearance-v1"))
 }
@@ -35,10 +46,34 @@ impl Preferences {
                 values.copy_from_slice(&v);
             }
         }
+        // Keep the previous four opacity/motion choices unchanged on upgrade.
+        let saved = if smoke { None } else {
+            theme_path().and_then(|p| std::fs::read_to_string(p).ok())
+        };
+        draw::set_theme(selected(saved.as_deref()));
         Self{hwnd:null_mut(),tab:0,values,smoke,dpi:96,pressed:None}
     }
 }
 impl App {
+    pub(super) unsafe fn choose_theme(&mut self, index:usize) {
+        let Some(id) = IDS.get(index) else {return};
+        if !self.prefs.smoke {
+            let write = theme_path().ok_or_else(||std::io::Error::other("无本地配置目录"))
+                .and_then(|p| {
+                    std::fs::create_dir_all(p.parent().unwrap())?;
+                    std::fs::write(p, id.as_bytes())
+                });
+            if let Err(e) = write { self.error=format!("无法保存主题 · {e}"); }
+        }
+        draw::set_theme(index);
+        if !self.prefs.hwnd.is_null() {
+            let dark = i32::from(index != 1);
+            DwmSetWindowAttribute(self.prefs.hwnd, 20, &dark, size_of::<i32>() as u32);
+        }
+        // Only repaint. Never navigate, resubmit a draft, or reload history.
+        self.refresh();
+        for hwnd in [self.input, self.detail, self.chat.hwnd] { invalidate(hwnd); }
+    }
     pub(super) unsafe fn show_settings(&mut self) {
         self.fold();
         self.refresh();
@@ -58,7 +93,7 @@ impl App {
         }
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null(){self.page(Page::Settings);self.refresh();return}
-        let enabled = 1i32;
+        let enabled = i32::from(draw::theme()!=1);
         // Immersive dark caption, with the system default on older builds.
         DwmSetWindowAttribute(hwnd, 20, &enabled, size_of::<i32>() as u32);
         ShowWindow(hwnd,SW_RESTORE);
@@ -139,5 +174,19 @@ impl App {
         }
         self.paint_settings();
         true
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    #[test]
+    fn existing_opacity_settings_do_not_determine_the_theme() {
+        for (i,id) in IDS.iter().enumerate() {
+            assert_eq!(selected(Some(id)),i);
+        }
+        for invalid in [None, Some(""), Some("material"), Some("5")] {
+            assert_eq!(selected(invalid),2);
+        }
     }
 }

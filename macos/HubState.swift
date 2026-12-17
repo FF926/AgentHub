@@ -22,6 +22,13 @@ enum Page: Equatable {
 
 @MainActor final class HubState: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
+    @Published private(set) var theme = HubTheme.saved()
+    func chooseTheme(_ choice: HubTheme, persist: Bool = true) {
+        if persist { UserDefaults.standard.set(choice.rawValue, forKey: HubTheme.storageKey) }
+        guard theme != choice else { return }
+        theme = choice
+        layout()
+    }
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false {
@@ -127,9 +134,14 @@ enum Page: Equatable {
     @Published var topBand: TopBand?
     @Published var cardHeight: CGFloat = 480
     @Published var panelWidth: CGFloat = 482
+    var coverHeight: CGFloat { min(132, max(82, cardHeight * 0.23)) }
     var preview: AgentInfo? {
         guard !expanded, let name = hoverAgent else { return nil }
         return snapshot.stripAgents.first { $0.agent == name }
+    }
+    var focusedConversation: Session? {
+        guard expanded, case .detail(let key) = page else { return nil }
+        return snapshot.find(key)
     }
     var strip: StripMetrics { StripMetrics(snapshot) }
     var stripWidth: CGFloat { strip.width }

@@ -19,7 +19,7 @@ extension IslandActivity.Phase {
         case .running: return .running
         case .question: return .sky
         case .approval: return .honey
-        case .done: return Color(rgb: 0x8cf18e)
+        case .done: return .running
         }
     }
 
@@ -86,7 +86,7 @@ struct IslandChip: View {
                     }
                     .foregroundColor(activity.phase.tint)
                     Text(caption).font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.white.opacity(0.85))
+                        .foregroundColor(.primary.opacity(0.85))
                 }
                 .lineLimit(1).minimumScaleFactor(0.74)
                 Spacer(minLength: 0)

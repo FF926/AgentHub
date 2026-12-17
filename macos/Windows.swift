@@ -224,6 +224,7 @@ struct PanelReveal: Shape {
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "AgentHub 设置"
+            window.appearance = NSAppearance(named: hub.theme == .porcelain ? .aqua : .darkAqua)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: SettingsPane(hub: hub))
             window.minSize = NSSize(width: 700, height: 460)
@@ -358,6 +359,9 @@ struct PanelReveal: Shape {
     }
 
     func place() {
+        let style: NSAppearance.Name = hub.theme == .porcelain ? .aqua : .darkAqua
+        if preferences?.appearance?.name != style { preferences?.appearance = NSAppearance(named: style) }
+        if panel.appearance?.name != style { panel.appearance = NSAppearance(named: style) }
         watchOutsideClicks()
         onChange()
         guard !asleep, !panel.draggingHUD, let screen = preferredScreen ?? defaultDisplay() else { return }
@@ -394,10 +398,11 @@ struct PanelReveal: Shape {
             let count = hub.listRows.count
             desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row)
         case .detail(let key):
+            width = min(available, hub.theme.detailWidth)
             if let item = hub.snapshot.find(key) {
                 let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
                 if item.externalAgy || item.originalDesktop || item.history?.isEmpty == false || item.historyLoading == true {
-                    desired = 550
+                    desired = hub.theme.detailHeight(width: width)
                 } else if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
                     desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
                 } else { desired = 512 }

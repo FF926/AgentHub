@@ -623,9 +623,91 @@ private func signalChange() { changes.add(data: 1) }
                                                               effectiveRange: nil) as? NSParagraphStyle,
                   let block = style.textBlocks.first as? NSTextTableBlock,
                   block.startingColumn == 1 else { throw fail }
+            document.setSelectedRange(anchor)
+            for theme in HubTheme.allCases {
+                renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, theme: theme)
+                guard NSEqualRanges(document.selectedRange(), anchor),
+                      (document.string as NSString).substring(with: anchor) == "东 │ 西" else { throw fail }
+            }
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, source: true)
             guard document.string.contains(message.text) else { throw fail }
         }
+    }
+
+    /// Same inert fixture in each style. Capture only the presentation in
+    /// memory, never the desktop or a real user's conversation.
+    private func checkThemes(_ key: RequestKey, in panel: FloatingPanel) throws {
+        let fail = HubClient.Failure(message: "主题切换、会话草稿或湖光资源异常。")
+        guard hub.snapshot.demo, hub.page == .detail(key), HubTheme.scenery?.isValid == true else { throw fail }
+        let previous = hub.snapshot, original = hub.theme
+        let priorSize = NSSize(width: hub.panelWidth, height: hub.cardHeight)
+        let priorDraft = hub.drafts[key]
+        defer {
+            hub.chooseTheme(original, persist: false)
+            hub.panelWidth = priorSize.width
+            hub.cardHeight = priorSize.height
+            hub.receive(previous, alert: false)
+            hub.drafts[key] = priorDraft
+            panel.appearance = nil
+        }
+
+        var summary = "水面共新增 1.9 km²，主要集中在北侧河口。\n\n"
+        let data = [["区域", "新增面积", "状态"], ["西岸", "0.7 km²", "已核实"],
+                    ["北侧河口", "1.2 km²", "待复核"]]
+        var cells = [[[Int]]]()
+        for row in data {
+            var offsets = [[Int]]()
+            for value in row {
+                if !offsets.isEmpty { summary += " │ " }
+                let start = summary.utf16.count
+                summary += value
+                offsets.append([start, summary.utf16.count])
+            }
+            cells.append(offsets)
+            summary += "\n"
+        }
+        summary += "\n湖区变化.md"
+        let styles = [["start": 5, "len": 7, "style": 1],
+                      ["start": summary.utf16.count - 7, "len": 7, "style": 4]]
+        let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells]]
+        let history: [String: Any] = ["role": "assistant", "at": 0, "text": summary, "md": md]
+        let fields: [String: Any] = [
+            "id": key.id, "request": key.request, "agent": "Antigravity", "project": "湖区变化监测",
+            "title": "两期影像的水面变化", "status": "done", "cwd": "", "summary": "",
+            "detail": "", "options": [], "history": [history], "canText": true, "canReply": true,
+            "readonly": false, "step": 0, "total": 0, "quota": 0, "tokens": 0, "updated": 0
+        ]
+        let row = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
+        hub.receive(Snapshot(sessions: [row], notice: "", revision: previous.revision, demo: true, watching: false),
+                    alert: false)
+        let draft = "把变化最明显的区域标在地图上。"
+        hub.drafts[key] = draft
+        let host = HUDHost(rootView: HUD(hub: hub))
+        host.usePanelGeometry()
+        panel.contentView = host
+        for theme in HubTheme.allCases {
+            hub.chooseTheme(theme, persist: false)
+            hub.panelWidth = min(610, theme.detailWidth)
+            hub.cardHeight = theme.detailHeight(width: hub.panelWidth)
+            panel.appearance = NSAppearance(named: theme == .porcelain ? .aqua : .darkAqua)
+            panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
+            host.layoutSubtreeIfNeeded()
+            guard host.bounds.width == hub.panelWidth, hub.theme == theme, hub.expanded,
+                  hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
+            guard FeedbackChecks.useSnapshot,
+                  let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { continue }
+            // TextKit finishes anchoring on the next main queue turn.
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.09))
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let path = URL(fileURLWithPath: file).deletingLastPathComponent()
+                .appendingPathComponent("agenthub-mac-theme-\(theme.rawValue).png")
+            if let bytes = rep.representation(using: .png, properties: [:]) {
+                try? bytes.write(to: path, options: .atomic)
+            }
+        }
+        print("AgentHub macOS three themes, bundled cover, active thread and draft continuity passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
@@ -748,6 +830,7 @@ private func signalChange() { changes.add(data: 1) }
         // Verify that a literal separator, emoji and a long field survive
         // TextKit layout and switching between rendered and source text.
         try checkTableRendering(scroll, renderer, document)
+        try checkThemes(agy.key, in: panel)
         print("AgentHub macOS Markdown formatting and source round trip passed")
         hub.collapse()
         let cleared = try HubClient.snapshot()

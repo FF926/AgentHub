@@ -1,35 +1,137 @@
+import AppKit
 import SwiftUI
 
-/// Shared material for the strip, the inbox, compact notices and decisions.
+/// The three designs are local presentation preferences. A theme change must
+/// not re-open a thread or send an operation through a provider's bridge.
+enum HubTheme: Int, CaseIterable, Identifiable {
+    case lake = 0, porcelain, dusk
+
+    var id: Int { rawValue }
+    static let storageKey = "appearanceThemeV1"
+    static func saved(in defaults: UserDefaults = .standard) -> HubTheme {
+        guard let raw = defaults.object(forKey: storageKey) as? Int else { return .dusk }
+        return HubTheme(rawValue: raw) ?? .dusk
+    }
+    var name: String {
+        switch self {
+        case .lake: return "湖光"
+        case .porcelain: return "瓷白"
+        case .dusk: return "暮色"
+        }
+    }
+    var scheme: ColorScheme { self == .porcelain ? .light : .dark }
+    var backdrop: Color {
+        switch self {
+        case .lake: return Color(rgb: 0x101f26)
+        case .porcelain: return Color(rgb: 0xf6f9fe)
+        case .dusk: return Color(rgb: 0x22212d)
+        }
+    }
+    var base: Color {
+        switch self {
+        case .lake: return Color(rgb: 0x0c171e)
+        case .porcelain: return Color(rgb: 0xffffff)
+        case .dusk: return Color(rgb: 0x191920)
+        }
+    }
+    var send: Color {
+        switch self {
+        case .lake: return Color(rgb: 0x9df1cc)
+        case .porcelain: return Color(rgb: 0x0066ee)
+        case .dusk: return Color(rgb: 0xf8f8fb)
+        }
+    }
+    var detailWidth: CGFloat { self == .dusk ? 586 : 478 }
+    func detailHeight(width: CGFloat) -> CGFloat {
+        switch self {
+        case .lake: return 554
+        case .porcelain: return 450
+        case .dusk: return width < 560 ? 468 : 402
+        }
+    }
+    var ink: Color { self == .porcelain ? Color(rgb: 0x131722) : Color(rgb: 0xf7f8fa) }
+
+    /// This is bundled decorative artwork. Never fetch session attachments
+    /// from the network or represent the scenery as an agent's output.
+    @MainActor static let scenery: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "Lake", withExtension: "jpg"),
+              let image = NSImage(contentsOf: url), image.isValid else { return nil }
+        return image
+    }()
+}
+
+/// One clipped material below the content. The photographic portion sits
+/// entirely inside the header so a transcript never scrolls over imagery.
+@MainActor
 struct HubSurface: View {
-    let material: Int
+    let theme: HubTheme
     var accent: Color? = nil
+    var coverHeight: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
-    static func strip(_ material: Int) -> Color {
-        switch material {
-        case 1: return Color(rgb: 0x242c36)
-        case 2: return Color(rgb: 0x151932)
-        default: return .shell
-        }
-    }
-
-    private var colors: [Color] {
-        switch material {
-        case 1: return [Color(rgb: 0x303947), Color(rgb: 0x161d27)]
-        case 2: return [Color(rgb: 0x222948), Color(rgb: 0x101527)]
-        default: return [Color(rgb: 0x242426), .shell]
-        }
-    }
-
-    var body: some View {
-        let glass = material == 1 && !opaque
+    private var light: Color { accent ?? Color(rgb: 0xb99aea) }
+    private var wash: some View {
         ZStack {
-            if glass { Rectangle().fill(.ultraThinMaterial) }
-            LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-                .opacity(glass ? 0.82 : 1)
-            if let accent {
-                RadialGradient(colors: [accent.opacity(0.13), .clear], center: .topLeading, startRadius: 0, endRadius: 355)
+            RadialGradient(colors: [light.opacity(0.31), .clear],
+                           center: UnitPoint(x: 0.12, y: 0.03), startRadius: 0, endRadius: 244)
+            RadialGradient(colors: [Color(rgb: 0xff9b94).opacity(0.34), .clear],
+                           center: UnitPoint(x: 0.01, y: 0.02), startRadius: 0, endRadius: 118)
+        }
+    }
+    var body: some View {
+        ZStack(alignment: .top) {
+            LinearGradient(colors: [theme.backdrop, theme.base],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if theme == .lake, coverHeight > 0, let image = HubTheme.scenery {
+                GeometryReader { geometry in
+                    Image(nsImage: image).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: coverHeight)
+                        .clipped()
+                        .overlay(LinearGradient(colors: [.black.opacity(0.68), .black.opacity(0.28), theme.backdrop],
+                                                startPoint: .top, endPoint: .bottom))
+                        .accessibilityHidden(true)
+                }
+            } else if !opaque {
+                if theme == .dusk {
+                    wash
+                } else {
+                    RadialGradient(colors: [(theme == .lake ? Color(rgb: 0x3fada1) : Color(rgb: 0x8dc1fc))
+                        .opacity(theme == .lake ? 0.18 : 0.12), .clear],
+                        center: .topLeading, startRadius: 0, endRadius: 345)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+struct ThemeChoices: View {
+    @ObservedObject var hub: HubState
+    var body: some View {
+        HStack(spacing: 12) {
+            ForEach(HubTheme.allCases) { theme in
+                let chosen = hub.theme == theme
+                let tile = RoundedRectangle(cornerRadius: 13, style: .continuous)
+                Button { hub.chooseTheme(theme) } label: {
+                    HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0)
+                        .frame(maxWidth: .infinity).frame(height: 78)
+                        .overlay(alignment: .bottomLeading) {
+                            HStack {
+                                Text(theme.name).font(.system(size: 14, weight: .semibold))
+                                Spacer()
+                                if chosen { Image(systemName: "checkmark.circle.fill") }
+                            }.foregroundColor(theme.ink).padding(12)
+                        }
+                        .clipShape(tile)
+                        .overlay(tile.strokeBorder(chosen ? Color.blue : Color.primary.opacity(0.12),
+                                                   lineWidth: chosen ? 2 : 1))
+                        .contentShape(tile)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(theme.name))
+                .accessibilityAddTraits(chosen ? .isSelected : [])
             }
         }
     }

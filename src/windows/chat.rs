@@ -89,18 +89,18 @@ impl Mark {
             // CFM_COLOR | CFM_SIZE | CFM_BOLD | CFM_ITALIC |
             // CFM_STRIKEOUT | CFM_UNDERLINE. Never set CFM_LINK.
             mask: 0xc000000f,
-            effects: u32::from(b & (1 | 16) != 0)
+            effects: u32::from(b & (1 | 16 | tables::HEADER) != 0)
                 | (b & 2)
                 | (u32::from(b & 32 != 0) << 2)
                 | (u32::from(b & 128 != 0) << 3),
             height: if title {
-                250
+                276
             } else if code || table {
-                200
-            } else {
                 210
+            } else {
+                225
             },
-            color: rgb(if b & tables::LABEL != 0 {
+            color: rgb(draw::themed(if b & tables::LABEL != 0 {
                 FAINT
             } else if b & tables::HEADER != 0 {
                 0xc8c9ce
@@ -112,7 +112,7 @@ impl Mark {
                 0xb4baca
             } else {
                 WHITE
-            }),
+            })),
             ..CharFormat::default()
         };
         if code {
@@ -121,7 +121,7 @@ impl Mark {
         }
         if code {
             fmt.mask |= 0x0400_0000; // CFM_BACKCOLOR
-            fmt.back = rgb(0x283240);
+            fmt.back = rgb(draw::themed(0x283240));
         }
         fmt
     }
@@ -141,6 +141,7 @@ pub(super) struct Chat {
     rich: bool,
     pub(super) source: bool,
     displayed_source: bool,
+    displayed_theme: usize,
     id: String,
     signature: u64,
     spans: Vec<Span>,
@@ -325,7 +326,7 @@ impl Chat {
         if rich {
             SendMessageW(hwnd, EM_SETUNDOLIMIT, 0, 0);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0, TRANSCRIPT_LIMIT as isize);
-            SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(TILE) as _);
+            SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
         } else {
             hwnd = create("EDIT");
             if !hwnd.is_null() {
@@ -337,6 +338,7 @@ impl Chat {
             rich,
             source: false,
             displayed_source: false,
+            displayed_theme: draw::theme(),
             id: String::new(),
             signature: 0,
             spans: Vec::new(),
@@ -352,8 +354,8 @@ impl Chat {
             mask: 0xc400000f, // Include all character effects and CFM_BACKCOLOR.
             effects: u32::from(bold),
             height: twips,
-            color: rgb(color),
-            back: rgb(TILE),
+            color: rgb(draw::themed(color)),
+            back: rgb(draw::themed(BASE)),
             ..CharFormat::default()
         };
         SendMessageW(
@@ -437,7 +439,8 @@ impl Chat {
         let signature = h.finish();
         let same = self.id == id && !id.is_empty();
         let bounds = (area.2, area.3, dpi);
-        if same && self.signature == signature && self.bounds == bounds {
+        let recolor = self.displayed_theme != draw::theme();
+        if same && !recolor && self.signature == signature && self.bounds == bounds {
             place_child(self.hwnd, area, dpi);
             return true;
         }
@@ -470,12 +473,13 @@ impl Chat {
             return false;
         }
         if self.rich {
-            self.format(SCF_ALL, WHITE, 210, false);
+            SendMessageW(self.hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
+            self.format(SCF_ALL, WHITE, 225, false);
             self.select(0, -1);
             self.paragraphs(&[], if self.source { 0 } else { 20 });
             for tab in &tabs {
                 self.select(tab.start, tab.end);
-                self.paragraphs(&tab.stops, 65);
+                self.paragraphs(&tab.stops, 96);
             }
             for p in &spans {
                 self.select(p.start, p.name_end);
@@ -497,6 +501,7 @@ impl Chat {
             }
         }
         self.displayed_source = self.source;
+        self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
@@ -549,8 +554,8 @@ pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32
         start: index.max(0),
         end: -1,
     };
-    SetBkColor(dc, rgb(TILE));
-    SetTextColor(dc, rgb(WHITE));
+    SetBkColor(dc, rgb(draw::themed(BASE)));
+    SetTextColor(dc, rgb(draw::themed(WHITE)));
     SendMessageW(hwnd, EM_FORMATRANGE, 1, &range as *const _ as isize);
     SendMessageW(hwnd, EM_FORMATRANGE, 0, 0);
 }

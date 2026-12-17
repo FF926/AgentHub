@@ -93,7 +93,7 @@ struct NotchStrip: View {
                         Text(state.phase.label).font(.system(size: 11,weight: .semibold))
                     }.foregroundColor(state.phase.tint)
                     Text(state.fraction ?? state.agent)
-                        .foregroundColor(.white.opacity(0.82)).font(.system(size: 10,weight: .medium))
+                        .foregroundColor(.primary.opacity(0.82)).font(.system(size: 10,weight: .medium))
                 }.lineLimit(1).minimumScaleFactor(0.7)
             } else {
                 Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 28,height: 28)
@@ -132,14 +132,16 @@ struct NotchStrip: View {
                 Spacer(minLength: 0)
                 Button { hub.openList(nil) } label: {
                     Image(systemName: "list.bullet").font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.78)).frame(width: 36,height: 26)
+                        .foregroundColor(.primary.opacity(0.78)).frame(width: 36,height: 26)
                 }.buttonStyle(.plain).help("全部智能体")
             }
             .padding(.trailing, 15).frame(width: band.wing,alignment: .leading)
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
-        .background(HubSurface.strip(hub.option("material")), in: TopSilhouette())
+        // Keep a physical camera cutout continuous, even in the light theme.
+        .background(band.gap > 4 ? Color.black : hub.theme.backdrop, in: TopSilhouette())
+        .environment(\.colorScheme, band.gap > 4 ? .dark : hub.theme.scheme)
         .overlay(IslandRim(hub: hub, shape: TopSilhouette()))
         .contentShape(TopSilhouette())
     }

@@ -217,11 +217,11 @@ struct Companion: View {
                 .animation(animate ? .easeOut(duration: 0.15) : nil, value: lifted)
             if badge.count > 0 && !hub.snapshot.options.showCounts {
                 Circle().fill(tint).frame(width: 10, height: 10)
-                    .overlay(Circle().strokeBorder(Color.shell, lineWidth: 1))
+                    .overlay(Circle().strokeBorder(Color.onAccent, lineWidth: 1))
             } else if badge.count > 0 {
                 Text(badge.count > 99 ? "99+" : String(badge.count))
                     .font(.system(size: 12, weight: .bold)).monospacedDigit()
-                    .foregroundColor(.black).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
+                    .foregroundColor(.onAccent).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
                     .background(tint, in: Capsule())
             }
         }

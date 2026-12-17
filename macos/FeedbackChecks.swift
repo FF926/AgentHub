@@ -48,7 +48,7 @@ enum FeedbackChecks {
               breathe.sample(at: 3_000_000_001) == .init() else { throw motionError }
 
         let quotaError = HubClient.Failure(message: "额度预警颜色或多周期显示异常。")
-        let red = Color(rgb: 0xff646d), yellow = Color(rgb: 0xffd45f)
+        let red = Color.quotaCritical, yellow = Color.quotaLow
         guard readingTint(.percent(0)) == red, readingTint(.percent(10)) == red,
               readingTint(.percent(11)) == yellow, readingTint(.percent(25)) == yellow,
               readingTint(.percent(26)) == .running, readingTint(nil) == .dim,

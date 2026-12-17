@@ -20,6 +20,8 @@ mod outline;
 mod outside;
 mod preferences;
 const LOST_FOCUS:u32=WM_APP+118;
+const DRAFT_REFLOW:u32=WM_APP+119;
+const THEME_ITEM:usize=0x3400;
 mod scroll;
 mod tray;
 mod taskbar;
@@ -71,6 +73,7 @@ const PROMPT_TICK: usize = 57;
 const QUOTA_EXPIRY: usize = 44;
 static PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
+ static EDIT_LINES:Cell<i32>=const{Cell::new(1)};
  static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static PET_VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static TASKBAR:Cell<u32>=const{Cell::new(0)};
@@ -111,6 +114,7 @@ enum Cmd {
     Latest(Target),
     HistoryView(Target),
     CopyDraft(Target),
+    DetailMenu(Target),
     Markdown(Target, bool),
     Export(Target, bool),
     Setup(&'static str),
@@ -318,10 +322,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             view.with(|v| v.borrow().paint(hwnd, pet));
             0
         }
+        WM_COMMAND if !pet && w & 0xffff == 11 && (w >> 16) == 0x0300 && l != 0 => {
+            // EN_CHANGE may be delivered during refresh. Defer geometry changes.
+            let lines = edit_lines(l as HWND);
+            if EDIT_LINES.replace(lines) != lines {
+                PostMessageW(hwnd, DRAFT_REFLOW, 0, 0);
+            }
+            0
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
-            SetTextColor(dc, rgb(WHITE));
-            let bg = rgb(if msg == WM_CTLCOLOREDIT { INPUT } else { TILE });
+            SetTextColor(dc, rgb(draw::themed(WHITE)));
+            let bg = rgb(draw::themed(match GetDlgCtrlID(l as HWND) {
+                11 => INPUT,
+                13 => BASE,
+                _ => TILE,
+            }));
             SetBkColor(dc, bg);
             SetDCBrushColor(dc, bg);
             GetStockObject(DC_BRUSH) as _
@@ -386,7 +402,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
+unsafe fn edit_lines(hwnd: HWND) -> i32 {
+    (SendMessageW(hwnd, windows_sys::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0) as i32).clamp(1, 3)
+}
+
 impl App {
+    fn draft_lines(&self) -> i32 {
+        if self.bound.as_ref() == Some(&self.page) {
+            // SAFETY: the app owns this EDIT and all layout calls are on its UI thread.
+            unsafe { edit_lines(self.input) }
+        } else {
+            self.drafts.get(&self.page).map_or(1, |s|s.lines().count().clamp(1,3) as i32)
+        }
+    }
     fn demo(&self) -> bool {
         self.snapshot["demo"] == true
     }
@@ -828,6 +856,11 @@ impl App {
                 SendMessageW(self.input, EM_SCROLLCARET, 0, 0);
             }
             place_child(self.input, area, d);
+            // Restored multiline drafts and wrapping after a DPI change.
+            let lines = edit_lines(self.input);
+            if EDIT_LINES.replace(lines) != lines && matches!(self.page, Page::Detail(_)) {
+                PostMessageW(self.hwnd, DRAFT_REFLOW, 0, 0);
+            }
         } else {
             self.save_draft();
             self.bound = None;
@@ -1414,6 +1447,26 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Display => self.page(Page::Display),
+            Cmd::Preference("theme", index) => {
+                self.choose_theme(index);
+                return;
+            }
+            Cmd::DetailMenu(key) => {
+                if self.page == Page::Detail(key.clone()) && resolve(&self.snapshot,&key).is_some() {
+                    let commands = self.detail_actions(&key);
+                    let menu = CreatePopupMenu();
+                    if menu.is_null() { return; }
+                    for (i,(label,_)) in commands.iter().enumerate() {
+                        if AppendMenuW(menu,MF_STRING,i+1,wide(label).as_ptr())==0 {
+                            DestroyMenu(menu);
+                            return;
+                        }
+                    }
+                    Self::append_themes(menu);
+                    self.run_menu(menu,commands);
+                }
+                return;
+            }
             Cmd::Preference(key, index) => {
                 if self.in_preferences() || self.page == Page::Display {
                     self.operation(json!({"op":"displaySettings",(key):index}));
@@ -1742,6 +1795,9 @@ impl App {
                 return smoke_failure();
             }
         }
+        self.prefs.tab=1;
+        if !self.preferences_frame(96).smoke_named(self.hwnd,"agenthub-themes.bmp") {return smoke_failure();}
+        self.prefs.tab=0;
         self.act(Cmd::Settings);
         if !self
             .layout(96)
@@ -2250,7 +2306,7 @@ impl App {
             ),
             (
                 "能按区域汇总一下吗？",
-                "## 水面变化汇总\n- 西岸新增 **0.7 km²**\n- 北侧河口新增 **1.2 km²**\n\n已整理为 \x60湖区变化.md\x60。\n\n|区域|新增面积|状态|\n|---|---:|---|\n|西岸|0.7 km²|已核实|\n|北侧河口|1.2 km²|待复核|",
+                "## 水面变化汇总\n水面共新增 **1.9 km²**，主要集中在北侧河口。\n\n|区域|新增面积|状态|\n|---|---:|---|\n|西岸|0.7 km²|已核实|\n|北侧河口|1.2 km²|待复核|",
             ),
         ]
         .into_iter()
@@ -2302,8 +2358,14 @@ impl App {
         {
             return crate::windows::smoke_failure();
         }
+        let Page::Detail(ref key) = shown else {return smoke_failure()};
+        if !actions.hits.iter().any(|(_,cmd)| cmd==&Cmd::DetailMenu(key.clone())) {
+            return smoke_failure();
+        }
+        let secondary = self.detail_actions(key);
         for action in ["copy", "latest", "earlier"] {
-            let exists = actions.hits.iter().any(|(_, cmd)| {
+            let exists = actions.hits.iter().map(|(_,cmd)|cmd)
+                .chain(secondary.iter().map(|(_,cmd)|cmd)).any(|cmd| {
                 matches!(
                     (action, cmd),
                     ("copy", Cmd::CopyDraft(_))
@@ -2347,16 +2409,19 @@ impl App {
         self.refresh();
         self.chat.bottom();
         let formatted = read_fixture(self.chat.hwnd);
-        if !raw.contains("**0.7")
-            || formatted.contains("**0.7")
+        if !raw.contains("**1.9")
+            || formatted.contains("**1.9")
             || !formatted.contains("水面变化汇总")
             || read_text(self.input) != example
         {
             return crate::windows::smoke_failure();
         }
         let actions = self.layout(self.dpi);
+        let Some(key)=self.chat_target.as_ref() else {return smoke_failure()};
+        let secondary = self.detail_actions(key);
         for action in ["source", "copy", "save", "send"] {
-            if !actions.hits.iter().any(|(_, cmd)| {
+            if !actions.hits.iter().map(|(_,cmd)|cmd)
+                .chain(secondary.iter().map(|(_,cmd)|cmd)).any(|cmd| {
                 matches!(
                     (action, cmd),
                     ("source", Cmd::Markdown(_, true))
@@ -2368,6 +2433,20 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
+        let active = self.page.clone();
+        self.dock = Dock::Taskbar;
+        for (index, name) in ["lake","porcelain","twilight"].iter().enumerate() {
+            self.act(Cmd::Preference("theme",index));
+            if draw::theme()!=index || self.page!=active || read_text(self.input)!=example
+                || read_fixture(self.chat.hwnd)!=formatted
+                || !VIEW.with(|v| {
+                    let f = v.borrow();
+                    f.material==index && f.cover.is_some()==(index==0)
+                        && f.smoke_named(self.hwnd,&format!("agenthub-{name}.bmp"))
+                }) { return smoke_failure(); }
+        }
+        self.dock = old_dock;
+        self.refresh();
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
             || !self.smoke_fold_editor(example)
         {
@@ -2580,7 +2659,23 @@ impl App {
                 return None;
             }
         }
+        Self::append_themes(menu);
         Some((menu, commands))
+    }
+
+    unsafe fn append_themes(menu: HMENU) {
+        let sub=CreatePopupMenu();
+        if sub.is_null() {return;}
+        for (index,label) in preferences::THEMES.iter().enumerate() {
+            let flags=if index==draw::theme() {MF_STRING|MF_CHECKED} else {MF_STRING};
+            if AppendMenuW(sub, flags, THEME_ITEM+index, wide(label).as_ptr())==0 {
+                DestroyMenu(sub);
+                return;
+            }
+        }
+        if AppendMenuW(menu,MF_POPUP,sub as usize,wide("主题").as_ptr())==0 {
+            DestroyMenu(sub);
+        }
     }
     unsafe fn popup(&mut self, on_panel: bool) {
         let context = if on_panel && self.expanded && !self.hidden {
@@ -2601,6 +2696,9 @@ impl App {
             self.alert_open(false);
             return;
         };
+        self.run_menu(menu,commands);
+    }
+    unsafe fn run_menu(&mut self, menu: HMENU, commands: Vec<(String,Cmd)>) {
         let p = cursor();
         SetForegroundWindow(self.hwnd);
         let i = TrackPopupMenu(
@@ -2616,7 +2714,9 @@ impl App {
         // Otherwise the next notification-area menu can close immediately.
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if i > 0 {
+        if (THEME_ITEM..THEME_ITEM+preferences::THEMES.len()).contains(&(i as usize)) {
+            self.act(Cmd::Preference("theme",i as usize-THEME_ITEM));
+        } else if i > 0 {
             if let Some((_, cmd)) = commands.get(i as usize - 1) {
                 self.act(cmd.clone());
             }
@@ -3136,6 +3236,11 @@ impl App {
                 self.band.stop(self.hwnd);
                 self.tray(NIM_ADD, None);
                 self.refresh();
+            }
+            DRAFT_REFLOW if m.hwnd==self.hwnd => {
+                if self.expanded && !self.hidden && matches!(self.page, Page::Detail(_)) {
+                    self.refresh();
+                }
             }
             REFLOW => {
                 self.motion.system_settings();

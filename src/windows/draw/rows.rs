@@ -28,7 +28,7 @@ impl Rows {
         let r = self.viewport.scaled(d);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         if self.sheet.get().is_none() {
-            let Some(mut dst) = Dib::new(w + 1, h + px(d, TASK_ROW_HEIGHT) + 2, BASE) else {
+            let Some(mut dst) = Dib::new(w + 1, h + px(d, TASK_ROW_HEIGHT) + 2, themed(BASE)) else {
                 return false;
             };
             Frame::paint_ops(&mut dst, d, &self.ops);

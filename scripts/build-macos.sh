@@ -33,6 +33,7 @@ mac="$app/Contents/MacOS"
 res="$app/Contents/Resources"
 mkdir -p "$mac" "$res"
 install -m 755 "$built/agenthub" "$mac/agenthub-cli"
+install -m 644 assets/Lake.jpg "$res/Lake.jpg"
 install -m 644 assets/otter.png "$res/otter.png"
 install -m 644 THIRD_PARTY_NOTICES.txt assets/icons/LICENSE-lobehub.txt "$res/"
 for icon in codex claude zcode antigravity; do
@@ -89,7 +90,7 @@ ditto -c -k --keepParent "$app" "$stage/$bundle"
 ditto -x -k "$stage/$bundle" "$stage/unpacked"
 app="$stage/unpacked/AgentHub.app"
 codesign --verify --deep --strict "$app"
-for icon in otter.png codex.png claude.png zcode.png antigravity.png AgentHub.icns; do
+for icon in Lake.jpg otter.png codex.png claude.png zcode.png antigravity.png AgentHub.icns; do
   cmp "$res/$icon" "$app/Contents/Resources/$icon"
 done
 if [[ -e "$dist/AgentHub.app" ]]; then mv "$dist/AgentHub.app" "$stage/previous.app"; fi

@@ -123,7 +123,7 @@ private struct AnswerOption: View {
                 Text("\(index + 1).").font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .foregroundColor(tint).frame(width: 24, alignment: .trailing)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(.white)
+                    Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(.primary)
                     if !description.isEmpty {
                         Text(description).font(.system(size: 12)).foregroundColor(.dim)
                     }
@@ -133,11 +133,11 @@ private struct AnswerOption: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 14))
-                    .foregroundColor(selected ? .sky : Color.white.opacity(hovered ? 0.5 : 0.17))
+                    .foregroundColor(selected ? .sky : Color.primary.opacity(hovered ? 0.5 : 0.17))
                     .accessibilityHidden(true)
             }
             .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 10)
-            .background(selected ? tint.opacity(0.11) : Color.white.opacity(hovered ? 0.105 : 0.044), in: surface)
+            .background(selected ? tint.opacity(0.11) : Color.primary.opacity(hovered ? 0.105 : 0.044), in: surface)
             .overlay(surface.strokeBorder(selected ? tint.opacity(0.46) : .clear, lineWidth: 1))
             .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0 }
@@ -318,8 +318,8 @@ struct InteractionCard: View {
         }
         .padding(.horizontal, 13)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(HubSurface(material: hub.option("material"), accent: IslandActivity.accent(row.agent))).clipShape(shape)
-        .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+        .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(shape)
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
         .simultaneousGesture(TapGesture().onEnded {
             if hub.expanded && hub.page == .interaction(key) { hub.activateEditor() }
         })

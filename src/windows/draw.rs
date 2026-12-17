@@ -2,6 +2,7 @@
 //! Metrics in this module are device independent pixels, except inside paint().
 use super::*;
 mod inbox;
+mod lake;
 mod rows;
 pub(super) const BASE: u32 = 0x1c1c1e;
 pub(super) const TILE: u32 = 0x2c2c2e;
@@ -15,14 +16,68 @@ pub(super) const BTN: u32 = 0x3a3a3c;
 pub(super) const PRIMARY: u32 = 0x0066cc;
 pub(super) const SELECTED: u32 = 0x545458;
 pub(super) const INPUT: u32 = 0x29292c;
-// Strip, top of panel, foot of panel, hairline. Keep readable contrast
-// on opaque Win32 surfaces and match the three AppKit palettes.
-fn palette(material: usize) -> (u32, u32, u32, u32) {
-    match material {
-        1 => (0x242c36, 0x303947, 0x161d27, 0x4a5565),
-        2 => (0x151932, 0x222948, 0x101527, 0x3d476b),
-        _ => (BASE, 0x242427, BASE, 0x454548),
+pub(super) const ON_COLOR: u32 = 0xffffff;
+pub(super) const ON_PRIMARY: u32 = 0x101421;
+const PANEL_RADIUS: i32 = 25;
+
+// Native controls and the window procedure both paint on the UI thread.
+// Keep the selected palette accessible without borrowing App on reentry.
+thread_local! {
+    static ACTIVE_THEME: Cell<usize> = const { Cell::new(2) };
+}
+pub(super) fn theme() -> usize {
+    ACTIVE_THEME.get()
+}
+pub(super) fn set_theme(value: usize) {
+    ACTIVE_THEME.set(value.min(2));
+}
+
+// Only semantic colours from the display list and native text controls
+// pass through this table. Logo pixels, sprites and raw DIB samples never do.
+const RESOLVED: u32 = 1 << 24;
+pub(super) fn themed(token: u32) -> u32 {
+    if token & RESOLVED != 0 {
+        return token & 0xffffff;
     }
+    let colors = match token {
+        //                       Lake       Porcelain  Twilight
+        BASE                => [0x101c24, 0xf9fbff, 0x21212b],
+        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b],
+        INPUT               => [0x20333d, 0xebf0f7, 0x21212b],
+        BTN                 => [0x31454d, 0xdde4ee, 0x40404d],
+        SELECTED            => [0x445860, 0xcdd9e9, 0x555566],
+        PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc],
+        ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923],
+        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff],
+        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0],
+        MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9],
+        AMBER               => [0xffc47d, 0x864400, 0xffbb95],
+        RED                 => [0xff8f88, 0xb02c30, 0xff969a],
+        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff],
+        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50], // divider
+        0x252527            => [0x182831, 0xe9eef5, 0x282836], // sidebar
+        0x32353d            => [0x34454e, 0xd8dee8, 0x414150], // meter track
+        0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb],
+        0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5],
+        0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf], // table header
+        0xc1dfff            => [0xc1f3e6, 0x154c8e, 0xddd6ff], // inline code
+        0x283240            => [0x243b44, 0xe1eaf8, 0x363448],
+        0x14263e            => [0x1a383d, 0xe4effc, 0x393650],
+        0x38281c            => [0x3b2f24, 0xffefdc, 0x493539],
+        0x103329 | 0x18321f => [0x153b31, 0xdff4ed, 0x1e3a36],
+        0x3b2020            => [0x40262a, 0xffe8e7, 0x472a35],
+        layout::QUOTA_RED   => [0xff7778, 0xb22c34, 0xff7778],
+        layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f],
+        other => return other,
+    };
+    colors[theme()]
+}
+// Resolve before mixing, since the resulting colour is no longer a token.
+pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
+    blend(themed(bg), themed(fg), alpha) | RESOLVED
+}
+fn hairline() -> u32 {
+    [0x39494e, 0xffffff, 0x555464][theme()]
 }
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
@@ -161,13 +216,14 @@ impl Mask {
     fn new(frame: &Frame, amount: f32) -> Self {
         let islands = frame.islands();
         let mut hues = frame.meter_hues(islands[0].0);
-        let neutral = mix(BASE, 0x9a9aa0, 0.35);
-        let caps = if frame.notch || frame.material != 0 {
-            [palette(frame.material).0; 2]
+        let base = themed(BASE);
+        let neutral = blend(base, 0x9a9aa0, 0.35);
+        let caps = if frame.notch {
+            [base; 2]
         } else if let Some(first) = hues.next() {
             [
-                mix(BASE, first, 0.26),
-                mix(BASE, hues.next_back().unwrap_or(first), 0.26),
+                blend(base, first, 0.26),
+                blend(base, hues.next_back().unwrap_or(first), 0.26),
             ]
         } else {
             [neutral; 2]
@@ -179,7 +235,7 @@ impl Mask {
             notch: frame.notch,
             panel: frame.visible_panel(amount),
             caps,
-            hairline: palette(frame.material).3,
+            hairline: hairline(),
         }
     }
     unsafe fn raster(&self, surf: &mut Surface<'_>) -> HRGN {
@@ -192,7 +248,7 @@ impl Mask {
         for (index, (area, radius)) in self
             .islands
             .into_iter()
-            .chain(self.panel.map(|a| (a, 20)))
+            .chain(self.panel.map(|a| (a, PANEL_RADIUS)))
             .enumerate()
         {
             let rect = area.scaled(self.dpi);
@@ -339,6 +395,7 @@ pub(super) struct Frame {
     rows: Option<rows::Rows>,
     pub cue: attention::Cue,
     pub panel: Option<Area>,
+    pub cover: Option<Area>,
     pub input: Option<Area>,
     pub detail: Option<(Area, String)>,
     pub chat: Option<Area>,
@@ -356,6 +413,7 @@ impl Frame {
             height: h,
             strip,
             panel,
+            material: theme(),
             ..Self::default()
         }
     }
@@ -382,7 +440,7 @@ impl Frame {
             overlaps(p.y, a.top, a.bottom, b.top, b.bottom)
                 && (a.right.min(b.right)..a.left.max(b.left)).contains(&p.x)
         } else {
-            overlaps(p.x, a.left, a.right, b.left, b.right) && (a.bottom..b.top).contains(&p.y)
+            overlaps(p.x, a.left, a.right, b.left, b.right) && (a.bottom.min(b.bottom)..a.top.max(b.top)).contains(&p.y)
         }
     }
     /// A parent mouse move must never invalidate a native transcript, editor
@@ -445,7 +503,7 @@ impl Frame {
     /// Compare display operations, including removed items, instead of
     /// invalidating the full window on a model tick or preview change.
     pub unsafe fn invalidate_changes(&self, hwnd: HWND, old: &Self) {
-        if self.material != old.material || self.notch != old.notch {
+        if self.material != old.material || self.notch != old.notch || self.cover != old.cover {
             invalidate(hwnd);
             return;
         }
@@ -505,9 +563,9 @@ impl Frame {
         self.ops.push(Op::Text(r, s.into(), n, col, true))
     }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
-        let primary = bg == MINT && col == BASE;
-        self.fill(r, (r.3 / 2).min(8), if primary { PRIMARY } else { bg });
-        self.center(r, s, if primary { -13 } else { 13 }, if primary { WHITE } else { col });
+        let primary = bg == PRIMARY || (bg == MINT && col == BASE);
+        self.fill(r, (r.3 / 2).min(10), if primary { PRIMARY } else { bg });
+        self.center(r, s, if primary { -13 } else { 13 }, if primary { ON_PRIMARY } else { col });
         self.hit(r, c);
     }
     pub fn glyph(&mut self, r: Area, name: &'static str, col: u32) {
@@ -546,7 +604,7 @@ impl Frame {
         self.lead_tint
             .into_iter()
             .chain(self.ops.iter().filter_map(move |op| match op {
-                Op::Badge(a, _, hue) if area.contains(a.0, a.1) && *hue != FAINT => Some(*hue),
+                Op::Badge(a, _, hue) if area.contains(a.0, a.1) && *hue != FAINT => Some(themed(*hue)),
                 _ => None,
             }))
     }
@@ -595,7 +653,7 @@ impl Frame {
         for (area, radius) in self
             .islands()
             .into_iter()
-            .chain(self.visible_panel(amount).map(|a| (a, 20)))
+            .chain(self.visible_panel(amount).map(|a| (a, PANEL_RADIUS)))
         {
             let r = area.scaled(d);
             let diameter = px(d, (radius * 2).min(area.2).min(area.3));
@@ -628,45 +686,29 @@ impl Frame {
         if !pet {
             let [(meter, _)] = self.islands();
             let hues: Vec<_> = self.meter_hues(meter).collect();
-            if self.notch || self.material != 0 {
+            if self.notch {
                 let mut b = meter.scaled(d);
-                let c = palette(self.material).0;
-                let rad = if self.notch {
-                    b.top -= px(d, 16);
-                    px(d, 15)
-                } else {
-                    (b.bottom - b.top).min(b.right - b.left) / 2
-                };
-                surf.round(b, rad, c);
+                b.top -= px(d, 16);
+                surf.round(b, px(d, 15), themed(BASE));
             } else {
                 surf.pill(meter.scaled(d), d, &hues);
             }
-
             if let Some(ink) = self.lead_tint.filter(|_| self.cue.radius > 0) {
                 surf.rim(meter.scaled(d), d, self.notch, ink, self.cue);
             }
             if let Some(a) = self.panel {
                 let mut r = a.scaled(d);
-                let (_, top, base, hairline) = palette(self.material);
-                surf.round(r, px(d, 20), hairline);
+                surf.round(r, px(d, PANEL_RADIUS), hairline());
                 InflateRect(&mut r, -1, -1);
-                surf.round(r, px(d, 20) - 1, base);
-                let accent = self.card_tint.or(self.lead_tint);
-                if top != base || accent.is_some() {
-                    let height = (r.bottom - r.top).max(1);
-                    for yy in r.top.max(0)..r.bottom.min(surf.h) {
-                        let color = mix(top, base, (yy - r.top) as f32 / height as f32);
-                        for xx in r.left.max(0)..r.right.min(surf.w) {
-                            let p = &mut surf.data[(yy * surf.w + xx) as usize];
-                            if *p == base {
-                                *p = if let Some(hue) = accent {
-                                    let u = (xx-r.left) as f32 / (r.right-r.left).max(1) as f32;
-                                    let v = (yy-r.top) as f32 / height as f32;
-                                    mix(color, hue, 0.115 * (1.0-u) * (1.0-v).powi(3))
-                                } else { color };
-                            }
-                        }
-                    }
+                surf.round(r, px(d, PANEL_RADIUS) - 1, themed(BASE));
+                if let Some(cover) = self.cover.filter(|_| theme() == 0) {
+                    lake::paint(&mut surf, cover.scaled(d), d);
+                } else {
+                    // Fade to exactly the native RichEdit background. Stopping
+                    // early also keeps row scroll and typing costs bounded.
+                    let end = self.chat.map_or(r.bottom, |area| area.scaled(d).top);
+                    let hue = self.card_tint.or(self.lead_tint);
+                    surf.ambient(r, end.min(r.top + px(d, 220)), hue);
                 }
             }
         }
@@ -695,14 +737,14 @@ impl Frame {
         SetBkMode(dc, TRANSPARENT as i32);
         for op in ops {
             match op {
-                Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), *c),
+                Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), themed(*c)),
                 Op::Text(a, s, n, c, center) => {
                     let latin = s.is_ascii();
                     let f = *fonts
                         .entry((*n, latin))
                         .or_insert_with(|| make_font(d, *n, latin));
                     let old = SelectObject(dc, f);
-                    SetTextColor(dc, rgb(*c));
+                    SetTextColor(dc, rgb(themed(*c)));
                     let mut text = wide(&s.replace(['\r', '\n', '\t'], " "));
                     DrawTextW(
                         dc,
@@ -728,8 +770,8 @@ impl Frame {
                     dst.surface().logo(a.scaled(d), bmp, 192)
                 }
                 Op::Logo(a, bmp) => dst.surface().logo(a.scaled(d), bmp, 96),
-                Op::Badge(a, v, c) => dst.surface().ring(a.scaled(d), *v, *c, d),
-                Op::Glyph(a, name, c) => dst.surface().glyph(a.scaled(d), name, *c),
+                Op::Badge(a, v, c) => dst.surface().ring(a.scaled(d), *v, themed(*c), d),
+                Op::Glyph(a, name, c) => dst.surface().glyph(a.scaled(d), name, themed(*c)),
             }
         }
         for f in fonts.into_values() {
@@ -884,7 +926,7 @@ impl Frame {
                 matches!(op, Op::Text(r, text, _, color, _)
                 if *color == ink && self.strip.contains(r.0, r.1) && text.ends_with(&suffix))
             });
-            if labelled != numbers || pixels.data.get((y * w + x) as usize) != Some(&ink) {
+            if labelled != numbers || pixels.data.get((y * w + x) as usize) != Some(&themed(ink)) {
                 return false;
             }
         }
@@ -915,6 +957,7 @@ impl Frame {
                 if GetDlgCtrlID(child) == 13 {
                     // Probe just the transcript's own DIB, never the screen.
                     let blank = |dst: &mut Dib| {
+                        let light = theme() == 1;
                         dst.pending = true;
                         let surf = dst.surface();
                         let (left, right) = (pt.x.clamp(0, w), (pt.x + rect.right).clamp(0, w));
@@ -922,7 +965,10 @@ impl Frame {
                             let offset = line * w;
                             surf.data[(offset + left) as usize..(offset + right) as usize]
                                 .iter()
-                                .any(|pixel| (pixel >> 8) & 255 > 160)
+                                .any(|pixel| {
+                                    let green = (pixel >> 8) & 255;
+                                    if light { green < 128 } else { green > 160 }
+                                })
                         })
                     };
                     if blank(&mut dst) {
@@ -976,6 +1022,13 @@ pub(super) unsafe fn font(d: i32, size: i32) -> HFONT {
     make_font(d, size, false)
 }
 unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
+    // Keep the interface in the Windows UI family. Request the actual
+    // semibold face for headings instead of synthesizing a heavy outline.
+    let family = match (latin, size < 0) {
+        (true, true) => "Segoe UI Semibold",
+        (true, false) => "Segoe UI",
+        _ => "Microsoft YaHei UI",
+    };
     CreateFontW(
         -px(d, size.abs()),
         0,
@@ -990,12 +1043,7 @@ unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
         CLIP_DEFAULT_PRECIS as u32,
         CLEARTYPE_QUALITY as u32,
         0,
-        wide(if latin {
-            "Segoe UI"
-        } else {
-            "Microsoft YaHei UI"
-        })
-        .as_ptr(),
+        wide(family).as_ptr(),
     )
 }
 
@@ -1089,7 +1137,7 @@ struct Surface<'a> {
     w: i32,
     h: i32,
 }
-pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
+fn blend(bg: u32, fg: u32, alpha: f32) -> u32 {
     if alpha <= 0. {
         return bg;
     }
@@ -1101,6 +1149,46 @@ pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(0xff00ff) | blend(0xff00)
 }
 impl Surface<'_> {
+    // Lighting is sampled only within the header. Compute a local wash
+    // along the top, then attenuate it to a solid body with zero end slope.
+    fn ambient(&mut self, r: RECT, end: i32, hue: Option<u32>) {
+        let end = end.min(r.bottom);
+        if end <= r.top || r.right <= r.left {
+            return;
+        }
+        let base = themed(BASE);
+        let variant = theme();
+        let (top, tint, strength) = match variant {
+            0 => (0x18323b, 0x47debe, 0.16),
+            1 => (0xffffff, 0x7eaff5, 0.12),
+            _ => (0x29293a, 0xb295f3, 0.43),
+        };
+        let accent = blend(tint, hue.unwrap_or(tint), 0.58);
+        let from = r.left.max(0);
+        let to = r.right.min(self.w);
+        if from >= to { return; }
+        let header: Vec<_> = (from..to).map(|x| {
+            let u = (x - r.left) as f32 / (r.right - r.left) as f32;
+            let glow = (1. - ((u - 0.09) * 1.75).powi(2)).max(0.);
+            let wash = blend(top, accent, glow.powi(3) * strength);
+            if variant == 2 {
+                blend(wash, 0xf38b86, 0.46 * (1. - 4. * u).max(0.).powi(2))
+            } else {
+                wash
+            }
+        }).collect();
+        for y in r.top.max(0)..end.min(self.h) {
+            let t = (y - r.top) as f32 / (end - r.top) as f32;
+            let intensity = (1. - t).powi(2) * (1. + 2. * t);
+            let offset = (y * self.w + from) as usize;
+            for (pixel, &color) in self.data[offset..offset + header.len()].iter_mut().zip(&header) {
+                if *pixel == base {
+                    *pixel = blend(base, color, intensity);
+                }
+            }
+        }
+    }
+
     // Nearest-neighbor from the shared 96 px sprite keeps pixel art crisp
     // at fractional DPI. An opaque custom color must never become a hole.
     fn sprite(&mut self, r: RECT, rgba: &[u8]) {
@@ -1125,6 +1213,7 @@ impl Surface<'_> {
     fn pill(&mut self, r: RECT, dpi: i32, hues: &[u32]) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (length, breadth) = (w.max(h), w.min(h));
+        let base = themed(BASE);
         let radius = breadth as f32 / 2.;
         let scale = dpi as f32 / 96.;
         for i in 0..length {
@@ -1138,7 +1227,7 @@ impl Surface<'_> {
                 let t = at.fract();
                 let a = hues[idx];
                 let b = hues.get(idx + 1).copied().unwrap_or(a);
-                (mix(a, b, t * t * (3. - 2. * t)), 0.26)
+                (blend(a, b, t * t * (3. - 2. * t)), 0.26)
             };
             for j in 0..breadth {
                 let (x, y) = if w >= h {
@@ -1158,11 +1247,11 @@ impl Surface<'_> {
                     };
                 let pixel = &mut self.data[(y * self.w + x) as usize];
                 if edge >= 6. * scale {
-                    *pixel = BASE;
+                    *pixel = base;
                 } else if edge > -0.5 {
                     let t = 1. - (edge / scale).clamp(0., 6.) / 6.;
-                    let tint = mix(BASE, hue, strength * t * t * t);
-                    *pixel = mix(*pixel, tint, edge + 0.5);
+                    let tint = blend(base, hue, strength * t * t * t);
+                    *pixel = blend(*pixel, tint, edge + 0.5);
                 }
             }
         }
@@ -1202,7 +1291,7 @@ impl Surface<'_> {
                 let pixel = &mut self.data[(y * self.w + x) as usize];
                 let u = (x-r.left) as f32 / (r.right-r.left).max(1) as f32;
                 let glint = (1.0 - (u - 0.15 - 0.7 * level).abs() * 3.0).max(0.);
-                *pixel = mix(*pixel, mix(ink, WHITE, 0.28 * glint), alpha * (0.72 + 0.48 * glint));
+                *pixel = blend(*pixel, blend(ink, WHITE, 0.28 * glint), alpha * (0.72 + 0.48 * glint));
             }
         }
     }
@@ -1227,7 +1316,7 @@ impl Surface<'_> {
                     let alpha = rad as f32 + 0.5 - (dy * dy + x * x).sqrt();
                     for ix in [r.left + dx, r.right - 1 - dx] {
                         if let Some(p) = row.get_mut(ix as usize) {
-                            *p = mix(*p, c, alpha);
+                            *p = blend(*p, c, alpha);
                         }
                     }
                 }
@@ -1242,6 +1331,8 @@ impl Surface<'_> {
         }
     }
     fn highlight(&mut self, r: RECT, focus: bool, dpi: i32) {
+        let highlight = themed(WHITE);
+        let selection = themed(SKY);
         let half_w = (r.right - r.left) as f32 / 2.;
         let half_h = (r.bottom - r.top) as f32 / 2.;
         let rad = half_h.min(half_w).min(px(dpi, 13) as f32);
@@ -1263,13 +1354,13 @@ impl Surface<'_> {
                 let dist = rad - edge;
                 let p = &mut self.data[offset + x as usize];
                 if !focus && dist > 0. {
-                    *p = mix(*p, WHITE, 0.057);
+                    *p = blend(*p, highlight, 0.057);
                 }
                 let a = (line * 0.5 + 0.5 - (dist - line * 0.5).abs()).min(1.);
                 *p = if focus {
-                    mix(*p, SKY, a)
+                    blend(*p, selection, a)
                 } else {
-                    mix(*p, WHITE, a * 0.105)
+                    blend(*p, highlight, a * 0.105)
                 };
             }
         }
@@ -1279,6 +1370,7 @@ impl Surface<'_> {
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let pen = (dpi as f32 / 96.).max(0.75);
         let rad = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5 - pen;
+        let track = themed(0x32353d);
         let sweep = std::f32::consts::TAU * n.clamp(0, 100) as f32 / 100.;
         let (ex, ey) = (sweep.sin() * rad, -sweep.cos() * rad);
         for y in r.top.max(0)..r.bottom.min(self.h) {
@@ -1291,7 +1383,7 @@ impl Surface<'_> {
                     continue;
                 }
                 let p = &mut self.data[(y * self.w + x) as usize];
-                let mut color = 0x32353d;
+                let mut color = track;
                 if n > 0 {
                     let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
                     if angle <= sweep {
@@ -1299,10 +1391,10 @@ impl Surface<'_> {
                     } else {
                         let end = (dx - ex) * (dx - ex) + (dy - ey) * (dy - ey);
                         let start = dx * dx + (dy + rad) * (dy + rad);
-                        color = mix(color, col, pen + 0.5 - end.min(start).sqrt());
+                        color = blend(color, col, pen + 0.5 - end.min(start).sqrt());
                     }
                 }
-                *p = mix(*p, color, a);
+                *p = blend(*p, color, a);
             }
         }
     }
@@ -1368,7 +1460,7 @@ impl Surface<'_> {
                     let (a, b) = (u - along * dx, v - along * dy);
                     let dist = ((a * a + b * b).sqrt() - radius).abs();
                     let p = &mut self.data[(y * self.w + x) as usize];
-                    *p = mix(*p, c, reach - dist);
+                    *p = blend(*p, c, reach - dist);
                 }
             }
         };
@@ -1378,6 +1470,22 @@ impl Surface<'_> {
             }
         };
         match name {
+            "ellipsis" | "more" => {
+                for x in [4.5, 12., 19.5] {
+                    draw(x, 12., x, 12., 0., 3.5);
+                }
+            }
+            "reply" => {
+                line(&[(8.5, 4.), (2.5, 10.), (8.5, 16.)], 2.);
+                line(&[(3.5, 10.), (14., 10.), (16.6, 10.4), (19., 12.),
+                       (20.4, 14.3), (21., 17.), (21., 20.)], 2.);
+            }
+            "document" | "file" => {
+                line(&[(5., 2.), (13., 2.), (19., 8.), (19., 22.), (5., 22.), (5., 2.)], 1.7);
+                line(&[(13., 2.), (13., 8.), (19., 8.)], 1.7);
+                line(&[(8., 13.), (15., 13.)], 1.5);
+                line(&[(8., 17.), (15., 17.)], 1.5);
+            }
             "bell" => {
                 line(&[(3.,17.),(5.,14.),(5.6,9.),(6.5,6.5),(9.,4.5),(12.,4.),(15.,4.5),
                     (17.5,6.5),(18.4,9.),(19.,14.),(21.,17.),(3.,17.)],1.9);
@@ -1545,6 +1653,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_theme_surfaces_are_legible_and_blended_once() {
+        let saved = theme();
+        let luminance = |rgb: u32| {
+            let channel = |shift: u32| {
+                let v = ((rgb >> shift) & 255) as f32 / 255.;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        for id in 0..3 {
+            set_theme(id);
+            assert_eq!(Frame::with_size(96, 1, 1, Area::default(), None).material, id);
+            for (fg, bg) in [
+                (WHITE, BASE), (WHITE, TILE), (WHITE, INPUT), (WHITE, SELECTED),
+                (FAINT, TILE), (SKY, TILE), (MINT, BASE), (AMBER, BASE),
+                (RED, BASE), (ON_PRIMARY, PRIMARY), (0xc1dfff, 0x283240),
+            ] {
+                let a = luminance(themed(fg));
+                let b = luminance(themed(bg));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "theme {id}, {fg:x} on {bg:x}: {contrast}");
+            }
+            assert_eq!(themed(mix(TILE, SKY, 0.25)), blend(themed(TILE), themed(SKY), 0.25));
+            assert_eq!(themed(ON_COLOR), 0xffffff);
+            assert_eq!(themed(0x782622), 0x782622);
+        }
+        set_theme(usize::MAX);
+        assert_eq!(theme(), 2);
+        set_theme(saved);
+    }
+
+    #[test]
+    fn header_light_fades_before_the_native_transcript() {
+        let saved = theme();
+        for id in 0..3 {
+            set_theme(id);
+            let base = themed(BASE);
+            let mut pixels = [base; 80 * 50];
+            pixels[0] = KEY;
+            let mut surf = Surface { w: 80, h: 50, data: &mut pixels };
+            surf.ambient(Area(0, 0, 80, 50).scaled(96), 24, Some(0xb2a0ff));
+            assert_eq!(pixels[0], KEY);
+            assert_ne!(pixels[5], base);
+            assert_ne!(pixels[5], pixels[75]);
+            assert!(pixels[24 * 80..].iter().all(|&p| p == base));
+        }
+        set_theme(saved);
+    }
+
+    #[test]
     fn hover_follows_the_same_command_at_the_same_screen_rect_only() {
         for dpi in [96, 120, 144, 192] {
             let mut old = Frame::with_size(dpi, 336, 44, Area(0, 0, 336, 44), None);
@@ -1603,7 +1761,7 @@ mod tests {
         };
         for name in [
             "bubble", "plus", "pin", "gear", "back", "send", "down", "refresh", "stats", "close",
-            "check", "dot", "x", "question", "shield", "pulse",
+            "check", "dot", "x", "question", "shield", "pulse", "more", "reply", "document",
         ] {
             surf.data.fill(BASE);
             surf.glyph(Area(4, 4, 24, 24).scaled(96), name, WHITE);

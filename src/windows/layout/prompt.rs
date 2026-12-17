@@ -227,7 +227,7 @@ impl<'a> Prompt<'a> {
             let mark = Area(x + 28, line + 14, 22, 22);
             f.fill(mark, 11, if active { ACTION } else { BTN });
             if active {
-                f.glyph(Area(x + 31, line + 17, 16, 16), "check", WHITE);
+                f.glyph(Area(x + 31, line + 17, 16, 16), "check", ON_PRIMARY);
             } else {
                 f.center(mark, (i + 1).to_string(), 12, WHITE);
             }
