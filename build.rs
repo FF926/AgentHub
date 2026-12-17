@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/AgentHub.rc");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let (cmd, obj) = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") { taskbar_probe(&out); }
         let mut candidates = Vec::new();
         if let Some(base) = env::var_os("ProgramFiles(x86)") {
             let bin = PathBuf::from(base).join(r"Windows Kits\10\bin");
@@ -42,4 +43,23 @@ fn main() {
         "Could not embed app icon"
     );
     println!("cargo:rustc-link-arg-bin=agenthub={}", obj.display());
+}
+
+// Use the SDK's UI Automation interfaces without introducing a runtime helper.
+fn taskbar_probe(out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/windows/taskbar_probe.cpp");
+    let vswhere = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap())
+        .join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let mut cmd = Command::new("cmd");
+    let setup = Command::new(vswhere).args(["-latest", "-products", "*", "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath", "-utf8"])
+        .output().ok().and_then(|v|String::from_utf8(v.stdout).ok())
+        .map(|s|PathBuf::from(s.trim()).join(r"VC\Auxiliary\Build\vcvars64.bat"))
+        .filter(|p|p.is_file());
+    let obj = out.join("probe.obj");
+    let script = out.join("probe.cmd");
+    let init = setup.map(|p| format!("call \"{}\" >nul\r\n",p.display())).unwrap_or_default();
+    std::fs::write(&script,format!("{init}cl /nologo /c /O2 /MD /GR- /Fo\"{}\" src\\windows\\taskbar_probe.cpp\r\n",obj.display())).unwrap();
+    assert!(cmd.args(["/D","/C"]).arg(script).status().unwrap().success());
+    println!("cargo:rustc-link-arg-bin=agenthub={}",obj.display());
 }

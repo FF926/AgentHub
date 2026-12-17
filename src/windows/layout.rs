@@ -184,6 +184,13 @@ impl App {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
         let w = px(d, if side { MAX_WIDTH } else { W });
         let h = px(d, if side { PANEL_MAX } else { MAX_HEIGHT });
+        if let Some(slot) = self.band.slot.filter(|_|self.dock==Dock::Taskbar) {
+            let left = clamp(slot.x, r.left, r.right-w);
+            let top = slot.y-px(d,MAX_HEIGHT-H);
+            let center = (slot.x-left)*96/d + taskbar::WIDTH/2;
+            let frame = self.compose(d,Some((center,true)));
+            return (frame,RECT{left,top,right:left+w,bottom:top+h});
+        }
         // Use the other side of the anchor if a free-floating strip was
         // dragged to the bottom of the work area. Never cover the taskbar.
         let up = self.dock == Dock::Free
@@ -282,7 +289,7 @@ impl App {
                 14 + slots.iter().map(|v| 39 + v.3).sum::<i32>()
             };
         let capsule = self.dock == Dock::Taskbar;
-        let extent = if capsule { 328 } else { extent };
+        let extent = if capsule { taskbar::WIDTH } else { extent };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
         let card = if open {
@@ -320,7 +327,7 @@ impl App {
                 card.map_or(extent, |(w, _)| w.max(extent))
             };
             let (center, up) = anchor.unwrap_or((width / 2, false));
-            let x = |w| if capsule { 0 } else { clamp(center - w / 2, 0, width - w) };
+            let x = |w| if capsule && self.band.slot.is_none() { 0 } else { clamp(center - w / 2, 0, width - w) };
             let strip = Area(x(extent), if up { MAX_HEIGHT - H } else { 0 }, extent, H);
             let panel =
                 card.map(|(w, h)| Area(x(w), if up { strip.1 - GAP - h } else { H + GAP }, w, h));
@@ -335,7 +342,7 @@ impl App {
         f.material = self.option("material");
         f.hit(strip, Cmd::Toggle);
         if capsule {
-            island::capsule(&mut f, live, self.quiet, show_badge(&self.snapshot), running, wait);
+            island::capsule(&mut f, live, show_badge(&self.snapshot), running, wait);
         } else {
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);

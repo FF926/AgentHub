@@ -29,8 +29,8 @@ pub(super) fn accent(agent: &str) -> u32 {
     }
 }
 
-pub(super) fn capsule(f: &mut Frame, live: Option<&Value>, quiet: bool, counts: bool, running: usize, wait: usize) {
-    let Area(x, y, w, _) = f.strip;
+pub(super) fn capsule(f: &mut Frame, live: Option<&Value>, counts: bool, running: usize, wait: usize) {
+    let Area(x, y, ..) = f.strip;
     if let Some(row) = live {
         let agent = s(row, "agent");
         let hue = accent(agent);
@@ -52,15 +52,13 @@ pub(super) fn capsule(f: &mut Frame, live: Option<&Value>, quiet: bool, counts: 
             f.fill(Area(x+49,y+37,208,2),1,mix(BASE,hue,0.24));
             if p > 0 { f.fill(Area(x+49,y+37,208*p/100,2),1,hue); }
         }
-        f.hit(Area(x+4,y+3,256,H-6),Cmd::Open(target(row)));
+        f.hit(Area(x+4,y+3,taskbar::WIDTH-8,H-6),Cmd::Open(target(row)));
     } else {
         f.glyph(Area(x+14,y+12,20,20),"pulse",SKY);
         f.text(Area(x+46,y,85,H),"AgentHub",-14,WHITE);
         let label = if counts { format!("{wait} 待处理 · {running} 运行中") } else { "查看会话".to_owned() };
         f.text(Area(x+132,y,132,H),label,12,FAINT);
     }
-    let button = Area(x+w-60,y+8,52,28);
-    f.button(button,if quiet {"恢复"} else {"静音"},if quiet {AMBER} else {WHITE},BTN,Cmd::Quiet);
 }
 
 pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
@@ -203,8 +201,8 @@ impl App {
             }
             self.dock = Dock::Taskbar;
             let bar = self.layout(144);
-            if bar.strip.2 != 328 || !bar.hits.iter().any(|(_, c)| *c == open)
-                || !bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
+            if bar.strip.2 != taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == open)
+                || bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
                 || (state == "running" && !bar.smoke_named(self.hwnd, "agenthub-taskbar.bmp")) {
                 return smoke_failure();
             }

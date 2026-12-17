@@ -22,6 +22,7 @@ mod preferences;
 const LOST_FOCUS:u32=WM_APP+118;
 mod scroll;
 mod tray;
+mod taskbar;
 use draw::*;
 use layout::{MAX_HEIGHT, MAX_WIDTH};
 use model::*;
@@ -224,6 +225,7 @@ struct App {
     hover_exit: kinetics::HoverExit,
     outside_held:bool,
     watching_outside: bool,
+    band: taskbar::Band,
     prefs: preferences::Preferences,
     alpha: u8,
     expanded: bool,
@@ -753,6 +755,7 @@ impl App {
             && deadline_left(row, wall_ms()) != Some(0)
     }
     unsafe fn refresh(&mut self) {
+        self.sync_band();
         self.watch_outside();
         self.paint_settings();
         if self.hidden || !self.expanded || self.page != Page::Tasks {
@@ -781,11 +784,12 @@ impl App {
             SetLayeredWindowAttributes(self.hwnd,0,alpha,LWA_ALPHA);
             self.alpha=alpha;
         }
-        let r = work(self.position);
+        let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
             .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
             .max(48);
+        let d = self.band.slot.map_or(d,|s|s.dpi);
         let (mut f, host) = self.anchored_layout(d, r);
         f.cue = VIEW.with(|v| v.borrow().cue);
         let (x, y) = (host.left, host.top);
@@ -901,7 +905,13 @@ impl App {
         // Install the new display list BEFORE changing the visible region or
         // window bounds. Both calls can synchronously dispatch WM_PAINT.
         let previous = VIEW.with(|v| v.replace(f));
-        if self.hidden {
+        if self.hidden {return}
+        if self.show_band() {
+            self.motion.fringe.hide();
+            ShowWindow(self.hwnd,SW_HIDE);
+            ShowWindow(self.input,SW_HIDE);
+            ShowWindow(self.detail,SW_HIDE);
+            self.chat.hide();
             return;
         }
         VIEW.with(|v| {
@@ -2543,7 +2553,7 @@ impl App {
                     Cmd::Quiet,
                 ),
                 ("自由悬浮", Cmd::Dock(Dock::Free)),
-                ("任务栏上方", Cmd::Dock(Dock::Taskbar)),
+                ("嵌入任务栏", Cmd::Dock(Dock::Taskbar)),
                 ("顶部吸附", Cmd::Dock(Dock::Top)),
                 ("左侧停靠", Cmd::Dock(Dock::Left)),
                 ("右侧停靠", Cmd::Dock(Dock::Right)),
@@ -3073,6 +3083,7 @@ impl App {
         false
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
+        if self.band.child!=0 && m.hwnd as usize==self.band.child {return self.band_input(m)}
         if !m.hwnd.is_null() && m.hwnd==self.prefs.hwnd {return self.preferences_message(m)}
         if m.message==LOST_FOCUS {
             self.outside_click(GetForegroundWindow());
@@ -3105,7 +3116,10 @@ impl App {
             TRAY => return false,
             tray::OPEN_BALLOON => self.alert_open(true),
             REOPEN => self.alert_open(false),
+            taskbar::READY if m.hwnd==self.hwnd => self.band_ready(),
+            WM_TIMER if m.hwnd==self.hwnd && m.wParam==taskbar::POLL => self.band.request(self.hwnd),
             TRAY_LOST => {
+                self.band.stop(self.hwnd);
                 self.tray(NIM_ADD, None);
                 self.refresh();
             }
@@ -3389,6 +3403,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         hover_exit: kinetics::HoverExit::default(),
         outside_held:false,
         watching_outside: false,
+        band: taskbar::Band::default(),
         prefs: preferences::Preferences::new(smoke),
         alpha: 255,
         expanded: true,
@@ -3492,6 +3507,7 @@ pub fn run() {
             app.tray(NIM_DELETE, None);
         }
         if !app.prefs.hwnd.is_null(){DestroyWindow(app.prefs.hwnd);}
+        app.band.stop(app.hwnd);
         DestroyWindow(app.pet);
         DeleteObject(app.font);
         DestroyIcon(app.icon);

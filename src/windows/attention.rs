@@ -133,5 +133,6 @@ impl App {
             }
         }
         VIEW.with(|v| v.borrow_mut().set_cue(self.hwnd, cue));
+        self.band_cue(cue);
     }
 }
