@@ -2182,7 +2182,7 @@ impl App {
             return crate::windows::smoke_failure();
         };
         self.act(Cmd::Fold);
-        if !self.smoke_island()
+        if !taskbar::smoke(self.hwnd) || !self.smoke_island()
             || !self.smoke_fold_layout()
             || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp"))
         {

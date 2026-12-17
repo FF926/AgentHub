@@ -102,11 +102,16 @@ impl Band {
         if IsWindow(bar)==0 {return false}
         let mut at=POINT{x:slot.x,y:slot.y};
         if ScreenToClient(bar,&mut at)==0 {return false}
-        let hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_NOPARENTNOTIFY|WS_EX_LAYERED,
+        let create=|extra:u32| CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_NOPARENTNOTIFY|extra,
             class.as_ptr(),wide("AgentHub").as_ptr(),WS_CHILD|WS_CLIPSIBLINGS,
             at.x,at.y,px(slot.dpi,WIDTH),px(slot.dpi,44),bar,null_mut(),instance,null());
+        let mut hwnd=create(WS_EX_LAYERED);
+        // A shell without layered-child support can still host an opaque capsule.
+        if hwnd.is_null() || SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA)==0 {
+            if !hwnd.is_null() {DestroyWindow(hwnd);}
+            hwnd=create(0);
+        }
         if hwnd.is_null() {return false}
-        if SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA)==0 {DestroyWindow(hwnd);return false}
         self.child=hwnd as usize;
         self.slot=Some(slot);
         true
@@ -192,6 +197,22 @@ impl App {
         true
     }
 }
+// Exercise the real Win32 child lifecycle without touching the runner's taskbar.
+pub(super) unsafe fn smoke(owner:HWND)->bool {
+    if gap(6,1400,276,&mut [(600,950),(0,160)])!=Some(160)
+        || gap(6,1100,276,&mut [(0,900)]).is_some() {return false}
+    let mut band=Band{active:true,..Default::default()};
+    let mut at=POINT{x:8,y:2};
+    ClientToScreen(owner,&mut at);
+    if !band.install(Slot{parent:owner as usize,x:at.x,y:at.y,dpi:96}) {return false}
+    let child=band.child as HWND;
+    let r=bounds(child);
+    let ok=band.valid() && r.right-r.left==WIDTH && r.bottom-r.top==44
+        && GetWindowLongPtrW(child,GWL_STYLE) as u32 & WS_CHILD != 0;
+    band.stop(owner);
+    ok && IsWindow(child)==0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
