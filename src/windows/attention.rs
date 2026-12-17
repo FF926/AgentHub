@@ -77,7 +77,7 @@ impl App {
             self.attention.hold = None;
         }
         let radius =
-            if self.expanded || self.hidden || self.quiet || self.mode() != kinetics::Mode::Auto {
+            if self.prefs.values[2]==0 || self.expanded || self.hidden || self.quiet || self.mode() != kinetics::Mode::Auto {
                 None
             } else {
                 breath_radius(
@@ -110,7 +110,9 @@ impl App {
             }
         }
         if let Some((start, radius)) = a.rim {
-            cue.rim = breath_level(start.elapsed().as_millis());
+            let cycle = [1600u128,2800,3600,4800,6000][self.prefs.values[3] as usize];
+            let level = breath_level(start.elapsed().as_millis()*2800/cycle);
+            cue.rim = (level as u16*self.prefs.values[2] as u16/4) as u8;
             cue.radius = radius;
         }
         let interval = if a.start.is_some() && a.effect == "bounce" {

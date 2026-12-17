@@ -1400,11 +1400,67 @@ private struct DesktopSetup: View {
 }
 
 @MainActor
+struct SettingsPane: View {
+    @ObservedObject var hub: HubState
+    @State private var section = 0
+    @AppStorage("stripAlpha") private var strip = 1.0
+    @AppStorage("cardAlpha") private var card = 1.0
+    @AppStorage("rimPower") private var power = 1.0
+    @AppStorage("rimPeriod") private var period = 2.8
+    private let names = ["外观", "通知", "桌面宠物", "会话与接入"]
+    private let icons = ["circle.lefthalf.filled","bell.fill","pawprint.fill","bubble.left.and.bubble.right.fill"]
+    private func adjust(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, seconds: Bool = false) -> some View {
+        HStack {
+            Text(name).frame(width: 108, alignment: .leading)
+            Slider(value: value, in: range, step: seconds ? 0.1 : 0.05).accessibilityLabel(name)
+            Text(seconds ? String(format: "%.1f 秒", value.wrappedValue) : value.wrappedValue.formatted(.percent.precision(.fractionLength(0))))
+                .monospacedDigit().frame(width: 58, alignment: .trailing)
+        }
+    }
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 5) {
+                ForEach(names.indices, id: \.self) { i in
+                    Button { section = i } label: {
+                        HStack {
+                            Image(systemName: icons[i]).frame(width: 25,height: 25)
+                                .background([Color.indigo,.red,.orange,.blue][i], in: RoundedRectangle(cornerRadius: 6))
+                            Text(names[i])
+                            Spacer()
+                        }.padding(7).contentShape(Rectangle())
+                            .background(section == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 9))
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+            }.padding(12).frame(width: 172).background(Color.black.opacity(0.2))
+            Divider()
+            VStack(alignment: .leading,spacing: 14) {
+                Text(names[section]).font(.title2.bold())
+                if section == 0 {
+                    VStack(spacing: 10) {
+                        adjust("悬浮条不透明度", $strip, 0.3...1)
+                        adjust("弹窗不透明度", $card, 0.3...1)
+                        adjust("外圈呼吸强度", $power, 0...1.5)
+                        adjust("呼吸周期", $period, 1...6, seconds: true)
+                        Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8 }
+                    }.padding().background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
+                }
+                Preferences(section: section, hub: hub).id(section)
+                if !hub.message.isEmpty { Text(hub.message).foregroundColor(.orange) }
+            }.padding(20).frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .topLeading)
+        }.frame(minWidth: 680,minHeight: 420).background(Color(white: 0.13))
+        .foregroundColor(.white).environment(\.colorScheme,.dark)
+    }
+}
+
+@MainActor
 private struct Preferences: View {
+    var section: Int = -1
     @ObservedObject var hub: HubState
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
+                if section <= 0 {
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 })) {
@@ -1418,9 +1474,13 @@ private struct Preferences: View {
                     get: { hub.showInDock }, set: { hub.setDockVisible($0) }
                 )).help("关闭后仍可点击菜单栏中的水獭图标。")
                 DisplayChoices(hub: hub)
-                NoticePreferences(hub: hub)
+                }
+                if section < 0 || section == 1 { NoticePreferences(hub: hub) }
+                if section < 0 || section == 2 {
                 Toggle("显示桌面宠物", isOn: $hub.pet)
                 PetPreferences(hub: hub)
+                }
+                if section < 0 || section == 3 {
                 Divider()
                 Toggle("观察本机会话", isOn: Binding(
                     get: { hub.snapshot.watching },
@@ -1442,6 +1502,7 @@ private struct Preferences: View {
                     }.buttonStyle(Chip())
                     Spacer()
                     Button("退出 AgentHub") { NSApp.terminate(nil) }.buttonStyle(Chip(fg: .coral))
+                }
                 }
             }
             .toggleStyle(.switch).frame(maxWidth: .infinity, alignment: .leading).padding(17)
@@ -1635,6 +1696,8 @@ private struct Cards: View {
 
 @MainActor
 struct HUD: View {
+    @AppStorage("stripAlpha") private var stripAlpha = 1.0
+    @AppStorage("cardAlpha") private var cardAlpha = 1.0
     @ObservedObject var hub: HubState
 
     @ObservedObject var motion: PanelMotion
@@ -1653,6 +1716,7 @@ struct HUD: View {
                     Cards(hub: hub)
                 }
             }
+            .opacity(cardAlpha)
             .scaleEffect(motion.revealed ? 1 : 0.96, anchor:
                 hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
             .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
@@ -1667,12 +1731,14 @@ struct HUD: View {
             if hub.placement.vertical {
                 HStack(spacing: 6) {
                     if hub.placement == .right { attached }
-                    Bar(hub: hub, vertical: true)
+                    Bar(hub: hub, vertical: true).opacity(stripAlpha)
+                        .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
                     if hub.placement == .left { attached }
                 }
             } else {
                 VStack(spacing: 4) {
-                    Bar(hub: hub, vertical: false)
+                    Bar(hub: hub, vertical: false).opacity(stripAlpha)
+                        .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
                     attached
                 }
             }
@@ -1682,7 +1748,7 @@ struct HUD: View {
         .font(.system(size: 13)).foregroundColor(.white)
         .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())
-        .onHover { hub.hover($0) }
+        .onHover { if hub.expanded { hub.hover($0) } }
         .onExitCommand {
             switch hub.page {
             case .list, .interaction: hub.collapse()

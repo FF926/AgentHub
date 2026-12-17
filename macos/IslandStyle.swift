@@ -51,10 +51,12 @@ struct IslandRim<S: Shape>: View {
     let shape: S
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @AppStorage("rimPower") private var power = 1.0
+    @AppStorage("rimPeriod") private var period = 2.8
     private func edge(_ tint: Color, _ radius: CGFloat) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24)) { _ in
-            let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 2.8)
-            let level = 0.5 - 0.5 * cos(2 * Double.pi * t / 2.8)
+            let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: period)
+            let level = 0.5 - 0.5 * cos(2 * Double.pi * t / period)
             let spread = radius * CGFloat(0.52 + 0.48 * level)
             ZStack {
                 shape.stroke(tint.opacity(0.22 + 0.53 * level), lineWidth: spread)
@@ -62,13 +64,16 @@ struct IslandRim<S: Shape>: View {
                 shape.stroke(tint.opacity(0.16 + 0.46 * level), lineWidth: 2)
             }
             .clipShape(shape)
+            .overlay(shape.stroke(tint.opacity(min(1, power * (0.12 + level * 0.48))), lineWidth: 2)
+                .blur(radius: spread * 0.25))
+            .opacity(min(1, power))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
     var body: some View {
-        if !hub.expanded, !hub.muted, !hub.panelAsleep, !reduceMotion, hub.rimMotionAllowed,
+        if power > 0, !hub.expanded, !hub.muted, !hub.panelAsleep, !reduceMotion, hub.rimMotionAllowed,
            let phase = hub.strip.activity?.phase,
            let radius = phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) {
             edge(phase.tint, radius)

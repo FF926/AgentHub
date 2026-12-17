@@ -1997,3 +1997,41 @@ fn short_id(t: &Value) -> String {
             .collect::<String>()
     )
 }
+
+impl App {
+    pub(super) fn preferences_frame(&self,d:i32)->Frame {
+        let mut f=Frame::with_size(d,664,562,Area(16,14,132,36),Some(Area(168,4,484,554)));
+        let tab=self.prefs.tab;
+        f.text(Area(27,14,120,36),"AgentHub",-17,WHITE);
+        let names=["透明度与呼吸","外观与交互","通知与声音","桌面宠物","通用设置","问答接入"];
+        for (i,label) in names.iter().enumerate() {
+            f.button(Area(12,68+46*i as i32,144,38),*label,WHITE,if tab==i{0x1466ce}else{TILE},Cmd::Preference("section",i));
+        }
+        f.text(Area(188,13,430,34),names[tab],-18,WHITE);
+        match tab {
+            1=>self.display_preferences(&mut f,168,4),
+            2=>self.notification_settings(&mut f,168,4),
+            3=>self.appearance(&mut f,168,4),
+            4=>self.settings(&mut f,168,4),
+            5=>self.connections(&mut f,168,4),
+            _=>{
+                for (i,label) in ["悬浮条不透明度","弹窗不透明度","外圈呼吸强度","呼吸周期"].iter().enumerate(){
+                    let y=66+i as i32*108;
+                    f.fill(Area(184,y,452,96),12,TILE);
+                    f.text(Area(200,y+6,380,34),*label,-14,WHITE);
+                    for j in 0..5 {
+                        let title=match i {
+                            2=>["关闭","25%","50%","75%","100%"][j],
+                            3=>["1.6 秒","2.8 秒","3.6 秒","4.8 秒","6 秒"][j],
+                            _=>["40%","55%","70%","85%","100%"][j]
+                        };
+                        f.button(Area(200+j as i32*85,y+46,80,34),title,WHITE,if self.prefs.values[i]==j as u8{0x1466ce}else{BTN},Cmd::Preference("appearance-local",5*i+j));
+                    }
+                }
+                f.text(Area(195,502,430,34),"在「外观与交互」中选择呼吸条件及光晕大小。",13,FAINT);
+            }
+        }
+        if !self.error.is_empty(){f.text(Area(12,400,142,120),self.error.clone(),12,RED);}
+        f
+    }
+}

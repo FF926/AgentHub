@@ -18,6 +18,8 @@ mod model;
 mod motion;
 mod outline;
 mod outside;
+mod preferences;
+const LOST_FOCUS:u32=WM_APP+118;
 mod scroll;
 mod tray;
 use draw::*;
@@ -56,6 +58,7 @@ const HIDE: u32 = CHANGE + 3;
 const POPUP: u32 = CHANGE + 4;
 const REOPEN: u32 = CHANGE + 5;
 const TRAY_LOST: u32 = CHANGE + 6;
+const OUTSIDE_TICK:usize=79;
 const FINISHED_CLOSE: usize = 66;
 const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
@@ -218,7 +221,10 @@ struct App {
     dismiss_at: Option<(Target, std::time::Instant)>,
     preview: Option<&'static str>,
     hover_exit: kinetics::HoverExit,
+    outside_held:bool,
     watching_outside: bool,
+    prefs: preferences::Preferences,
+    alpha: u8,
     expanded: bool,
     pinned: bool,
     scroll: scroll::Scroll,
@@ -316,6 +322,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             SetBkColor(dc, bg);
             SetDCBrushColor(dc, bg);
             GetStockObject(DC_BRUSH) as _
+        }
+        WM_ACTIVATEAPP if !pet && w==0 => {
+            PostMessageW(hwnd,LOST_FOCUS,0,0);
+            0
         }
         WM_CLOSE => {
             if !pet {
@@ -743,6 +753,7 @@ impl App {
     }
     unsafe fn refresh(&mut self) {
         self.watch_outside();
+        self.paint_settings();
         if self.hidden || !self.expanded || self.page != Page::Tasks {
             self.stop_list();
             self.task_order.clear();
@@ -762,6 +773,13 @@ impl App {
         let Some((amount, animate)) = self.panel_position() else {
             return;
         };
+        let alpha=[102,140,179,217,255][self.prefs.values[self.expanded as usize] as usize];
+        if alpha!=self.alpha {
+            let style=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,style | WS_EX_LAYERED as isize);
+            SetLayeredWindowAttributes(self.hwnd,0,alpha,LWA_ALPHA);
+            self.alpha=alpha;
+        }
         let r = work(self.position);
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
@@ -1102,7 +1120,7 @@ impl App {
     }
 
     unsafe fn setup(&mut self, action: &str) {
-        if self.demo() || !matches!(self.page, Page::Settings | Page::Connections) {
+        if self.demo() || (!self.in_preferences() && !matches!(self.page, Page::Settings | Page::Connections)) {
             return;
         }
         let prompt=match action {
@@ -1136,7 +1154,11 @@ impl App {
         );
     }
 
+    unsafe fn in_preferences(&self)->bool {
+        !self.prefs.hwnd.is_null() && GetForegroundWindow()==self.prefs.hwnd
+    }
     unsafe fn act(&mut self, c: Cmd) {
+        if c==Cmd::Settings && !self.prefs.smoke {self.show_settings();return}
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
         // Check here too. Ctrl+Enter, queued key events and stale mouse
@@ -1300,7 +1322,7 @@ impl App {
                 }
             }
             Cmd::CopyPath => {
-                if self.page == Page::Settings && !self.demo() {
+                if (self.in_preferences() || self.page == Page::Settings) && !self.demo() {
                     let path = s(&self.snapshot["desktop"], "zcodePath").to_owned();
                     if !path.is_empty() {
                         self.copy_source(&path, Feedback::Path);
@@ -1382,7 +1404,7 @@ impl App {
             }
             Cmd::Display => self.page(Page::Display),
             Cmd::Preference(key, index) => {
-                if self.page == Page::Display {
+                if self.in_preferences() || self.page == Page::Display {
                     self.operation(json!({"op":"displaySettings",(key):index}));
                 }
             }
@@ -1394,17 +1416,17 @@ impl App {
             Cmd::Appearance => self.page(Page::Appearance),
             Cmd::Notifications => self.page(Page::Notifications),
             Cmd::Notification(key) => {
-                if self.page == Page::Notifications {
+                if self.in_preferences() || self.page == Page::Notifications {
                     self.operation(json!({"op":"notificationSettings",(key):!notice_option(&self.snapshot,key)}));
                 }
             }
             Cmd::Effect(effect) => {
-                if self.page == Page::Notifications {
+                if self.in_preferences() || self.page == Page::Notifications {
                     self.operation(json!({"op":"notificationSettings","effect":effect}));
                 }
             }
             Cmd::PreviewSound => {
-                if self.page == Page::Notifications && !self.quiet && !self.ring_notice(true) {
+                if (self.in_preferences() || self.page == Page::Notifications) && !self.quiet && !self.ring_notice(true) {
                     self.error = "提示音播放失败，请检查 Windows 声音设置。".into();
                 }
             }
@@ -2752,6 +2774,7 @@ impl App {
                         }
                     }
                 } else if !pet {
+                    if !self.expanded && self.motion.panel.moving(){return true}
                     self.cancel_exit();
                     self.track_pointer();
                     if self.preview.is_some() {
@@ -2834,7 +2857,8 @@ impl App {
                 // Ignore an old hover timer fired after leaving/reflow.
                 if !VIEW.with(|v| {
                     let f = v.borrow();
-                    f.hover.is_some() && f.hover == f.at(x, y)
+                    (self.expanded || PtInRect(&f.strip.scaled(f.dpi),POINT{x,y})!=0)
+                        && f.hover.is_some() && f.hover == f.at(x, y)
                 }) {
                     return true;
                 }
@@ -3047,6 +3071,11 @@ impl App {
         false
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
+        if !m.hwnd.is_null() && m.hwnd==self.prefs.hwnd {return self.preferences_message(m)}
+        if m.message==LOST_FOCUS {
+            self.outside_click(GetForegroundWindow());
+            return true;
+        }
         if self.scroll.moving()
             && matches!(
                 m.message,
@@ -3059,6 +3088,11 @@ impl App {
             return true;
         }
         match m.message {
+            WM_TIMER if m.hwnd==self.hwnd && m.wParam==OUTSIDE_TICK => {
+                let down=Self::mouse_down_now();
+                if down && !self.outside_held {self.outside_click(WindowFromPoint(cursor()));}
+                self.outside_held=down;
+            }
             WM_INPUT if m.hwnd == self.hwnd => {
                 self.outside_input(m);
                 // Foreground raw input still needs DefWindowProc cleanup.
@@ -3351,7 +3385,10 @@ unsafe fn create(smoke: bool) -> Option<App> {
         dismiss_at: None,
         preview: None,
         hover_exit: kinetics::HoverExit::default(),
+        outside_held:false,
         watching_outside: false,
+        prefs: preferences::Preferences::new(smoke),
+        alpha: 255,
         expanded: true,
         pinned: true,
         scroll: scroll::Scroll::default(),
@@ -3452,6 +3489,7 @@ pub fn run() {
             }
             app.tray(NIM_DELETE, None);
         }
+        if !app.prefs.hwnd.is_null(){DestroyWindow(app.prefs.hwnd);}
         DestroyWindow(app.pet);
         DeleteObject(app.font);
         DestroyIcon(app.icon);

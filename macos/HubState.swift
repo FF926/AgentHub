@@ -56,6 +56,7 @@ enum Page: Equatable {
         if previewing { pinned = false }
     }
     func meterHover(_ name: String, inside: Bool) {
+        if inside && closingHUD { return }
         if !inside {
             if hoveredMeter == name { meterWork?.cancel(); hoveredMeter = nil }
             return
@@ -521,7 +522,14 @@ enum Page: Equatable {
         }
     }
 
+    var showPreferences: (() -> Void)?
+    var closingHUD = false
     func open(_ target: Page, automatic: Bool = false) {
+        if target == .settings, let showPreferences {
+            collapse()
+            showPreferences()
+            return
+        }
         replacement = nil
         resultWork?.cancel()
         switch target {
@@ -556,6 +564,8 @@ enum Page: Equatable {
     }
 
     func collapse() {
+        hovering = false
+        meterWork?.cancel()
         resultWork?.cancel()
         hoverWork?.cancel()
         dismissWork?.cancel()
@@ -675,6 +685,7 @@ enum Page: Equatable {
     // panel. Between adjacent meters, keep the current preview mounted and
     // replace its contents without passing through a zero-height frame.
     func previewQuota(_ agent: String, inside: Bool) {
+        if closingHUD && inside { return }
         guard !expanded, !panelAsleep else { return }
         if inside {
             hoverWork?.cancel()
@@ -706,7 +717,7 @@ enum Page: Equatable {
 
     private func scheduleExpand() {
         hoverWork?.cancel()
-        guard !expanded && hoveredMeter == nil else { return }
+        guard !closingHUD && !expanded && hoveredMeter == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.hovering, !self.expanded, !self.panelAsleep,
                   self.hoveredMeter == nil, self.hoverAgent == nil else { return }
@@ -721,6 +732,7 @@ enum Page: Equatable {
     }
 
     func hover(_ inside: Bool) {
+        if inside && closingHUD { return }
         guard hovering != inside else { return }
         hovering = inside
         if inside { resultWork?.cancel() } else { meterWork?.cancel() }

@@ -4,10 +4,20 @@ use super::*;
 use windows_sys::Win32::UI::Input::*;
 
 impl App {
+    pub(super) unsafe fn mouse_down_now()->bool {
+        [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|k| GetAsyncKeyState(*k as i32)<0)
+    }
     pub(super) unsafe fn watch_outside(&mut self) {
-        let active = self.expanded && !self.hidden;
+        let active = (self.expanded || self.preview.is_some()) && !self.hidden;
         if self.watching_outside == active {
             return;
+        }
+        // Remote and synthesized pointer clicks can omit WM_INPUT.
+        if active {
+            self.outside_held=Self::mouse_down_now();
+            SetTimer(self.hwnd,OUTSIDE_TICK,32,None);
+        } else {
+            KillTimer(self.hwnd,OUTSIDE_TICK);
         }
         let mouse = RAWINPUTDEVICE {
             usUsagePage: 1,
@@ -19,13 +29,12 @@ impl App {
             },
             hwndTarget: if active { self.hwnd } else { null_mut() },
         };
-        if RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 {
-            self.watching_outside = active;
-        }
+        RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32);
+        self.watching_outside = active;
     }
 
     pub(super) unsafe fn outside_input(&mut self, msg: &MSG) {
-        if !self.expanded || self.hidden {
+        if (!self.expanded && self.preview.is_none()) || self.hidden {
             return;
         }
         let mut data = RAWINPUT::default();
@@ -49,17 +58,17 @@ impl App {
     }
 
     pub(super) unsafe fn outside_click(&mut self, under: HWND) {
-        if !self.expanded
+        if (!self.expanded && self.preview.is_none())
             || self.hidden
-            || self.press.is_some()
+            || (self.press.is_some() && GetCapture()==self.hwnd)
             || IsWindowEnabled(self.hwnd) == 0
-            || under.is_null()
             || under == self.hwnd
             || IsChild(self.hwnd, under) != 0
             || GetAncestor(under, GA_ROOTOWNER) == self.hwnd
         {
             return;
         }
+        self.press=None;
         self.fold();
         self.refresh();
     }

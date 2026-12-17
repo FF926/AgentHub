@@ -217,6 +217,22 @@ struct PanelReveal: Shape {
     private var preferredScreen: NSScreen?
     private var freeTopCenter: NSPoint?
     private var petPosition: NSPoint?
+    private var preferences: NSWindow?
+    private func showSettings() {
+        if preferences == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 790, height: 610),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+            window.title = "AgentHub 设置"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: SettingsPane(hub: hub))
+            window.minSize = NSSize(width: 700, height: 460)
+            window.center()
+            preferences = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        preferences?.makeKeyAndOrderFront(nil)
+    }
     private var outsideMonitor: Any?
     private var localMonitor: Any?
     private var displayAsleep = false
@@ -228,6 +244,7 @@ struct PanelReveal: Shape {
         let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
         view.usePanelGeometry()
         panel.contentView = view
+        hub.showPreferences = { [weak self] in self?.showSettings() }
         hub.choosePlacement = { [weak self] in self?.dock($0) }
         hub.layout = { [weak self] in self?.place() }
         hub.moveHUD = { [weak self] pet in self?.didDrag(pet: pet) }
@@ -310,8 +327,11 @@ struct PanelReveal: Shape {
         }
         if localMonitor == nil {
             localMonitor = NSEvent.addLocalMonitorForEvents(matching: buttons) { [weak self] event in
-                guard let self, let window = event.window else { return event }
-                if window === self.companion { self.dismissOutside() }
+                guard let self else { return event }
+                let window = event.window
+                if window !== self.panel && (window == nil || window !== self.noticePanel) {
+                    self.dismissOutside()
+                }
                 if window === self.panel, let event = self.hub.compact { self.hub.closeCompact(event) }
                 return event
             }
@@ -348,6 +368,8 @@ struct PanelReveal: Shape {
         motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal) {
             [weak self] in self?.place()
         }
+        hub.closingHUD = motion.holdingFrame
+        panel.ignoresMouseEvents = motion.holdingFrame
         if motion.holdingFrame {
             // History close, a notification, or an island expiry may change
             // the desired card size. Hold the SwiftUI layout as well as the
