@@ -1602,7 +1602,14 @@ impl App {
             }
             Cmd::Dock(mode) => {
                 self.hidden = false;
+                if mode == Dock::Taskbar {
+                    // A pinned panel hides the compact child. Reveal the chosen
+                    // location immediately, preserving any unfinished reply.
+                    self.fold();
+                    self.band.stop(self.hwnd);
+                }
                 self.dock = mode;
+                taskbar::persist(mode, self.prefs.smoke);
             }
             Cmd::Pin => {
                 self.pinned = !self.pinned;
@@ -2183,6 +2190,7 @@ impl App {
         };
         self.act(Cmd::Fold);
         if !taskbar::smoke(self.hwnd) || !self.smoke_island()
+            || !self.preferences_frame(96).smoke_named(self.hwnd, "agenthub-settings.bmp")
             || !self.smoke_fold_layout()
             || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp"))
         {
@@ -2242,7 +2250,7 @@ impl App {
             ),
             (
                 "能按区域汇总一下吗？",
-                "## 水面变化汇总\n- 西岸新增 **0.7 km²**\n- 北侧河口新增 **1.2 km²**\n\n已整理为 \x60湖区变化.md\x60。",
+                "## 水面变化汇总\n- 西岸新增 **0.7 km²**\n- 北侧河口新增 **1.2 km²**\n\n已整理为 \x60湖区变化.md\x60。\n\n|区域|新增面积|状态|\n|---|---:|---|\n|西岸|0.7 km²|已核实|\n|北侧河口|1.2 km²|待复核|",
             ),
         ]
         .into_iter()
@@ -2533,6 +2541,9 @@ impl App {
         commands.extend(
             [
                 ("显示会话", Cmd::AllAgents),
+                (if self.dock == Dock::Taskbar && !self.hidden {
+                    self.band.status()
+                } else { "嵌入任务栏" }, Cmd::Dock(Dock::Taskbar)),
                 ("查看用量", Cmd::Usage),
                 ("悬浮窗设置", Cmd::Settings),
                 ("通知设置", Cmd::Notifications),
@@ -2553,7 +2564,6 @@ impl App {
                     Cmd::Quiet,
                 ),
                 ("自由悬浮", Cmd::Dock(Dock::Free)),
-                ("嵌入任务栏", Cmd::Dock(Dock::Taskbar)),
                 ("顶部吸附", Cmd::Dock(Dock::Top)),
                 ("左侧停靠", Cmd::Dock(Dock::Left)),
                 ("右侧停靠", Cmd::Dock(Dock::Right)),
@@ -2562,8 +2572,10 @@ impl App {
             ]
             .map(|(name, cmd)| (name.to_owned(), cmd)),
         );
-        for (i, (text, _)) in commands.iter().enumerate() {
-            if AppendMenuW(menu, MF_STRING, i + 1, wide(text).as_ptr()) == 0 {
+        for (i, (text, cmd)) in commands.iter().enumerate() {
+            let checked = matches!(cmd, Cmd::Dock(mode) if *mode == self.dock && !self.hidden);
+            let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            if AppendMenuW(menu, flags, i + 1, wide(text).as_ptr()) == 0 {
                 DestroyMenu(menu);
                 return None;
             }
@@ -2847,6 +2859,7 @@ impl App {
                         } else {
                             Dock::Free
                         };
+                        taskbar::persist(self.dock, self.prefs.smoke);
                     }
                     self.preview = None;
                     self.refresh();
@@ -3117,6 +3130,7 @@ impl App {
             tray::OPEN_BALLOON => self.alert_open(true),
             REOPEN => self.alert_open(false),
             taskbar::READY if m.hwnd==self.hwnd => self.band_ready(),
+            taskbar::VERIFY if m.hwnd==self.hwnd => self.verify_band(),
             WM_TIMER if m.hwnd==self.hwnd && m.wParam==taskbar::POLL => self.band.request(self.hwnd),
             TRAY_LOST => {
                 self.band.stop(self.hwnd);
@@ -3125,6 +3139,7 @@ impl App {
             }
             REFLOW => {
                 self.motion.system_settings();
+                self.band.request(self.hwnd);
                 if self.press.is_none() {
                     self.refresh()
                 }
@@ -3367,6 +3382,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
     SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
     let snapshot = agenthub::request(json!({"op":"snapshot"}));
     let demo_launch = snapshot["demo"] == true;
+    let dock = taskbar::restore(smoke);
     let mut app = App {
         hwnd,
         pet,
@@ -3395,7 +3411,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         detail_value: String::new(),
         choice: None,
         choice_base: 0,
-        dock: Dock::Free,
+        dock,
         tab: 0,
         scope: None,
         dismiss_at: None,
@@ -3406,8 +3422,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         band: taskbar::Band::default(),
         prefs: preferences::Preferences::new(smoke),
         alpha: 255,
-        expanded: true,
-        pinned: true,
+        expanded: dock != Dock::Taskbar,
+        pinned: dock != Dock::Taskbar,
         scroll: scroll::Scroll::default(),
         task_order: HashMap::new(),
         quiet: false,

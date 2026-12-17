@@ -14,6 +14,8 @@ struct HistoryMessage: Decodable, Equatable {
         }
         let text: String
         let runs: [Run]
+        // Shared parser supplies UTF-16 [start, end) pairs, excluding padding.
+        let tables: [[[[Int]]]]?
     }
 
     let role: String

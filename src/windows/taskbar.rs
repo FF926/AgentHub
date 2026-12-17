@@ -1,54 +1,127 @@
-// Explorer owns only the compact child. Editors, cards and the tray owner stay
-// in AgentHub, so Explorer can clip or recreate its band without losing drafts.
+// Explorer hosts the compact child. Keep the editor and session card in our
+// top-level window so Explorer can recreate its band without losing drafts.
 use super::*;
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
 pub(super) const READY: u32 = WM_APP + 151;
+pub(super) const VERIFY: u32 = WM_APP + 152;
 pub(super) const POLL: usize = 0x7145;
 pub(super) const WIDTH: i32 = 276;
+const COMPACT: i32 = 176;
 thread_local! { static BAR: RefCell<Frame> = RefCell::new(Frame::default()); }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Slot { parent: usize, pub x:i32, pub y:i32, pub dpi:i32 }
+fn preference() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(root).join("AgentHub").join("dock-v1"))
+}
 
-fn gap(left:i32, right:i32, width:i32, spans:&mut [(i32,i32)]) -> Option<i32> {
-    spans.sort_unstable();
+pub(super) fn restore(smoke: bool) -> Dock {
+    if smoke { return Dock::Free; }
+    match preference().and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
+        Some("free") => Dock::Free,
+        Some("top") => Dock::Top,
+        Some("left") => Dock::Left,
+        Some("right") => Dock::Right,
+        _ => Dock::Taskbar,
+    }
+}
+
+pub(super) fn persist(mode: Dock, smoke: bool) {
+    if smoke { return; }
+    let Some(path) = preference() else { return };
+    let key = match mode {
+        Dock::Taskbar => "taskbar",
+        Dock::Free => "free",
+        Dock::Top => "top",
+        Dock::Left => "left",
+        Dock::Right => "right",
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, key));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Slot {
+    parent: usize,
+    pub x: i32,
+    pub y: i32,
+    pub dpi: i32,
+    pub width: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum State {
+    #[default]
+    Looking,
+    Attached,
+    Compact,
+    Full,
+    Unavailable,
+    Occluded,
+}
+
+fn gap(left: i32, right: i32, width: i32, spans: &[(i32,i32)]) -> Option<i32> {
     let mut start = left;
-    for &(a,b) in spans.iter() {
-        if a.min(right)-start >= width { return Some(start); }
+    for &(a, b) in spans {
+        if a.min(right) - start >= width { return Some(start); }
         start = start.max(b);
     }
-    (right-start >= width).then_some(start)
+    (right - start >= width).then_some(start)
+}
+
+// Leave the Start, Widgets and notification areas intact. Shrink the
+// information displayed before moving the whole capsule above the bar.
+fn fit(left: i32, right: i32, dpi: i32, spans: &mut [(i32,i32)]) -> Option<(i32,i32)> {
+    spans.sort_unstable();
+    [WIDTH, COMPACT].into_iter().find_map(|width| {
+        gap(left, right, px(dpi,width), spans).map(|x| (x,width))
+    })
 }
 
 #[cfg(all(target_env="msvc",target_arch="x86_64"))]
 extern "C" { fn agenthub_ranges(bar: HWND, output: *mut RECT, capacity: i32) -> i32; }
 
 #[cfg(all(target_env="msvc",target_arch="x86_64"))]
-unsafe fn probe() -> Option<Slot> {
+unsafe fn probe() -> Result<Slot, State> {
     let bar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
-    if bar.is_null() || IsWindowVisible(bar)==0 {return None}
+    if bar.is_null() || IsWindowVisible(bar) == 0 { return Err(State::Unavailable); }
     let r = bounds(bar);
     let d = GetDpiForWindow(bar) as i32;
-    let h = r.bottom-r.top;
+    let h = r.bottom - r.top;
     let mut mi = MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
-    if GetMonitorInfoW(MonitorFromWindow(bar,MONITOR_DEFAULTTONEAREST),&mut mi)==0
-        || (mi.rcMonitor.bottom-r.bottom).abs()>2 || h<30 || h>px(d,100) || d<72 {return None}
+    if GetMonitorInfoW(MonitorFromWindow(bar,MONITOR_DEFAULTTONEAREST),&mut mi) == 0
+        || (mi.rcMonitor.bottom-r.bottom).abs() > px(d,4) || h < 30 || h > px(d,100) || d < 72 {
+        return Err(State::Unavailable);
+    }
     let dpi = d.min((h-2)*96/44);
     let mut rects = [RECT::default();512];
     let n = agenthub_ranges(bar,rects.as_mut_ptr(),512);
-    if n<=0 || bounds(bar).top!=r.top {return None}
+    let now = bounds(bar);
+    if n <= 0 || (now.left,now.top,now.right,now.bottom) != (r.left,r.top,r.right,r.bottom) {
+        return Err(State::Unavailable);
+    }
     let pad = px(d,6);
     let mut spans: Vec<_> = rects[..n as usize].iter()
-        .filter(|a|a.bottom>r.top && a.top<r.bottom)
-        .map(|a|(a.left-pad,a.right+pad)).collect();
-    if spans.is_empty() { return None }
+        .filter(|a| a.bottom>r.top && a.top<r.bottom && a.right>r.left && a.left<r.right)
+        .map(|a| (a.left-pad,a.right+pad)).collect();
     let tray = FindWindowExW(bar,null_mut(),wide("TrayNotifyWnd").as_ptr(),null());
-    let end = if tray.is_null() {r.right-px(d,224)} else {bounds(tray).left-pad};
-    let x = gap(r.left+pad,end,px(dpi,WIDTH),&mut spans)?;
-    Some(Slot{parent:bar as usize,x,y:r.top+(h-px(dpi,44))/2,dpi})
+    // Some Windows 11 builds expose an empty legacy TrayNotifyWnd at x=0.
+    let end = if !tray.is_null() && IsWindowVisible(tray) != 0 {
+        let edge = bounds(tray);
+        if edge.left > (r.left+r.right)/2 && edge.right > edge.left && edge.left < r.right {
+            edge.left - pad
+        } else { r.right - px(d,224) }
+    } else { r.right - px(d,224) };
+    // UIA can report the clock and tray before the main task list exists.
+    if !spans.iter().any(|&(a,b)| a<end && b>r.left) { return Err(State::Unavailable); }
+    let (x, width) = fit(r.left+pad, end, dpi, &mut spans).ok_or(State::Full)?;
+    Ok(Slot { parent:bar as usize, x, y:r.top+(h-px(dpi,44))/2, dpi, width })
 }
+
 #[cfg(not(all(target_env="msvc",target_arch="x86_64")))]
-unsafe fn probe() -> Option<Slot> {None}
+unsafe fn probe() -> Result<Slot, State> { Err(State::Unavailable) }
 
 unsafe extern "system" fn proc_bar(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
@@ -63,16 +136,36 @@ unsafe extern "system" fn proc_bar(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESUL
 pub(super) struct Band {
     pub child: usize,
     pub slot: Option<Slot>,
-    rx: Option<Receiver<Option<Slot>>>,
+    rx: Option<Receiver<Result<Slot,State>>>,
+    state: State,
+    retry: Option<(Slot,Instant)>,
     active: bool,
     pressed: Option<Cmd>,
     armed: bool,
 }
 impl Band {
+    pub(super) fn status(&self) -> &'static str {
+        match self.state {
+            State::Looking => "正在定位任务栏",
+            State::Attached => "已嵌入任务栏",
+            State::Compact => "已嵌入任务栏 · 紧凑",
+            State::Full => "任务栏空间不足，已靠上沿",
+            State::Unavailable => "未找到可用任务栏，已靠上沿",
+            State::Occluded => "任务栏无法显示，已靠上沿",
+        }
+    }
+
+    unsafe fn detach(&mut self) {
+        if self.valid() { DestroyWindow(self.child as HWND); }
+        self.child=0;
+        self.slot=None;
+        self.pressed=None;
+    }
+
     pub unsafe fn stop(&mut self,owner:HWND) {
         if !self.active {return}
         KillTimer(owner,POLL);
-        if self.valid() {DestroyWindow(self.child as HWND);}
+        self.detach();
         *self=Self::default();
     }
     unsafe fn valid(&self)->bool {
@@ -89,7 +182,7 @@ impl Band {
                 let value=probe();
                 CoUninitialize();
                 value
-            } else {None};
+            } else {Err(State::Unavailable)};
             if tx.send(result).is_ok() {PostMessageW(handle as HWND,READY,0,0);}
         });
     }
@@ -104,7 +197,7 @@ impl Band {
         if ScreenToClient(bar,&mut at)==0 {return false}
         let create=|extra:u32| CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_NOPARENTNOTIFY|extra,
             class.as_ptr(),wide("AgentHub").as_ptr(),WS_CHILD|WS_CLIPSIBLINGS,
-            at.x,at.y,px(slot.dpi,WIDTH),px(slot.dpi,44),bar,null_mut(),instance,null());
+            at.x,at.y,px(slot.dpi,slot.width),px(slot.dpi,44),bar,null_mut(),instance,null());
         let mut hwnd=create(WS_EX_LAYERED);
         // A shell without layered-child support can still host an opaque capsule.
         if hwnd.is_null() || SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA)==0 {
@@ -120,19 +213,74 @@ impl Band {
 
 impl App {
     pub(super) unsafe fn band_ready(&mut self) {
-        let Some(Ok(next))=self.band.rx.as_ref().map(|r|r.try_recv()) else {return};
-        self.band.rx=None;
-        if next==self.band.slot && (next.is_none() || self.band.valid()) {return}
-        if self.band.valid(){DestroyWindow(self.band.child as HWND);}
-        self.band.child=0;
-        self.band.slot=None;
-        self.band.pressed=None;
-        if let Some(s)=next {self.band.install(s);}
+        let Some(Ok(next)) = self.band.rx.as_ref().map(|r|r.try_recv()) else {return};
+        self.band.rx = None;
+        // Do not move the selected item out from under an active click.
+        if self.band.pressed.is_some() && GetCapture() != self.band.child as HWND {
+            self.band.pressed = None;
+        }
+        if self.press.is_some() || self.band.pressed.is_some() {return}
+        let state = match next {
+            Ok(slot) => {
+                if self.band.slot == Some(slot) && self.band.valid() {
+                    self.verify_band();
+                    return;
+                }
+                if self.band.retry.is_some_and(|(s,time)| s == slot && Instant::now() < time) {
+                    return;
+                }
+                self.band.detach();
+                if self.band.install(slot) { State::Looking } else {
+                    self.band.retry = Some((slot, Instant::now() + Duration::from_secs(20)));
+                    State::Occluded
+                }
+            }
+            Err(reason) => {
+                if self.band.slot.is_none() && self.band.state == reason {return}
+                self.band.detach();
+                reason
+            }
+        };
+        self.band.state = state;
         self.refresh();
     }
+
+    // A valid child handle alone does not guarantee a visible capsule. On
+    // some shells a XAML surface covers all siblings. Verify the hit target
+    // after hiding the old popup and again as Explorer rearranges buttons.
+    pub(super) unsafe fn verify_band(&mut self) {
+        let Some(slot) = self.band.slot else {return};
+        if self.hidden || self.expanded || self.motion.panel.moving() || self.band.pressed.is_some() {
+            return;
+        }
+        let child = self.band.child as HWND;
+        let pt = POINT { x:slot.x+px(slot.dpi,slot.width/2), y:slot.y+px(slot.dpi,22) };
+        let hit = WindowFromPoint(pt);
+        if self.band.valid() && IsWindowVisible(child)!=0 && PtInRect(&bounds(child),pt)!=0 {
+            if hit == child {
+                let status = if slot.width == WIDTH { State::Attached } else { State::Compact };
+                if self.band.state != status {
+                    self.band.state = status;
+                    self.paint_settings();
+                }
+                return;
+            }
+            // A foreground menu or a fullscreen app is temporary. Only fall
+            // back when Explorer itself keeps intercepting the child.
+            if GetAncestor(hit, GA_ROOT) != slot.parent as HWND {return}
+            SetWindowPos(child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            if WindowFromPoint(pt) == child {return}
+        }
+        self.band.detach();
+        self.band.retry = Some((slot, Instant::now()+Duration::from_secs(20)));
+        self.band.state = State::Occluded;
+        self.refresh();
+    }
+
     pub(super) unsafe fn sync_band(&mut self) {
         if self.hidden || self.dock!=Dock::Taskbar || self.prefs.smoke {
-            self.band.stop(self.hwnd);return
+            self.band.stop(self.hwnd);
+            return;
         }
         if !self.band.active {
             self.band.active=true;
@@ -140,10 +288,16 @@ impl App {
             self.band.request(self.hwnd);
         }
     }
-    pub(super) unsafe fn show_band(&mut self)->bool {
-        if !self.band.valid() {return false}
+
+    pub(super) unsafe fn show_band(&mut self) -> bool {
+        if !self.band.valid() { return false }
         let child=self.band.child as HWND;
-        if self.expanded {ShowWindow(child,SW_HIDE);return false}
+        if self.expanded {
+            self.band.pressed = None;
+            if GetCapture() == child {ReleaseCapture();}
+            ShowWindow(child,SW_HIDE);
+            return false;
+        }
         let mut frame=self.layout(self.dpi);
         frame.cue=VIEW.with(|v|v.borrow().cue);
         frame.region(child,1.);
@@ -152,7 +306,9 @@ impl App {
         if IsWindowVisible(child)==0 {
             self.band.armed=WindowFromPoint(cursor())!=self.hwnd;
         }
-        SetWindowPos(child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        let ok=SetWindowPos(child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        PostMessageW(self.hwnd,VERIFY,0,0);
+        if ok==0 || IsWindowVisible(child)==0 { return false }
         invalidate(child);
         true
     }
@@ -166,6 +322,7 @@ impl App {
             let f=v.borrow();
             f.at(m.lParam as i16 as i32,(m.lParam>>16) as i16 as i32).map(|i|f.hits[i].1.clone())
         });
+        if self.hidden || self.expanded || IsWindowVisible(m.hwnd)==0 {return false}
         match m.message {
             WM_MOUSEMOVE=>{
                 let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,
@@ -174,8 +331,13 @@ impl App {
                 TrackMouseEvent(&mut track);
             }
             WM_MOUSELEAVE=>self.band.armed=true,
+            WM_CANCELMODE | WM_CAPTURECHANGED=>{self.band.pressed=None;return false}
             WM_MOUSEHOVER if self.band.armed && self.band.pressed.is_none()
-                && WindowFromPoint(cursor())==m.hwnd && !self.expanded=>{
+                && WindowFromPoint(cursor())==m.hwnd && !Self::mouse_down_now()
+                && !self.motion.panel.moving()=>{
+                self.band.armed=false;
+                self.preview=None;
+                self.cancel_exit();
                 self.scope_list(None);
                 self.page=Page::Tasks;
                 self.pinned=false;
@@ -188,7 +350,9 @@ impl App {
                 let pressed=self.band.pressed.take();
                 if GetCapture()==m.hwnd {
                     ReleaseCapture();
-                    if let Some(cmd)=pressed.filter(|c|Some(c)==hit().as_ref()){self.act(cmd);}
+                    if WindowFromPoint(cursor())==m.hwnd {
+                        if let Some(cmd)=pressed.filter(|c|Some(c)==hit().as_ref()){self.act(cmd);}
+                    }
                 }
             }
             WM_RBUTTONUP=>self.popup(false),
@@ -199,12 +363,13 @@ impl App {
 }
 // Exercise the real Win32 child lifecycle without touching the runner's taskbar.
 pub(super) unsafe fn smoke(owner:HWND)->bool {
-    if gap(6,1400,276,&mut [(600,950),(0,160)])!=Some(160)
-        || gap(6,1100,276,&mut [(0,900)]).is_some() {return false}
+    if fit(6,1400,96,&mut [(600,950),(0,160)])!=Some((160,WIDTH))
+        || fit(6,1100,96,&mut [(0,900)])!=Some((900,COMPACT))
+        || fit(6,1100,96,&mut [(0,980)]).is_some() {return false}
     let mut band=Band{active:true,..Default::default()};
     let mut at=POINT{x:8,y:2};
     ClientToScreen(owner,&mut at);
-    if !band.install(Slot{parent:owner as usize,x:at.x,y:at.y,dpi:96}) {return false}
+    if !band.install(Slot{parent:owner as usize,x:at.x,y:at.y,dpi:96,width:WIDTH}) {return false}
     let child=band.child as HWND;
     let r=bounds(child);
     let ok=band.valid() && r.right-r.left==WIDTH && r.bottom-r.top==44
@@ -218,8 +383,10 @@ mod tests {
     use super::*;
     #[test]
     fn avoids_buttons_and_handles_small_gaps() {
-        assert_eq!(gap(6,1400,276,&mut [(600,950),(0,160)]),Some(160));
-        assert_eq!(gap(6,1300,276,&mut [(0,900),(850,1010)]),Some(1010));
-        assert_eq!(gap(6,1100,276,&mut [(0,900)]),None);
+        assert_eq!(fit(6,1400,96,&mut [(600,950),(0,160)]),Some((160,WIDTH)));
+        assert_eq!(fit(6,1300,96,&mut [(0,900),(850,1010)]),Some((1010,WIDTH)));
+        assert_eq!(fit(6,1100,96,&mut [(0,900)]),Some((900,COMPACT)));
+        assert_eq!(fit(6,1100,144,&mut [(0,900)]),None);
+        assert_eq!(fit(-1600,-150,144,&mut [(-1600,-1270),(-950,-150)]),Some((-1270,COMPACT)));
     }
 }

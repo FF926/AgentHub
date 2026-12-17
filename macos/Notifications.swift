@@ -68,6 +68,7 @@ struct MeterBadge: View {
 @MainActor
 struct DisplayChoices: View {
     @ObservedObject var hub: HubState
+    var section = -1
     private func field(_ key: String) -> Binding<Int> {
         Binding(get: { hub.option(key) }, set: { index in
             _ = hub.perform("displaySettings", [key: index])
@@ -83,6 +84,7 @@ struct DisplayChoices: View {
     }
     var body: some View {
         VStack(alignment: .leading,spacing: 10) {
+            if section <= 0 {
             picker("顶部外形", "notch", ["胶囊", "刘海"])
             picker("界面主题", "material", ["石墨", "雾银", "靛蓝"])
             picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
@@ -92,9 +94,12 @@ struct DisplayChoices: View {
             picker("悬停展开", "enter", ["70 ms","220 ms","450 ms","800 ms"])
             picker("移出收起", "leave", ["150 ms","380 ms","800 ms","1.5 秒"])
             picker("完成后收起", "dismiss", ["手动","3 秒","6 秒","10 秒"])
+            }
+            if section < 0 || section == 2 {
             picker("桌宠角色", "character", ["水獭","大肥鱼","小码","橘团","双星"])
             picker("桌宠动作", "action", ["跟随任务","打字","巡视","忙碌"])
-            Text("呼吸仅在灵动岛收起时显示。完成延时仅用于自动弹出的结果。").font(.caption).foregroundColor(.dim)
+            }
+            if section < 0 || section == 1 {
             Toggle("系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
                 if !enabled || hub.snapshot.demo {
                     field("system").wrappedValue = enabled ? 1 : 0
@@ -107,6 +112,7 @@ struct DisplayChoices: View {
                     }
                 }
             }))
+            }
         }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 14))
     }
 }
@@ -164,8 +170,7 @@ struct NoticePreferences: View {
                 Spacer()
                 Toggle("专注模式", isOn: $hub.muted).fixedSize()
             }
-            Text(behavior).font(.callout).foregroundColor(.dim)
-                .fixedSize(horizontal: false, vertical: true)
+            .help(behavior)
             VStack(alignment: .leading, spacing: 9) {
                 Picker("角标动效", selection: Binding(
                     get: { hub.snapshot.options.effect },
@@ -185,7 +190,7 @@ struct NoticePreferences: View {
             }.disabled(hub.muted)
             Divider()
             Toggle("灵动岛显示任务状态和进度", isOn: option("island", \.island))
-            Toggle("显示角标数字，关闭后显示圆点", isOn: option("showCounts", \.showCounts))
+            Toggle("显示角标数字", isOn: option("showCounts", \.showCounts))
             Toggle("显示悬浮条用量数字", isOn: option("showUsage", \.showUsage))
             if hub.snapshot.demo {
                 Text("演示中的设置仅供预览。").font(.caption).foregroundColor(.honey)

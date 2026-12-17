@@ -595,6 +595,39 @@ private func signalChange() { changes.add(data: 1) }
         print("AgentHub macOS pet theme, import, invalid update and reset passed")
     }
 
+    private func checkTableRendering(_ scroll: NSScrollView, _ renderer: ConversationText.Coordinator,
+                                     _ document: NSTextView) throws {
+        let fail = HubClient.Failure(message: "表格排版或原文切换失败。")
+        for cols in [2, 5] {
+            let sample = [["编号", "描述", "数量", "日期", "状态"],
+                          ["🌏", "东 │ 西" + String(repeating: "长字段", count: 28), "", "周一", "有效"]]
+            var flat = ""
+            var ranges = [[[Int]]]()
+            for row in sample {
+                if !flat.isEmpty { flat += "\n" }
+                var cells = [[Int]]()
+                for cell in row.prefix(cols) {
+                    if !cells.isEmpty { flat += " │ " }
+                    let start = flat.utf16.count
+                    flat += cell
+                    cells.append([start, flat.utf16.count])
+                }
+                ranges.append(cells)
+            }
+            let message = HistoryMessage(role: "assistant", text: "| 原文 |", at: 0,
+                md: HistoryMessage.Markdown(text: flat, runs: [], tables: [ranges]))
+            renderer.display(scroll, agent: "Codex", rows: [message], jump: 1)
+            let anchor = (document.string as NSString).range(of: "东 │ 西")
+            guard anchor.location != NSNotFound, document.string.contains("🌏"),
+                  let style = document.textStorage?.attribute(.paragraphStyle, at: anchor.location,
+                                                              effectiveRange: nil) as? NSParagraphStyle,
+                  let block = style.textBlocks.first as? NSTextTableBlock,
+                  block.startingColumn == 1 else { throw fail }
+            renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, source: true)
+            guard document.string.contains(message.text) else { throw fail }
+        }
+    }
+
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.
     private func smokeTest() throws {
         let fail = HubClient.Failure(message: "演示会话、悬浮面板或回执异常。")
@@ -712,6 +745,9 @@ private func signalChange() { changes.add(data: 1) }
         guard document.string.contains(rows[5].text) else { throw fail }
         renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
         guard document.string.contains(md.text) else { throw fail }
+        // Verify that a literal separator, emoji and a long field survive
+        // TextKit layout and switching between rendered and source text.
+        try checkTableRendering(scroll, renderer, document)
         print("AgentHub macOS Markdown formatting and source round trip passed")
         hub.collapse()
         let cleared = try HubClient.snapshot()

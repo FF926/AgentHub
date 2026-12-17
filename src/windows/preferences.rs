@@ -1,5 +1,9 @@
 use super::*;
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
+}
 thread_local! {
     static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
 }
@@ -43,7 +47,7 @@ impl App {
             let instance=GetModuleHandleW(null());
             RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(settings_proc),hInstance:instance,lpszClassName:class.as_ptr(),hCursor:LoadCursorW(null_mut(),IDC_ARROW),..Default::default()});
             let r=work(cursor());
-            let d=self.dpi.min((r.right-r.left)*96/700).min((r.bottom-r.top)*96/650).max(48);
+            let d=(GetDpiForWindow(self.hwnd) as i32).max(96).min((r.right-r.left)*96/700).min((r.bottom-r.top)*96/650).max(48);
             self.prefs.dpi=d;
             let style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX;
             let mut b=RECT{left:0,top:0,right:px(d,664),bottom:px(d,562)};
@@ -54,6 +58,9 @@ impl App {
         }
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null(){self.page(Page::Settings);self.refresh();return}
+        let enabled = 1i32;
+        // Immersive dark caption, with the system default on older builds.
+        DwmSetWindowAttribute(hwnd, 20, &enabled, size_of::<i32>() as u32);
         ShowWindow(hwnd,SW_RESTORE);
         self.paint_settings();
         SetForegroundWindow(hwnd);
@@ -61,20 +68,52 @@ impl App {
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null() || IsWindowVisible(hwnd)==0{return}
-        let f=self.preferences_frame(self.prefs.dpi);
-        CONTENT.with(|v| *v.borrow_mut()=f);
+        let mut next=self.preferences_frame(self.prefs.dpi);
+        CONTENT.with(|v| {
+            let mut old=v.borrow_mut();
+            next.inherit_hover(&old,0,0);
+            next.focus=old.focus.filter(|&i| old.hits.get(i)==next.hits.get(i));
+            *old=next;
+        });
         invalidate(hwnd);
     }
     pub(super) unsafe fn preferences_message(&mut self,m:&MSG)->bool {
         if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {ShowWindow(m.hwnd,SW_HIDE);return true}
-        if !matches!(m.message,WM_LBUTTONDOWN|WM_LBUTTONUP){return false}
         let hit=CONTENT.with(|v|{
-            let f=v.borrow();
-            f.at(m.lParam as i16 as i32,(m.lParam>>16) as i16 as i32).map(|i| f.hits[i].1.clone())
+            let mut f=v.borrow_mut();
+            let x=m.lParam as i16 as i32;
+            let y=(m.lParam>>16) as i16 as i32;
+            match m.message {
+                WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                    let next=if m.message==WM_MOUSEMOVE {
+                        let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags:TME_LEAVE,hwndTrack:m.hwnd,dwHoverTime:0};
+                        TrackMouseEvent(&mut track);
+                        f.at(x,y)
+                    } else {None};
+                    f.set_hover(m.hwnd,next);
+                    None
+                }
+                WM_KEYDOWN if m.wParam==VK_TAB as usize && !f.hits.is_empty() => {
+                    let count=f.hits.len();
+                    let prev=GetKeyState(VK_SHIFT as i32)<0;
+                    f.focus=Some(if prev { (f.focus.unwrap_or(0)+count-1)%count }
+                        else { f.focus.map_or(0,|i|(i+1)%count) });
+                    invalidate(m.hwnd);
+                    None
+                }
+                WM_KEYDOWN if matches!(m.wParam as u16, VK_RETURN | VK_SPACE)
+                    && m.lParam & (1<<30)==0 => f.focus.and_then(|i|f.hits.get(i).map(|v|v.1.clone())),
+                WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    f.focus=None;
+                    f.at(x,y).map(|i|f.hits[i].1.clone())
+                }
+                _=>None,
+            }
         });
         if m.message==WM_LBUTTONDOWN { self.prefs.pressed=hit;return true }
-        if self.prefs.pressed.take()!=hit{return true}
-        let Some(c)=hit else{return true};
+        if m.message==WM_LBUTTONUP && self.prefs.pressed.take()!=hit{return true}
+        let Some(c)=hit else{return false};
         match c {
             Cmd::Preference("section",i)=>self.prefs.tab=i,
             Cmd::Preference("appearance-local",i)=>{
@@ -88,10 +127,14 @@ impl App {
                 }
                 self.refresh();
             }
-            Cmd::Appearance=>self.prefs.tab=3,
-            Cmd::Notifications=>self.prefs.tab=2,
+            Cmd::Appearance=>self.prefs.tab=4,
+            Cmd::Notifications=>self.prefs.tab=3,
             Cmd::Display=>self.prefs.tab=1,
             Cmd::Connections=>self.prefs.tab=5,
+            Cmd::Hide=>{
+                ShowWindow(m.hwnd,SW_HIDE);
+                self.act(Cmd::Hide);
+            }
             other=>self.act(other),
         }
         self.paint_settings();

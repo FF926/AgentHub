@@ -29,35 +29,57 @@ pub(super) fn accent(agent: &str) -> u32 {
     }
 }
 
+// Both sizes share a single click target, including the padding beside the logo.
 pub(super) fn capsule(f: &mut Frame, live: Option<&Value>, counts: bool, running: usize, wait: usize) {
-    let Area(x, y, ..) = f.strip;
+    let Area(x, y, w, _) = f.strip;
+    let short = w < taskbar::WIDTH;
+    let body = w - 62;
     if let Some(row) = live {
         let agent = s(row, "agent");
         let hue = accent(agent);
         f.lead_tint = Some(hue);
         let (state, ink, _) = status(row);
-        f.fill(Area(x+6,y+5,34,34),17,mix(BASE,hue,0.19));
-        f.logo(Area(x+11,y+10,24,24),agent,false);
-        f.text(Area(x+49,y+3,116,17),agent,-12,hue);
+        f.fill(Area(x + 7, y + 6, 32, 32), 16, mix(BASE, hue, 0.15));
+        f.logo(Area(x + 12, y + 11, 22, 22), agent, false);
         let progress = island_progress(row);
+        let name = match (short, agent) {
+            (true, "Antigravity") => "AGY",
+            (true, "Claude Code") => "Claude",
+            _ => agent,
+        };
         let label = match progress {
+            Some(p) if counts && short => format!("{p}%"),
             Some(p) if counts => format!("{state}  {p}%"),
             _ => state.to_owned(),
         };
-        f.center(Area(x+169,y+3,91,17),label,-11,ink);
-        let line = task_summary(row).chars().take(256).collect::<String>()
+        let label_w = if short { 44 } else if progress.is_some() && counts { 88 } else { 48 };
+        f.text(Area(x + 47, y + 3, body - label_w, 18), name, -13, WHITE);
+        f.center(Area(x + w - label_w - 13, y + 3, label_w, 18), label, 12, ink);
+        let line = task_summary(row).chars().take(192).collect::<String>()
             .split_whitespace().collect::<Vec<_>>().join(" ");
-        f.text(Area(x+49,y+19,210,17),if line.is_empty(){headline(row)}else{line.as_str()},12,WHITE);
+        f.text(Area(x + 47, y + 20, body, 17),
+            if line.is_empty() { headline(row) } else { &line }, 12, FAINT);
         if let Some(p) = progress {
-            f.fill(Area(x+49,y+37,208,2),1,mix(BASE,hue,0.24));
-            if p > 0 { f.fill(Area(x+49,y+37,208*p/100,2),1,hue); }
+            f.fill(Area(x + 47, y + 38, body, 2), 1, BTN);
+            if p > 0 { f.fill(Area(x + 47, y + 38, (body * p / 100).max(2), 2), 1, hue); }
         }
-        f.hit(Area(x+4,y+3,taskbar::WIDTH-8,H-6),Cmd::Open(target(row)));
+        f.hit(Area(x + 3, y + 2, w - 6, H - 4), Cmd::Open(target(row)));
     } else {
-        f.glyph(Area(x+14,y+12,20,20),"pulse",SKY);
-        f.text(Area(x+46,y,85,H),"AgentHub",-14,WHITE);
-        let label = if counts { format!("{wait} 待处理 · {running} 运行中") } else { "查看会话".to_owned() };
-        f.text(Area(x+132,y,132,H),label,12,FAINT);
+        let ink = if wait > 0 { AMBER } else { SKY };
+        f.fill(Area(x + 8, y + 7, 30, 30), 15, mix(BASE, ink, 0.16));
+        f.glyph(Area(x + 13, y + 12, 20, 20), "pulse", ink);
+        let label = if !counts { "查看会话".to_owned() }
+            else if wait > 0 { format!("{wait} 项待处理") }
+            else if running > 0 { format!("{running} 项运行中") }
+            else { "暂无任务".to_owned() };
+        if short {
+            f.text(Area(x + 47, y + 3, body, 20), "AgentHub", -13, WHITE);
+            f.text(Area(x + 47, y + 21, body, 17), label, 12, FAINT);
+        } else {
+            f.text(Area(x + 47, y, 98, H), "AgentHub", -15, WHITE);
+            f.center(Area(x + 146, y, 101, H), label, 13, FAINT);
+            f.glyph(Area(x + w - 30, y + 14, 16, 16), "right", FAINT);
+        }
     }
 }
 
@@ -98,15 +120,15 @@ pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
         f.fill(Area(x + 12, y + VERTICAL + 2, SIDE - 24, 1), 0, 0x303339);
         Area(x + 3, y + 5, SIDE - 6, VERTICAL - 5)
     } else {
-        f.text(Area(x + 46, y + 5, 69, 18), title, -13, ink);
-        f.text(Area(x + 46, y + 22, 69, 16), agent, 11, 0xc3c7ce);
+        f.text(Area(x + 43, y + 5, 66, 18), title, -12, ink);
+        f.text(Area(x + 43, y + 22, 68, 16), agent, 11, 0xc3c7ce);
         if let Some(percent) = progress.filter(|_| counts) {
             let label = if n(row, "total") <= 99 {
                 format!("{}/{}", n(row, "step"), n(row, "total"))
             } else {
                 format!("{percent}%")
             };
-            f.center(Area(x + 85, y + 6, 32, 17), label, -10, ink);
+            f.center(Area(x + 80, y + 6, 30, 17), label, -10, ink);
         }
 
         Area(x + 4, y + 3, LEAD - 2, H - 6)
@@ -201,6 +223,13 @@ impl App {
             }
             self.dock = Dock::Taskbar;
             let bar = self.layout(144);
+            let mut mini = Frame::with_size(144, 176, H, Area(0, 0, 176, H), None);
+            capsule(&mut mini, Some(row), true, 1, 0);
+            if mini.hits.iter().any(|(a, _)| a.0 < 0 || a.0 + a.2 > 176)
+                || mini.at(px(144, 90), px(144, 22)).is_none()
+                || (state == "running" && !mini.smoke_named(self.hwnd, "agenthub-taskbar-mini.bmp")) {
+                return smoke_failure();
+            }
             if bar.strip.2 != taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == open)
                 || bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
                 || (state == "running" && !bar.smoke_named(self.hwnd, "agenthub-taskbar.bmp")) {

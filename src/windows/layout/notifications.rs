@@ -1,154 +1,130 @@
 use super::*;
 
-fn switch(f: &mut Frame, x: i32, top: i32, on: bool) {
-    f.fill(Area(x + 422, top, 41, 23), 12, if on { MINT } else { BTN });
-    f.fill(
-        Area(x + if on { 442 } else { 424 }, top + 2, 19, 19),
-        10,
-        WHITE,
-    );
+// Both hosts pass the origin of the content pane. Draw and hit-test from
+// the same row rect, including the gaps between groups at fractional DPI.
+const LINE: i32 = 42;
+const INSET: i32 = 14;
+const RIGHT: i32 = W - 16 - INSET;
+
+fn rows(f: &mut Frame, x: i32, y: i32, groups: [usize; 3]) -> [Area; 10] {
+    let mut result = [Area::default(); 10];
+    let mut top = y + 58;
+    let mut index = 0;
+    for count in groups {
+        f.fill(Area(x + 16, top, W - 32, LINE * count as i32), 12, TILE);
+        for i in 0..count {
+            if i > 0 {
+                f.fill(Area(x + 16 + INSET, top, W - 32 - 2 * INSET, 1), 0, BTN);
+            }
+            result[index] = Area(x + 16, top, W - 32, LINE);
+            index += 1;
+            top += LINE;
+        }
+        top += 12;
+    }
+    result
 }
 
-impl App {
-    pub(super) fn notification_settings(&self, f: &mut Frame, x: i32, y: i32) {
-        let active = !self.quiet;
-        f.fill(Area(x + 14, y + 57, W - 28, 57), 16, TILE);
-        f.text(Area(x + 28, y + 60, 308, 25), "消息通知", -15, WHITE);
-        f.text(
-            Area(x + 28, y + 84, 372, 21),
-            if active {
-                "仅在需要回复、审批或任务完成时提醒。"
-            } else {
-                "已静音，暂停动效、提示音和弹窗，保留角标。"
-            },
-            12,
-            if active { FAINT } else { AMBER },
-        );
-        switch(f, x - 10, y + 74, active);
-        f.hit(Area(x + 14, y + 57, W - 28, 57), Cmd::Quiet);
-        f.text(Area(x + 21, y + 124, 154, 30), "图标提醒动效", -14, WHITE);
-        f.fill(Area(x + 217, y + 121, 246, 36), 12, TILE);
-        for (i, (key, label)) in [("off", "关闭"), ("bounce", "跳动"), ("breathe", "呼吸")]
-            .into_iter()
-            .enumerate()
-        {
-            let selected = super::super::attention::style(&self.snapshot) == key;
-            let a = Area(x + 220 + i as i32 * 80, y + 124, 80, 30);
-            f.button(
-                a,
-                label,
-                if selected { MINT } else { FAINT },
-                if selected { BTN } else { TILE },
-                Cmd::Effect(key),
-            );
-        }
+fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
+    let left = x + w - INSET - 40;
+    let top = y + (h - 24) / 2;
+    f.fill(Area(left, top, 40, 24), 12, if on { 0x0066cc } else { 0x545458 });
+    f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, WHITE);
+}
 
-        let auto = notice_option(&self.snapshot, "popup");
-        for (index, (key, name, note)) in [
-            ("sound", "提示音", ""),
-            ("banner", "系统通知", "Windows 通知中心"),
-            ("popup", "自动弹出对话框", ""),
-            ("popupWaiting", "等待回复或审批", ""),
-            ("popupDone", "任务完成", ""),
-            ("island", "灵动岛", "显示任务状态和进度"),
-            ("showCounts", "显示消息数量", "关闭后显示圆点"),
-            ("showUsage", "显示用量数字", "关闭后保留用量环"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let top = y + 165 + index as i32 * 42;
-            let on = notice_option(&self.snapshot, key);
-            let sub = matches!(key, "popupWaiting" | "popupDone");
-            if !sub {
-                rule(f, x, top);
-            } else {
-                f.fill(
-                    Area(x + 23, top + 19, 5, 5),
-                    3,
-                    if auto { SKY } else { FAINT },
-                );
-            }
-            f.text(
-                Area(x + if sub { 39 } else { 21 }, top + 7, 165, 28),
-                name,
-                if sub { 13 } else { -14 },
-                if sub && !auto { FAINT } else { WHITE },
-            );
-            if !note.is_empty() {
-                f.text(Area(x + 188, top + 7, 210, 28), note, 12, FAINT);
-            } else if sub && !auto {
-                f.text(Area(x + 188, top + 7, 210, 28), "自动弹出已关闭", 12, FAINT);
-            }
-            switch(f, x, top + 10, on);
-            if key == "sound" && active {
-                f.hit(Area(x + 15, top, 295, 41), Cmd::Notification(key));
-                f.button(
-                    Area(x + 325, top + 6, 72, 30),
-                    "试听",
-                    SKY,
-                    TILE,
-                    Cmd::PreviewSound,
-                );
-                f.hit(Area(x + 406, top, 62, 41), Cmd::Notification(key));
-            } else {
-                f.hit(Area(x + 15, top, W - 30, 41), Cmd::Notification(key));
-            }
+fn segments(
+    f: &mut Frame,
+    Area(x, y, w, _): Area,
+    labels: &[&str],
+    selected: usize,
+    command: impl Fn(usize) -> Cmd,
+) {
+    let count = labels.len() as i32;
+    let width = if count <= 3 { count * 76 } else { 320 };
+    let left = x + w - INSET - width;
+    f.fill(Area(left, y + 6, width, 30), 8, BASE);
+    for (i, &label) in labels.iter().enumerate() {
+        // Derive adjacent endpoints independently to avoid a dead strip.
+        let start = left + width * i as i32 / count;
+        let end = left + width * (i as i32 + 1) / count;
+        let area = Area(start, y + 6, end - start, 30);
+        if i == selected {
+            f.fill(Area(start + 2, y + 8, end - start - 4, 26), 6, 0x545458);
         }
+        f.center(area, label, 13, if i == selected { WHITE } else { FAINT });
+        f.hit(Area(start, y + 3, end - start, 36), command(i));
     }
 }
 
 impl App {
-    pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
-        let fields: [(&str, &'static str, &[&str]); 10] = [
-            ("顶部外形", "notch", &["胶囊", "刘海"]),
-            ("界面主题", "material", &["石墨", "雾银", "靛蓝"]),
-            (
-                "刘海呼吸",
-                "breath_when",
-                &["关闭", "待处理", "运行中", "两者"],
-            ),
-            ("光晕大小", "breath_size", &["小", "中", "大"]),
-            ("额度告警点", "dots", &["隐藏", "显示"]),
-            (
-                "悬停展开",
-                "enter",
-                &["70 ms", "220 ms", "450 ms", "800 ms"],
-            ),
-            (
-                "移出收起",
-                "leave",
-                &["150 ms", "380 ms", "800 ms", "1.5 秒"],
-            ),
-            ("完成后收起", "dismiss", &["手动", "3 秒", "6 秒", "10 秒"]),
-            (
-                "桌宠角色",
-                "character",
-                &["水獭", "大肥鱼", "小码", "橘团", "双星"],
-            ),
-            ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
-        ];
-        for (i, (name, key, labels)) in fields.into_iter().enumerate() {
-            let top = y + 54 + 41 * i as i32;
-            rule(f, x, top);
-            f.text(Area(x + 18, top + 5, 92, 31), name, -13, WHITE);
-            let span = 354 / labels.len() as i32;
-            for (j, label) in labels.iter().enumerate() {
-                let chosen = self.option(key) == j;
-                f.button(
-                    Area(x + 112 + j as i32 * span, top + 5, span - 4, 31),
-                    *label,
-                    if chosen { WHITE } else { FAINT },
-                    if chosen { mix(BTN, SKY, 0.25) } else { TILE },
-                    Cmd::Preference(key, j),
-                );
+    pub(super) fn notification_settings(&self, f: &mut Frame, x: i32, y: i32) {
+        let items = rows(f, x, y, [4, 3, 3]);
+        let active = !self.quiet;
+        let text_left = x + 16 + INSET;
+        f.text(Area(text_left, items[0].1, 168, LINE), "允许通知", -14, WHITE);
+        if !active {
+            f.text(Area(x + 256, items[0].1, 144, LINE), "静音时保留角标", 12, FAINT);
+        }
+        switch(f, items[0], active);
+        f.hit(items[0], Cmd::Quiet);
+
+        let effects = ["off", "bounce", "breathe"];
+        let effect = super::super::attention::style(&self.snapshot);
+        let selected = effects.iter().position(|&key| key == effect).unwrap_or(0);
+        f.text(Area(text_left, items[1].1, 148, LINE), "提醒动效", 14, WHITE);
+        segments(f, items[1], &["关闭", "跳动", "呼吸"], selected, |i| {
+            Cmd::Effect(effects[i])
+        });
+
+        let auto = notice_option(&self.snapshot, "popup");
+        for (row, (key, name)) in items[2..].iter().copied().zip([
+            ("sound", "提示音"),
+            ("banner", "Windows 系统通知"),
+            ("popup", "自动展开会话"),
+            ("popupWaiting", "需要回复或审批时"),
+            ("popupDone", "任务完成时"),
+            ("island", "显示灵动岛"),
+            ("showCounts", "显示消息数量"),
+            ("showUsage", "显示用量数字"),
+        ]) {
+            let sub = matches!(key, "popupWaiting" | "popupDone");
+            f.text(
+                Area(text_left + if sub { 16 } else { 0 }, row.1, 248, LINE),
+                name,
+                if sub { 13 } else { 14 },
+                if sub && !auto { FAINT } else { WHITE },
+            );
+            switch(f, row, notice_option(&self.snapshot, key));
+            if key == "sound" && active {
+                // Keep the preview action entirely separate from the toggle.
+                let preview = x + RIGHT - 120;
+                let end = preview + 68;
+                f.hit(Area(row.0, row.1, preview - row.0, LINE), Cmd::Notification(key));
+                f.button(Area(preview, row.1 + 6, 68, 30), "试听", SKY, BTN, Cmd::PreviewSound);
+                f.hit(Area(end, row.1, row.0 + row.2 - end, LINE), Cmd::Notification(key));
+            } else {
+                f.hit(row, Cmd::Notification(key));
             }
         }
-        f.text(
-            Area(x + 20, y + 464, 448, 36),
-            "呼吸仅在灵动岛收起时显示。完成延时仅用于自动弹出的结果。",
-            12,
-            FAINT,
-        );
+    }
+
+    pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
+        let items = rows(f, x, y, [5, 3, 2]);
+        let fields: [(&str, &'static str, &[&str]); 10] = [
+            ("顶部样式", "notch", &["胶囊", "刘海"]),
+            ("主题", "material", &["石墨", "雾银", "靛蓝"]),
+            ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
+            ("光晕大小", "breath_size", &["小", "中", "大"]),
+            ("额度提醒点", "dots", &["隐藏", "显示"]),
+            ("悬停展开", "enter", &["70 ms", "220 ms", "450 ms", "800 ms"]),
+            ("移出收起", "leave", &["150 ms", "380 ms", "800 ms", "1.5 秒"]),
+            ("完成后收起", "dismiss", &["手动", "3 秒", "6 秒", "10 秒"]),
+            ("桌宠角色", "character", &["水獭", "大肥鱼", "小码", "橘团", "双星"]),
+            ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
+        ];
+        for (row, (name, key, labels)) in items.into_iter().zip(fields) {
+            f.text(Area(row.0 + INSET, row.1, 98, LINE), name, 14, WHITE);
+            segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j));
+        }
     }
 }

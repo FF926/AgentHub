@@ -3,23 +3,25 @@
 use super::*;
 mod inbox;
 mod rows;
-pub(super) const BASE: u32 = 0x0d1016;
-pub(super) const TILE: u32 = 0x1b202b;
-pub(super) const WHITE: u32 = 0xf3f6fc;
-pub(super) const FAINT: u32 = 0xaeb9ca;
-pub(super) const AMBER: u32 = 0xffc17a;
-pub(super) const MINT: u32 = 0x65dbbc;
-pub(super) const SKY: u32 = 0x91beff;
-pub(super) const RED: u32 = 0xff918e;
-pub(super) const BTN: u32 = 0x2a3242;
-pub(super) const INPUT: u32 = 0x202735;
+pub(super) const BASE: u32 = 0x1c1c1e;
+pub(super) const TILE: u32 = 0x2c2c2e;
+pub(super) const WHITE: u32 = 0xf5f5f7;
+pub(super) const FAINT: u32 = 0xbabac0;
+pub(super) const AMBER: u32 = 0xffb340;
+pub(super) const MINT: u32 = 0x63df89;
+pub(super) const SKY: u32 = 0x69b4ff;
+pub(super) const RED: u32 = 0xff7770;
+pub(super) const BTN: u32 = 0x3a3a3c;
+pub(super) const PRIMARY: u32 = 0x0066cc;
+pub(super) const SELECTED: u32 = 0x545458;
+pub(super) const INPUT: u32 = 0x29292c;
 // Strip, top of panel, foot of panel, hairline. Keep readable contrast
 // on opaque Win32 surfaces and match the three AppKit palettes.
 fn palette(material: usize) -> (u32, u32, u32, u32) {
     match material {
         1 => (0x242c36, 0x303947, 0x161d27, 0x4a5565),
         2 => (0x151932, 0x222948, 0x101527, 0x3d476b),
-        _ => (BASE, 0x161b24, BASE, 0x333b49),
+        _ => (BASE, 0x242427, BASE, 0x454548),
     }
 }
 pub(super) const KEY: u32 = 0xff00ff;
@@ -164,8 +166,8 @@ impl Mask {
             [palette(frame.material).0; 2]
         } else if let Some(first) = hues.next() {
             [
-                mix(BASE, first, 0.47),
-                mix(BASE, hues.next_back().unwrap_or(first), 0.47),
+                mix(BASE, first, 0.26),
+                mix(BASE, hues.next_back().unwrap_or(first), 0.26),
             ]
         } else {
             [neutral; 2]
@@ -503,8 +505,9 @@ impl Frame {
         self.ops.push(Op::Text(r, s.into(), n, col, true))
     }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
-        self.fill(r, (r.3 / 2).min(9), bg);
-        self.center(r, s, 13, col);
+        let primary = bg == MINT && col == BASE;
+        self.fill(r, (r.3 / 2).min(8), if primary { PRIMARY } else { bg });
+        self.center(r, s, if primary { -13 } else { 13 }, if primary { WHITE } else { col });
         self.hit(r, c);
     }
     pub fn glyph(&mut self, r: Area, name: &'static str, col: u32) {
@@ -659,7 +662,7 @@ impl Frame {
                                 *p = if let Some(hue) = accent {
                                     let u = (xx-r.left) as f32 / (r.right-r.left).max(1) as f32;
                                     let v = (yy-r.top) as f32 / height as f32;
-                                    mix(color, hue, 0.19 * (1.0-u) * (1.0-v).powi(3))
+                                    mix(color, hue, 0.115 * (1.0-u) * (1.0-v).powi(3))
                                 } else { color };
                             }
                         }
@@ -1135,7 +1138,7 @@ impl Surface<'_> {
                 let t = at.fract();
                 let a = hues[idx];
                 let b = hues.get(idx + 1).copied().unwrap_or(a);
-                (mix(a, b, t * t * (3. - 2. * t)), 0.47)
+                (mix(a, b, t * t * (3. - 2. * t)), 0.26)
             };
             for j in 0..breadth {
                 let (x, y) = if w >= h {
@@ -1375,6 +1378,27 @@ impl Surface<'_> {
             }
         };
         match name {
+            "bell" => {
+                line(&[(3.,17.),(5.,14.),(5.6,9.),(6.5,6.5),(9.,4.5),(12.,4.),(15.,4.5),
+                    (17.5,6.5),(18.4,9.),(19.,14.),(21.,17.),(3.,17.)],1.9);
+                line(&[(10.,20.),(12.,21.),(14.,20.)],2.);
+                line(&[(12.,2.),(12.,4.)],2.);
+            }
+            "sliders" => {
+                line(&[(3.,7.),(6.,7.)],1.9);
+                line(&[(12.,7.),(21.,7.)],1.9);
+                line(&[(3.,17.),(12.,17.)],1.9);
+                line(&[(18.,17.),(21.,17.)],1.9);
+                draw(9.,7.,9.,7.,3.,1.8);
+                draw(15.,17.,15.,17.,3.,1.8);
+            }
+            "pet" => {
+                line(&[(4.,12.),(4.,4.),(10.,8.),(14.,8.),(20.,4.),(20.,14.),(18.,18.),
+                    (15.,20.),(9.,20.),(6.,18.),(4.,14.),(4.,12.)],1.8);
+                draw(9.,13.,9.,13.,0.,2.2);
+                draw(15.,13.,15.,13.,0.,2.2);
+            }
+            "right" => line(&[(9.,5.),(16.,12.),(9.,19.)],2.1),
             "bubble" => {
                 line(
                     &[

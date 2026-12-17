@@ -30,6 +30,10 @@ struct Document {
     units: usize,
     spans: Vec<Span>,
     gap: usize,
+    // Each cell points into the same UTF-16 text as the formatting runs.
+    // End offsets are exclusive and omit separators and alignment padding.
+    tables: Vec<Vec<Vec<[usize; 2]>>>,
+    cell_count: usize,
 }
 
 // Native fonts differ in the width of fallback glyphs. Align short tables
@@ -39,11 +43,16 @@ struct Document {
 struct Columns {
     index: usize,
     start: usize,
+    start_units: usize,
+    rows: Vec<Vec<[usize; 2]>>,
     widths: [usize; 8],
     cells: Vec<(usize, usize, usize, usize)>,
 }
 impl Columns {
     fn record(&mut self, doc: &Document) {
+        if let Some(row) = self.rows.last_mut() {
+            row.push([self.start_units, doc.units]);
+        }
         if self.index < self.widths.len() && self.cells.len() <= 128 {
             let width = doc.text[self.start..]
                 .trim_start_matches('\n')
@@ -56,12 +65,20 @@ impl Columns {
         }
         self.index += 1;
     }
-    fn align(&self, doc: &mut Document) {
+    fn align(&mut self, doc: &mut Document) {
         if self.cells.len() > 128
             || self.index > self.widths.len()
             || self.widths.iter().sum::<usize>() + self.index.saturating_sub(1) * 3 > 48
         {
             return;
+        }
+        let mut shift = 0;
+        for (range, &(_, _, col, width)) in self.rows.iter_mut().flatten().zip(&self.cells) {
+            range[0] += shift;
+            range[1] += shift;
+            if col + 1 < self.index {
+                shift += self.widths[col] - width;
+            }
         }
         for &(byte, units, col, width) in self.cells.iter().rev() {
             let pad = self.widths[col] - width;
@@ -141,7 +158,11 @@ impl Document {
             .filter(|r| r.start < units)
             .map(|r| json!({"start": r.start, "len": r.len.min(units-r.start), "style": r.style}))
             .collect();
-        json!({"text":self.text,"runs":runs})
+        let mut result = json!({"text":self.text,"runs":runs});
+        if !self.tables.is_empty() {
+            result["tables"] = json!(self.tables);
+        }
+        result
     }
 }
 
@@ -237,6 +258,7 @@ pub fn markdown(raw: &str) -> Value {
                             style |= BOLD;
                         }
                         table.index = 0;
+                        table.rows.push(Vec::new());
                     }
                     Tag::TableCell => {
                         doc.flush_gap();
@@ -244,6 +266,7 @@ pub fn markdown(raw: &str) -> Value {
                             doc.push(" │ ", style);
                         }
                         table.start = doc.text.len();
+                        table.start_units = doc.units;
                     }
                     _ => {}
                 }
@@ -252,7 +275,15 @@ pub fn markdown(raw: &str) -> Value {
                 style = stack.pop().unwrap_or_default();
                 match end {
                     TagEnd::TableCell => table.record(&doc),
-                    TagEnd::Table => table.align(&mut doc),
+                    TagEnd::Table => {
+                        table.align(&mut doc);
+                        // Bound the size of the optional wire metadata. Clients
+                        // can still read the text when the budget is exhausted.
+                        doc.cell_count += table.rows.iter().map(Vec::len).sum::<usize>();
+                        if doc.cell_count <= 2048 {
+                            doc.tables.push(std::mem::take(&mut table.rows));
+                        }
+                    }
                     TagEnd::List(_) => {
                         lists.pop();
                         doc.line(1);
@@ -387,6 +418,23 @@ mod tests {
         let v = markdown("- 安装步骤\n  ~~~bash\n  npm install\n  ~~~\n- 验证");
         assert_eq!(v["text"], "• 安装步骤\nnpm install\n• 验证");
         assert_eq!(styles(&v), vec![("npm install\n".into(), 8)]);
+    }
+    #[test]
+    fn cell_ranges_exclude_padding_and_keep_utf16_content() {
+        let m = markdown("之前🌏\n\n|城市|备注|\n|---|---|\n|**A**|a │ b|\n|杭州湾|🌐<br>已核实|\n||空|\n\n结尾\n\n|a|b|\n|---|---|\n|1|2|");
+        let text: Vec<u16> = m["text"].as_str().unwrap().encode_utf16().collect();
+        let cell = |t: usize, row: usize, col: usize| {
+            let r = &m["tables"][t][row][col];
+            let start = r[0].as_u64().unwrap() as usize;
+            let end = r[1].as_u64().unwrap() as usize;
+            String::from_utf16(&text[start..end]).unwrap()
+        };
+        assert_eq!(cell(0,0,0), "城市");
+        assert_eq!(cell(0,1,0), "A");
+        assert_eq!(cell(0,1,1), "a │ b");
+        assert_eq!(cell(0,2,1), "🌐\n已核实");
+        assert_eq!(cell(0,3,0), "");
+        assert_eq!(cell(1,1,1), "2");
     }
     #[test]
     fn raw_and_complex_input_have_bounded_fallback() {

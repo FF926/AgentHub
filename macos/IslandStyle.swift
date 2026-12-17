@@ -18,7 +18,7 @@ struct HubSurface: View {
         switch material {
         case 1: return [Color(rgb: 0x303947), Color(rgb: 0x161d27)]
         case 2: return [Color(rgb: 0x222948), Color(rgb: 0x101527)]
-        default: return [Color(rgb: 0x161b24), .shell]
+        default: return [Color(rgb: 0x242426), .shell]
         }
     }
 
@@ -29,7 +29,7 @@ struct HubSurface: View {
             LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
                 .opacity(glass ? 0.82 : 1)
             if let accent {
-                RadialGradient(colors: [accent.opacity(0.23), .clear], center: .topLeading, startRadius: 0, endRadius: 355)
+                RadialGradient(colors: [accent.opacity(0.13), .clear], center: .topLeading, startRadius: 0, endRadius: 355)
             }
         }
     }

@@ -116,7 +116,7 @@ private struct AnswerOption: View {
     @State private var hovered = false
 
     var body: some View {
-        let tint = selected ? Color.running : Color.sky
+        let tint = selected ? Color.sky : Color.dim
         let surface = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Button(action: action) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -133,7 +133,7 @@ private struct AnswerOption: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 14))
-                    .foregroundColor(selected ? .running : Color.white.opacity(hovered ? 0.5 : 0.17))
+                    .foregroundColor(selected ? .sky : Color.white.opacity(hovered ? 0.5 : 0.17))
                     .accessibilityHidden(true)
             }
             .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 10)
@@ -179,8 +179,6 @@ struct InteractionCard: View {
                     if !row.project.isEmpty && row.project != row.agent {
                         Text(row.project).foregroundColor(.dim).lineLimit(1).truncationMode(.middle)
                     }
-                    Text("#" + row.threadTag).font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.dim).fixedSize()
                     Image(systemName: "arrow.up.right.square").foregroundColor(.dim)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("查看会话详情和聊天记录")
@@ -355,11 +353,6 @@ private struct DecisionFooter: View {
                     .monospacedDigit().foregroundColor(remaining <= 10 ? .coral : .honey)
             } else if approval {
                 Text("以原端为准").foregroundColor(.honey).help("原客户端未提供截止时间")
-            } else if writing {
-                Text("回车提交").foregroundColor(.dim)
-            } else {
-                Text(row.options.isEmpty ? "Esc 收起" : "数字或 ↑↓ 选择   ↩ 提交")
-                    .foregroundColor(.dim).lineLimit(1)
             }
             Spacer(minLength: 0)
             Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
@@ -370,16 +363,17 @@ private struct DecisionFooter: View {
                         .help("由原客户端处理，此处不提交允许或拒绝")
                 }
                 if approval {
-                    Button("拒绝") { hub.submit(key, allow: false) }.buttonStyle(Chip(fg: .coral))
+                    Button("拒绝", role: .destructive) { hub.submit(key, allow: false) }.buttonStyle(.bordered)
                     Button("仅允许本次") { hub.submit(key, allow: true) }
-                        .buttonStyle(Chip(fg: .black, bg: .sky))
+                        .buttonStyle(.borderedProminent).tint(.blue)
                 } else {
                     if row.canSkipQuestion {
                         Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)
                     }
                     if !row.options.isEmpty || row.canText {
                         Button("提交") { hub.submit(key) }
-                            .buttonStyle(Chip(fg: valid ? .black : .dim, bg: valid ? .running : Color.card))
+                            .buttonStyle(.borderedProminent).tint(.blue)
+                            .help(writing ? "回车提交" : "数字或方向键选择，回车提交")
                             .disabled(!valid)
                     }
                 }

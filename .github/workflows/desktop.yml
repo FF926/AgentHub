@@ -131,6 +131,9 @@ jobs:
             dist/agenthub-island-running.bmp
             dist/agenthub-island-done.bmp
             dist/agenthub-island-approval.bmp
+            dist/agenthub-taskbar.bmp
+            dist/agenthub-settings.bmp
+            dist/agenthub-taskbar-mini.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true

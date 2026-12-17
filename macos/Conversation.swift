@@ -85,7 +85,7 @@ struct ConversationText: NSViewRepresentable {
             let quote = flags & 64 != 0
             let table = flags & 256 != 0
             let weight: NSFont.Weight = strong || heading ? .semibold : .regular
-            let font: NSFont = inline || block || table ?
+            let font: NSFont = inline || block ?
                 .monospacedSystemFont(ofSize: 12.5, weight: weight) :
                 .systemFont(ofSize: heading ? 16 : 14, weight: weight)
             let style = NSMutableParagraphStyle()
@@ -101,7 +101,7 @@ struct ConversationText: NSViewRepresentable {
                 .font: font, .paragraphStyle: style,
                 .foregroundColor: NSColor(white: quote ? 0.78 : 0.94, alpha: 1)
             ]
-            if inline || block || table {
+            if inline || block {
                 result[.backgroundColor] = NSColor(white: 1, alpha: 0.075)
                 result[.foregroundColor] = NSColor(srgbRed: 0.76, green: 0.91, blue: 0.99, alpha: 1)
             }
@@ -112,6 +112,85 @@ struct ConversationText: NSViewRepresentable {
                 result[.foregroundColor] = NSColor(srgbRed: 0.55, green: 0.77, blue: 1, alpha: 1)
             }
             return result
+        }
+
+        // Keep the entire transcript in TextKit so selection, VoiceOver,
+        // native copy and the source toggle continue to work inside tables.
+        private func formatTables(_ tables: [[[[Int]]]], in result: NSMutableAttributedString,
+                                  start: Int, count: Int) {
+            var limit = count
+            for rows in tables.reversed() {
+                guard let first = rows.first, !first.isEmpty,
+                      rows.allSatisfy({ $0.count == first.count }),
+                      rows.count <= 512 / first.count else { continue }
+                var end = 0
+                var valid = true
+                for row in rows {
+                    for pair in row {
+                        guard pair.count == 2, pair[0] >= end, pair[0] <= pair[1], pair[1] <= limit
+                            else { valid = false; break }
+                        end = pair[1]
+                    }
+                    if !valid { break }
+                }
+                guard valid, end > first[0][0] else { continue }
+                let offset = first[0][0]
+                let wide = first.count > 4 && rows.count > 1
+                let table = NSTextTable()
+                table.numberOfColumns = wide ? 2 : first.count
+                table.layoutAlgorithm = .fixedLayoutAlgorithm
+                table.setContentWidth(100, type: .percentageValueType)
+                let output = NSMutableAttributedString(string: "")
+                // Very wide comparisons read as one name/value group per record.
+                // Bound repeated header text for adversarially long cells.
+                let headerUnits = first.reduce(0) { $0 + $1[1] - $1[0] }
+                if wide && headerUnits * (rows.count - 1) > 65536 { continue }
+                func append(_ pair: [Int], row: Int, column: Int, header: Bool, shaded: Bool) {
+                    let cell = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1,
+                                                startingColumn: column, columnSpan: 1)
+                    let width: CGFloat = wide ? (column == 0 ? 32 : 68) : 100 / CGFloat(first.count)
+                    cell.setContentWidth(width, type: .percentageValueType)
+                    cell.setWidth(5, type: .absoluteValueType, for: .padding)
+                    cell.setWidth(0.5, type: .absoluteValueType, for: .border)
+                    cell.setBorderColor(NSColor(white: 1, alpha: 0.10))
+                    cell.backgroundColor = NSColor(white: 1, alpha: header ? 0.11 : (shaded ? 0.055 : 0.02))
+                    let style = NSMutableParagraphStyle()
+                    style.textBlocks = [cell]
+                    style.lineSpacing = 2
+                    style.lineBreakMode = .byCharWrapping
+                    let range = NSRange(location: start + pair[0], length: pair[1] - pair[0])
+                    let value = NSMutableAttributedString(attributedString: result.attributedSubstring(from: range))
+                    value.append(NSAttributedString(string: "\n", attributes: attributes(0)))
+                    let full = NSRange(location: 0, length: value.length)
+                    value.addAttribute(.paragraphStyle, value: style, range: full)
+                    if header {
+                        value.addAttribute(.font, value: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                                           range: full)
+                    }
+                    output.append(value)
+                }
+                if wide {
+                    for (index, fields) in rows.dropFirst().enumerated() {
+                        for col in fields.indices {
+                            let line = index * first.count + col
+                            append(first[col], row: line, column: 0, header: true, shaded: false)
+                            append(fields[col], row: line, column: 1, header: false, shaded: index % 2 == 0)
+                        }
+                    }
+                } else {
+                    for (index, fields) in rows.enumerated() {
+                        for col in fields.indices {
+                            append(fields[col], row: index, column: col, header: index == 0, shaded: index % 2 == 0)
+                        }
+                    }
+                }
+                // A native block needs its own line terminator. Consume exactly
+                // one parser newline, leaving a following paragraph untouched.
+                let newline = end < limit && (result.string as NSString).character(at: start + end) == 10
+                let range = NSRange(location: start + offset, length: end - offset + (newline ? 1 : 0))
+                result.replaceCharacters(in: range, with: output)
+                limit = offset
+            }
         }
 
         private func render(_ entries: [HistoryMessage], agent: String) -> NSAttributedString {
@@ -152,6 +231,9 @@ struct ConversationText: NSViewRepresentable {
                     let style = byStyle[run.style] ?? attributes(run.style)
                     byStyle[run.style] = style
                     result.addAttributes(style, range: NSRange(location: start + run.start, length: run.len))
+                }
+                if let tables = markup.tables, !tables.isEmpty {
+                    formatTables(tables, in: result, start: start, count: count)
                 }
             }
             result.endEditing()

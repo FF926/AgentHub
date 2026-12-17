@@ -3,11 +3,10 @@
 use super::*;
 
 pub(crate) const GROUP: usize = 4;
-const OPTION: i32 = 54;
+const OPTION: i32 = 50;
 const GUTTER: i32 = 16;
-const ACCENT: u32 = 0x233247;
-const MUTED: u32 = 0xa5b1c3;
-const FORM_TOP: i32 = 82;
+const ACTION: u32 = 0x0066cc;
+const FORM_TOP: i32 = 90;
 
 // Disabled decisions have no hit region. A press that starts while the
 // guard is active cannot become a click even if its release arrives later.
@@ -15,7 +14,7 @@ fn decision(f: &mut Frame, area: Area, title: &str, fg: u32, bg: u32, cmd: Cmd, 
     if ready {
         f.button(area, title, fg, bg, cmd);
     } else {
-        f.fill(area, 13, BTN);
+        f.fill(area, 9, BTN);
         f.center(area, title, 13, FAINT);
     }
 }
@@ -34,6 +33,7 @@ pub(super) struct Prompt<'a> {
     text: String,
     labels: Vec<&'a str>,
     body_height: i32,
+    truncated: bool,
     top: usize,
     input_height: i32,
     error_height: i32,
@@ -50,20 +50,22 @@ impl<'a> Prompt<'a> {
         let text = prompt_body(row);
         let labels = options(row);
         let top = app.choice_base.min(labels.len().saturating_sub(1)) / GROUP * GROUP;
-        let body_height = if row["status"] == "approval" {
-            expanded_text_height(&text).max(124) + 76
+        // Compact requests fit their contents. Longer requests retain the
+        // complete text in the native scrolling control.
+        let rows = text
+            .lines()
+            .map(|line| {
+                line.chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum::<usize>()
+                    .div_ceil(52)
+                    .max(1)
+            })
+            .sum::<usize>();
+        let (body_height, truncated) = if row["status"] == "approval" {
+            ((expanded_text_height(&text) + 16).clamp(96, 192), rows > 8)
         } else {
-            let lines = text
-                .lines()
-                .map(|line| {
-                    line.chars()
-                        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-                        .sum::<usize>()
-                        .div_ceil(52)
-                        .max(1)
-                })
-                .sum::<usize>();
-            (lines.clamp(1, 5) as i32) * 20 + 2
+            (rows.clamp(1, 5) as i32 * 20 + 2, rows > 5)
         };
         let input_height = if can_edit(row) {
             if labels.is_empty() {
@@ -80,6 +82,7 @@ impl<'a> Prompt<'a> {
             text,
             labels,
             body_height,
+            truncated,
             top,
             input_height,
             error_height: if prompt_note(app, row).is_empty() {
@@ -104,7 +107,7 @@ impl<'a> Prompt<'a> {
         let approval = row["status"] == "approval";
         let agent = s(row, "agent");
         let queue = prompt_queue(&app.snapshot);
-        let top = y + 6;
+        let top = y + 8;
         tool(f, x + 5, top, "back", FAINT, Cmd::Back);
         f.logo(Area(x + 39, top + 6, 20, 20), agent, true);
         let title = if headline(row) == agent {
@@ -112,92 +115,73 @@ impl<'a> Prompt<'a> {
         } else {
             format!("{agent}  ·  {}", headline(row))
         };
-        let linked = !app.demo() && origin_control(f, Area(x + 246, top, 98, 32), row);
-        f.text(
-            Area(x + 67, top, if linked { 173 } else { 239 }, 32),
-            title,
-            -14,
-            WHITE,
-        );
+        let multiple = queue.len() > 1;
+        let actions = x + if multiple { 346 } else { 437 };
+        let linked = !app.demo() && origin_control(f, Area(actions - 98, top, 98, 32), row);
+        let title_end = actions - if linked {
+            102
+        } else if app.demo() {
+            45
+        } else {
+            4
+        };
+        f.text(Area(x + 67, top, title_end - x - 67, 32), title, -14, WHITE);
         if app.demo() {
-            f.center(Area(x + 307, top, 37, 32), "演示", 12, AMBER);
+            f.center(Area(actions - 42, top, 42, 32), "演示", 12, AMBER);
         }
-        if queue.len() > 1 {
+        if multiple {
             let index = queue.iter().position(|k| k == key).unwrap_or(0) + 1;
-            let a = Area(x + 347, top, 92, 32);
-            f.center(a, format!("待办 {index}/{}  ›", queue.len()), 12, SKY);
-            f.hit(a, Cmd::NextPrompt(key.clone()));
+            let area = Area(actions, top, 91, 32);
+            f.center(area, format!("待办 {index}/{}  ›", queue.len()), 12, SKY);
+            f.hit(area, Cmd::NextPrompt(key.clone()));
         }
         tool(f, x + 441, top, "down", WHITE, Cmd::Fold);
-        rule(f, x, y + 42);
-        let tag = match s(row, "questionHeader") {
-            _ if approval => "操作审批",
-            "" if self.labels.is_empty() => "待回答",
-            "" => "选择回答",
-            value => value,
-        };
-        let tag_color = if approval { AMBER } else { SKY };
-        let left = deadline_left(row, wall_ms());
-        let numbered = !approval && n(row, "questionCount") > 1;
-        let badge = (tag
-            .chars()
-            .map(|c| if c.is_ascii() { 8 } else { 13 })
-            .sum::<i32>()
-            + 20)
-            .clamp(64, if numbered && left.is_some() { 96 } else { 148 });
-        f.fill(
-            Area(x + GUTTER, y + 50, badge, 22),
-            7,
-            if approval { 0x302514 } else { ACCENT },
-        );
-        f.center(
-            Area(x + GUTTER + 3, y + 50, badge - 6, 22),
-            tag,
-            -12,
-            tag_color,
-        );
-        let mut info_x = x + GUTTER + badge + 8;
-        if numbered {
-            f.text(
-                Area(info_x, y + 46, 66, 30),
-                format!(
-                    "第 {}/{} 题",
-                    n(row, "questionIndex").max(1),
-                    n(row, "questionCount")
-                ),
-                12,
-                FAINT,
-            );
-            info_x += 70;
-        }
-        if approval || left.is_some() {
-            f.text(
-                Area(info_x, y + 46, x + 270 - info_x, 30),
-                deadline_label(left),
-                12,
-                if left == Some(0) { RED } else { FAINT },
-            );
-            if approval && self.body_height >= 252 {
-                f.text(Area(x + 192, y + 46, 77, 30), "滚动核对 ↓", 12, SKY);
-            }
-        } else if expanded_text_height(&self.text) > self.body_height + 12
-            && self.body_height >= 100
-            && n(row, "questionCount") <= 1
-        {
-            f.text(
-                Area(x + GUTTER + badge + 8, y + 46, 98, 30),
-                "滚动查看全文",
-                12,
-                FAINT,
-            );
-        }
+        rule(f, x, y + 47);
+
+        // Keep identifiers and paths available on demand. A known deadline
+        // always gets its own space, even when the question header is long.
+        let meta = y + 50;
+        let identity = Area(x + W - GUTTER - 54, meta, 54, 32);
+        let mut right = identity.0;
         if !history(row).is_empty() {
-            let a = Area(x + 272, y + 46, 83, 30);
-            f.center(a, "历史消息", 12, SKY);
-            f.hit(a, Cmd::HistoryView(key.clone()));
+            right -= 54;
+            let history = Area(right, meta, 54, 32);
+            f.center(history, "历史", 13, SKY);
+            f.hit(history, Cmd::HistoryView(key.clone()));
         }
-        let identity = Area(x + 355, y + 46, 114, 30);
-        f.center(identity, format!("{}  ›", short_id(row)), 12, FAINT);
+        if let Some(ms) = deadline_left(row, wall_ms()) {
+            right -= 99;
+            let color = match ms {
+                0 => RED,
+                1..=15_000 => AMBER,
+                _ => FAINT,
+            };
+            f.center(Area(right, meta, 99, 32), deadline_label(Some(ms)), 12, color);
+        }
+        // The native disclosure scrolls without drawing a permanent scrollbar.
+        // Signal additional content only for a request that reaches its cap.
+        if self.truncated {
+            right -= 64;
+            f.center(Area(right, meta, 64, 32), "更多 ↓", 12, FAINT);
+        }
+        let mut heading = x + GUTTER;
+        if approval {
+            f.glyph(Area(heading, meta + 7, 18, 18), "shield", AMBER);
+            heading += 24;
+        }
+        let tag = match s(row, "questionHeader").trim() {
+            _ if approval => "操作审批",
+            "" if self.labels.is_empty() => "回复",
+            "" => "选择回答",
+            name => name,
+        };
+        let label = if !approval && n(row, "questionCount") > 1 {
+            format!("{}/{}   {tag}", n(row, "questionIndex").max(1), n(row, "questionCount"))
+        } else {
+            tag.to_owned()
+        };
+        f.text(Area(heading, meta, right - heading - 6, 32), label, -14, WHITE);
+        f.center(identity, "详情", 13, SKY);
         f.hit(
             identity,
             Cmd::Notice(format!(
@@ -213,82 +197,91 @@ impl<'a> Prompt<'a> {
         );
         let body = y + FORM_TOP;
         f.fill(
-            Area(x + GUTTER, body - 5, W - 2 * GUTTER, self.body_height + 12),
+            Area(x + GUTTER, body - 5, W - 2 * GUTTER, self.body_height + 16),
             11,
             TILE,
         );
         // Read back the scrollable control before delivering any decision.
         f.detail = Some((
-            Area(x + 28, body + 1, W - 56, self.body_height),
+            Area(x + 28, body + 3, W - 56, self.body_height),
             self.text.clone(),
         ));
         let mut line = body + self.body_height + 20;
+        let visible = (self.labels.len() - self.top).min(GROUP);
+        if visible > 0 {
+            f.fill(
+                Area(x + GUTTER, line, W - 2 * GUTTER, visible as i32 * OPTION),
+                11,
+                TILE,
+            );
+        }
         for (i, &label) in self.labels.iter().enumerate().skip(self.top).take(GROUP) {
             let active = app.choice == Some(i);
-            let area = Area(x + GUTTER, line, W - 2 * GUTTER, OPTION - 5);
-            f.fill(area, 11, if active { 0x1b3a37 } else { TILE });
-            f.fill(
-                Area(x + 27, line + 13, 23, 23),
-                7,
-                if active { MINT } else { ACCENT },
-            );
-            f.center(
-                Area(x + 27, line + 13, 23, 23),
-                (i + 1).to_string(),
-                -13,
-                if active { BASE } else { SKY },
-            );
-            let desc = option_description(row, i);
-            let (dy, h) = if desc.is_empty() {
-                (0, OPTION - 5)
-            } else {
-                (4, 21)
-            };
-            f.text(
-                Area(x + 61, line + dy, W - 116, h),
-                label,
-                -14,
-                if active { MINT } else { WHITE },
-            );
-            if !desc.is_empty() {
-                f.text(Area(x + 61, line + 24, W - 115, 20), desc, 12, FAINT);
+            let area = Area(x + GUTTER, line, W - 2 * GUTTER, OPTION);
+            if i > self.top && !active && app.choice != Some(i - 1) {
+                f.fill(Area(x + 58, line, W - 86, 1), 0, mix(TILE, WHITE, 0.12));
             }
             if active {
-                f.glyph(Area(x + 435, line + 14, 20, 20), "check", MINT);
+                f.fill(area, 10, mix(TILE, ACTION, 0.33));
+            }
+            let mark = Area(x + 28, line + 14, 22, 22);
+            f.fill(mark, 11, if active { ACTION } else { BTN });
+            if active {
+                f.glyph(Area(x + 31, line + 17, 16, 16), "check", WHITE);
+            } else {
+                f.center(mark, (i + 1).to_string(), 12, WHITE);
+            }
+            let desc = option_description(row, i);
+            let (dy, h) = if desc.is_empty() { (0, OPTION) } else { (4, 22) };
+            f.text(Area(x + 60, line + dy, W - 88, h), label, -14, WHITE);
+            if !desc.is_empty() {
+                f.text(
+                    Area(x + 60, line + 25, W - 88, 20),
+                    desc,
+                    12,
+                    if active { mix(WHITE, SKY, 0.25) } else { FAINT },
+                );
             }
             f.hit(area, Cmd::Choose(key.clone(), i));
             line += OPTION;
         }
         if self.input_height > 0 {
-            let a = Area(x + GUTTER, line, W - 2 * GUTTER, self.input_height - 4);
+            let gap = if visible > 0 { 8 } else { 0 };
+            let height = self.input_height - gap;
+            let a = Area(x + GUTTER, line + gap, W - 2 * GUTTER, height);
             let open = app.choice.is_none();
-            f.fill(a, 11, if open { INPUT } else { TILE });
+            if open {
+                f.fill(a, 10, mix(INPUT, SKY, 0.65));
+                f.fill(Area(a.0 + 1, a.1 + 1, a.2 - 2, a.3 - 2), 9, INPUT);
+            } else {
+                f.fill(a, 10, TILE);
+            }
             let caption = if self.labels.is_empty() {
                 "回答"
             } else {
                 "其他"
             };
             f.text(
-                Area(x + 28, line + 10, 44, 20),
+                Area(x + 28, a.1 + 8, 44, 20),
                 caption,
                 -13,
                 if open { SKY } else { FAINT },
             );
             f.hit(a, Cmd::Other(key.clone()));
             if open {
-                f.fill(Area(x + 68, line + 10, 1, 20), 0, 0x393c41);
-                f.input = Some(Area(x + 80, line + 10, W - 110, self.input_height - 22));
+                f.fill(Area(x + 68, a.1 + 8, 1, 20), 0, BTN);
+                f.input = Some(Area(x + 80, a.1 + 7, W - 110, height - 14));
             } else {
                 let draft = app.drafts.contains_key(&app.page);
                 f.text(
-                    Area(x + 80, line + 10, 340, 20),
+                    Area(x + 80, a.1 + 8, 340, 20),
                     if draft {
-                        "继续编辑已保留的草稿"
+                        "继续编辑草稿"
                     } else {
-                        "输入自己的回答…"
+                        "自定义回答…"
                     },
                     12,
-                    MUTED,
+                    FAINT,
                 );
             }
             line += self.input_height;
@@ -300,37 +293,28 @@ impl<'a> Prompt<'a> {
             f.hit(a, Cmd::Notice(note.into()));
             line += self.error_height;
         }
-        rule(f, x, line + 6);
-        let footer = line + 15;
+
+        let footer = line + 13;
         let ready = app.can_decide(key, row);
         let handoff = return_request(row).is_some();
         if approval {
             if handoff {
                 decision(
                     f,
-                    Area(x + 16, footer, 145, 32),
+                    Area(x + 16, footer, 110, 32),
                     "交回原客户端",
                     SKY,
                     TILE,
                     Cmd::ReturnNative(key.clone()),
                     ready,
                 );
-            } else {
-                f.text(Area(x + 19, footer, 154, 32), "仅对本次请求生效", 12, FAINT);
             }
-            f.button(
-                Area(x + 187, footer, 76, 32),
-                "收起",
-                FAINT,
-                TILE,
-                Cmd::Fold,
-            );
             decision(
                 f,
-                Area(x + 272, footer, 79, 32),
+                Area(x + 258, footer, 94, 32),
                 "拒绝",
                 RED,
-                0x311a1e,
+                BTN,
                 Cmd::Approve(key.clone(), false),
                 ready,
             );
@@ -338,8 +322,8 @@ impl<'a> Prompt<'a> {
                 f,
                 Area(x + 360, footer, 108, 32),
                 "允许本次",
-                BASE,
-                MINT,
+                WHITE,
+                ACTION,
                 Cmd::Approve(key.clone(), true),
                 ready,
             );
@@ -355,13 +339,6 @@ impl<'a> Prompt<'a> {
                 TILE,
                 Cmd::More,
             );
-        } else if !handoff {
-            let hint = if self.input_height > 0 && self.labels.is_empty() && app.choice.is_none() {
-                "Ctrl + Enter 提交文本"
-            } else {
-                "数字键选择   Enter 提交"
-            };
-            f.text(Area(x + 20, footer, 183, 32), hint, 12, MUTED);
         }
         if handoff {
             decision(
@@ -375,13 +352,10 @@ impl<'a> Prompt<'a> {
             );
         }
         let skip = skip_request(row).is_some();
-        let hide = Area(x + if skip { 226 } else { 292 }, footer, 51, 32);
-        f.center(hide, "收起", 13, FAINT);
-        f.hit(hide, Cmd::Fold);
         if skip {
             decision(
                 f,
-                Area(x + 283, footer, 67, 32),
+                Area(x + 264, footer, 86, 32),
                 "跳过",
                 WHITE,
                 BTN,
@@ -394,8 +368,8 @@ impl<'a> Prompt<'a> {
             f,
             submit,
             "提交回答",
-            BASE,
-            MINT,
+            WHITE,
+            ACTION,
             Cmd::Send(app.page.clone()),
             ready && (app.choice.is_some() || self.input_height > 0),
         );
@@ -410,25 +384,27 @@ impl App {
         } else if !self.watching() {
             "请在设置中开启本机观察。"
         } else if self.quiet {
-            "系统通知已关闭。请到待处理列表作答。"
+            "通知已关闭，可在待处理中作答。"
         } else {
-            "收到可回答的请求时展开卡片，收起会保留待办。"
+            ""
         };
-        f.text(Area(x + 18, y + 56, W - 36, 28), note, 13, FAINT);
+        if !note.is_empty() {
+            f.text(Area(x + 18, y + 56, W - 36, 28), note, 13, FAINT);
+        }
         for (i, (agent, title, one, two, installed, activate, remove)) in [
             (
                 "ZCode",
                 "ZCode 本机问答",
                 "接收本机问题和单次审批。重启 ZCode 后生效。",
-                "会话读写插件需在上一级单独配置。",
+                "会话读写需另行配置插件。",
                 "zReviewInstalled",
                 "installZReview",
                 "removeZReview",
             ),
             (
                 "Antigravity",
-                "反重力问答与命令复核",
-                "支持执行前复核及 agenthub_ask 提问，启用后请重启客户端。",
+                "Antigravity 问答与审批",
+                "接收执行前审批和 agenthub_ask 提问。重启客户端后生效。",
                 "内置问卷仍需在原客户端处理。",
                 "agyReviewInstalled",
                 "installAgyReview",
@@ -437,8 +413,8 @@ impl App {
             (
                 "Codex",
                 "Codex 问答与审批",
-                "兼容版本通过本机观察接收问答。审批接入需手动配置。",
-                "复制配置后请合并到 Codex 钩子设置，保留已有条目。",
+                "本机观察可接收兼容版本的提问。",
+                "将审批配置合并到 Codex 钩子设置，保留已有条目。",
                 "",
                 "",
                 "",
@@ -447,7 +423,8 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let top = y + 91 + i as i32 * 119;
+            let inset = if note.is_empty() { 62 } else { 91 };
+            let top = y + inset + i as i32 * 119;
             f.fill(Area(x + 13, top, W - 26, 109), 14, TILE);
             f.logo(Area(x + 27, top + 15, 22, 22), agent, true);
             f.text(Area(x + 60, top + 12, 227, 26), title, -14, WHITE);
@@ -476,10 +453,10 @@ impl App {
                         "配置不可用"
                     },
                     13,
-                    MUTED,
+                    FAINT,
                 );
             } else {
-                f.button(button, label, if enabled { RED } else { MINT }, BTN, cmd);
+                f.button(button, label, if enabled { RED } else { SKY }, BTN, cmd);
             }
             f.text(Area(x + 27, top + 49, W - 54, 23), one, 13, WHITE);
             f.text(Area(x + 27, top + 75, W - 54, 22), two, 12, FAINT);
