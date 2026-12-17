@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib") // PropVariantClear on EXIF orientation metadata
 
 extern "C" bool agenthub_decode_cover(const BYTE *data, UINT bytes, UINT width, UINT height,
                                       BYTE *out, UINT capacity) {

@@ -5,7 +5,7 @@
     {
       "name": "agenthub-zcode",
       "description": "开启 AgentHub 本机观察后，请在 ZCode 确认会话读写授权。支持回复原任务、确认工具操作及回答问卷。",
-      "version": "0.12.0",
+      "version": "0.13.0",
       "category": "productivity",
       "source": "./plugins/agenthub-zcode"
     }
