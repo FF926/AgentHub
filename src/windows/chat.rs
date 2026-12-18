@@ -432,6 +432,7 @@ impl Chat {
     ) -> bool {
         let mut h = DefaultHasher::new();
         agent.hash(&mut h);
+        draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
         for row in rows {
             fingerprint(row).hash(&mut h);
@@ -481,7 +482,15 @@ impl Chat {
                 self.select(tab.start, tab.end);
                 self.paragraphs(&tab.stops, 96);
             }
-            for p in &spans {
+            for (i,p) in spans.iter().enumerate() {
+                // Apply only PFM_ALIGNMENT. Preserve table tab stops and paragraph spacing.
+                let end=spans.get(i+1).map_or(content.len() as i32-1, |next|next.start-1);
+                self.select(p.start,end);
+                let alignment=ParaFormat {
+                    size:size_of::<ParaFormat>() as u32, mask:8,
+                    alignment:if p.mine {2} else {1}, ..ParaFormat::default()
+                };
+                SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
                 self.select(p.start, p.name_end);
                 self.format(SCF_SELECTION, if p.mine { FAINT } else { SKY }, 190, true);
                 if p.name_end < p.time_end {

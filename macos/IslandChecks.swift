@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// Exercises the same projections and navigation paths as the live bar.
 /// Only --smoke-test calls this, with in-memory demonstration sessions.
@@ -66,6 +67,8 @@ enum IslandChecks {
             probe.collapse()
         }
 
+        guard Palette.isLight(.white), !Palette.isLight(.black),
+              Palette.isLight(NSColor(srgbRed:1,green:0.9,blue:0.3,alpha:1)) else { throw fail }
         // Older unread completions must not steal a click on a working pet.
         guard let running = demo.sessions.first(where: { $0.status == "running" }),
               let done = demo.sessions.first(where: { $0.status == "done" }) else { throw fail }
@@ -74,6 +77,8 @@ enum IslandChecks {
         var sample = Snapshot(sessions: [running, done], notice: "", revision: 1, demo: false,
                               watching: true, pet: disabled.pet, notifications: disabled.notifications,
                               alerts: [], alertSeq: 0)
+        let intermediate = HubAlert(id:running.id,request:running.request,kind:"done",seq:2)
+        guard intermediate.resolve(sample) == nil, event.resolve(sample) != nil else { throw fail }
         sample.pet?.id = running.id
         sample.pet?.request = running.request
         sample.pet?.state = running.status

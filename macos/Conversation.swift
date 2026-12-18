@@ -5,12 +5,13 @@ import SwiftUI
 // Pass explicit colours to TextKit, including literal Markdown and tables.
 private extension HubTheme {
     var transcriptInk: NSColor {
-        NSColor(white: self == .porcelain ? 0.09 : 0.97, alpha: 1)
+        NSColor(ink)
     }
     var transcriptSecondary: NSColor {
-        NSColor(white: self == .porcelain ? 0.33 : 0.79, alpha: 1)
+        NSColor(ink).withAlphaComponent(0.78)
     }
     var transcriptLink: NSColor {
+        if customBase != nil { return NSColor(ink) }
         switch self {
         case .lake: return NSColor(srgbRed: 0.57, green: 0.95, blue: 0.85, alpha: 1)
         case .porcelain: return NSColor(srgbRed: 0.02, green: 0.32, blue: 0.78, alpha: 1)
@@ -263,6 +264,7 @@ struct ConversationText: NSViewRepresentable {
                 // header or focused strip. Keep attribution on conversations.
                 if entries.count > 1 || entry.mine || entry.displayTime != nil {
                     let header = NSMutableParagraphStyle()
+                    header.alignment = entry.mine ? .right : .left
                     header.paragraphSpacing = 5
                     header.paragraphSpacingBefore = starts.count == 1 ? 0 : 13
                     let label = entry.mine ? "你" : agent
@@ -281,6 +283,16 @@ struct ConversationText: NSViewRepresentable {
                 let display = markup?.text.isEmpty == false ? markup?.text ?? entry.text : entry.text
                 result.append(NSAttributedString(string: display + "\n", attributes: source ? literal : byStyle[0]))
                 let count = result.length - start - 1
+                defer {
+                    if entry.mine && markup?.tables?.isEmpty != false {
+                        let paragraph = NSMutableParagraphStyle()
+                        paragraph.alignment = .right
+                        paragraph.headIndent = 42
+                        paragraph.firstLineHeadIndent = 42
+                        paragraph.lineSpacing = 3
+                        result.addAttribute(.paragraphStyle,value:paragraph,range:NSRange(location:start,length:count+1))
+                    }
+                }
                 guard let markup, !markup.text.isEmpty else { continue }
                 for run in markup.runs where run.style > 0 && run.start >= 0 &&
                         run.len > 0 && run.start <= count && run.len <= count - run.start {
@@ -302,10 +314,12 @@ struct ConversationText: NSViewRepresentable {
             return manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
         }
 
+        private var lastInk: NSColor?
         func display(_ scroll: NSScrollView, agent: String, rows: [HistoryMessage], jump: Int,
                      source: Bool = false, theme: HubTheme = .dusk) {
             let toggled = self.source != source
-            let restyle = self.theme != theme
+            let restyle = self.theme != theme || lastInk != theme.transcriptInk
+            lastInk = theme.transcriptInk
             let changed = previous != rows
             guard self.jump != jump || changed || toggled || restyle,
                   let text = scroll.documentView as? NSTextView,
@@ -315,7 +329,7 @@ struct ConversationText: NSViewRepresentable {
             let atBottom = self.jump != jump || previous.isEmpty ||
                 text.bounds.height - viewport.maxY < (themeOnly ? 1 : 16)
             self.jump = jump
-            scroll.scrollerKnobStyle = theme == .porcelain ? .dark : .light
+            scroll.scrollerKnobStyle = theme.scheme == .light ? .dark : .light
             // Switching to a narrower layout can rewrap a long reply. Anchor
             // the visible character and its fractional offset within a line.
             var anchor: (character: Int, delta: CGFloat)?

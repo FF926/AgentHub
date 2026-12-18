@@ -2,7 +2,7 @@ use super::*;
 
 #[link(name = "dwmapi")]
 extern "system" {
-    fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
+    pub(super) fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
 }
 thread_local! {
     static SCALE: Cell<i32> = const { Cell::new(96) };
@@ -92,6 +92,7 @@ impl Preferences {
             theme_path().and_then(|p| std::fs::read_to_string(p).ok())
         };
         draw::set_theme(selected(saved.as_deref()));
+        load_palette(smoke);
         Self{hwnd:null_mut(),tab:0,values,smoke,pressed:None}
     }
 }
@@ -107,6 +108,7 @@ impl App {
             if let Err(e) = write { self.error=format!("无法保存主题 · {e}"); }
         }
         draw::set_theme(index);
+        load_palette(self.prefs.smoke);
         if !self.prefs.hwnd.is_null() {
             let dark = i32::from(index != 1);
             DwmSetWindowAttribute(self.prefs.hwnd, 20, &dark, size_of::<i32>() as u32);
@@ -273,5 +275,51 @@ mod theme_tests {
         for invalid in [None, Some(""), Some("material"), Some("5")] {
             assert_eq!(selected(invalid),2);
         }
+    }
+}
+
+fn palette_path()->Option<std::path::PathBuf> {
+    Some(path()?.with_file_name(format!("palette-{}.json",draw::theme())))
+}
+fn load_palette(smoke:bool) {
+    let mut colors:[Option<u32>;3]=[None;3];
+    if !smoke {
+        if let Some(saved)=palette_path().and_then(|p|std::fs::read(p).ok())
+            .and_then(|data|serde_json::from_slice::<[Option<u32>;3]>(&data).ok()) {
+            colors=saved.map(|c|c.filter(|v|*v<=0xffffff));
+        }
+    }
+    draw::CUSTOM.set(colors);
+}
+impl App {
+    pub(super) unsafe fn edit_palette(&mut self,index:usize) {
+        use windows_sys::Win32::UI::Controls::Dialogs::{CHOOSECOLORW,ChooseColorW};
+        let mut colors=draw::CUSTOM.get();
+        match index {
+            0..=2=>{
+                let mut wells=[0xffffffu32;16];
+                let mut picker:CHOOSECOLORW=std::mem::zeroed();
+                picker.lStructSize=size_of::<CHOOSECOLORW>() as u32;
+                picker.hwndOwner=if self.in_preferences(){self.prefs.hwnd}else{self.hwnd};
+                picker.Flags=3; // CC_RGBINIT | CC_FULLOPEN
+                picker.lpCustColors=wells.as_mut_ptr();
+                picker.rgbResult=draw::rgb(draw::themed([draw::BASE,draw::PRIMARY,draw::WHITE][index]));
+                if ChooseColorW(&mut picker)==0{return}
+                colors[index]=Some(draw::rgb(picker.rgbResult));
+            }
+            3=>colors[2]=None,
+            4=>colors=[None;3],
+            _=>return,
+        }
+        if !self.prefs.smoke {
+            if let Some(p)=palette_path() {
+                if let Err(e)=std::fs::create_dir_all(p.parent().unwrap()).and_then(|_|std::fs::write(p,serde_json::json!(colors).to_string())){
+                    self.error=format!("无法保存配色 · {e}");
+                }
+            }
+        }
+        draw::CUSTOM.set(colors);
+        self.refresh();
+        invalidate(self.hwnd);
     }
 }

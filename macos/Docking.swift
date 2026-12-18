@@ -99,7 +99,7 @@ struct NotchStrip: View {
                 Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 28,height: 28)
             }
         }
-        .frame(width: 54, height: 34)
+        .frame(width: 54, height: 34).clipped()
         .contentShape(Rectangle())
         .overlay(DragSurface(click: {
             if let state { hub.openIsland(state) } else { hub.openList(nil) }
@@ -134,7 +134,7 @@ struct NotchStrip: View {
                     }
                 }
             }
-            .padding(.leading, 12).frame(width: band.wing,alignment: .trailing)
+            .padding(.leading, 12).frame(width: band.wing,alignment: .trailing).clipped()
             Color.clear.frame(width: band.gap).allowsHitTesting(false)
             HStack(spacing: 4) {
                 if let row = hub.focusedConversation {
@@ -152,7 +152,7 @@ struct NotchStrip: View {
                         .foregroundColor(.primary.opacity(0.78)).frame(width: 36,height: 26)
                 }.buttonStyle(.plain).help("全部智能体")
             }
-            .padding(.trailing, 15).frame(width: band.wing,alignment: .leading)
+            .padding(.trailing, 15).frame(width: band.wing,alignment: .leading).clipped()
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)

@@ -32,12 +32,46 @@ pub(super) fn set_theme(value: usize) {
     ACTIVE_THEME.set(if value <= 3 { value } else { 2 });
 }
 
+thread_local! {
+    pub(super) static CUSTOM: Cell<[Option<u32>;3]> = const { Cell::new([None;3]) };
+}
+pub(super) fn contrast(c:u32)->u32 {
+    let channel = |v:u32| {
+        let x = (v & 255) as f64 / 255.;
+        if x <= 0.04045 { x/12.92 } else { ((x+0.055)/1.055).powf(2.4) }
+    };
+    if 0.2126*channel(c>>16)+0.7152*channel(c>>8)+0.0722*channel(c)>0.179 {0} else {0xffffff}
+}
+#[test]
+fn automatic_contrast() {
+    assert_eq!(contrast(0xffffff),0);
+    assert_eq!(contrast(0x090909),0xffffff);
+    assert_eq!(contrast(0xffdd00),0);
+}
 // Only semantic colours from the display list and native text controls
 // pass through this table. Logo pixels, sprites and raw DIB samples never do.
 const RESOLVED: u32 = 1 << 24;
 pub(super) fn themed(token: u32) -> u32 {
     if token & RESOLVED != 0 {
         return token & 0xffffff;
+    }
+    let [base,button,ink] = CUSTOM.get();
+    if let Some(c) = button {
+        match token { PRIMARY => return c, ON_PRIMARY => return contrast(c), _=>{} }
+    }
+    if token==WHITE {
+        if let Some(c)=ink {return c}
+    }
+    if let Some(c)=base {
+        let fg=contrast(c);
+        match token {
+            BASE => return c,
+            TILE | INPUT | 0x252527 => return blend(c,fg,0.055),
+            BTN | SELECTED | 0x38383b | 0x303339 => return blend(c,fg,0.13),
+            WHITE => return fg,
+            FAINT | 0xababaf | 0xc3c7ce | 0xb4baca | 0xc8c9ce | 0xdadadf => return blend(c,fg,0.82),
+            _ => {}
+        }
     }
     let colors = match token {
         //                       Lake       Porcelain  Twilight   Obsidian
@@ -70,7 +104,7 @@ pub(super) fn themed(token: u32) -> u32 {
         layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f, 0xffd56c],
         other => return other,
     };
-    colors[theme()]
+    colors[base.map_or_else(theme, |c| if contrast(c)==0 {1} else {2})]
 }
 // Resolve before mixing, since the resulting colour is no longer a token.
 pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
@@ -580,6 +614,9 @@ impl Frame {
         self.ops.push(Op::Badge(r, v, col))
     }
     pub fn logo(&mut self, r: Area, agent: &str, ring: bool) {
+        if agent=="ZCode" && contrast(themed(BASE))==0 {
+            self.fill(r,r.2.min(r.3)/2,RESOLVED|0x23262e);
+        }
         let data: &'static [u8] = match (agent, ring) {
             ("Codex", true) => include_bytes!("../../assets/icons/codex-ring.bmp"),
             ("Codex", false) => include_bytes!("../../assets/icons/codex-card.bmp"),
@@ -706,7 +743,7 @@ impl Frame {
                 surf.round(r, px(d, PANEL_RADIUS), hairline());
                 InflateRect(&mut r, -1, -1);
                 surf.round(r, px(d, PANEL_RADIUS) - 1, themed(BASE));
-                if let Some(cover) = self.cover.filter(|_| theme() == 0) {
+                if CUSTOM.get()[0].is_some() { /* solid background */ } else if let Some(cover) = self.cover.filter(|_| theme() == 0) {
                     lake::paint(&mut surf, cover.scaled(d), d);
                 } else {
                     // Both the scroll sheet and native RichEdit own opaque
@@ -1302,7 +1339,7 @@ impl Surface<'_> {
                 }
                 let falloff = 1. - inset / spread;
                 let alpha = (0.12 + level * 0.39) * falloff * falloff
-                    + (0.08 + level * 0.24) * (1. - inset / (scale * 1.6)).max(0.);
+                    + if notch {0.} else {(0.08 + level * 0.24) * (1. - inset / (scale * 1.6)).max(0.)};
                 let pixel = &mut self.data[(y * self.w + x) as usize];
                 let u = (x-r.left) as f32 / (r.right-r.left).max(1) as f32;
                 let glint = (1.0 - (u - 0.15 - 0.7 * level).abs() * 3.0).max(0.);

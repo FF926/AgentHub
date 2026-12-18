@@ -20,8 +20,11 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .obsidian: return "黑曜"
         }
     }
-    var scheme: ColorScheme { self == .porcelain ? .light : .dark }
+    var scheme: ColorScheme { Palette.isLight(NSColor(backdrop)) ? .light : .dark }
+    var buttonInk: Color { Palette.isLight(NSColor(send)) ? .black : .white }
+    var customBase: Color? { Palette.read(self,"base").map { Color(nsColor: $0) } }
     var backdrop: Color {
+        if let customBase { return customBase }
         switch self {
         case .lake: return Color(rgb: 0x101f26)
         case .porcelain: return Color(rgb: 0xf6f9fe)
@@ -30,6 +33,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         }
     }
     var base: Color {
+        if let customBase { return customBase }
         switch self {
         case .lake: return Color(rgb: 0x0c171e)
         case .porcelain: return Color(rgb: 0xffffff)
@@ -38,6 +42,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         }
     }
     var send: Color {
+        if let c = Palette.read(self,"button") { return Color(nsColor:c) }
         switch self {
         case .lake: return Color(rgb: 0x9df1cc)
         case .porcelain: return Color(rgb: 0x0066ee)
@@ -67,7 +72,10 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .dusk: return width < 560 ? 468 : 402
         }
     }
-    var ink: Color { self == .porcelain ? Color(rgb: 0x131722) : Color(rgb: 0xf7f8fa) }
+    var ink: Color {
+        if let c = Palette.read(self,"ink") { return Color(nsColor:c) }
+        return scheme == .light ? .black : .white
+    }
 
     /// This is bundled decorative artwork. Never fetch session attachments
     /// from the network or represent the scenery as an agent's output.
@@ -132,7 +140,7 @@ private struct BlackGlass: View {
 struct HubBarSurface: View {
     let theme: HubTheme
     var body: some View {
-        if theme == .obsidian { BlackGlass(compact: true) }
+        if let base = theme.customBase { base } else if theme == .obsidian { BlackGlass(compact: true) }
         else { theme.backdrop }
     }
 }
@@ -164,7 +172,8 @@ struct HubSurface: View {
     }
     var body: some View {
         ZStack(alignment: .top) {
-            if theme == .obsidian {
+            if let base = theme.customBase { base }
+            else if theme == .obsidian {
                 BlackGlass()
             } else {
                 LinearGradient(colors: [theme.backdrop, theme.base],
@@ -281,14 +290,9 @@ struct IslandRim<S: Shape>: View {
             ZStack {
                 shape.stroke(tint.opacity(0.22 + 0.53 * level), lineWidth: spread)
                     .blur(radius: spread * 0.42)
-                shape.stroke(tint.opacity(0.16 + 0.46 * level), lineWidth: 2)
-                shape.stroke(RadialGradient(colors: [Color.white.opacity(0.51), tint.opacity(0)],
-                                            center: UnitPoint(x: CGFloat(0.15 + level * 0.7), y: 1),
-                                            startRadius: 0, endRadius: 78), lineWidth: 2)
             }
             .clipShape(shape)
-            .overlay(shape.stroke(tint.opacity(min(1, power * (0.12 + level * 0.48))), lineWidth: 2)
-                .blur(radius: spread * 0.25))
+
             .opacity(min(1, power))
         }
         .allowsHitTesting(false)
@@ -301,5 +305,69 @@ struct IslandRim<S: Shape>: View {
            let radius = activity.phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) {
             edge(activity.accent, radius)
         }
+    }
+}
+
+enum Palette {
+    static func key(_ theme: HubTheme, _ field: String) -> String {
+        "hud.palette.\(theme.rawValue).\(field)"
+    }
+    static func read(_ theme: HubTheme, _ field: String) -> NSColor? {
+        guard let v = UserDefaults.standard.array(forKey:key(theme,field)) as? [Double], v.count == 3 else { return nil }
+        return NSColor(srgbRed:v[0], green:v[1], blue:v[2], alpha:1)
+    }
+    static func isLight(_ color:NSColor) -> Bool {
+        guard let c = color.usingColorSpace(.sRGB) else { return false }
+        func linear(_ v:CGFloat) -> Double {
+            let x = Double(v)
+            return x <= 0.04045 ? x / 12.92 : pow((x + 0.055)/1.055, 2.4)
+        }
+        return 0.2126*linear(c.redComponent) + 0.7152*linear(c.greenComponent) + 0.0722*linear(c.blueComponent) > 0.179
+    }
+}
+
+@MainActor
+struct PaletteControls: View {
+    @ObservedObject var hub: HubState
+    private func change(_ fields:[String], _ color:Color? = nil) {
+        let defaults = UserDefaults.standard
+        for field in fields {
+            let key = Palette.key(hub.theme,field)
+            if let color, let c = NSColor(color).usingColorSpace(.sRGB) {
+                defaults.set([Double(c.redComponent),Double(c.greenComponent),Double(c.blueComponent)],forKey:key)
+            } else { defaults.removeObject(forKey:key) }
+        }
+        hub.objectWillChange.send()
+        hub.layout()
+    }
+    private func picker(_ label:String, _ field:String, _ value:Color) -> some View {
+        ColorPicker(label,selection:Binding(get:{ value },set:{ change([field],$0) }),supportsOpacity:false).fixedSize()
+    }
+    var body:some View {
+        HStack(spacing:12) {
+            picker("背景","base",hub.theme.backdrop)
+            picker("按钮","button",hub.theme.send)
+            picker("文字","ink",hub.theme.ink)
+            Button("自动黑白") { change(["ink"]) }.disabled(Palette.read(hub.theme,"ink") == nil)
+            Spacer()
+            Button("恢复配色") { change(["base","ink","button"]) }
+        }
+    }
+}
+
+private struct HubButtonKey: EnvironmentKey { static let defaultValue: Color? = nil }
+extension EnvironmentValues {
+    var hubButton:Color? {
+        get { self[HubButtonKey.self] }
+        set { self[HubButtonKey.self] = newValue }
+    }
+}
+struct HubPrimary: ViewModifier {
+    @Environment(\.hubButton) var custom
+    func body(content:Content) -> some View {
+        if let custom {
+            content.buttonStyle(.borderedProminent).tint(custom)
+                .foregroundColor(Palette.isLight(NSColor(custom)) ? .black : .white)
+        } else { content.buttonStyle(.borderedProminent).tint(.blue) }
     }
 }

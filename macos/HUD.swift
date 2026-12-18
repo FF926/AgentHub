@@ -125,6 +125,7 @@ func readingTint(_ reading: QuotaReading?) -> Color {
 }
 
 private struct Ring: View {
+    @Environment(\.colorScheme) private var scheme
     let showDots: Bool
     let item: AgentInfo
     var body: some View {
@@ -140,6 +141,9 @@ private struct Ring: View {
                 }
             }
             AgentLogo(agent: item.agent, side: 16)
+                .background { if scheme == .light && item.agent.lowercased().contains("zcode") {
+                    Circle().fill(Color.black.opacity(0.88)).frame(width:21,height:21)
+                } }
         }
         .frame(width: 26, height: 26)
         .overlay(alignment: .bottomTrailing) {
@@ -464,13 +468,13 @@ private struct SessionList: View {
                         HStack(spacing: 10) {
                             if !hub.snapshot.demo && !hub.snapshot.watching {
                                 Button("开启本机观察") { _ = hub.perform("watch", ["enabled": true]) }
-                                    .buttonStyle(.borderedProminent).tint(.blue)
+                                    .modifier(HubPrimary())
                             } else {
                                 Button("接入状态") { hub.open(.usage) }.buttonStyle(Chip())
                             }
                             if !hub.snapshot.demo {
                                 Button("新建会话") { hub.open(.start) }
-                                    .buttonStyle(.borderedProminent).tint(.blue)
+                                    .modifier(HubPrimary())
                             }
                             if !hub.snapshot.demo {
                                 Button("体验演示") { hub.demonstration(true) }.buttonStyle(Chip())
@@ -549,7 +553,7 @@ private struct ReplyEditor: View {
                     }
                 }
                 .frame(width: 31, height: 31)
-                .foregroundColor(hub.theme == .porcelain ? Color.white : Color.black)
+                .foregroundColor(hub.theme.buttonInk)
                 .background(hub.theme.send, in: Circle())
                 .contentShape(Circle())
             }
@@ -662,7 +666,7 @@ private struct AgyReview: View {
                     if reviewing { hub.launchAgy(row, directory: draft.directory, text: message) }
                     else { reviewing = true }
                 }
-                .buttonStyle(.borderedProminent).tint(.blue)
+                .modifier(HubPrimary())
                 .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           message.utf8.count > 32768 || !hub.canCreateAgy(row))
             }
@@ -921,12 +925,13 @@ private struct Detail: View {
     }
 
     private func chatLine(author: String, text: String, mine: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
             Text(author).foregroundColor(mine ? .sky : .running).font(.system(size: 12, weight: .medium))
             Text(text).font(.system(size: 14)).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+                .multilineTextAlignment(mine ? .trailing : .leading)
+                .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+        }.padding(mine ? .leading : .trailing, 32)
     }
 
     @ViewBuilder private func transcript(_ row: Session) -> some View {
@@ -997,7 +1002,7 @@ private struct Detail: View {
                 Button(row.relay == "queue" ? "确认排队" : "确认发送") {
                     draftToConfirm = nil
                     hub.submit(key, confirmedText: text)
-                }.buttonStyle(.borderedProminent).tint(.blue)
+                }.modifier(HubPrimary())
                     .disabled(hub.answer(for: row) != text)
             }
         }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
@@ -1025,7 +1030,7 @@ private struct Detail: View {
                 HStack {
                     if row.canOpenOriginal && !hub.snapshot.demo {
                         Button("回到原会话作答") { hub.openOriginal(row) }
-                            .buttonStyle(.borderedProminent).tint(.blue)
+                            .modifier(HubPrimary())
                     }
                     Button("问答接入设置") { hub.open(.settings) }.buttonStyle(Chip())
                 }
@@ -1052,7 +1057,7 @@ private struct Detail: View {
                     Text("请先核对操作对象、参数和期限。").foregroundColor(.honey)
                     Spacer()
                     Button("核对并审批") { hub.openSession(row) }
-                        .buttonStyle(.borderedProminent).tint(.blue)
+                        .modifier(HubPrimary())
                 }
             } else {
                 Text("审批信息不完整，请在原客户端核对。").foregroundColor(.honey)
@@ -1068,7 +1073,7 @@ private struct Detail: View {
                     }
                     Spacer()
                     Button("提交回答") { hub.submit(key) }
-                        .buttonStyle(.borderedProminent).tint(.blue)
+                        .modifier(HubPrimary())
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(hub.answer(for: row) == nil)
                 }
@@ -1159,7 +1164,7 @@ private struct Detail: View {
                         }
                         if let fresh = hub.replacementPrompt(key) {
                             Button("查看当前请求") { hub.openSession(fresh) }
-                                .buttonStyle(.borderedProminent).tint(.blue)
+                                .modifier(HubPrimary())
                         }
                         Button("返回会话列表") { hub.open(.list) }.buttonStyle(Chip())
                     }.padding(12)
@@ -1360,7 +1365,7 @@ private struct UsageView: View {
                     }
                     Button("刷新全部") { hub.refreshUsage() }
                         .disabled(hub.snapshot.refreshingAll == true)
-                        .buttonStyle(.borderedProminent).tint(.blue)
+                        .modifier(HubPrimary())
                         .keyboardShortcut("r", modifiers: .command)
                 }.padding(.horizontal, 9).padding(.top, 7)
             }
@@ -1565,10 +1570,10 @@ struct SettingsPane: View {
                         HStack {
                             Image(systemName: icons[i]).foregroundColor(.white).frame(width: 25,height: 25)
                                 .background([Color.indigo,.red,.orange,.blue][i], in: RoundedRectangle(cornerRadius: 6))
-                            Text(names[i]).foregroundColor(section == i ? Color.white : hub.theme.ink)
+                            Text(names[i]).foregroundColor(section == i ? (Palette.read(hub.theme,"button") == nil ? Color.white : hub.theme.buttonInk) : hub.theme.ink)
                             Spacer()
                         }.padding(7).contentShape(Rectangle())
-                            .background(section == i ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 9))
+                            .background(section == i ? (Palette.read(hub.theme,"button") == nil ? Color.blue : hub.theme.send) : .clear, in: RoundedRectangle(cornerRadius: 9))
                     }.buttonStyle(.plain).accessibilityAddTraits(section == i ? .isSelected : [])
                 }
                 Spacer()
@@ -1607,6 +1612,7 @@ private struct Preferences: View {
             VStack(alignment: .leading, spacing: 15) {
                 if section <= 0 {
                 ThemeChoices(hub: hub)
+                PaletteControls(hub: hub)
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 })) {
@@ -1979,7 +1985,7 @@ struct HUD: View {
                 }
             } else {
                 VStack(spacing: 4) {
-                    Bar(hub: hub, vertical: false).opacity(stripAlpha)
+                    Bar(hub: hub, vertical: false).opacity(hub.topBand != nil ? 1 : stripAlpha)
                         .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
                     attached
                 }
@@ -1987,6 +1993,7 @@ struct HUD: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment:
                hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
+        .environment(\.hubButton, Palette.read(hub.theme,"button").map { Color(nsColor:$0) })
         .font(.system(size: 13)).foregroundColor(hub.theme.ink)
         .environment(\.colorScheme, hub.theme.scheme)
         .contentShape(Rectangle())

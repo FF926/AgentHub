@@ -1265,3 +1265,26 @@ pub fn breath_level(ms: u128) -> u8 {
     let phase = std::f32::consts::TAU * (ms % 2800) as f32 / 2800.;
     (127.5 * (1. - phase.cos())).round() as u8
 }
+
+pub fn stable_done(snapshot:&Value,key:&Target)->bool {
+    let Some(row)=resolve(snapshot,key) else{return false};
+    row["status"]=="done" && row["delivery"]!="pending" &&
+        !sessions(snapshot).iter().any(|other| (other["status"]=="running" || waiting_notice(other))
+            && same_notice_thread(row,other))
+}
+
+#[test]
+fn completion_requires_idle_thread() {
+    let mut snap=json!({"sessions":[{"id":"a","request":"1","agent":"Codex","sourceId":"abc","status":"done"}]});
+    let key=target(&snap["sessions"][0]);
+    assert!(stable_done(&snap,&key));
+    snap["sessions"][0]["delivery"]=json!("pending");
+    assert!(!stable_done(&snap,&key));
+    snap["sessions"][0]["delivery"]=json!("accepted");
+    snap["sessions"].as_array_mut().unwrap().push(json!({"id":"b","agent":"Codex","sourceId":"abc","status":"running"}));
+    assert!(!stable_done(&snap,&key));
+    snap["sessions"][1]["sourceId"]=json!("other");
+    assert!(stable_done(&snap,&key));
+    snap["sessions"][0]["status"]=json!("running");
+    assert!(!stable_done(&snap,&key));
+}

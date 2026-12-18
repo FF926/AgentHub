@@ -124,7 +124,8 @@ pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
         f.fill(Area(x + 12, y + VERTICAL + 2, SIDE - 24, 1), 0, 0x303339);
         Area(x + 3, y + 5, SIDE - 6, VERTICAL - 5)
     } else {
-        f.text(Area(x + 43, y + 5, 66, 18), title, -12, ink);
+        let title_width=if counts && progress.is_some(){37}else{66};
+        f.text(Area(x + 43, y + 5, title_width, 18), title, -12, ink);
         f.text(Area(x + 43, y + 22, 68, 16), agent, 11, 0xc3c7ce);
         if let Some(percent) = progress.filter(|_| counts) {
             let label = if n(row, "total") <= 99 {

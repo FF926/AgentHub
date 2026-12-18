@@ -178,6 +178,14 @@ enum Page: Equatable {
     var listScrolling = false
     private var loaded = false
     private var lastAlert: UInt64 = 0
+    private var settling: [String:HubAlert] = [:]
+    private func confirmed(_ event:HubAlert) -> Session? {
+        guard let row = event.resolve(snapshot) else { return nil }
+        if !event.waiting && snapshot.sessions.contains(where: {
+            ($0.status == "running" || $0.activeWaiting) && $0.sameConversation(as:row)
+        }) { return nil }
+        return row
+    }
     @Published private(set) var compact: HubAlert?
     @Published private(set) var pulse: NoticePulse?
     private var pulseEnd: DispatchWorkItem?
@@ -303,6 +311,8 @@ enum Page: Equatable {
         reconcile(previous: prior, next: next)
         let follow = followPrompt(previous: prior, next: next)
         snapshot = next
+        if !continuous || muted || panelAsleep { settling.removeAll() }
+        else { settling = settling.filter { confirmed($0.value) != nil } }
         if !next.options.banner, compact != nil { compact = nil }
         if let pulse {
             let waiting = next.alerts?.contains {
@@ -354,8 +364,22 @@ enum Page: Equatable {
                 if historyID != row.id { closeHistory() }
             }
         }
-        guard !muted, !panelAsleep, let event = events.first,
-              let row = event.resolve(next) else { layout(); return }
+        guard !muted, !panelAsleep else { layout(); return }
+        for event in events where !event.waiting && confirmed(event) != nil {
+            settling[event.id] = event
+            DispatchQueue.main.asyncAfter(deadline:.now() + 1.5) { [weak self] in
+                guard let self, self.settling[event.id] == event else { return }
+                self.settling[event.id] = nil
+                self.deliverSettled(event)
+            }
+        }
+        if let prompt = events.first(where: { $0.waiting }) { deliverSettled(prompt) }
+        else { layout() }
+    }
+
+    private func deliverSettled(_ event:HubAlert) {
+        let next = snapshot
+        guard !muted, !panelAsleep, let row = confirmed(event) else { layout(); return }
         remind(event)
         if !next.demo && option("system") == 1 { notifySystem?(event,row.agent) }
         if expanded && page == .interaction(row.key) { layout(); return }
@@ -576,6 +600,7 @@ enum Page: Equatable {
     }
 
     func collapse() {
+        settling.removeAll()
         hovering = false
         meterWork?.cancel()
         resultWork?.cancel()

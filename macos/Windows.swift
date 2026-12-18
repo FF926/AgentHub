@@ -229,7 +229,7 @@ struct PanelReveal: Shape {
             window.titlebarSeparatorStyle = .none
             window.isOpaque = false
             window.backgroundColor = .clear
-            window.appearance = NSAppearance(named: hub.theme == .porcelain ? .aqua : .darkAqua)
+            window.appearance = NSAppearance(named: hub.theme.scheme == .light ? .aqua : .darkAqua)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: SettingsPane(hub: hub))
             window.minSize = NSSize(width: 700, height: 460)
@@ -240,6 +240,33 @@ struct PanelReveal: Shape {
         preferences?.makeKeyAndOrderFront(nil)
     }
     private var outsideMonitor: Any?
+    private var clickTimer: Timer?
+    private var lastButtons = 0
+    private func hitsHUD(_ point:NSPoint) -> Bool {
+        let frame = panel.frame
+        guard frame.contains(point) else { return false }
+        guard hub.expanded else { return true }
+        if hub.placement.vertical {
+            let rail = hub.strip
+            let left = hub.placement == .left
+            let inBar = left ? point.x < frame.minX + rail.railWidth : point.x > frame.maxX - rail.railWidth
+            if inBar { return abs(point.y - frame.midY) <= rail.railHeight / 2 }
+            let inCard = left ? point.x >= frame.maxX - hub.panelWidth : point.x <= frame.minX + hub.panelWidth
+            return inCard && abs(point.y - frame.midY) <= hub.cardHeight / 2
+        }
+        if point.y < frame.minY + hub.cardHeight { return abs(point.x - frame.midX) <= hub.panelWidth / 2 }
+        let stripWidth = hub.topBand?.width ?? hub.strip.width
+        return point.y >= frame.maxY - (hub.topBand?.height ?? 52) && abs(point.x - frame.midX) <= stripWidth / 2
+    }
+    private func checkOutsidePress() {
+        let buttons = NSEvent.pressedMouseButtons
+        let pressed = buttons & ~lastButtons
+        lastButtons = buttons
+        guard pressed != 0 else { return }
+        let point = NSEvent.mouseLocation
+        if hitsHUD(point) || noticePanel?.frame.contains(point) == true { return }
+        dismissOutside()
+    }
     private var localMonitor: Any?
     private var displayAsleep = false
     private var asleep: Bool { displayAsleep || NSApp.isHidden }
@@ -321,11 +348,21 @@ struct PanelReveal: Shape {
     // appears. A resign-key notification alone misses the next desktop click.
     private func watchOutsideClicks() {
         guard !asleep && (hub.expanded || hub.compact != nil) else {
+            clickTimer?.invalidate()
+            clickTimer = nil
             if let token = outsideMonitor { NSEvent.removeMonitor(token); outsideMonitor = nil }
             if let token = localMonitor { NSEvent.removeMonitor(token); localMonitor = nil }
             return
         }
         let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if clickTimer == nil {
+            lastButtons = NSEvent.pressedMouseButtons
+            let timer = Timer(timeInterval:0.04,repeats:true) { [weak self] _ in
+                Task { @MainActor in self?.checkOutsidePress() }
+            }
+            RunLoop.main.add(timer,forMode:.common)
+            clickTimer = timer
+        }
         if outsideMonitor == nil {
             outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: buttons) { [weak self] _ in
                 self?.dismissOutside()
@@ -335,7 +372,9 @@ struct PanelReveal: Shape {
             localMonitor = NSEvent.addLocalMonitorForEvents(matching: buttons) { [weak self] event in
                 guard let self else { return event }
                 let window = event.window
-                if window !== self.panel && (window == nil || window !== self.noticePanel) {
+                if window === self.panel && !self.hitsHUD(NSEvent.mouseLocation) {
+                    self.dismissOutside()
+                } else if window !== self.panel && (window == nil || window !== self.noticePanel) {
                     self.dismissOutside()
                 }
                 if window === self.panel, let event = self.hub.compact { self.hub.closeCompact(event) }
@@ -364,7 +403,7 @@ struct PanelReveal: Shape {
     }
 
     func place() {
-        let style: NSAppearance.Name = hub.theme == .porcelain ? .aqua : .darkAqua
+        let style: NSAppearance.Name = hub.theme.scheme == .light ? .aqua : .darkAqua
         if preferences?.appearance?.name != style { preferences?.appearance = NSAppearance(named: style) }
         if panel.appearance?.name != style { panel.appearance = NSAppearance(named: style) }
         watchOutsideClicks()
@@ -391,6 +430,7 @@ struct PanelReveal: Shape {
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let band = top && hub.option("notch") == 1 ?
             TopBand(screen: screen, numbers: hub.snapshot.options.showUsage) : nil
+        if panel.hasShadow != (band == nil) { panel.hasShadow = band == nil }
         if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)
         var width = min(available, 478)
@@ -475,7 +515,8 @@ struct PanelReveal: Shape {
             noticePanel = notice
             presented = event
         }
-        let area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        var area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        area.size.height = max(0, min(area.maxY, screen.frame.maxY - screen.safeAreaInsets.top - 16) - area.minY)
         let w = min(365, area.width)
         let h: CGFloat = 72
         // Pick a free corner. Never place a toast over the user's draft.

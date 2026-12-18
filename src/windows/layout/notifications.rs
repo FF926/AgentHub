@@ -158,8 +158,12 @@ impl App {
             ("桌宠角色", "character", &["水獭", "大肥鱼", "小码", "橘团", "双星"]),
             ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
         ];
-        let height = if pictures { 39 } else { 42 };
+        let height = if pictures { 35 } else { 38 };
         let mut top = panel.1 + panel.3;
+        for (i,label) in ["背景…","按钮…","文字…","自动黑白","恢复配色"].iter().enumerate() {
+            f.button(Area(x+18+89*i as i32,top+5,85,29),*label,WHITE,BTN,Cmd::Preference("palette",i));
+        }
+        top += 36;
         for (i, (name, key, labels)) in fields.into_iter().enumerate() {
             if matches!(i, 0 | 4 | 7) {
                 top += 10;

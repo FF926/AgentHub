@@ -365,14 +365,14 @@ private struct DecisionFooter: View {
                 if approval {
                     Button("拒绝", role: .destructive) { hub.submit(key, allow: false) }.buttonStyle(.bordered)
                     Button("仅允许本次") { hub.submit(key, allow: true) }
-                        .buttonStyle(.borderedProminent).tint(.blue)
+                        .modifier(HubPrimary())
                 } else {
                     if row.canSkipQuestion {
                         Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)
                     }
                     if !row.options.isEmpty || row.canText {
                         Button("提交") { hub.submit(key) }
-                            .buttonStyle(.borderedProminent).tint(.blue)
+                            .modifier(HubPrimary())
                             .help(writing ? "回车提交" : "数字或方向键选择，回车提交")
                             .disabled(!valid)
                     }

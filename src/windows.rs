@@ -62,6 +62,7 @@ const HIDE: u32 = CHANGE + 3;
 const POPUP: u32 = CHANGE + 4;
 const REOPEN: u32 = CHANGE + 5;
 const TRAY_LOST: u32 = CHANGE + 6;
+const SETTLE_DONE:usize=0x5142;
 const OUTSIDE_TICK:usize=79;
 const FINISHED_CLOSE: usize = 66;
 const AUTO_CLOSE: usize = 41;
@@ -239,6 +240,7 @@ struct App {
     scroll: scroll::Scroll,
     task_order: HashMap<String, usize>,
     quiet: bool,
+    settled:Vec<(std::time::Instant,Alert,bool)>,
     alerts: Alerts,
     pet_on: bool,
     pet_frame: Option<PetFrame>,
@@ -577,7 +579,39 @@ impl App {
         // On unmute the synchronous snapshot can already contain events that
         // arrived while the settings panel was quiet. Advance silently.
         let event = self.alerts.observe(&self.snapshot, self.quiet || resuming);
-        self.present_alert(before, submitted, event);
+        if self.quiet || resuming || self.demo() {
+            self.settled.clear();
+        }
+        let snapshot=&self.snapshot;
+        self.settled.retain(|(_,a,_)| stable_done(snapshot,&a.key));
+        let immediate=event.filter(|a|a.waiting || stable_done(snapshot,&a.key));
+        if let Some(done @ Alert {waiting:false,..})=immediate {
+            self.settled.retain(|(_,a,_)|a.key.id!=done.key.id);
+            self.settled.push((std::time::Instant::now()+std::time::Duration::from_millis(1500),done,submitted));
+            if self.settled.len()==1 && SetTimer(self.hwnd,SETTLE_DONE,100,None)==0 {
+                let (_,a,_)=self.settled.pop().unwrap();
+                self.present_alert(before,submitted,Some(a));
+                return;
+            }
+            self.present_alert(before,submitted,None);
+        } else {
+            self.present_alert(before,submitted,immediate);
+        }
+        if self.settled.is_empty(){KillTimer(self.hwnd,SETTLE_DONE);}
+    }
+
+    unsafe fn finish_notices(&mut self) {
+        let now=std::time::Instant::now();
+        while self.settled.first().is_some_and(|v|v.0<=now) {
+            let (_,mut event,submitted)=self.settled.remove(0);
+            if self.quiet || self.demo() || !stable_done(&self.snapshot,&event.key){continue}
+            event.sound &= notice_option(&self.snapshot,"sound");
+            event.popup &= auto_open(&self.snapshot,false);
+            let before=self.snapshot.clone();
+            self.present_alert(&before,submitted,Some(event));
+            self.refresh();
+        }
+        if self.settled.is_empty(){KillTimer(self.hwnd,SETTLE_DONE);}
     }
 
     unsafe fn present_alert(&mut self, before: &Value, submitted: bool, event: Option<Alert>) {
@@ -1452,6 +1486,10 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Display => self.page(Page::Display),
+            Cmd::Preference("palette", index) => {
+                self.edit_palette(index);
+                return;
+            }
             Cmd::Preference("photo", action) => {
                 if action <= 1 && (self.in_preferences() || self.page == Page::Display) {
                     self.change_photo(action == 1);
@@ -3248,9 +3286,10 @@ impl App {
             return true;
         }
         match m.message {
+            WM_TIMER if m.hwnd==self.hwnd && m.wParam==SETTLE_DONE => self.finish_notices(),
             WM_TIMER if m.hwnd==self.hwnd && m.wParam==OUTSIDE_TICK => {
                 let down=Self::mouse_down_now();
-                if down && !self.outside_held {self.outside_click(WindowFromPoint(cursor()));}
+                if down && !self.outside_held {self.outside_at(cursor());}
                 self.outside_held=down;
             }
             WM_INPUT if m.hwnd == self.hwnd => {
@@ -3493,6 +3532,9 @@ unsafe fn create(smoke: bool) -> Option<App> {
     if hwnd.is_null() || pet.is_null() {
         return None;
     }
+    // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE on Windows 11.
+    let no_border:i32 = -2;
+    preferences::DwmSetWindowAttribute(hwnd,34,&no_border,size_of::<i32>() as u32);
     SetWindowLongPtrW(pet, GWLP_USERDATA, 1);
     SetLayeredWindowAttributes(pet, rgb(KEY), 0, LWA_COLORKEY);
     let edit = |extra: i32, id: usize| {
@@ -3567,6 +3609,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         scroll: scroll::Scroll::default(),
         task_order: HashMap::new(),
         quiet: false,
+        settled:Vec::new(),
         alerts: Alerts::default(),
         pet_on: demo_launch && !smoke,
         pet_frame: None,
