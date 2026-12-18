@@ -38,12 +38,7 @@ private extension HubTheme {
                 guard glyphs.length > 0, NSIntersectionRange(visible,glyphs).length>0 else {continue}
                 let rect=boundingRect(forGlyphRange:glyphs,in:box).offsetBy(dx:origin.x,dy:origin.y)
                 guard rect.insetBy(dx:-50,dy:-18).intersects(dirty) else {continue}
-                if disclosure {
-                    let chip = rect.insetBy(dx:-8,dy:-4)
-                    (light ? NSColor.black : NSColor.white).withAlphaComponent(0.055).setFill()
-                    NSBezierPath(roundedRect:chip,xRadius:chip.height/2,yRadius:chip.height/2).fill()
-                    continue
-                }
+                if disclosure { continue }
                 let mine=item.1
                 let image=mine ? pet : logo
                 let limit=box.containerSize.width
@@ -58,10 +53,7 @@ private extension HubTheme {
                 if let image {
                     let avatar=NSRect(x:mine ? bubble.maxX+9 : bubble.minX-39,
                                       y:bubble.minY+1,width:30,height:30)
-                    let tile=NSBezierPath(roundedRect:avatar,xRadius:10,yRadius:10)
-                    (mine ? NSColor.gray.withAlphaComponent(0.14) : NSColor(white:0.19,alpha:1)).setFill()
-                    tile.fill()
-                    let inset:CGFloat=mine ? 1 : 3
+                    let inset:CGFloat=1
                     image.draw(in:avatar.insetBy(dx:inset,dy:inset),from:.zero,operation:.sourceOver,
                                fraction:1,respectFlipped:true,hints:nil)
                 }
@@ -161,13 +153,13 @@ struct ConversationText: NSViewRepresentable {
                 let start = i
                 if rows[i].role != "assistant" { visible.append(rows[i]); i += 1; continue }
                 while i < rows.count && rows[i].role == "assistant" { i += 1 }
+                visible.append(rows[i-1])
                 if i-start > 1 {
                     let open = opened.contains(start)
-                    let title = (open ? "⌄   收起过程" : "›   展开过程") + " · \(i-start-1) 条"
+                    let title = (open ? "⌄  收起过程" : "›  查看过程") + " · \(i-start-1) 条"
                     visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))
                     if open { visible.append(contentsOf:rows[start..<(i-1)]) }
                 }
-                visible.append(rows[i-1])
             }
             return visible
         }
@@ -375,14 +367,14 @@ struct ConversationText: NSViewRepresentable {
             ]
             starts = []
             result.beginEditing()
-            for entry in entries {
+            for (index,entry) in entries.enumerated() {
                 starts.append(result.length)
                 if entry.role.hasPrefix("fold-") {
                     let foldStyle=NSMutableParagraphStyle()
-                    foldStyle.paragraphSpacing=15
+                    foldStyle.paragraphSpacing=17
                     result.append(NSAttributedString(string:entry.text,attributes:[
                         .paragraphStyle:foldStyle,
-                        .link:entry.role, .font:NSFont.systemFont(ofSize:12,weight:.medium),
+                        .link:entry.role, .font:NSFont.systemFont(ofSize:11,weight:.regular),
                         .foregroundColor:theme.transcriptSecondary]))
                     result.append(NSAttributedString(string:"\n",attributes:[.paragraphStyle:foldStyle]))
                     continue
@@ -391,17 +383,50 @@ struct ConversationText: NSViewRepresentable {
                 let start = result.length
                 let display = markup?.text.isEmpty == false ? markup?.text ?? entry.text : entry.text
                 result.append(NSAttributedString(string: display + "\n", attributes: source ? literal : byStyle[0]))
+                if entry.mine && !source && markup == nil && display.contains("**"),
+                   let parsed=try? AttributedString(markdown:display,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace)) {
+                    let plain=String(parsed.characters)
+                    result.replaceCharacters(in:NSRange(location:start,length:result.length-start-1),with:plain)
+                    var offset=start
+                    for run in parsed.runs {
+                        let length=String(parsed[run.range].characters).utf16.count
+                        if run.inlinePresentationIntent?.contains(.stronglyEmphasized)==true {
+                            result.addAttribute(.font,value:NSFont.systemFont(ofSize:14,weight:.semibold),range:NSRange(location:offset,length:length))
+                        }
+                        offset+=length
+                    }
+                }
                 let count = result.length - start - 1
                 defer {
                     if markup?.tables?.isEmpty != false {
                         let paragraph = NSMutableParagraphStyle()
                         paragraph.alignment = entry.mine ? .right : .left
-                        paragraph.paragraphSpacing = 33
+                        paragraph.paragraphSpacing = 2
                         paragraph.headIndent = entry.mine ? 40 : 0
                         paragraph.firstLineHeadIndent = paragraph.headIndent
                         paragraph.tailIndent = entry.mine ? 0 : -22
-                        paragraph.lineSpacing = 4
-                        result.addAttribute(.paragraphStyle,value:paragraph,range:NSRange(location:start,length:count+1))
+                        paragraph.lineSpacing = 3
+                        let body=NSRange(location:start,length:count+1)
+                        result.addAttribute(.paragraphStyle,value:paragraph,range:body)
+                        let string=result.string as NSString
+                        var cursor=start
+                        while cursor < start+count+1 {
+                            let range=string.paragraphRange(for:NSRange(location:cursor,length:1))
+                            let end=NSMaxRange(range)
+                            if end<=cursor {break}
+                            if end>=start+count+1 {
+                                let last=paragraph.mutableCopy() as! NSMutableParagraphStyle
+                                let footer=index+1<entries.count && entries[index+1].role.hasPrefix("fold-")
+                                last.paragraphSpacing = footer ? 13 : 26
+                                result.addAttribute(.paragraphStyle,value:last,range:range)
+                            } else if range.length==1 && !source {
+                                let gap=NSMutableParagraphStyle()
+                                gap.maximumLineHeight=5
+                                gap.minimumLineHeight=5
+                                result.addAttributes([.paragraphStyle:gap,.font:NSFont.systemFont(ofSize:4)],range:range)
+                            }
+                            cursor=end
+                        }
                     }
                 }
                 guard let markup, !markup.text.isEmpty else { continue }
