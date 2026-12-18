@@ -66,8 +66,11 @@ impl App {
                 };
                 let count = GetMenuItemCount(menu);
                 let sub = GetSubMenu(menu, count-1);
-                let ok = !sub.is_null() && GetMenuItemCount(sub)==3 &&
-                    (0..3).all(|i| GetMenuItemID(sub,i) as usize == THEME_ITEM+i as usize);
+                let themes = preferences::THEMES.len() as i32;
+                let ok = !sub.is_null()
+                    && themes > 0
+                    && GetMenuItemCount(sub) == themes
+                    && (0..themes).all(|i| GetMenuItemID(sub, i) as usize == THEME_ITEM + i as usize);
                 DestroyMenu(menu);
                 if !ok || count != entries.len() as i32 + 1
                     || !entries.iter().any(|(_, c)| *c == Cmd::AllAgents)
