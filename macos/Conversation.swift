@@ -38,6 +38,10 @@ private extension HubTheme {
                 let image=mine ? pet : logo
                 if let image {
                     let x=mine ? origin.x+box.containerSize.width+10 : origin.x-38
+                    if !mine && light {
+                        NSColor(white:0.19,alpha:1).setFill()
+                        NSBezierPath(roundedRect:NSRect(x:x-1,y:rect.minY-6,width:30,height:30),xRadius:9,yRadius:9).fill()
+                    }
                     image.draw(in:NSRect(x:x,y:rect.minY-5,width:28,height:28),from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
                 }
                 rect=rect.insetBy(dx:-11,dy:-7)
@@ -108,9 +112,7 @@ struct ConversationText: NSViewRepresentable {
             c.avatarKey="\(agent)-\(petRevision)-\(theme.rawValue)"
             c.needsStyle=true
             if let layout=(scroll.documentView as? NSTextView)?.layoutManager as? BubbleLayout {
-                let renderer=ImageRenderer(content:AgentLogo(agent:agent,side:24).padding(2).background(Color.white.opacity(0.15),in:RoundedRectangle(cornerRadius:8)).environment(\.colorScheme,theme.scheme))
-                renderer.scale=2
-                layout.logo=avatars ? renderer.nsImage : nil
+                layout.logo=avatars ? (AppArtwork.provider(agent) ?? AppArtwork.application) : nil
                 layout.pet=avatars ? PetArtwork.image(0,0) : nil
             }
         }
