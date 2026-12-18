@@ -11,7 +11,7 @@ thread_local! {
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
-    pub values: [u8;4],
+    pub values: [u8;6],
     pub smoke: bool,
     pressed: Option<Cmd>,
 }
@@ -81,10 +81,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
 impl Preferences {
     pub fn new(smoke:bool)->Self {
         draw::lake::init(smoke);
-        let mut values=[4,4,4,1];
+        let mut values=[4,4,4,1,2,2];
         if !smoke {
-            if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|v.len()==4 && v.iter().all(|n|*n<=4)) {
-                values.copy_from_slice(&v);
+            if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|matches!(v.len(),4|6) && v.iter().all(|n|*n<=4)) {
+                values[..v.len()].copy_from_slice(&v);
             }
         }
         // Keep the previous four opacity/motion choices unchanged on upgrade.

@@ -842,7 +842,7 @@ impl App {
             return;
         };
         let alpha=[102,140,179,217,255][self.prefs.values[self.expanded as usize] as usize];
-        let alpha = self.backdrop.configure(draw::theme() == 3 && !self.prefs.smoke && !self.hidden, alpha);
+        let alpha = self.backdrop.configure(draw::theme() == 3 && !self.prefs.smoke && !self.hidden && self.prefs.values[5]>0, alpha,self.prefs.values[5]);
         if alpha!=self.alpha {
             let style=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,style | WS_EX_LAYERED as isize);
@@ -850,7 +850,8 @@ impl App {
             self.alpha=alpha;
         }
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
-        let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32)
+        let scale=if self.expanded {[85,95,100,115,130][self.prefs.values[4] as usize]}else{100};
+        let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
             .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
             .max(48);
@@ -3271,6 +3272,9 @@ impl App {
         false
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
+        if m.hwnd==self.chat.hwnd && m.message==WM_LBUTTONDOWN && self.chat.toggle_process(m.lParam) {
+            self.refresh(); return true;
+        }
         if self.band.child!=0 && m.hwnd as usize==self.band.child {return self.band_input(m)}
         if !m.hwnd.is_null() && m.hwnd==self.prefs.hwnd {return self.preferences_message(m)}
         if m.message==LOST_FOCUS {

@@ -59,7 +59,7 @@ impl Backdrop {
         panel
     }
 
-    pub(super) unsafe fn configure(&mut self, enabled: bool, opacity: u8) -> u8 {
+    pub(super) unsafe fn configure(&mut self, enabled: bool, opacity: u8, strength:u8) -> u8 {
         if !enabled {
             if self.attempted { *self = Self::default(); }
             return opacity;
@@ -70,7 +70,7 @@ impl Backdrop {
         }
         // The system adds the remaining material. If unavailable, leave
         // the dark fallback and the user's opacity untouched.
-        if self.surface.is_null() { opacity } else { ((opacity as u16 * 216 + 127) / 255) as u8 }
+        if self.surface.is_null() { opacity } else { ((opacity as u16 * [255u16,236,216,194,174][strength as usize] + 127) / 255) as u8 }
     }
 
     pub(super) unsafe fn hide(&self) {

@@ -459,6 +459,9 @@ struct PanelReveal: Shape {
         if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
             desired = min(550, desired + 50)
         }
+        let scale = CGFloat(UserDefaults.standard.object(forKey:"popupScale") as? Double ?? 1)
+        width = min(available,max(420,width * scale))
+        desired *= scale
         let height = min(max(240, visible.height - 88), desired)
         if hub.panelWidth != width { hub.panelWidth = width }
         if hub.cardHeight != height { hub.cardHeight = height }

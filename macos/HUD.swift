@@ -926,7 +926,6 @@ private struct Detail: View {
 
     private func chatLine(author: String, text: String, mine: Bool) -> some View {
         VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
-            Text(author).foregroundColor(mine ? .sky : .running).font(.system(size: 12, weight: .medium))
             Text(text).font(.system(size: 14)).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 .multilineTextAlignment(mine ? .trailing : .leading)
@@ -1613,6 +1612,7 @@ private struct Preferences: View {
                 if section <= 0 {
                 ThemeChoices(hub: hub)
                 PaletteControls(hub: hub)
+                PopupControls(hub: hub)
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 })) {

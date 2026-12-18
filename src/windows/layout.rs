@@ -1963,18 +1963,20 @@ impl App {
             4 => self.appearance(&mut f, 174, 4),
             5 => self.connections(&mut f, 174, 4),
             _ => {
-                for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期"].iter().enumerate() {
-                    let y = 62 + i as i32 * 108;
-                    f.fill(Area(190, y, 452, 96), 12, TILE);
-                    f.text(Area(204, y + 5, 380, 34), *label, -14, WHITE);
-                    f.fill(Area(204, y + 44, 424, 34), 9, BASE);
+                for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期","弹窗大小","黑曜毛玻璃"].iter().enumerate() {
+                    let y = 62 + i as i32 * 72;
+                    f.fill(Area(190, y, 452, 69), 12, TILE);
+                    f.text(Area(204, y, 380, 31), *label, -14, WHITE);
+                    f.fill(Area(204, y + 31, 424, 34), 9, BASE);
                     for j in 0..5 {
                         let title = match i {
                             2 => ["关闭","25%","50%","75%","100%"][j],
+                            4 => ["85%","95%","100%","115%","130%"][j],
+                            5 => ["关闭","轻微","标准","较强","强"][j],
                             3 => ["1.6 秒","2.8 秒","3.6 秒","4.8 秒","6 秒"][j],
                             _ => ["40%","55%","70%","85%","100%"][j]
                         };
-                        let a = Area(206 + j as i32 * 84, y + 46, 84, 30);
+                        let a = Area(206 + j as i32 * 84, y + 33, 84, 30);
                         let active = self.prefs.values[i] == j as u8;
                         if active { f.fill(a, 7, SELECTED); }
                         f.center(a, title, 13, if active { WHITE } else { FAINT });

@@ -5,7 +5,6 @@ use super::*;
 mod tables;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use windows_sys::Win32::{
-    Storage::FileSystem::FileTimeToLocalFileTime,
     System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX},
 };
@@ -130,7 +129,7 @@ impl Mark {
 #[derive(Clone, Copy)]
 struct Span {
     start: i32,
-    name_end: i32,
+    fold: Option<u64>,
     time_end: i32,
     mine: bool,
     key: u64,
@@ -144,6 +143,7 @@ pub(super) struct Chat {
     displayed_theme: usize,
     id: String,
     signature: u64,
+    opened: Vec<u64>,
     spans: Vec<Span>,
     last_top: i32,
     text_len: i32,
@@ -159,30 +159,15 @@ fn fingerprint(row: &Value) -> u64 {
     h.finish()
 }
 
-fn time_of_day(seconds: u64) -> String {
-    if seconds == 0 || seconds > 253_402_300_799 {
-        return String::new();
-    }
-    let ticks = (seconds + 11_644_473_600) * 10_000_000;
-    let utc = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut local = FILETIME::default();
-    // SAFETY: both FILETIMEs are live and distinct.
-    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0 {
-        return String::new();
-    }
-    let local =
-        ((u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime)) / 10_000_000;
-    format!("     {:02}:{:02}", local / 3600 % 24, local / 60 % 60)
-}
-
 /// Rich Edit 4.1 stores a hard break as one CR. EDIT stores CRLF. Selection
 /// positions are code-unit offsets, not UTF-8 indices or Unicode characters.
-fn transcript(
+#[cfg(test)]
+fn transcript(rows:&[Value],_:&str,rich:bool,source:bool,width:i32)->(Vec<u16>,Vec<Span>,Vec<Mark>,Vec<tables::Tabs>){
+    project(rows,&[],rich,source,width)
+}
+fn project(
     rows: &[Value],
-    agent: &str,
+    opened: &[u64],
     rich: bool,
     source: bool,
     width: i32,
@@ -192,7 +177,25 @@ fn transcript(
     let mut spans = Vec::new();
     let mut marks = Vec::new();
     let mut tabs = Vec::new();
-    for row in rows {
+    let mut skip=0;
+    let mut last_end=0;
+    for (i,row) in rows.iter().enumerate() {
+        if i<skip {continue}
+        let mut fold=None;
+        let mut label=String::new();
+        if i>=last_end && s(row,"role")=="assistant" {
+            last_end=i+rows[i..].iter().take_while(|r|s(r,"role")=="assistant").count();
+            let count=last_end-i-1;
+            if count>0 {
+                let key=fingerprint(row) ^ (i as u64).rotate_left(32);
+                let expanded=opened.contains(&key);
+                fold=Some(key);
+                label=format!("{} · {count} 条",if expanded {"⌄ 收起过程"}else{"› 展开过程"});
+                if !expanded {skip=last_end-1;}
+            }
+        }
+        let row=&rows[i.max(skip)];
+        if skip>i { skip+=1; }
         let mine = match s(row, "role") {
             "user" => true,
             "assistant" => false,
@@ -215,24 +218,15 @@ fn transcript(
             text.extend(br);
         }
         let start = text.len() as i32;
-        let author = if mine {
-            "你"
-        } else if agent.is_empty() {
-            "助手"
-        } else {
-            agent
-        };
-        text.extend(author.replace(['\0', '\n', '\r'], " ").encode_utf16());
-        let name_end = text.len() as i32;
-        text.extend(time_of_day(n(row, "at")).encode_utf16());
+        text.extend(label.encode_utf16());
         spans.push(Span {
             start,
-            name_end,
+            fold,
             time_end: text.len() as i32,
             mine,
             key: fingerprint(row),
         });
-        text.extend(br);
+        if fold.is_some(){text.extend(br);}
         let base = text.len();
         let mut was_cr = false;
         for unit in body.encode_utf16() {
@@ -341,6 +335,7 @@ impl Chat {
             displayed_theme: draw::theme(),
             id: String::new(),
             signature: 0,
+            opened: Vec::new(),
             spans: Vec::new(),
             last_top: 0,
             text_len: 0,
@@ -409,6 +404,15 @@ impl Chat {
         SendMessageW(self.hwnd, WM_VSCROLL, SB_BOTTOM as usize, 0);
         self.last_top = self.first();
     }
+    pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
+        let pt=POINT{x:l as i16 as i32,y:(l>>16) as i16 as i32};
+        let at=if self.rich {SendMessageW(self.hwnd,WM_USER+39,0,&pt as *const _ as isize) as i32}
+            else {(SendMessageW(self.hwnd,0x00d7,0,l)&65535) as i32};
+        let Some(p)=self.spans.iter().find(|p|p.fold.is_some() && at>=p.start && at<p.time_end) else{return false};
+        let key=p.fold.unwrap();
+        if self.opened.contains(&key){self.opened.retain(|k|*k!=key)}else{self.opened.push(key)}
+        true
+    }
     pub(super) unsafe fn hide(&mut self) {
         if self.id.is_empty() {
             return;
@@ -430,7 +434,9 @@ impl Chat {
         rows: &[Value],
         agent: &str,
     ) -> bool {
+        if self.id!=id {self.opened.clear();}
         let mut h = DefaultHasher::new();
+        self.opened.hash(&mut h);
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
@@ -461,7 +467,7 @@ impl Chat {
         let [a, b] = range;
         let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (content, spans, marks, tabs) = transcript(rows, agent, self.rich, self.source, area.2);
+        let (content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2);
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
         SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
@@ -491,11 +497,9 @@ impl Chat {
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 };
                 SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
-                self.select(p.start, p.name_end);
-                self.format(SCF_SELECTION, if p.mine { FAINT } else { SKY }, 190, true);
-                if p.name_end < p.time_end {
-                    self.select(p.name_end, p.time_end);
-                    self.format(SCF_SELECTION, FAINT, 170, false);
+                if p.fold.is_some() {
+                    self.select(p.start,p.time_end);
+                    self.format(SCF_SELECTION,SKY,190,true);
                 }
             }
             for mark in marks {
@@ -588,7 +592,7 @@ mod tests {
             assert_eq!(next.len(), 3);
             let body = String::from_utf16(&text).unwrap();
             assert!(!body.contains("hidden"));
-            assert_eq!(text[next[2].start as usize], '你' as u16);
+            assert_eq!(text[next[2].start as usize], '下' as u16);
             let at = before[0].time_end + 4;
             assert_eq!(relocate(&before, &next, at), Some(next[1].time_end + 4));
         }
@@ -622,6 +626,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fold_only_intermediate_messages() {
+        let rows=[json!({"role":"user","text":"问题"}),json!({"role":"assistant","text":"步骤甲"}),
+                  json!({"role":"assistant","text":"步骤乙"}),json!({"role":"assistant","text":"答案"})];
+        let (v,spans,_,_)=project(&rows,&[],true,false,420);
+        let body=String::from_utf16(&v).unwrap();
+        assert!(body.contains("问题") && body.contains("答案") && !body.contains("步骤"));
+        let (v,_,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420);
+        let body=String::from_utf16(&v).unwrap();
+        assert!(body.contains("步骤甲") && body.contains("步骤乙") && body.contains("答案"));
+    }
     #[test]
     fn tables_follow_the_viewport_and_keep_the_original_source() {
         let src = "|地区|面积|状态|\n|---|---|---|\n|北岸|1.2 km²|**已核实**|\n|🌏||待复核|\n\n**结尾**";

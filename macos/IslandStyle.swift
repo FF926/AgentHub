@@ -105,6 +105,7 @@ private struct GlassMaterial: NSViewRepresentable {
 private struct BlackGlass: View {
     @ObservedObject private var pictures = ThemePictures.shared
     @Environment(\.accessibilityReduceTransparency) private var opaque
+    @AppStorage("glassStrength") private var strength = 1.0
     let compact: Bool
 
     init(compact: Bool = false) { self.compact = compact }
@@ -114,13 +115,13 @@ private struct BlackGlass: View {
             if opaque {
                 HubTheme.obsidian.base
             } else {
-                GlassMaterial()
+                if strength > 0 { GlassMaterial() } else { HubTheme.obsidian.base }
                 // Give the material a neutral black tint on bright desktops.
-                Color.black.opacity(compact ? 0.61 : 0.55)
+                Color.black.opacity(max(0.32,(compact ? 0.61 : 0.55) + (1-strength)*0.20))
             }
             if let image = pictures.pictures[.obsidian] {
                 GeometryReader { geo in
-                    let radius: CGFloat = compact ? 9 : 20
+                    let radius: CGFloat = (compact ? 9 : 20) * CGFloat(strength)
                     Image(nsImage: image).resizable().scaledToFill()
                         .frame(width: geo.size.width + radius * 4, height: geo.size.height + radius * 4)
                         .clipped().blur(radius: radius)
@@ -369,5 +370,18 @@ struct HubPrimary: ViewModifier {
             content.buttonStyle(.borderedProminent).tint(custom)
                 .foregroundColor(Palette.isLight(NSColor(custom)) ? .black : .white)
         } else { content.buttonStyle(.borderedProminent).tint(.blue) }
+    }
+}
+
+@MainActor struct PopupControls:View {
+    @ObservedObject var hub:HubState
+    @AppStorage("popupScale") private var size = 1.0
+    @AppStorage("glassStrength") private var glass = 1.0
+    var body:some View {
+        VStack {
+            HStack { Text("弹窗大小"); Slider(value:$size,in:0.9...1.4,step:0.05); Text(size.formatted(.percent)) }
+            HStack { Text("黑曜毛玻璃"); Slider(value:$glass,in:0...2,step:0.1); Text(glass.formatted(.percent)) }
+            Button("恢复默认大小和毛玻璃") { size = 1; glass = 1 }
+        }.onChange(of:size) { _ in hub.layout() }
     }
 }

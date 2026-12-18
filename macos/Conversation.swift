@@ -65,6 +65,39 @@ struct ConversationText: NSViewRepresentable {
     }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+        private var opened = Set<Int>()
+        private var allRows:[HistoryMessage] = []
+        private var currentAgent = ""
+        private func folded(_ rows:[HistoryMessage]) -> [HistoryMessage] {
+            var visible:[HistoryMessage] = []
+            var i = 0
+            while i < rows.count {
+                let start = i
+                if rows[i].role != "assistant" { visible.append(rows[i]); i += 1; continue }
+                while i < rows.count && rows[i].role == "assistant" { i += 1 }
+                if i-start > 1 {
+                    let open = opened.contains(start)
+                    let title = (open ? "⌄  收起过程" : "›  展开过程") + " · \(i-start-1) 条"
+                    visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))
+                    if open { visible.append(contentsOf:rows[start..<(i-1)]) }
+                }
+                visible.append(rows[i-1])
+            }
+            return visible
+        }
+        func textView(_ view:NSTextView, clickedOnLink link:Any, at charIndex:Int) -> Bool {
+            guard let label = link as? String, label.hasPrefix("fold-"),
+                  let index = Int(label.dropFirst(5)), let scroll = view.enclosingScrollView,
+                  let jump else { return false }
+            if !opened.insert(index).inserted { opened.remove(index) }
+            display(scroll,agent:currentAgent,rows:allRows,jump:jump,source:source,theme:theme)
+            let rowsAbove = previous.firstIndex { $0.role == label }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let rowsAbove, self.starts.indices.contains(rowsAbove) else {return}
+                view.scrollRangeToVisible(NSRange(location:self.starts[rowsAbove],length:1))
+            }
+            return true
+        }
         private var previous: [HistoryMessage] = []
         private var starts: [Int] = []
         private var jump: Int?
@@ -248,9 +281,7 @@ struct ConversationText: NSViewRepresentable {
 
         private func render(_ entries: [HistoryMessage], agent: String) -> NSAttributedString {
             let result = NSMutableAttributedString(string: "")
-            let mine = theme.transcriptSecondary
-            let other = theme.transcriptLink
-            let clock = theme.transcriptSecondary
+
             var byStyle = [0: attributes(0)]
             let literal: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
@@ -260,23 +291,12 @@ struct ConversationText: NSViewRepresentable {
             result.beginEditing()
             for entry in entries {
                 starts.append(result.length)
-                // A single reply already has its author in the enclosing
-                // header or focused strip. Keep attribution on conversations.
-                if entries.count > 1 || entry.mine || entry.displayTime != nil {
-                    let header = NSMutableParagraphStyle()
-                    header.alignment = entry.mine ? .right : .left
-                    header.paragraphSpacing = 5
-                    header.paragraphSpacingBefore = starts.count == 1 ? 0 : 13
-                    let label = entry.mine ? "你" : agent
-                    result.append(NSAttributedString(string: label, attributes: [
-                        .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                        .foregroundColor: entry.mine ? mine : other, .paragraphStyle: header
-                    ]))
-                    let stamp = entry.displayTime.map { "    " + $0 } ?? ""
-                    result.append(NSAttributedString(string: stamp + "\n", attributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                        .foregroundColor: clock, .paragraphStyle: header
-                    ]))
+                if entry.role.hasPrefix("fold-") {
+                    result.append(NSAttributedString(string:entry.text,attributes:[
+                        .link:entry.role, .font:NSFont.systemFont(ofSize:12,weight:.medium),
+                        .foregroundColor:theme.transcriptSecondary]))
+                    result.append(NSAttributedString(string:"\n"))
+                    continue
                 }
                 let markup = source ? nil : entry.md
                 let start = result.length
@@ -317,6 +337,13 @@ struct ConversationText: NSViewRepresentable {
         private var lastInk: NSColor?
         func display(_ scroll: NSScrollView, agent: String, rows: [HistoryMessage], jump: Int,
                      source: Bool = false, theme: HubTheme = .dusk) {
+            if self.jump != jump || currentAgent != agent { opened.removeAll() }
+            else if rows.count > allRows.count && !allRows.isEmpty && rows.suffix(allRows.count).elementsEqual(allRows) {
+                opened = Set(opened.map { $0 + rows.count - allRows.count })
+            }
+            currentAgent = agent
+            allRows = rows
+            let rows = folded(allRows)
             let toggled = self.source != source
             let restyle = self.theme != theme || lastInk != theme.transcriptInk
             lastInk = theme.transcriptInk
