@@ -813,7 +813,7 @@ private struct Detail: View {
                         .lineLimit(1).help(row.panelTitle)
                 } else {
                     if !sideTitle && !lake {
-                        Text(row.panelTitle).font(.system(size:16,weight:.semibold)).lineLimit(1)
+                        Text(row.panelTitle).font(.system(size:15,weight:.semibold)).lineLimit(1).truncationMode(.tail)
                     } else if !row.lastUpdate.isEmpty {
                         Text(row.lastUpdate).monospacedDigit().foregroundColor(.dim).lineLimit(1)
                     }
@@ -1939,8 +1939,12 @@ private struct Cards: View {
         }
         .padding(.horizontal, displayFooter ? 12 : 15)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
-        .background(HubSurface(theme: hub.theme, accent: cardAccent,
-                               coverHeight: displayFooter ? 0 : hub.coverHeight))
+        .background {
+            HubSurface(theme: hub.theme, accent: cardAccent,coverHeight: displayFooter ? 0 : hub.coverHeight)
+            if case .detail = hub.page, hub.theme == .obsidian, hub.theme.customBase == nil {
+                Color(rgb:0x19191b).opacity(0.94)
+            }
+        }
         .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.primary.opacity(0.115), lineWidth: 1))
     }

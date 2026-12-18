@@ -26,31 +26,59 @@ private extension HubTheme {
     var pet:NSImage?
     var logo:NSImage?
     var light=false
-    override func drawBackground(forGlyphRange shown:NSRange, at origin:NSPoint) {
+    func paintMessages(in dirty:NSRect, at origin:NSPoint) {
         if let box=textContainers.first, let storage=textStorage {
+            let query = dirty.insetBy(dx:-64,dy:-40).offsetBy(dx:-origin.x,dy:-origin.y)
+            let visible = glyphRange(forBoundingRect:query,in:box)
             for (i,item) in messages.enumerated() {
                 let end=i+1<messages.count ? messages[i+1].0 : storage.length
-                guard end>item.0, storage.attribute(.link,at:item.0,effectiveRange:nil)==nil else {continue}
+                guard end>item.0, item.0 < storage.length, end<=storage.length else {continue}
+                let disclosure=(storage.attribute(.link,at:item.0,effectiveRange:nil) as? String)?.hasPrefix("fold-") == true
                 let glyphs=glyphRange(forCharacterRange:NSRange(location:item.0,length:max(1,end-item.0-1)),actualCharacterRange:nil)
-                guard NSIntersectionRange(glyphs,shown).length>0 else {continue}
-                var rect=boundingRect(forGlyphRange:glyphs,in:box).offsetBy(dx:origin.x,dy:origin.y)
+                guard glyphs.length > 0, NSIntersectionRange(visible,glyphs).length>0 else {continue}
+                let rect=boundingRect(forGlyphRange:glyphs,in:box).offsetBy(dx:origin.x,dy:origin.y)
+                guard rect.insetBy(dx:-50,dy:-18).intersects(dirty) else {continue}
+                if disclosure {
+                    let chip = rect.insetBy(dx:-8,dy:-4)
+                    (light ? NSColor.black : NSColor.white).withAlphaComponent(0.055).setFill()
+                    NSBezierPath(roundedRect:chip,xRadius:chip.height/2,yRadius:chip.height/2).fill()
+                    continue
+                }
                 let mine=item.1
                 let image=mine ? pet : logo
+                let limit=box.containerSize.width
+                let contentWidth=min(limit,ceil(rect.width))
+                let w=max(46,contentWidth+24)
+                let edge=mine ? origin.x+limit+10 : origin.x-10
+                let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-8,
+                                  width:w,height:max(34,ceil(rect.height)+16))
+                let tint:NSColor = mine ? .controlAccentColor : (light ? .black : .white)
+                tint.withAlphaComponent(mine ? (light ? 0.14 : 0.28) : (light ? 0.055 : 0.09)).setFill()
+                NSBezierPath(roundedRect:bubble,xRadius:15,yRadius:15).fill()
                 if let image {
-                    let x=mine ? origin.x+box.containerSize.width+10 : origin.x-38
-                    if !mine && light {
-                        NSColor(white:0.19,alpha:1).setFill()
-                        NSBezierPath(roundedRect:NSRect(x:x-1,y:rect.minY-6,width:30,height:30),xRadius:9,yRadius:9).fill()
-                    }
-                    image.draw(in:NSRect(x:x,y:rect.minY-5,width:28,height:28),from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+                    let avatar=NSRect(x:mine ? bubble.maxX+9 : bubble.minX-39,
+                                      y:bubble.minY+1,width:30,height:30)
+                    let tile=NSBezierPath(roundedRect:avatar,xRadius:10,yRadius:10)
+                    (mine ? NSColor.gray.withAlphaComponent(0.14) : NSColor(white:0.19,alpha:1)).setFill()
+                    tile.fill()
+                    let inset:CGFloat=mine ? 1 : 3
+                    image.draw(in:avatar.insetBy(dx:inset,dy:inset),from:.zero,operation:.sourceOver,
+                               fraction:1,respectFlipped:true,hints:nil)
                 }
-                rect=rect.insetBy(dx:-11,dy:-7)
-                let color:NSColor = mine ? NSColor.controlAccentColor : (light ? .black : .white)
-                color.withAlphaComponent(mine ? (light ? 0.13 : 0.23) : (light ? 0.055 : 0.085)).setFill()
-                NSBezierPath(roundedRect:rect,xRadius:14,yRadius:14).fill()
             }
         }
-        super.drawBackground(forGlyphRange:shown,at:origin)
+    }
+}
+
+// TextKit clips layout-manager background drawing to its text container.
+// Paint the message chrome in the document view, including its avatar gutters.
+@MainActor private final class MessageDocument: NSTextView {
+    override func draw(_ dirtyRect:NSRect) {
+        if let layout=layoutManager as? BubbleLayout, let container=textContainer {
+            layout.ensureLayout(for:container)
+            layout.paintMessages(in:dirtyRect,at:textContainerOrigin)
+        }
+        super.draw(dirtyRect)
     }
 }
 
@@ -76,7 +104,7 @@ struct ConversationText: NSViewRepresentable {
         storage.addLayoutManager(layout)
         let box=NSTextContainer(containerSize:NSSize(width:420,height:CGFloat.greatestFiniteMagnitude))
         layout.addTextContainer(box)
-        let document=NSTextView(frame:NSRect(x:0,y:0,width:420,height:100),textContainer:box)
+        let document=MessageDocument(frame:NSRect(x:0,y:0,width:420,height:100),textContainer:box)
         document.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
         scroll.documentView=document
         scroll.drawsBackground = false
@@ -107,7 +135,7 @@ struct ConversationText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
         if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(theme.rawValue)" {
-            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 45 : 15,height:14)
+            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:18)
             c.avatars=avatars
             c.avatarKey="\(agent)-\(petRevision)-\(theme.rawValue)"
             c.needsStyle=true
@@ -135,7 +163,7 @@ struct ConversationText: NSViewRepresentable {
                 while i < rows.count && rows[i].role == "assistant" { i += 1 }
                 if i-start > 1 {
                     let open = opened.contains(start)
-                    let title = (open ? "⌄  收起过程" : "›  展开过程") + " · \(i-start-1) 条"
+                    let title = (open ? "⌄   收起过程" : "›   展开过程") + " · \(i-start-1) 条"
                     visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))
                     if open { visible.append(contentsOf:rows[start..<(i-1)]) }
                 }
@@ -350,10 +378,13 @@ struct ConversationText: NSViewRepresentable {
             for entry in entries {
                 starts.append(result.length)
                 if entry.role.hasPrefix("fold-") {
+                    let foldStyle=NSMutableParagraphStyle()
+                    foldStyle.paragraphSpacing=15
                     result.append(NSAttributedString(string:entry.text,attributes:[
+                        .paragraphStyle:foldStyle,
                         .link:entry.role, .font:NSFont.systemFont(ofSize:12,weight:.medium),
                         .foregroundColor:theme.transcriptSecondary]))
-                    result.append(NSAttributedString(string:"\n\n"))
+                    result.append(NSAttributedString(string:"\n",attributes:[.paragraphStyle:foldStyle]))
                     continue
                 }
                 let markup = source ? nil : entry.md
@@ -365,11 +396,11 @@ struct ConversationText: NSViewRepresentable {
                     if markup?.tables?.isEmpty != false {
                         let paragraph = NSMutableParagraphStyle()
                         paragraph.alignment = entry.mine ? .right : .left
-                        paragraph.paragraphSpacing = 27
-                        paragraph.headIndent = entry.mine ? 34 : 0
+                        paragraph.paragraphSpacing = 33
+                        paragraph.headIndent = entry.mine ? 40 : 0
                         paragraph.firstLineHeadIndent = paragraph.headIndent
-                        paragraph.tailIndent = entry.mine ? 0 : -20
-                        paragraph.lineSpacing = 3
+                        paragraph.tailIndent = entry.mine ? 0 : -22
+                        paragraph.lineSpacing = 4
                         result.addAttribute(.paragraphStyle,value:paragraph,range:NSRange(location:start,length:count+1))
                     }
                 }
@@ -412,6 +443,7 @@ struct ConversationText: NSViewRepresentable {
             guard self.jump != jump || changed || toggled || restyle,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }
+            text.linkTextAttributes = [.foregroundColor:theme.transcriptSecondary,.underlineStyle:0,.cursor:NSCursor.pointingHand]
             let viewport = scroll.contentView.bounds
             let themeOnly = restyle && !changed && !toggled && self.jump == jump
             let atBottom = self.jump != jump || previous.isEmpty ||
