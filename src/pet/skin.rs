@@ -137,7 +137,7 @@ impl Notifications {
         popup_waiting: true,
         popup_done: false,
         show_counts: true,
-        show_usage: true,
+        show_usage: false,
         island: true,
     };
     fn update(&mut self, j: &Value) -> Result<(), &'static str> {
@@ -303,8 +303,8 @@ impl DisplayOptions {
         breath_when: 1,
         character: 0,
         action: 0,
-        enter: 1,
-        leave: 1,
+        enter: 0,
+        leave: 0,
         dismiss: 0,
         system: 0,
     };

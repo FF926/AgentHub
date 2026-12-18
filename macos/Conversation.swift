@@ -21,11 +21,42 @@ private extension HubTheme {
     }
 }
 
+@MainActor private final class BubbleLayout: NSLayoutManager {
+    var messages:[(Int,Bool)] = []
+    var pet:NSImage?
+    var logo:NSImage?
+    var light=false
+    override func drawBackground(forGlyphRange shown:NSRange, at origin:NSPoint) {
+        if let box=textContainers.first, let storage=textStorage {
+            for (i,item) in messages.enumerated() {
+                let end=i+1<messages.count ? messages[i+1].0 : storage.length
+                guard end>item.0, storage.attribute(.link,at:item.0,effectiveRange:nil)==nil else {continue}
+                let glyphs=glyphRange(forCharacterRange:NSRange(location:item.0,length:max(1,end-item.0-1)),actualCharacterRange:nil)
+                guard NSIntersectionRange(glyphs,shown).length>0 else {continue}
+                var rect=boundingRect(forGlyphRange:glyphs,in:box).offsetBy(dx:origin.x,dy:origin.y)
+                let mine=item.1
+                let image=mine ? pet : logo
+                if let image {
+                    let x=mine ? origin.x+box.containerSize.width+10 : origin.x-38
+                    image.draw(in:NSRect(x:x,y:rect.minY-5,width:28,height:28),from:.zero,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
+                }
+                rect=rect.insetBy(dx:-11,dy:-7)
+                let color:NSColor = mine ? NSColor.controlAccentColor : (light ? .black : .white)
+                color.withAlphaComponent(mine ? (light ? 0.13 : 0.23) : (light ? 0.055 : 0.085)).setFill()
+                NSBezierPath(roundedRect:rect,xRadius:14,yRadius:14).fill()
+            }
+        }
+        super.drawBackground(forGlyphRange:shown,at:origin)
+    }
+}
+
 /// Uses the native text system so that selection, copy, VoiceOver, inertial
 /// scrolling and large multiline replies work without one UI object per line.
 @MainActor
 struct ConversationText: NSViewRepresentable {
     let agent: String
+    @AppStorage("chatAvatars") private var avatars = true
+    var petRevision: UInt64 = 0
     let rows: [HistoryMessage]
     let jump: Int
     var source = false
@@ -34,7 +65,16 @@ struct ConversationText: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
+        let scroll = NSScrollView()
+        let storage=NSTextStorage()
+        context.coordinator.storage=storage
+        let layout=BubbleLayout()
+        storage.addLayoutManager(layout)
+        let box=NSTextContainer(containerSize:NSSize(width:420,height:CGFloat.greatestFiniteMagnitude))
+        layout.addTextContainer(box)
+        let document=NSTextView(frame:NSRect(x:0,y:0,width:420,height:100),textContainer:box)
+        document.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
+        scroll.documentView=document
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.hasHorizontalScroller = false
@@ -49,7 +89,7 @@ struct ConversationText: NSViewRepresentable {
             text.delegate = context.coordinator
             text.drawsBackground = false
             text.focusRingType = .none
-            text.textContainerInset = NSSize(width: 6, height: 10)
+            text.textContainerInset = NSSize(width: 15, height: 14)
             text.textContainer?.lineFragmentPadding = 2
             text.textContainer?.widthTracksTextView = true
             text.isHorizontallyResizable = false
@@ -61,10 +101,26 @@ struct ConversationText: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c=context.coordinator
+        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(theme.rawValue)" {
+            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 45 : 15,height:14)
+            c.avatars=avatars
+            c.avatarKey="\(agent)-\(petRevision)-\(theme.rawValue)"
+            c.needsStyle=true
+            if let layout=(scroll.documentView as? NSTextView)?.layoutManager as? BubbleLayout {
+                let renderer=ImageRenderer(content:AgentLogo(agent:agent,side:24).padding(2).background(Color.white.opacity(0.15),in:RoundedRectangle(cornerRadius:8)).environment(\.colorScheme,theme.scheme))
+                renderer.scale=2
+                layout.logo=avatars ? renderer.nsImage : nil
+                layout.pet=avatars ? PetArtwork.image(0,0) : nil
+            }
+        }
         context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, source: source, theme: theme)
     }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+        var storage:NSTextStorage?
+        var avatars=false, needsStyle=false
+        var avatarKey=""
         private var opened = Set<Int>()
         private var allRows:[HistoryMessage] = []
         private var currentAgent = ""
@@ -295,7 +351,7 @@ struct ConversationText: NSViewRepresentable {
                     result.append(NSAttributedString(string:entry.text,attributes:[
                         .link:entry.role, .font:NSFont.systemFont(ofSize:12,weight:.medium),
                         .foregroundColor:theme.transcriptSecondary]))
-                    result.append(NSAttributedString(string:"\n"))
+                    result.append(NSAttributedString(string:"\n\n"))
                     continue
                 }
                 let markup = source ? nil : entry.md
@@ -304,11 +360,13 @@ struct ConversationText: NSViewRepresentable {
                 result.append(NSAttributedString(string: display + "\n", attributes: source ? literal : byStyle[0]))
                 let count = result.length - start - 1
                 defer {
-                    if entry.mine && markup?.tables?.isEmpty != false {
+                    if markup?.tables?.isEmpty != false {
                         let paragraph = NSMutableParagraphStyle()
-                        paragraph.alignment = .right
-                        paragraph.headIndent = 42
-                        paragraph.firstLineHeadIndent = 42
+                        paragraph.alignment = entry.mine ? .right : .left
+                        paragraph.paragraphSpacing = 27
+                        paragraph.headIndent = entry.mine ? 34 : 0
+                        paragraph.firstLineHeadIndent = paragraph.headIndent
+                        paragraph.tailIndent = entry.mine ? 0 : -20
                         paragraph.lineSpacing = 3
                         result.addAttribute(.paragraphStyle,value:paragraph,range:NSRange(location:start,length:count+1))
                     }
@@ -345,7 +403,8 @@ struct ConversationText: NSViewRepresentable {
             allRows = rows
             let rows = folded(allRows)
             let toggled = self.source != source
-            let restyle = self.theme != theme || lastInk != theme.transcriptInk
+            let restyle = needsStyle || self.theme != theme || lastInk != theme.transcriptInk
+            needsStyle=false
             lastInk = theme.transcriptInk
             let changed = previous != rows
             guard self.jump != jump || changed || toggled || restyle,
@@ -392,6 +451,11 @@ struct ConversationText: NSViewRepresentable {
                 self.theme = theme
                 self.source = source
                 text.textStorage?.setAttributedString(render(rows, agent: agent))
+                if let layout=manager as? BubbleLayout {
+                    layout.messages=zip(starts,rows).map { ($0.0,$0.1.mine) }
+                    layout.light=theme.scheme == .light
+                    text.needsDisplay=true
+                }
                 if let saved { text.selectedRanges = saved }
                 previous = rows
             }

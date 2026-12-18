@@ -28,6 +28,7 @@ enum IslandChecks {
         for (state, expectedPose) in [("running", 1), ("approval", 7), ("question", 4), ("done", 5)] {
             guard let row = demo.sessions.first(where: { $0.status == state }) else { throw fail }
             var data = demo
+            data.notifications?.showUsage = true
             data.pet = PetStatus(pose: UInt8(expectedPose), cue: row.request, count: row.pending ? 1 : 0,
                                  running: state == "running" ? 1 : 0, theme: initialPet.theme,
                                  mode: initialPet.mode, name: initialPet.name, revision: initialPet.revision,

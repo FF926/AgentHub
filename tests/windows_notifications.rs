@@ -182,6 +182,8 @@ fn hiding_strip_numbers_does_not_remove_tools_or_hide_usage_detail() {
     let row = json!({"agent":"ZCode","quota":87,"detected":true});
     let mut snapshot = json!({"providers":[row]});
     assert!(show_badge(&snapshot));
+    assert!(strip_value(&snapshot, &row, 40).is_empty());
+    snapshot["notifications"]=json!({"showUsage":true});
     assert_eq!(strip_value(&snapshot, &row, 40), "87%");
     snapshot["notifications"] = json!({"showUsage":false,"showCounts":false});
     assert!(!show_badge(&snapshot));

@@ -90,6 +90,8 @@ struct DisplayChoices: View {
             picker("光晕大小", "breath_size", ["小", "中", "大"])
                 .disabled(hub.option("breath_when") == 0)
             picker("额度告警点", "dots", ["隐藏", "显示"])
+            }
+            if section == 4 {
             picker("悬停展开", "enter", ["70 ms","220 ms","450 ms","800 ms"])
             picker("移出收起", "leave", ["150 ms","380 ms","800 ms","1.5 秒"])
             picker("完成后收起", "dismiss", ["手动","3 秒","6 秒","10 秒"])

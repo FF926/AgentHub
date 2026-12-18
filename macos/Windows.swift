@@ -193,10 +193,10 @@ struct PanelReveal: Shape {
             // CodeIsland's standard springs. Clamp the revealed surface at
             // full size and hold the host through the critically damped tail.
             let curve: Animation = expanded
-                ? .spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0)
-                : .spring(response: 0.38, dampingFraction: 1.0, blendDuration: 0)
+                ? .spring(response: 0.26, dampingFraction: 0.82, blendDuration: 0)
+                : .spring(response: 0.21, dampingFraction: 1.0, blendDuration: 0)
             withAnimation(curve) { self?.revealed = expanded }
-            do { try await Task.sleep(nanoseconds: expanded ? 485_000_000 : 560_000_000) }
+            do { try await Task.sleep(nanoseconds: expanded ? 290_000_000 : 265_000_000) }
             catch { return }
             guard !Task.isCancelled, let self else { return }
             self.moving = false

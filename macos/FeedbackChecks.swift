@@ -49,9 +49,9 @@ enum FeedbackChecks {
 
         let quotaError = HubClient.Failure(message: "额度预警颜色或多周期显示异常。")
         let red = Color.quotaCritical, yellow = Color.quotaLow
-        guard readingTint(.percent(0)) == red, readingTint(.percent(10)) == red,
-              readingTint(.percent(11)) == yellow, readingTint(.percent(25)) == yellow,
-              readingTint(.percent(26)) == .running, readingTint(nil) == .dim,
+        guard readingTint(.percent(0)) == red, readingTint(.percent(20)) == red,
+              readingTint(.percent(21)) == yellow, readingTint(.percent(40)) == yellow,
+              readingTint(.percent(41)) == .running, readingTint(nil) == .dim,
               readingTint(.amount(0)) == red, readingTint(.amount(1)) == .sky else { throw quotaError }
         var item = AgentInfo(agent: "Codex", quota: 60, weekly: 42)
         guard item.leading == .percent(60), item.stripValue == "60%" else { throw quotaError }

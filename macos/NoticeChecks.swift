@@ -67,7 +67,8 @@ enum NoticeChecks {
         func event(_ row: Session, _ seq: UInt64, _ kind: String) -> HubAlert {
             HubAlert(id: row.id, request: row.request, kind: kind, seq: seq)
         }
-        let baseline = feed(working, seq: 0, events: [])
+        var baseline = feed(working, seq: 0, events: [])
+        baseline.notifications?.showUsage = true
         var opt = NotificationOptions()
         opt.popupWaiting = false
         opt.showCounts = false

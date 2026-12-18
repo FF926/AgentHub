@@ -1858,3 +1858,31 @@ mod tests {
         assert_eq!(surf.data[16 * 32 + 16], MINT);
     }
 }
+
+pub(super) unsafe fn chat_avatar(dc:HDC,x:i32,y:i32,d:i32,mine:bool,agent:&str) {
+    let side=px(d,28);
+    let Some(mut dst)=Dib::new(side,side,themed(BASE)) else{return};
+    let a=Area(0,0,28,28);
+    let mut f=Frame::with_size(d,28,28,a,None);
+    if mine {f.sprite(a,0,0)} else {f.logo(Area(2,2,24,24),agent,false)}
+    f.render(&mut dst,true);
+    BitBlt(dc,x,y,side,side,dst.dc,0,0,SRCCOPY);
+}
+pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool) {
+    let (w,h)=(r.right-r.left,r.bottom-r.top);
+    let base=themed(BASE);
+    let Some(mut dst)=Dib::new(w,h,base) else{return};
+    if BitBlt(dst.dc,0,0,w,h,dc,r.left,r.top,SRCCOPY)==0{return}
+    dst.pending=true;
+    let surf=dst.surface();
+    let tint=blend(base,themed(if mine{SKY}else{WHITE}),if mine{0.17}else{0.07});
+    let radius=px(d,12).min(h/2).min(w/2);
+    for y in 0..h {
+        let dy=(radius-y.min(h-1-y)).max(0);
+        let inset=radius-((radius*radius-dy*dy) as f32).sqrt() as i32;
+        for p in &mut surf.data[(y*w+inset) as usize..((y+1)*w-inset) as usize] {
+            if *p & 0xffffff == base {*p=tint}
+        }
+    }
+    BitBlt(dc,r.left,r.top,w,h,dst.dc,0,0,SRCCOPY);
+}

@@ -32,7 +32,7 @@ fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
     f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
 }
 
-fn segments(
+pub(super) fn segments(
     f: &mut Frame,
     Area(x, y, w, height): Area,
     labels: &[&str],

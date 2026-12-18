@@ -286,6 +286,48 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
         .map(|(_, p)| p.start + (at - span.start))
 }
 
+thread_local! {
+    static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool,i32)>>=const {RefCell::new(None)};
+}
+unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
+    let result=DefSubclassProc(hwnd,msg,w,l);
+    if msg!=WM_PAINT {return result}
+    DECOR.with(|v|{
+        let Ok(state)=v.try_borrow() else{return};
+        let Some((spans,agent,dpi,icons,len))=state.as_ref() else{return};
+        let mut client=RECT::default();
+        GetClientRect(hwnd,&mut client);
+        let dc=GetDC(hwnd);
+        if dc.is_null(){return}
+        let point=|index:i32|{
+            let mut p=POINT::default();
+            SendMessageW(hwnd,WM_USER+38,&mut p as *mut POINT as usize,index as isize);
+            p
+        };
+        for (i,item) in spans.iter().enumerate(){
+            let start=if item.fold.is_some(){item.time_end+1}else{item.start};
+            let end=spans.get(i+1).map_or(*len,|next|next.start-2);
+            if end<=start {continue}
+            let a=point(start);
+            if a.y>=client.bottom {break}
+            let b=point(end-1);
+            if b.y < -px(*dpi,32){continue}
+            let pad=px(*dpi,if *icons {34}else{3});
+            let mut left=if item.mine {px(*dpi,26)}else{pad};
+            let mut right=client.right-if item.mine {pad}else{px(*dpi,26)};
+            if a.y==b.y {
+                if item.mine {left=(a.x-px(*dpi,10)).max(0)}
+                else {right=(b.x+px(*dpi,26)).min(client.right)}
+            }
+            draw::message_surface(dc,RECT{left,top:a.y-px(*dpi,5),right,bottom:b.y+px(*dpi,24)},*dpi,item.mine);
+            if *icons && a.y>=-px(*dpi,28) {
+                draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,28)}else{0},a.y,*dpi,item.mine,agent);
+            }
+        }
+        ReleaseDC(hwnd,dc);
+    });
+    result
+}
 impl Chat {
     pub(super) unsafe fn create(parent: HWND) -> Self {
         // Restrict the search to Windows' own installation, not the project.
@@ -318,6 +360,7 @@ impl Chat {
         };
         let rich = !hwnd.is_null();
         if rich {
+            SetWindowSubclass(hwnd,Some(chat_paint),1,0);
             SendMessageW(hwnd, EM_SETUNDOLIMIT, 0, 0);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0, TRANSCRIPT_LIMIT as isize);
             SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
@@ -421,6 +464,7 @@ impl Chat {
         SetWindowTextW(self.hwnd, wide("").as_ptr());
         self.id.clear();
         self.spans.clear();
+        DECOR.with(|v|*v.borrow_mut()=None);
         self.last_top = 0;
         self.text_len = 0;
     }
@@ -433,9 +477,11 @@ impl Chat {
         id: &str,
         rows: &[Value],
         agent: &str,
+        icons:bool,
     ) -> bool {
         if self.id!=id {self.opened.clear();}
         let mut h = DefaultHasher::new();
+        icons.hash(&mut h);
         self.opened.hash(&mut h);
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
@@ -467,7 +513,7 @@ impl Chat {
         let [a, b] = range;
         let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2);
+        let (content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2-if icons {80}else{48});
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
         SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
@@ -493,7 +539,9 @@ impl Chat {
                 let end=spans.get(i+1).map_or(content.len() as i32-1, |next|next.start-1);
                 self.select(p.start,end);
                 let alignment=ParaFormat {
-                    size:size_of::<ParaFormat>() as u32, mask:8,
+                    size:size_of::<ParaFormat>() as u32, mask:8|1|2|0x40,
+                    before:if i==0 {100}else{60},
+                    indents:if p.mine {[540,if icons{660}else{195},0]}else{[if icons{660}else{195},540,0]},
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 };
                 SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
@@ -516,6 +564,7 @@ impl Chat {
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
+        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons,self.text_len)));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);

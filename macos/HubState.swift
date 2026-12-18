@@ -45,7 +45,7 @@ enum Page: Equatable {
     private var resultWork: DispatchWorkItem?
     var notifySystem: ((HubAlert, String) -> Void)?
     func option(_ key: String) -> Int {
-        let fallback = ["notch","dots","enter","leave","breath_size","breath_when"].contains(key) ? 1 : 0
+        let fallback = ["notch","dots","breath_size","breath_when"].contains(key) ? 1 : 0
         return min(4, max(0, snapshot.pet?.display?[key] ?? fallback))
     }
     var enterDelay: Double { [0.07,0.22,0.45,0.8][min(3,option("enter"))] }

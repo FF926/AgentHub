@@ -583,7 +583,7 @@ private struct ConversationPane: View {
         VStack(spacing: 0) {
             if !rows.isEmpty {
                 GeometryReader { size in
-                    ConversationText(agent: row.agent, rows: rows, jump: jump, source: source, theme: hub.theme)
+                    ConversationText(agent: row.agent, petRevision:hub.snapshot.pet?.revision ?? 0, rows: rows, jump: jump, source: source, theme: hub.theme)
                         .frame(width: size.size.width, height: size.size.height)
                 }
             } else {
@@ -812,10 +812,8 @@ private struct Detail: View {
                         .font(.system(size: 18, weight: .semibold))
                         .lineLimit(1).help(row.panelTitle)
                 } else {
-                    AgentLogo(agent: row.agent, side: 24)
-                    Text(row.agent).font(.system(size: 16, weight: .semibold))
                     if !sideTitle && !lake {
-                        Text(row.panelTitle).foregroundColor(.dim).lineLimit(1)
+                        Text(row.panelTitle).font(.system(size:16,weight:.semibold)).lineLimit(1)
                     } else if !row.lastUpdate.isEmpty {
                         Text(row.lastUpdate).monospacedDigit().foregroundColor(.dim).lineLimit(1)
                     }
@@ -1595,6 +1593,7 @@ private struct Preferences: View {
     var section: Int = -1
     @AppStorage("stripAlpha") private var strip = 1.0
     @AppStorage("cardAlpha") private var card = 1.0
+    @AppStorage("chatAvatars") private var avatars = true
     @AppStorage("rimPower") private var power = 1.0
     @AppStorage("rimPeriod") private var period = 2.8
     private func adjust(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, seconds: Bool = false) -> some View {
@@ -1612,7 +1611,13 @@ private struct Preferences: View {
                 if section <= 0 {
                 ThemeChoices(hub: hub)
                 PaletteControls(hub: hub)
-                PopupControls(hub: hub)
+                VStack(alignment:.leading,spacing:12) {
+                    Text("弹窗与聊天").font(.headline)
+                    Toggle("显示头像（智能体图标和我的桌宠）",isOn:$avatars)
+                    PopupControls(hub: hub)
+                    adjust("弹窗不透明度", $card, 0.3...1)
+                    DisplayChoices(hub:hub,section:4)
+                }.padding().background(Color.card,in:RoundedRectangle(cornerRadius:13))
                 Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 })) {
@@ -1628,7 +1633,6 @@ private struct Preferences: View {
                 if section == 0 {
                     VStack(spacing: 10) {
                         adjust("悬浮条不透明度", $strip, 0.3...1)
-                        adjust("弹窗不透明度", $card, 0.3...1)
                         adjust("外圈呼吸强度", $power, 0...1.5)
                         adjust("呼吸周期", $period, 1...6, seconds: true)
                         Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8 }

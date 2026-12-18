@@ -143,7 +143,7 @@ impl Panel {
             return end;
         };
         let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
-        let t = ms / if self.open { 240. } else { 190. };
+        let t = ms / if self.open { 165. } else { 135. };
         if t >= 1. {
             self.transition = None;
             self.presented = end;
@@ -305,7 +305,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, true);
         let mid = panel.position(at(75));
-        assert!((mid - (1_f32 - 75. / 190.).powi(3)).abs() < 0.0001);
+        assert!((mid - (1_f32 - 75. / 135.).powi(3)).abs() < 0.0001);
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
         let mut previous = mid;

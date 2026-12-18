@@ -117,7 +117,7 @@ private struct BlackGlass: View {
             } else {
                 if strength > 0 { GlassMaterial() } else { HubTheme.obsidian.base }
                 // Give the material a neutral black tint on bright desktops.
-                Color.black.opacity(max(0.32,(compact ? 0.61 : 0.55) + (1-strength)*0.20))
+                Color.black.opacity(max(0.32,(compact ? 0.61 : 0.75) + (1-strength)*0.20))
             }
             if let image = pictures.pictures[.obsidian] {
                 GeometryReader { geo in

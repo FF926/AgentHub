@@ -600,7 +600,7 @@ impl Reading {
     // a remaining count can prove exhaustion, but not a low percentage.
     fn low_remaining(self) -> Option<i32> {
         match self {
-            Self::Percent(p @ 0..=25) => Some(p),
+            Self::Percent(p @ 0..=40) => Some(p),
             Self::Amount(0) => Some(0),
             _ => None,
         }
@@ -608,7 +608,7 @@ impl Reading {
 
     pub fn warning(self) -> Option<QuotaWarning> {
         self.low_remaining().map(|p| {
-            if p <= 10 {
+            if p <= 20 {
                 QuotaWarning::Critical
             } else {
                 QuotaWarning::Low
@@ -970,7 +970,7 @@ pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) 
 pub fn notice_option(snapshot: &Value, key: &str) -> bool {
     snapshot["notifications"][key].as_bool().unwrap_or(matches!(
         key,
-        "sound" | "banner" | "popup" | "popupWaiting" | "showCounts" | "showUsage" | "island"
+        "sound" | "banner" | "popup" | "popupWaiting" | "showCounts" | "island"
     ))
 }
 

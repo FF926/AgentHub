@@ -279,7 +279,7 @@ struct NotificationOptions: Decodable, Equatable {
     var popupWaiting = true
     var popupDone = false
     var showCounts = true
-    var showUsage = true
+    var showUsage = false
     var island = true
 
     // Older snapshots lack the motion and popup controls. Preserve the user's
@@ -328,14 +328,14 @@ enum QuotaReading: Equatable {
     enum Level { case regular, low, critical }
     var lowRemaining: Int? {
         switch self {
-        case .percent(let value) where (0...25).contains(value): return value
+        case .percent(let value) where (0...40).contains(value): return value
         case .amount(0): return 0
         default: return nil
         }
     }
     var level: Level {
         guard let lowRemaining else { return .regular }
-        return lowRemaining <= 10 ? .critical : .low
+        return lowRemaining <= 20 ? .critical : .low
     }
 
     var percent: Int? {

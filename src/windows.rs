@@ -944,7 +944,7 @@ impl App {
             if let Some(row) = resolve(&self.snapshot, key) {
                 if self
                     .chat
-                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"))
+                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"),self.prefs.values[6]!=0)
                 {
                     self.chat_target = Some(key.clone());
                 } else {
@@ -1912,7 +1912,7 @@ impl App {
         self.dock = prev;
         let original = self.snapshot["notifications"].clone();
         if keys.map(|key| original[key].as_bool())
-            != [true, true, true, false, true, true, true, true].map(Some)
+            != [true, true, true, false, true, true, true, false].map(Some)
         {
             return crate::windows::smoke_failure();
         }
@@ -1932,7 +1932,7 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
-        if self.layout(96).strip.2 >= full || show_badge(&self.snapshot) {
+        if self.layout(96).strip.2 <= full || show_badge(&self.snapshot) {
             return crate::windows::smoke_failure();
         }
         for key in keys {

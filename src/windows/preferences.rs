@@ -11,7 +11,7 @@ thread_local! {
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
-    pub values: [u8;6],
+    pub values: [u8;7],
     pub smoke: bool,
     pressed: Option<Cmd>,
 }
@@ -81,9 +81,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
 impl Preferences {
     pub fn new(smoke:bool)->Self {
         draw::lake::init(smoke);
-        let mut values=[4,4,4,1,2,2];
+        let mut values=[4,4,4,1,2,2,1];
         if !smoke {
-            if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|matches!(v.len(),4|6) && v.iter().all(|n|*n<=4)) {
+            if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|matches!(v.len(),4|6|7) && v.iter().all(|n|*n<=4)) {
                 values[..v.len()].copy_from_slice(&v);
             }
         }

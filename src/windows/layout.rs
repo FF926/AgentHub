@@ -1935,7 +1935,7 @@ impl App {
         let pages = [
             ("通用与位置", "gear"),
             ("外观与交互", "sliders"),
-            ("透明度与呼吸", "pulse"),
+            ("弹窗与聊天", "pulse"),
             ("通知与声音", "bell"),
             ("桌面宠物", "pet"),
             ("问答与审批", "bubble"),
@@ -1964,10 +1964,10 @@ impl App {
             5 => self.connections(&mut f, 174, 4),
             _ => {
                 for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期","弹窗大小","黑曜毛玻璃"].iter().enumerate() {
-                    let y = 62 + i as i32 * 72;
-                    f.fill(Area(190, y, 452, 69), 12, TILE);
-                    f.text(Area(204, y, 380, 31), *label, -14, WHITE);
-                    f.fill(Area(204, y + 31, 424, 34), 9, BASE);
+                    let y = 62 + i as i32 * 52;
+                    f.fill(Area(190, y, 452, 48), 12, TILE);
+                    f.text(Area(200, y, 114, 48), *label, -14, WHITE);
+                    f.fill(Area(315, y + 7, 318, 34), 9, BASE);
                     for j in 0..5 {
                         let title = match i {
                             2 => ["关闭","25%","50%","75%","100%"][j],
@@ -1976,14 +1976,24 @@ impl App {
                             3 => ["1.6 秒","2.8 秒","3.6 秒","4.8 秒","6 秒"][j],
                             _ => ["40%","55%","70%","85%","100%"][j]
                         };
-                        let a = Area(206 + j as i32 * 84, y + 33, 84, 30);
+                        let a = Area(316 + j as i32 * 63, y + 9, 63, 30);
                         let active = self.prefs.values[i] == j as u8;
                         if active { f.fill(a, 7, SELECTED); }
                         f.center(a, title, 13, if active { WHITE } else { FAINT });
                         f.hit(a, Cmd::Preference("appearance-local", 5 * i + j));
                     }
                 }
-                f.button(Area(190, 495, 184, 34), "呼吸条件与范围  ›", SKY, TILE, Cmd::Display);
+                for (i,(label,key,values)) in [
+                    ("悬停展开","enter",["70 ms","220 ms","450 ms","800 ms"]),
+                    ("移出收起","leave",["150 ms","380 ms","800 ms","1.5 秒"]),
+                    ("完成后收起","dismiss",["手动","3 秒","6 秒","10 秒"])
+                ].into_iter().enumerate(){
+                    let y=374+i as i32*42;
+                    f.text(Area(200,y,104,42),label,14,WHITE);
+                    notifications::segments(&mut f,Area(190,y,452,42),&values,self.option(key),|j|Cmd::Preference(key,j));
+                }
+                f.text(Area(200,502,240,34),"聊天头像 · 智能体 / 桌宠",14,WHITE);
+                notifications::segments(&mut f,Area(190,498,452,42),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
             }
         }
         if !self.error.is_empty() {
