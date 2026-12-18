@@ -178,6 +178,9 @@ enum Page: Equatable {
     var listScrolling = false
     private var loaded = false
     private var lastAlert: UInt64 = 0
+    var scheduleCompletion: (@escaping () -> Void) -> Void = { task in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+    }
     private var settling: [String:HubAlert] = [:]
     private func confirmed(_ event:HubAlert) -> Session? {
         guard let row = event.resolve(snapshot) else { return nil }
@@ -367,7 +370,7 @@ enum Page: Equatable {
         guard !muted, !panelAsleep else { layout(); return }
         for event in events where !event.waiting && confirmed(event) != nil {
             settling[event.id] = event
-            DispatchQueue.main.asyncAfter(deadline:.now() + 1.5) { [weak self] in
+            scheduleCompletion { [weak self] in
                 guard let self, self.settling[event.id] == event else { return }
                 self.settling[event.id] = nil
                 self.deliverSettled(event)

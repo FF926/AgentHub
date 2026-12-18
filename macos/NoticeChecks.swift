@@ -110,7 +110,13 @@ enum NoticeChecks {
         for _ in 0..<20 { badges.receive(feed(live, seq: 2, events: [ready], badgeOnly), alert: true) }
         guard !badges.expanded, badges.compact == nil, badges.badge.waiting, sounds == 1,
               badges.pulse == originalPulse else { throw fail }
+        var badgesFinish: (() -> Void)?
+        badges.scheduleCompletion = { badgesFinish = $0 }
         badges.receive(feed(done, seq: 3, events: [event(done, 3, "done")], badgeOnly), alert: true)
+        guard let badgesFinish else { throw fail }
+        guard sounds == 1 else { throw fail }
+        badgesFinish()
+        badgesFinish() // Repeated callbacks must not duplicate the notification.
         guard !badges.expanded, badges.compact == nil, badges.badge.count == 1,
               !badges.badge.waiting, sounds == 2 else { throw fail }
         badges.panelAsleep = true
@@ -165,7 +171,11 @@ enum NoticeChecks {
         let completion = event(done, 3, "done")
         probe.drafts[live.key] = "不应被另一条完成提醒覆盖"
         opt.popupDone = true
+        var probeFinish: (() -> Void)?
+        probe.scheduleCompletion = { probeFinish = $0 }
         probe.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard let probeFinish else { throw fail }
+        probeFinish()
         guard probe.badge.count == 1, !probe.badge.waiting, tones == [true, false],
               probe.page == .interaction(live.key), probe.compact == completion,
               probe.drafts[live.key]?.isEmpty == false else { throw fail }
@@ -183,13 +193,21 @@ enum NoticeChecks {
         let automatic = HubState(muted: false)
         automatic.playNotice = { tones.append($0) }
         automatic.receive(baseline, alert: false)
+        var automaticFinish: (() -> Void)?
+        automatic.scheduleCompletion = { automaticFinish = $0 }
         automatic.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard let automaticFinish else { throw fail }
+        automaticFinish()
         guard automatic.expanded, automatic.page == .detail(done.key),
               automatic.compact == nil, tones == [true, false] else { throw fail }
         automatic.collapse()
         let compact = HubState(muted: false)
         compact.receive(baseline, alert: false)
+        var compactFinish: (() -> Void)?
+        compact.scheduleCompletion = { compactFinish = $0 }
         compact.receive(feed(done, seq: 3, events: [completion]), alert: true)
+        guard let compactFinish else { throw fail }
+        compactFinish()
         guard !compact.expanded, compact.compact == completion else { throw fail }
         print("AgentHub macOS options, alert cursor, audio routing, unread, clicks and ZCode form promotion passed")
         return (compact, completion)

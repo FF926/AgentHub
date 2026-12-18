@@ -1831,7 +1831,10 @@ impl App {
                 .hits
                 .iter()
                 .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
-            if choices.clone().count() != 36 + usize::from(matches!(style, 0 | 3))
+            let original = choices.clone().filter(|(_,c)| !matches!(c,Cmd::Preference("palette",_))).count();
+            if original != 36 + usize::from(matches!(style, 0 | 3))
+                || choices.clone().count() != original + 5
+                || (0..5).any(|index| !choices.clone().any(|(_,c)| *c == Cmd::Preference("palette",index)))
                 || choices.into_iter().any(|(a, c)| {
                     frame
                         .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
