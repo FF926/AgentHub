@@ -18,8 +18,10 @@ enum IslandChecks {
         check.preferList("Unavailable")
         guard check.filter == 0, check.listRows.isEmpty else { throw fail }
         let probe = HubState(muted: true)
-        let shown = StripMetrics(demo)
-        var disabled = demo
+        var labelled = demo
+        labelled.notifications?.showUsage = true
+        let shown = StripMetrics(labelled)
+        var disabled = labelled
         disabled.notifications?.island = false
         let classic = StripMetrics(disabled)
         guard classic.activity == nil, classic.width < shown.width, shown.width <= 478,
