@@ -123,9 +123,13 @@ fn quota_colors_follow_displayed_remaining_including_expiry_and_exhaustion() {
         (0., "0%", Some(Critical)),
         (10., "10%", Some(Critical)),
         (10.99, "10%", Some(Critical)),
-        (11., "11%", Some(Low)),
+        (11., "11%", Some(Critical)),
+        (20., "20%", Some(Critical)),
+        (21., "21%", Some(Low)),
         (25.99, "25%", Some(Low)),
-        (26., "26%", None),
+        (26., "26%", Some(Low)),
+        (40., "40%", Some(Low)),
+        (41., "41%", None),
         (100., "100%", None),
         (101., "", None),
         (-1., "", None),
@@ -153,10 +157,10 @@ fn more_urgent_quota_drives_the_meter_even_if_numbers_are_hidden() {
             "周 10%",
             Some(Critical),
         ),
-        (json!({"quota":25,"weekly":11}), true, "周 11%", Some(Low)),
+        (json!({"quota":25,"weekly":11}), true, "周 11%", Some(Critical)),
         (json!({"quota":25,"weekly":25}), false, "25%", Some(Low)),
         (json!({"quota":9,"weekly":10}), false, "9%", Some(Critical)),
-        (json!({"quota":87,"weekly":26}), false, "87%", None),
+        (json!({"quota":87,"weekly":26}), true, "周 26%", Some(Low)),
         (
             json!({"quota":87,"weekly":0,"weeklyResetAt":10}),
             false,
@@ -173,7 +177,7 @@ fn more_urgent_quota_drives_the_meter_even_if_numbers_are_hidden() {
             json!({"quotaAmount":1,"weekly":16,"weeklyLabel":"每月"}),
             true,
             "每月 16%",
-            Some(Low),
+            Some(Critical),
         ),
         (
             json!({"quota":3,"weeklyAmount":0}),
@@ -191,7 +195,7 @@ fn more_urgent_quota_drives_the_meter_even_if_numbers_are_hidden() {
         let (second, lead) = meter_reading(reading(&row, false, 10), reading(&row, true, 10));
         assert_eq!(second, weekly);
         assert_eq!(lead.and_then(Reading::warning), warning);
-        assert_eq!(strip_value(&json!({}), &row, 10), label);
+        assert_eq!(strip_value(&json!({"notifications":{"showUsage":true}}), &row, 10), label);
         assert_eq!(strip_value(&hidden, &row, 10), "");
     }
 }
