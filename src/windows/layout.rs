@@ -1636,7 +1636,6 @@ impl App {
         let relay = s(t, "relay");
         let editable = can_draft(t);
         let chat = shows_history(self, t);
-        let agent = s(t, "agent");
         let mut top=y+DETAIL_HEAD;
         if draw::theme()==0 && chat && !pending(t) { f.cover=Some(Area(x,y,W,DETAIL_HEAD)); }
         tool(f, x + W - 51, y + 14, "more", WHITE, Cmd::DetailMenu(key.clone()));

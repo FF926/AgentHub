@@ -25,8 +25,12 @@ import ImageIO
             guard !name.contains("/"),!name.contains("\\"),!name.contains("..") else {throw bad}
             sheet=url.deletingLastPathComponent().appendingPathComponent(name)
         }
-        guard ["webp","png"].contains(sheet.pathExtension.lowercased()),
-              let src=CGImageSourceCreateWithData(try bytes(sheet,16777216) as CFData,nil),
+        guard ["webp","png"].contains(sheet.pathExtension.lowercased()) else {throw bad}
+        return try decode(bytes(sheet,16777216))
+    }
+    nonisolated static func decode(_ data:Data)throws -> CGImage {
+        let bad=CocoaError(.fileReadCorruptFile)
+        guard let src=CGImageSourceCreateWithData(data as CFData,nil),
               let meta=CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
               let w=meta[kCGImagePropertyPixelWidth] as? Int,let h=meta[kCGImagePropertyPixelHeight] as? Int,
               w%8==0,h%9==0,w>=128,h>=144,w<=3072,h<=3744,
@@ -468,6 +472,8 @@ private struct GalleryTile:View {
     let apply:(URL)->Void
     @State private var image:CGImage?
     @State private var file:URL?
+    @State private var pending:Data?
+    @State private var saveError=false
     @State private var failed=false
     @State private var retry=0
     var body:some View {
@@ -483,7 +489,16 @@ private struct GalleryTile:View {
                 else {ProgressView()}
             }.frame(width:94,height:94)
             Text(item.title).lineLimit(1)
-            Button("应用皮肤"){if let file {apply(file)}}.disabled(file==nil)
+            Button(saveError ? "保存失败，重试" : "应用皮肤"){
+                guard let file else {return}
+                do {
+                    if let pending {
+                        try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+                        try pending.write(to:file,options:.atomic)
+                    }
+                    apply(file)
+                } catch {saveError=true}
+            }.disabled(file==nil)
         }.padding(8).frame(maxWidth:.infinity).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:14))
         .task(id:retry){
             do {
@@ -493,9 +508,8 @@ private struct GalleryTile:View {
                 if let existing=try? CompanionSheet.read(dest) {image=existing;file=dest;return}
                 let data=try await galleryData("sprite/"+item.slug)
                 try Task.checkCancellation()
-                try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-                try data.write(to:dest,options:.atomic)
-                image=try CompanionSheet.read(dest)
+                image=try CompanionSheet.decode(data)
+                pending=data
                 file=dest
             } catch {failed=true}
         }

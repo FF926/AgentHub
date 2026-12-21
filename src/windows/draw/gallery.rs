@@ -31,7 +31,7 @@ pub(crate) fn set_idle(i:usize){
 }
 pub(crate) fn restore_idle(){
     if let Some(p)=sheet_path(){
-        if let Ok(data)=bounded_bytes(&p.with_extension("action")){if data.len()==1 {IDLE.set(data[0].min(8) as usize)}}
+        if let Some(data)=bounded_bytes(&p.with_extension("action")){if data.len()==1 {IDLE.set(data[0].min(8) as usize)}}
     }
 }
 pub(crate) fn active()->bool {STATE.with(|s|s.borrow().is_some())}
