@@ -23,17 +23,6 @@ struct Card {
     failed:bool,
 }
 thread_local! {static STATE:RefCell<Option<Browser>>=const{RefCell::new(None)};}
-thread_local! {static IDLE:Cell<usize>=const{Cell::new(0)};}
-pub(crate) fn idle()->usize {IDLE.get()}
-pub(crate) fn set_idle(i:usize){
-    IDLE.set(i.min(8));
-    if let Some(p)=sheet_path(){let _=std::fs::write(p.with_extension("action"),[idle() as u8]);}
-}
-pub(crate) fn restore_idle(){
-    if let Some(p)=sheet_path(){
-        if let Some(data)=bounded_bytes(&p.with_extension("action")){if data.len()==1 {IDLE.set(data[0].min(8) as usize)}}
-    }
-}
 pub(crate) fn active()->bool {STATE.with(|s|s.borrow().is_some())}
 pub(crate) fn close(){STATE.with(|s|*s.borrow_mut()=None)}
 fn fetch(path:&str)->Option<Vec<u8>>{
@@ -105,7 +94,7 @@ pub(crate) fn input(c:u32)->bool{
         b.page=0;b.load();true
     })
 }
-pub(crate) fn command(i:usize)->Result<bool,()>{
+pub(crate) fn command(i:usize)->Result<bool,&'static str>{
     STATE.with(|s|{
         let mut state=s.borrow_mut();
         if i==0 {let mut b=Browser::default();b.load();*state=Some(b);return Ok(false)}
@@ -119,10 +108,10 @@ pub(crate) fn command(i:usize)->Result<bool,()>{
             5=>{b.query.clear();b.page=0;b.load()}
             10..=18=>{b.action=i-10;b.frame=1}
             20..=25=>{
-                let c=b.cards.get(i-20).ok_or(())?;
-                if c.pixels.is_empty(){return Err(())}
-                install_sheet(&c.bytes,c.pixels.clone(),true).ok_or(())?;
-                set_idle(if b.pin{b.action}else{0});
+                let c=b.cards.get(i-20).ok_or("请重新选择宠物。")?;
+                if c.pixels.is_empty(){return Err("图集尚未加载完成。")}
+                create_sheet(&c.name,&c.bytes,c.pixels.clone())?;
+                if b.pin {playback::assign(0,Some(b.action))?;}
                 *state=None;return Ok(true)
             }
             _=>{}
@@ -149,7 +138,7 @@ pub(crate) fn paint(f:&mut Frame){
             f.center(Area(x+4,y+96,136,26),&c.name,13,WHITE);
             if !c.pixels.is_empty(){
                 if let Some(p)=tile(&c.pixels,b.action,b.frame){f.ops.push(Op::Sprite(Area(x+24,y,96,96),p))}
-                f.button(Area(x+16,y+125,112,30),"应用皮肤",SKY,BASE,cmd(i+20));
+                f.button(Area(x+16,y+125,112,30),"下载并使用",SKY,BASE,cmd(i+20));
             }else if c.failed{f.button(Area(x+16,y+39,112,32),"加载失败 · 重试",FAINT,BASE,cmd(4))}
             else{f.center(Area(x,y+35,144,30),"加载中…",13,FAINT)}
         }

@@ -154,7 +154,17 @@ enum Page: Equatable {
     var activateEditor: () -> Void = {}
     var resignEditor: () -> Void = {}
     var hooksReady = false
-    let icon = AppArtwork.otter
+    // Keep the status strip and empty state in sync with the chat avatar.
+    // Finder and the menu extra retain the application icon.
+    private var petIcon: (sheet: Int, palette: UInt64, image: NSImage)?
+    var icon: NSImage {
+        let sheet = CompanionSheet.revision
+        let palette = snapshot.pet?.revision ?? 0
+        if let petIcon, petIcon.sheet == sheet, petIcon.palette == palette { return petIcon.image }
+        let image = PetArtwork.image(0, 0) ?? AppArtwork.otter
+        petIcon = (sheet, palette, image)
+        return image
+    }
     @Published private(set) var showInDock = UserDefaults.standard.bool(forKey: "showInDock")
 
     /// Preserve menu-bar-only operation by default. Changing activation
@@ -313,6 +323,7 @@ enum Page: Equatable {
         loaded = true
         reconcile(previous: prior, next: next)
         let follow = followPrompt(previous: prior, next: next)
+        if let pet = next.pet { CompanionSheet.syncCharacter(pet.display?["character"] ?? 0) }
         snapshot = next
         if !continuous || muted || panelAsleep { settling.removeAll() }
         else { settling = settling.filter { confirmed($0.value) != nil } }

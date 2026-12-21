@@ -1,16 +1,74 @@
 import AppKit
 import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum PetMood: Int, CaseIterable {
+    case idle, working, waiting, done, celebrate
+    var title: String { ["空闲", "进行中", "等待中", "完成", "庆祝"][rawValue] }
+    var defaultClip: Int { [0, 7, 6, 3, 4][rawValue] }
+
+    static func current(_ pose: UInt8, celebrating: Bool = false) -> PetMood {
+        switch pose {
+        case 1...3: return .working
+        case 4, 7: return .waiting
+        case 5: return celebrating ? .celebrate : .done
+        default: return .idle
+        }
+    }
+}
 
 @MainActor enum CompanionSheet {
     static let key="AgentHub.selectedSheet"
     static var revision=0
-    static var idle:Int {min(8,max(0,UserDefaults.standard.integer(forKey:"AgentHub.idleRow")))}
+    static let counts = [6,8,8,4,5,8,6,6,6]
+    static let characters = ["水獭", "大肥鱼", "小码", "橘团", "双星"]
+    private static var character = -1
+    private static var preferenceKey: String {
+        let id = image == nil ? "builtin-\(character)" : UserDefaults.standard.url(forKey: key)?.path ?? ""
+        return "AgentHub.petClips." + id
+    }
+    private static var bindings = loadBindings()
+
+    private static func loadBindings() -> [String: Int] {
+        guard !CommandLine.arguments.contains("--smoke-test") else { return [:] }
+        return (UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:])
+            .filter { counts.indices.contains($0.value) }
+    }
+
+    static func syncCharacter(_ value: Int) {
+        guard character != value else { return }
+        character = value
+        if image == nil { bindings = loadBindings(); revision &+= 1 }
+        else { migrateIdleRow() }
+    }
+
+    static func row(_ mood: PetMood) -> Int {
+        bindings[String(mood.rawValue)] ?? mood.defaultClip
+    }
+
+    static func bind(_ mood: PetMood, to index: Int?) {
+        if let index, !counts.indices.contains(index) { return }
+        bindings[String(mood.rawValue)] = index
+        if !CommandLine.arguments.contains("--smoke-test") {
+            UserDefaults.standard.set(bindings, forKey: preferenceKey)
+        }
+        revision &+= 1
+    }
+
+    private static func migrateIdleRow() {
+        let defaults = UserDefaults.standard
+        guard image != nil, !CommandLine.arguments.contains("--smoke-test"),
+              let old = defaults.object(forKey: "AgentHub.idleRow") as? Int else { return }
+        if bindings["0"] == nil { bind(.idle, to: old) }
+        defaults.removeObject(forKey: "AgentHub.idleRow")
+    }
     static var image:CGImage? = {
         guard !CommandLine.arguments.contains("--smoke-test"),
               let url=UserDefaults.standard.url(forKey:key) else {return nil}
         return try? read(url)
     }()
-    static func read(_ url:URL) throws -> CGImage {
+    nonisolated static func bytesForSheet(_ url:URL) throws -> Data {
         let bad=CocoaError(.fileReadCorruptFile)
         func bytes(_ file:URL,_ limit:Int)throws -> Data {
             let attrs=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
@@ -26,12 +84,16 @@ import ImageIO
             sheet=url.deletingLastPathComponent().appendingPathComponent(name)
         }
         guard ["webp","png"].contains(sheet.pathExtension.lowercased()) else {throw bad}
-        return try decode(bytes(sheet,16777216))
+        return try bytes(sheet,16777216)
+    }
+    nonisolated static func read(_ url: URL) throws -> CGImage {
+        try decode(bytesForSheet(url))
     }
     nonisolated static func decode(_ data:Data)throws -> CGImage {
         let bad=CocoaError(.fileReadCorruptFile)
         guard let src=CGImageSourceCreateWithData(data as CFData,nil),
               let meta=CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
+              let type = CGImageSourceGetType(src), [UTType.png.identifier, UTType.webP.identifier].contains(type as String),
               let w=meta[kCGImagePropertyPixelWidth] as? Int,let h=meta[kCGImagePropertyPixelHeight] as? Int,
               w%8==0,h%9==0,w>=128,h>=144,w<=3072,h<=3744,
               let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else {throw bad}
@@ -41,23 +103,59 @@ import ImageIO
         image=try url.map {try read($0)}
         if let url {UserDefaults.standard.set(url,forKey:key)}
         else {UserDefaults.standard.removeObject(forKey:key)}
+        bindings = loadBindings()
         revision += 1
     }
-    static func frame(_ pose:UInt8,_ tick:UInt8)->NSImage? {
-        guard let image else {return nil}
-        let row=[idle,7,1,2,6,4,0,8][min(7,Int(pose))]
-        return tile(image,row,max(0,Int(tick)-1))
+
+    static func clip(_ row: Int, tick: Int) -> NSImage? {
+        if let image { return tile(image, row, tick) }
+        return nativeClip(row, tick: tick)
+    }
+
+    static func nativeClip(_ row: Int, tick: Int) -> NSImage? {
+        let pose = UInt8([0,1,2,5,5,7,4,3,6][row])
+        let col = tick % counts[row]
+        return PetArtwork.native(pose, UInt8(1 + col * (row == 4 ? 2 : 1) % 12))
+    }
+
+    static func assignment(_ mood: PetMood) -> Int? {
+        if image != nil || mood == .celebrate || mood == .done { return row(mood) }
+        return bindings[String(mood.rawValue)]
     }
     static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
-        let count=[6,8,8,4,5,8,6,6,6][row]
+        let count=counts[row]
         let col=tick%count
         let w=image.width/8,h=image.height/9
         guard let tile=image.cropping(to:CGRect(x:col*w,y:row*h,width:w,height:h)) else {return nil}
-        return NSImage(cgImage:tile,size:NSSize(width:96,height:96))
+        return NSImage(cgImage:tile,size:NSSize(width:w,height:h))
+    }
+
+    nonisolated static func exportData(from url: URL? = nil) throws -> Data {
+        let data: Data
+        if let url {
+            data = try bytesForSheet(url)
+        } else {
+            data = PetPacks.builtinSheet()
+        }
+        _ = try decode(data)
+        return data
+    }
+
+    // A tile cropped directly from the sheet retains the full image. Store
+    // only an independent 64 px thumbnail for each visible library card.
+    nonisolated static func thumbnail(_ url: URL) -> CGImage? {
+        guard let sheet = try? read(url),
+              let frame = sheet.cropping(to: CGRect(x: 0, y: 0, width: sheet.width / 8, height: sheet.height / 9)),
+              let canvas = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let scale = 64 / CGFloat(max(frame.width, frame.height))
+        let w = CGFloat(frame.width) * scale, h = CGFloat(frame.height) * scale
+        canvas.interpolationQuality = .none
+        canvas.draw(frame, in: CGRect(x: (64 - w) / 2, y: (64 - h) / 2, width: w, height: h))
+        return canvas.makeImage()
     }
 }
-import SwiftUI
-import UniformTypeIdentifiers
 
 /// The core selects the pose. Only the native window knows when the user
 /// interacted with it, whether it is visible and what motion is appropriate.
@@ -136,8 +234,15 @@ enum PetArtwork {
         return data
     }
 
-    static func image(_ pose: UInt8, _ frame: UInt8) -> NSImage? {
-        if let skin=CompanionSheet.frame(pose,frame) {return skin}
+    static func image(_ pose: UInt8, _ frame: UInt8, celebrating: Bool = false) -> NSImage? {
+        let mood = PetMood.current(pose, celebrating: celebrating)
+        if let row = CompanionSheet.assignment(mood), pose != 6 || CompanionSheet.image != nil {
+            return CompanionSheet.clip(row, tick: max(0, Int(frame) - 1))
+        }
+        return native(pose, frame)
+    }
+
+    static func native(_ pose: UInt8, _ frame: UInt8) -> NSImage? {
         let data = pixels(pose, frame)
         guard let source = CGDataProvider(data: data as CFData),
               let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -160,12 +265,17 @@ enum PetArtwork {
     private var active = false
     private var animation: Task<Void, Never>?
     private var sleep: Task<Void, Never>?
+    private var celebration: Task<Void, Never>?
+    private var celebrateUntil: UInt64 = 0
     private var frames: [UInt8: NSImage] = [:]
     private(set) var sleeping = false
     private(set) var rendered = 0
-    var scheduled: Bool { animation != nil || sleep != nil }
+    var celebrating: Bool { celebration != nil }
+    var scheduled: Bool { animation != nil || sleep != nil || celebrating }
 
     func stop() {
+        celebration?.cancel()
+        celebration = nil
         animation?.cancel()
         sleep?.cancel()
         animation = nil
@@ -178,7 +288,7 @@ enum PetArtwork {
     private func paint(_ pose: UInt8, _ frame: UInt8 = 0) {
         // Cache at most one 12-frame action, invalidated on any pose, skin
         // or policy change. Never re-rasterize a repeating cycle.
-        let next = frames[frame] ?? PetArtwork.image(pose, frame)
+        let next = frames[frame] ?? PetArtwork.image(pose, frame, celebrating: celebration != nil)
         if policy == .normal && frame != 0 { frames[frame] = next }
         image = next
         rendered &+= 1
@@ -188,20 +298,45 @@ enum PetArtwork {
         let badge = Snapshot.Badge(count: status.count, waiting: status.count > 0)
         if self.badge != badge { self.badge = badge }
         let next = PetPlayback(status, policy: policy, muted: muted)
-        guard !active || next != playback || sheetRevision != CompanionSheet.revision else { return }
+        let changedSheet = sheetRevision != CompanionSheet.revision
+        guard !active || next != playback || changedSheet else { return }
         sheetRevision=CompanionSheet.revision
-        let clip = next.clip(after: playback, resuming: !active)
+        let clip = next.clip(after: playback, resuming: !active || changedSheet)
+        let now = DispatchTime.now().uptimeNanoseconds
+        if next.pose != 5 || next.cue.isEmpty || policy != .normal || muted {
+            celebrateUntil = 0
+        } else if next.cue != playback?.cue || playback?.pose != 5 {
+            celebrateUntil = now + 3_000_000_000
+        }
         let wasResting = sleeping
         stop()
         playback = next
         active = true
         if self.policy != policy { self.policy = policy }
         if wasResting && next.pose == 0 { rest(); return }
-        if CompanionSheet.image != nil && policy == .normal && (!muted || (1...3).contains(next.pose)) {
-            let count=[[6,8,8,4,5,8,6,6,6][CompanionSheet.idle],6,8,8,6,5,6,6][min(7,Int(next.pose))]
-            play(next.pose,frames:Array(1...UInt8(count)))
-        } else { play(clip.pose, frames: clip.frames) }
+        if now < celebrateUntil {
+            let remaining = celebrateUntil - now
+            celebration = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: remaining) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.animation?.cancel()
+                self.animation = nil
+                self.frames.removeAll()
+                self.celebration = nil
+                self.begin(next, fallback: self.policy.frames(pose: 5))
+            }
+        }
+        begin(next, fallback: clip.frames)
         if next.pose == 0 { armSleep() }
+    }
+
+    private func begin(_ next: PetPlayback, fallback: [UInt8]) {
+        let mood = PetMood.current(next.pose, celebrating: celebration != nil)
+        let activeCue = (1...3).contains(next.pose) || next.pose == 0 || (!next.muted && !next.cue.isEmpty)
+        if let row = CompanionSheet.assignment(mood), policy == .normal, activeCue {
+            let count = CompanionSheet.counts[row]
+            play(next.pose, frames: Array(1...UInt8(count)))
+        } else { play(next.pose, frames: fallback) }
     }
 
     private func play(_ pose: UInt8, frames: [UInt8]) {
@@ -251,9 +386,7 @@ enum PetArtwork {
         guard active, playback?.pose == 0 else { return }
         if sleeping {
             sleeping = false
-            if CompanionSheet.image != nil && policy == .normal {
-                play(0,frames:Array(1...UInt8([6,8,8,4,5,8,6,6,6][CompanionSheet.idle])))
-            } else {paint(0)}
+            if let playback { begin(playback, fallback: []) }
         }
         armSleep()
     }
@@ -308,92 +441,362 @@ struct Companion: View {
 }
 
 @MainActor
+private struct PetChoice<Artwork: View>: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    let artwork: (Bool) -> Artwork
+    @State private var hovering = false
+
+    var body: some View {
+        let outline = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        Button(action: action) {
+            VStack(spacing: 3) {
+                artwork(hovering).frame(width: 53, height: 53)
+                Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                    .foregroundColor(selected ? .primary : .dim)
+            }
+            .padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 81)
+            .contentShape(outline)
+            .background(selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(hovering ? 0.08 : 0.015), in: outline)
+            .overlay(outline.strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: selected ? 2 : 0.75))
+        }
+        .buttonStyle(.plain).onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+@MainActor
+private struct PetThumbnail: View {
+    let path: String
+    @State private var tile: CGImage?
+    @State private var failed = false
+    var body: some View {
+        Group {
+            if let tile {
+                Image(decorative: tile, scale: 1).resizable().interpolation(.none).scaledToFit()
+            } else if failed {
+                Image(systemName: "exclamationmark.triangle").foregroundColor(.honey)
+            } else { ProgressView().controlSize(.small) }
+        }.task(id: path) {
+            let url = URL(fileURLWithPath: path)
+            let result = await Task.detached(priority: .utility) { CompanionSheet.thumbnail(url) }.value
+            guard !Task.isCancelled else { return }
+            tile = result
+            failed = result == nil
+        }
+    }
+}
+
+@MainActor
+private struct ClipPreview: View {
+    let index: Int
+    let playing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @ViewBuilder private func frame(_ tick: Int) -> some View {
+        if let image = CompanionSheet.clip(index, tick: tick) {
+            Image(nsImage: image).resizable().interpolation(.none).scaledToFit()
+        }
+    }
+    var body: some View {
+        Group {
+            if playing && !reduce {
+                TimelineView(.periodic(from: .now, by: 0.125)) { time in
+                    frame(Int(time.date.timeIntervalSince1970 * 8))
+                }
+            } else { frame(0) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+    }
+}
+
+@MainActor
+private struct LivePetPreview: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var mood = PetMood.idle
+    @State private var cycle = true
+    private let sequence: [PetMood] = [.idle, .working, .waiting, .celebrate, .done]
+
+    var body: some View {
+        VStack(spacing: 18) {
+            HStack {
+                Text("实时预览").font(.title2.bold())
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            ClipPreview(index: CompanionSheet.row(mood), playing: true)
+                .frame(width: 138, height: 138)
+            Picker("模拟状态", selection: Binding(get: { mood }, set: { mood = $0; cycle = false })) {
+                ForEach(sequence, id: \.self) { item in Text(item.title).tag(item) }
+            }.pickerStyle(.segmented).labelsHidden()
+            HStack {
+                Toggle("自动演示", isOn: $cycle).toggleStyle(.switch)
+                Spacer()
+                Text("仅在此处模拟，不发送请求。").font(.caption).foregroundColor(.dim)
+            }
+        }.padding(20).frame(width: 440)
+        .task(id: cycle) {
+            guard cycle else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+                mood = sequence[((sequence.firstIndex(of: mood) ?? 0) + 1) % sequence.count]
+            }
+        }
+    }
+}
+
+@MainActor
+private struct CreatePet: View {
+    let apply: (InstalledPet) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var data: Data?
+    @State private var preview: CGImage?
+    @State private var issue = ""
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.webP, .png, .json]
+        panel.title = "选择 8×9 透明精灵图或 pet.json"
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        do {
+            let bytes = try CompanionSheet.bytesForSheet(file)
+            preview = try CompanionSheet.decode(bytes)
+            data = bytes
+            if title.isEmpty {
+                title = file.pathExtension.lowercased() == "json" ? file.deletingLastPathComponent().lastPathComponent :
+                    file.deletingPathExtension().lastPathComponent
+            }
+            issue = ""
+        } catch { issue = "无法读取图集，请检查图片格式和尺寸。"; preview = nil; data = nil }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Text("创建宠物").font(.title2.bold())
+            TextField("宠物名称", text: $title)
+            HStack(spacing: 16) {
+                Group {
+                    if let preview, let frame = CompanionSheet.tile(preview, 0, 0) {
+                        Image(nsImage: frame).resizable().interpolation(.none).scaledToFit()
+                    } else { Image(systemName: "photo").font(.title2).foregroundColor(.dim) }
+                }.frame(width: 86, height: 86).background(Color.card, in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 7) {
+                    Button(preview == nil ? "选择图集…" : "更换图集…") { choose() }
+                    Text("支持 8×9 PNG、WebP 或含图集路径的 pet.json。").foregroundColor(.dim).font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !issue.isEmpty { Text(issue).foregroundColor(.honey) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("创建并使用") {
+                    guard let data else { return }
+                    do { apply(try PetPacks.create(name: title.trimmingCharacters(in: .whitespacesAndNewlines), data: data)) }
+                    catch { issue = error.localizedDescription }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(data == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(22).frame(width: 420)
+    }
+}
+
+@MainActor
 struct PetPreferences: View {
     @ObservedObject var hub: HubState
-    @State private var preview: NSImage?
-
-    @State private var browsing=false
-    @State private var sheetName = UserDefaults.standard.url(forKey:CompanionSheet.key)?.deletingLastPathComponent().lastPathComponent ?? ""
-    private func selectSheet(_ url:URL?) {
-        do {
-            try CompanionSheet.select(url)
-            sheetName=url?.deletingLastPathComponent().lastPathComponent ?? ""
-            preview=PetArtwork.image(0,0)
-            hub.objectWillChange.send()
-            hub.layout()
-        } catch {hub.message="请选择有效的 AgentPet pet.json 或 8×9 PNG/WebP 精灵图。"}
+    private enum Modal: Int, Identifiable {
+        case gallery, create, preview
+        var id: Int { rawValue }
     }
-    private func chooseSheet() {
-        let panel=NSOpenPanel()
-        panel.title="选择 AgentPet 皮肤 · pet.json 或 8×9 精灵图"
-        panel.allowedContentTypes=[.json,.png,.webP]
-        let root=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agentpet")
-        if FileManager.default.fileExists(atPath:root.path) {panel.directoryURL=root}
-        if panel.runModal() == .OK,let url=panel.url {selectSheet(url)}
+    @State private var modal: Modal?
+    @State private var mood = PetMood.idle
+    @State private var installed: [InstalledPet] = []
+    @State private var update = 0
+    @State private var notice = ""
+    @State private var errorText = ""
+    @State private var exporting = false
+
+    private var selection: String? {
+        CompanionSheet.image == nil ? nil : UserDefaults.standard.url(forKey: CompanionSheet.key)?.path
+    }
+    private var character: String { CompanionSheet.characters[hub.option("character")] }
+    private var choices: [InstalledPet] {
+        guard let selection else { return installed }
+        if installed.contains(where: { $0.path == selection }) { return installed }
+        let folder = URL(fileURLWithPath: selection).deletingLastPathComponent().lastPathComponent
+        return [InstalledPet(name: folder, path: selection, source: "本地")] + installed
+    }
+
+    private func redraw() {
+        hub.objectWillChange.send()
+        hub.layout()
+    }
+
+    private func select(_ pet: InstalledPet?, idle: Int? = nil) {
+        do {
+            try CompanionSheet.select(pet.map { URL(fileURLWithPath: $0.path) })
+            if let idle { CompanionSheet.bind(.idle, to: idle) }
+            if let pet, !installed.contains(where: { $0.path == pet.path }) { installed.insert(pet, at: 0) }
+            modal = nil
+            notice = ""
+            errorText = ""
+            redraw()
+        } catch { errorText = "宠物图集损坏或已移动，请重新选择。"; modal = nil }
+    }
+
+    private func export(_ target: String) {
+        guard !exporting else { return }
+        let selectedName = choices.first(where: { $0.path == selection })?.name
+        let name = selectedName ?? "AgentHub " + character
+        let origin = selection.map { URL(fileURLWithPath: $0) }
+        exporting = true
+        errorText = ""
+        notice = ""
+        Task {
+            defer { exporting = false }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let bytes = try CompanionSheet.exportData(from: origin)
+                    return try PetPacks.create(name: name, data: bytes, target: target)
+                }.value
+                notice = "已添加到 \(target == "codex" ? "Codex" : "AgentPet")，可在该应用中选择「\(result.name)」。"
+                update += 1
+            } catch { errorText = error.localizedDescription }
+        }
     }
 
     private func importSkin() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = "导入 AgentHub 桌宠皮肤"
+        panel.title = "导入 AgentHub 内置配色"
         panel.prompt = "导入"
         panel.allowedContentTypes = [.json]
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
         panel.resolvesAliases = false
         if panel.runModal() == .OK, let url = panel.url, url.isFileURL {
-            if hub.perform("petSettings", ["importPath": url.path]) {selectSheet(nil)}
+            if hub.perform("petSettings", ["importPath": url.path]) { select(nil) }
+        }
+    }
+
+    private var chooser: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: true) {
+                LazyHStack(spacing: 10) {
+                    PetChoice(title: character, selected: selection == nil, action: { select(nil) }) { _ in
+                        Image(nsImage: PetArtwork.native(0,0) ?? hub.icon)
+                            .resizable().interpolation(.none).scaledToFit()
+                    }.frame(width: 92).help("AgentHub 内置宠物")
+                    ForEach(choices, id: \.path) { item in
+                        PetChoice(title: item.name, selected: selection == item.path, action: { select(item) }) { _ in
+                            PetThumbnail(path: item.path)
+                        }.frame(width: 92).help(item.name + " · " + item.source)
+                    }
+                }.padding(.bottom, 4)
+            }.frame(height: 89)
+            HStack(spacing: 8) {
+                Button { modal = .gallery } label: { Label("浏览宠物…", systemImage: "square.grid.2x2") }
+                Button { modal = .create } label: { Label("创建宠物…", systemImage: "square.and.pencil") }
+                Spacer(minLength: 0)
+                Menu("添加到…") {
+                    Button("AgentPet") { export("agentpet") }
+                    Button("Codex") { export("codex") }
+                }.fixedSize().disabled(exporting)
+                Button { update += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .help("重新扫描本机的 AgentPet、Codex 和 AgentHub 宠物")
+            }
+            if exporting { ProgressView().controlSize(.small) }
+            if !notice.isEmpty { Text(notice).font(.callout).foregroundColor(.running) }
+            if !errorText.isEmpty { Text(errorText).font(.callout).foregroundColor(.honey) }
+        }
+        .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+        .task(id: update) {
+            guard !CommandLine.arguments.contains("--smoke-test") else { return }
+            let pets = await Task.detached(priority: .utility) { PetPacks.discover() }.value
+            guard !Task.isCancelled else { return }
+            if let selection, let selected = pets.first(where: { $0.path == selection }) {
+                installed = [selected] + pets.filter { $0.path != selection }
+            } else { installed = pets }
+        }
+    }
+
+    private var animations: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("状态", selection: $mood) {
+                ForEach(PetMood.allCases, id: \.self) { item in Text(item.title).tag(item) }
+            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 398)
+            HStack {
+                Text("悬停预览，点击为「\(mood.title)」指定动作。")
+                    .font(.caption).foregroundColor(.dim)
+                Spacer()
+                Button("恢复此项") { CompanionSheet.bind(mood, to: nil); redraw() }
+                    .buttonStyle(.link).font(.caption)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 73), spacing: 9)], spacing: 9) {
+                ForEach(CompanionSheet.counts.indices, id: \.self) { index in
+                    PetChoice(title: "剪辑 \(index + 1)", selected: CompanionSheet.row(mood) == index, action: {
+                        CompanionSheet.bind(mood, to: index)
+                        redraw()
+                    }) { hovering in
+                        ClipPreview(index: index, playing: hovering)
+                    }
+                }
+            }.id(CompanionSheet.revision)
+        }
+        .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+    }
+
+    @ViewBuilder private func options(_ pet: PetStatus) -> some View {
+        Picker("动效", selection: Binding(get: { pet.mode }, set: { value in
+            _ = hub.perform("petSettings", ["mode": value])
+        })) {
+            Text("自动").tag("auto")
+            Text("低功耗").tag("eco")
+            Text("减少动态").tag("reduced")
+        }.pickerStyle(.segmented)
+        if selection == nil {
+            DisplayChoices(hub: hub, section: 2)
+            Picker("配色", selection: Binding(get: { pet.theme }, set: { value in
+                _ = hub.perform("petSettings", ["theme": value])
+            })) {
+                Text("经典").tag("classic")
+                Text("海洋").tag("ocean")
+                Text("莓果").tag("berry")
+                if pet.hasCustom { Text(pet.name).tag("custom") }
+            }.pickerStyle(.segmented)
+            HStack {
+                Button("导入配色…") { importSkin() }
+                Spacer()
+                Button("恢复内置默认") {
+                    if hub.perform("petSettings", ["reset": true]) {
+                        for item in PetMood.allCases { CompanionSheet.bind(item, to: nil) }
+                        redraw()
+                    }
+                }
+            }
         }
     }
 
     var body: some View {
         if let pet = hub.snapshot.pet {
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("动效", selection: Binding(get: { pet.mode }, set: { value in
-                    _ = hub.perform("petSettings", ["mode": value])
-                })) {
-                    Text("自动").tag("auto")
-                    Text("低功耗").tag("eco")
-                    Text("减少动态").tag("reduced")
-                }.pickerStyle(.segmented)
-                Picker("主题", selection: Binding(get: { pet.theme }, set: { value in
-                    if hub.perform("petSettings", ["theme": value]) {selectSheet(nil)}
-                })) {
-                    Text("经典").tag("classic")
-                    Text("海洋").tag("ocean")
-                    Text("莓果").tag("berry")
-                    if pet.hasCustom { Text("自定义").tag("custom") }
-                }.pickerStyle(.segmented)
-                HStack(spacing: 8) {
-                    Image(nsImage: preview ?? hub.icon)
-                        .resizable().interpolation(.none).frame(width: 40, height: 40)
-                        .task(id: pet.revision) { preview = PetArtwork.image(0, 0) }
-                    Text(sheetName.isEmpty ? pet.name : sheetName).lineLimit(1).help(pet.name)
-                    Spacer(minLength: 0)
-                    Button("导入皮肤…") { importSkin() }.buttonStyle(Chip(fg: .sky))
-                    Button("恢复默认") { selectSheet(nil); _ = hub.perform("petSettings", ["reset": true]) }
-                        .buttonStyle(Chip())
-                        .help("恢复经典主题和自动动效，保留导入的皮肤")
-                }
+            VStack(alignment: .leading, spacing: 11) {
+                Text("选择宠物").font(.headline)
+                chooser
+                Text("动画").font(.headline).padding(.top, 4)
+                animations
                 HStack {
-                    Button("浏览 AgentPet 皮肤库") { browsing=true }
-                        .sheet(isPresented:$browsing) {
-                            SkinGallery { url in
-                                selectSheet(url)
-                                if UserDefaults.standard.url(forKey:CompanionSheet.key)==url { browsing=false }
-                            }
-                        }
-                    Spacer()
-                    Button("加载本地皮肤…") { chooseSheet() }
-                    if !sheetName.isEmpty { Button("切回内置") {selectSheet(nil)} }
+                    Button { modal = .preview } label: { Label("实时预览", systemImage: "sparkles") }
+                        .buttonStyle(.borderedProminent)
+                    Text("模拟任务状态与完成时的庆祝动作").font(.callout).foregroundColor(.dim)
                 }
-                if !sheetName.isEmpty { Text("AgentPet · "+sheetName).foregroundColor(.dim) }
-                Text("自动模式在工作、待回复、待审批和完成提示期间循环动作，闲置 45 秒后休息。低功耗时仅短暂提醒，减少动态时显示静态姿态。")
-                    .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
-                if hub.snapshot.demo {
-                    Text("演示模式仅预览主题和动效，退出演示后还原。")
-                        .font(.callout).foregroundColor(.honey)
+                Divider()
+                options(pet)
+            }
+            .sheet(item: $modal) { item in
+                switch item {
+                case .gallery: SkinGallery { pack, pin in select(pack, idle: pin) }
+                case .create: CreatePet { select($0) }
+                case .preview: LivePetPreview()
                 }
             }
         }
@@ -406,8 +809,8 @@ private struct GalleryItem:Decodable,Identifiable {
     var id:String {slug}
     var title:String {name ?? slug}
 }
-private struct SkinGallery:View {
-    let apply:(URL)->Void
+@MainActor private struct SkinGallery:View {
+    let apply:(InstalledPet, Int?)->Void
     @Environment(\.dismiss) private var dismiss
     @State private var list:[GalleryItem]=[]
     @State private var query=""
@@ -429,9 +832,8 @@ private struct SkinGallery:View {
             else if matches.isEmpty {Text("没有找到相关皮肤")}
             LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:12) {
                 ForEach(Array(matches.dropFirst(page*6).prefix(6))) {item in
-                    GalleryTile(item:item,action:action){url in
-                        UserDefaults.standard.set(pin ? action : 0,forKey:"AgentHub.idleRow")
-                        apply(url)
+                    GalleryTile(item:item,action:action){pack in
+                        apply(pack, pin ? action : nil)
                     }.id(item.slug)
                 }
             }
@@ -466,12 +868,11 @@ private func galleryData(_ path:String) async throws -> Data {
     }
     return data
 }
-private struct GalleryTile:View {
+@MainActor private struct GalleryTile:View {
     let item:GalleryItem
     let action:Int
-    let apply:(URL)->Void
+    let apply:(InstalledPet)->Void
     @State private var image:CGImage?
-    @State private var file:URL?
     @State private var pending:Data?
     @State private var saveError=false
     @State private var failed=false
@@ -489,28 +890,19 @@ private struct GalleryTile:View {
                 else {ProgressView()}
             }.frame(width:94,height:94)
             Text(item.title).lineLimit(1)
-            Button(saveError ? "保存失败，重试" : "应用皮肤"){
-                guard let file else {return}
+            Button(saveError ? "保存失败，重试" : "下载并使用"){
+                guard let pending else {return}
                 do {
-                    if let pending {
-                        try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
-                        try pending.write(to:file,options:.atomic)
-                    }
-                    apply(file)
+                    apply(try PetPacks.create(name:item.title,data:pending))
                 } catch {saveError=true}
-            }.disabled(file==nil)
+            }.disabled(pending==nil)
         }.padding(8).frame(maxWidth:.infinity).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:14))
         .task(id:retry){
             do {
-                let folder=try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
-                    .appendingPathComponent("AgentHub/Skins/"+item.slug)
-                let dest=folder.appendingPathComponent("sheet.webp")
-                if let existing=try? CompanionSheet.read(dest) {image=existing;file=dest;return}
                 let data=try await galleryData("sprite/"+item.slug)
                 try Task.checkCancellation()
                 image=try CompanionSheet.decode(data)
                 pending=data
-                file=dest
             } catch {failed=true}
         }
     }

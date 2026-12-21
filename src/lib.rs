@@ -100,7 +100,7 @@ pub unsafe extern "C" fn hub_request(input: *const c_char) -> *mut c_char {
         .unwrap_or(std::ptr::null_mut())
 }
 /// # Safety
-/// Only null or a not-yet-freed pointer returned by hub_request is valid.
+/// Only null or an owned string from hub_request, hub_pet_list or hub_pet_save is valid.
 #[no_mangle]
 pub unsafe extern "C" fn hub_free(p: *mut c_char) {
     if !p.is_null() {

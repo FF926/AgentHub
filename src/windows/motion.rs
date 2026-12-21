@@ -24,6 +24,7 @@ pub(super) struct Motion {
     smoke: bool,
     pet: PetClock,
     sprite: (u8, u8),
+    clip: Option<usize>,
 }
 
 impl Drop for Motion {
@@ -51,6 +52,7 @@ impl Motion {
             smoke,
             pet: PetClock::default(),
             sprite: (0, 0),
+            clip: None,
         };
         state.system_settings();
         state
@@ -229,12 +231,10 @@ impl App {
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
             let (sample, frame, delay) = self.motion.pet.sample(now);
-            let (sample,frame,delay)=if draw::has_sheet() && mode==Mode::Auto && !self.motion.smoke && pose!=6 {
-                let ms=if pose==0 {320}else{125};
-                let count=[[6,8,8,4,5,8,6,6,6][gallery::idle()],6,8,8,6,5,6,6][pose as usize];
-                let i=if tick && !changed {self.motion.sprite.1%count+1}else{1};
-                (pose,i,Some(ms))
-            }else{(sample,frame,delay)};
+            let (clip, frame, delay) = playback::sample(
+                (sample, frame, delay), self.motion.pet.elapsed_ms(now), mode == Mode::Auto,
+            );
+            self.motion.clip = clip;
             self.motion.sprite = (sample, frame);
             if let Some(ms) = delay {
                 if SetTimer(self.hwnd, PET_ANIM, ms, None) == 0 {
@@ -261,13 +261,18 @@ impl App {
             count,
             numbered: show_badge(&self.snapshot),
             sprite: self.motion.sprite,
+            clip: self.motion.clip,
             revision: n(pet, "revision"),
         };
         if self.pet_frame == Some(key) {
             return false;
         }
         let mut frame = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
-        frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
+        if let Some(row) = key.clip {
+            frame.clip(Area(6, 8, 96, 96), row, key.sprite.1);
+        } else {
+            frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
+        }
         if count != 0 && !key.numbered {
             frame.fill(Area(8, 7, 10, 10), 5, badge_tint);
         } else if count != 0 {
@@ -307,12 +312,16 @@ impl App {
     }
 
     pub(super) unsafe fn import_skin(&mut self) {
-        let title = wide("导入 AgentHub / AgentPet 皮肤");
-        let filter = wide("AgentHub / AgentPet 皮肤\0*.json;*.png;*.webp\0");
+        self.pick_pet_sheet(false);
+    }
+
+    pub(super) unsafe fn pick_pet_sheet(&mut self, creating: bool) {
+        let title = wide(if creating { "选择宠物图集" } else { "导入 AgentHub / AgentPet / Codex 皮肤" });
+        let filter = wide(if creating { "宠物图集\0*.png;*.webp\0" } else { "宠物皮肤\0*.json;*.png;*.webp\0" });
         let mut file = vec![0u16; 32768];
         let mut dialog = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
+            hwndOwner: if self.in_preferences() { self.prefs.hwnd } else { self.hwnd },
             lpstrTitle: title.as_ptr(),
             lpstrFilter: filter.as_ptr(),
             lpstrFile: file.as_mut_ptr(),
@@ -335,8 +344,20 @@ impl App {
             return;
         };
         let file=std::path::Path::new(&path);
-        if file.file_name().is_some_and(|n|n=="pet.json") || !path.to_lowercase().ends_with(".json") {
-            if draw::open_sheet(file,true).is_none(){ self.error="请选择 8×9 PNG 精灵图或系统支持的 WebP。".into(); }
+        if creating || file.file_name().is_some_and(|n|n.eq_ignore_ascii_case("pet.json")) || !path.to_lowercase().ends_with(".json") {
+            let Some((name, bytes, pixels)) = draw::read_sheet(file) else {
+                self.error="请选择有效的 8 × 9 PNG 或 WebP 精灵图。".into();
+                return;
+            };
+            if creating {
+                studio::draft_sheet(name, bytes, pixels);
+                return;
+            }
+            if let Err(reason) = draw::create_sheet(&name, &bytes, pixels) {
+                self.error = reason.into();
+                return;
+            }
+            if self.in_preferences() { studio::open(); }
             self.pet_frame=None;
             self.refresh();
         } else if self.operation(json!({"op":"petSettings","importPath":path})) {draw::reset_sheet();self.pet_frame=None;self.refresh();}

@@ -1,5 +1,6 @@
 //! Small shared rasters for both native surfaces. No desktop handles or timers.
 mod art;
+pub mod packs;
 pub(crate) mod skin;
 
 /// Width and height of the RGBA frame, in pixels.

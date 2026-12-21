@@ -29,33 +29,18 @@ pub(super) fn accent(agent: &str) -> u32 {
     }
 }
 
-// The icon, task and trailing status form one pointer target. A running
-// task may show measured progress, never an inferred percentage or timer.
-pub(super) fn capsule(
-    f: &mut Frame, live: Option<&Value>, counts: bool, running: usize, wait: usize, detail: bool,
-) {
-    let Area(x, y, w, _) = f.strip;
-    let short = w < taskbar::WIDTH;
+pub(super) fn capsule_title(
+    live: Option<&Value>, counts: bool, running: usize, wait: usize, detail: bool,
+) -> String {
     let Some(row) = live else {
-        let ink = if wait > 0 { AMBER } else { SKY };
-        f.glyph(Area(x + 14, y + 11, 22, 22), "pulse", ink);
-        let label = if !counts || (wait == 0 && running == 0) {
+        return if !counts || (wait == 0 && running == 0) {
             "AgentHub".to_owned()
         } else if wait > 0 {
             format!("{wait} 项待处理")
         } else {
             format!("{running} 项运行中")
         };
-        f.text(Area(x + 46, y, w - 80, H), label, -14, WHITE);
-        f.glyph(Area(x + w - 31, y + 14, 16, 16), "right", FAINT);
-        return;
     };
-    let agent = s(row, "agent");
-    f.lead_tint = Some(accent(agent));
-    f.logo(Area(x + 13, y + 10, 24, 24), agent, false);
-    let progress = island_progress(row);
-    let show_number = progress.is_some() && counts;
-    let width = w - if show_number { 104 } else { 84 };
     let subtitle = if row["status"] == "running" && !detail {
         task_summary(row)
     } else {
@@ -64,14 +49,40 @@ pub(super) fn capsule(
     let title = if !subtitle.is_empty() {
         subtitle
     } else if draw::theme() == 1 && detail {
-        agent
+        s(row, "agent")
     } else {
         headline(row)
     };
-    let title = title.chars().take(192).collect::<String>()
-        .split_whitespace().collect::<Vec<_>>().join(" ");
+    title.chars().take(192).collect::<String>()
+        .split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn capsule_padding(live: Option<&Value>, counts: bool) -> i32 {
+    if live.is_none() { 80 }
+    else if counts && live.and_then(island_progress).is_some() { 104 }
+    else { 84 }
+}
+
+// The icon, task and trailing status form one pointer target. A running
+// task may show measured progress, never an inferred percentage or timer.
+pub(super) fn capsule(
+    f: &mut Frame, live: Option<&Value>, counts: bool, title: String, wait: usize, detail: bool,
+) {
+    let Area(x, y, w, _) = f.strip;
+    let width = w - capsule_padding(live, counts);
+    let Some(row) = live else {
+        let ink = if wait > 0 { AMBER } else { SKY };
+        f.glyph(Area(x + 14, y + 11, 22, 22), "pulse", ink);
+        f.text(Area(x + 46, y, width, H), title, -14, WHITE);
+        f.glyph(Area(x + w - 31, y + 14, 16, 16), "right", FAINT);
+        return;
+    };
+    let agent = s(row, "agent");
+    f.lead_tint = Some(accent(agent));
+    f.logo(Area(x + 13, y + 10, 24, 24), agent, false);
+    let progress = island_progress(row);
     f.text(Area(x + 47, y, width, H - if progress.is_some() { 4 } else { 0 }),
-        title, if short { 13 } else { 14 }, WHITE);
+        title, if w <= 176 { 13 } else { 14 }, WHITE);
     let (_, glyph, ink, _) = style(s(row, "status")).unwrap_or(("详情", "right", FAINT, BTN));
     if let Some(p) = progress.filter(|_| counts) {
         f.center(Area(x + w - 54, y, 43, H - 2), format!("{p}%"), -12, SKY);
@@ -229,13 +240,14 @@ impl App {
             self.dock = Dock::Taskbar;
             let bar = self.layout(144);
             let mut mini = Frame::with_size(144, 176, H, Area(0, 0, 176, H), None);
-            capsule(&mut mini, Some(row), true, 1, 0, false);
+            let title = capsule_title(Some(row), true, 1, 0, false);
+            capsule(&mut mini, Some(row), true, title, 0, false);
             if mini.hits.iter().any(|(a, _)| a.0 < 0 || a.0 + a.2 > 176)
                 || mini.at(px(144, 90), px(144, 22)).is_none()
                 || (state == "running" && !mini.smoke_named(self.hwnd, "agenthub-taskbar-mini.bmp")) {
                 return smoke_failure();
             }
-            if bar.strip.2 != taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == open)
+            if bar.strip.2 > taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == open)
                 || bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
                 || (state == "running" && !bar.smoke_named(self.hwnd, "agenthub-taskbar.bmp")) {
                 return smoke_failure();

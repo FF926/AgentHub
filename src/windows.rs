@@ -192,6 +192,7 @@ struct PetFrame {
     count: u64,
     numbered: bool,
     sprite: (u8, u8),
+    clip: Option<usize>,
     revision: u64,
 }
 

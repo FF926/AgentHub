@@ -50,6 +50,21 @@ fn caption(dpi: i32, p: POINT) -> bool {
     inside(Area(0, 0, WIDTH, 56)) && !inside(MINIMIZE) && !inside(CLOSE)
 }
 
+unsafe fn pet_timer(hwnd: HWND) {
+    if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 &&
+        (gallery::active() || studio::needs_timer()) {
+        SetTimer(hwnd, gallery::TIMER, 100, None);
+    } else {
+        KillTimer(hwnd, gallery::TIMER);
+    }
+}
+
+unsafe fn close_pets(hwnd: HWND) {
+    KillTimer(hwnd, gallery::TIMER);
+    gallery::close();
+    studio::close();
+}
+
 unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
         // The caption and its two controls live in the same client surface
@@ -73,7 +88,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
             0
         }
         WM_PAINT => { CONTENT.with(|f|f.borrow().paint(hwnd,false)); 0 }
-        WM_CLOSE => { ShowWindow(hwnd,SW_HIDE); 0 }
+        WM_CLOSE => { close_pets(hwnd); ShowWindow(hwnd,SW_HIDE); 0 }
+        WM_SIZE => { pet_timer(hwnd); DefWindowProcW(hwnd,msg,w,l) }
         WM_ERASEBKGND => 1,
         _=>DefWindowProcW(hwnd,msg,w,l)
     }
@@ -161,6 +177,11 @@ impl App {
         DwmSetWindowAttribute(hwnd, 33, &round, size_of::<i32>() as u32);
         DwmSetWindowAttribute(hwnd, 20, &enabled, size_of::<i32>() as u32);
         ShowWindow(hwnd,SW_RESTORE);
+        if self.prefs.tab == 4 && !self.prefs.smoke {
+            gallery::close();
+            studio::open();
+            pet_timer(hwnd);
+        }
         self.paint_settings();
         SetForegroundWindow(hwnd);
     }
@@ -178,15 +199,21 @@ impl App {
     }
     pub(super) unsafe fn preferences_message(&mut self,m:&MSG)->bool {
         if m.message==WM_TIMER && m.wParam==gallery::TIMER {
-            if !gallery::active() || self.prefs.tab!=4 || IsWindowVisible(m.hwnd)==0 || IsIconic(m.hwnd)!=0 {
-                KillTimer(m.hwnd,gallery::TIMER);gallery::close();
-            } else {gallery::tick();self.paint_settings();}
+            if self.prefs.tab!=4 || IsWindowVisible(m.hwnd)==0 || IsIconic(m.hwnd)!=0 {
+                KillTimer(m.hwnd,gallery::TIMER);
+            } else {
+                if gallery::active() {gallery::tick();} else {studio::tick();}
+                self.paint_settings();
+                if !gallery::active() && !studio::needs_timer() {KillTimer(m.hwnd,gallery::TIMER);}
+            }
             return true
         }
-        if self.prefs.tab==4 && gallery::active() && m.message==WM_CHAR && gallery::input(m.wParam as u32) {
+        if self.prefs.tab==4 && m.message==WM_CHAR &&
+            (if gallery::active() { gallery::input(m.wParam as u32) } else { studio::input(m.wParam as u32) }) {
             self.paint_settings();return true
         }
-        if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {ShowWindow(m.hwnd,SW_HIDE);return true}
+        if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {close_pets(m.hwnd);ShowWindow(m.hwnd,SW_HIDE);return true}
+        let mut changed_preview = false;
         let hit=CONTENT.with(|v|{
             let mut f=v.borrow_mut();
             let x=m.lParam as i16 as i32;
@@ -200,6 +227,9 @@ impl App {
                         f.at(x,y)
                     } else {None};
                     f.set_hover(m.hwnd,next);
+                    if self.prefs.tab == 4 && !gallery::active() {
+                        changed_preview = studio::hover(next.map(|i| &f.hits[i].1), self.mode()==kinetics::Mode::Auto);
+                    }
                     None
                 }
                 WM_KEYDOWN if m.wParam==VK_TAB as usize && !f.hits.is_empty() => {
@@ -207,6 +237,9 @@ impl App {
                     let prev=GetKeyState(VK_SHIFT as i32)<0;
                     f.focus=Some(if prev { (f.focus.unwrap_or(0)+count-1)%count }
                         else { f.focus.map_or(0,|i|(i+1)%count) });
+                    if self.prefs.tab == 4 && !gallery::active() {
+                        changed_preview = studio::hover(f.focus.map(|i| &f.hits[i].1), self.mode()==kinetics::Mode::Auto);
+                    }
                     invalidate(m.hwnd);
                     None
                 }
@@ -219,6 +252,10 @@ impl App {
                 _=>None,
             }
         });
+        if changed_preview {
+            pet_timer(m.hwnd);
+            self.paint_settings();
+        }
         if m.message == WM_LBUTTONDOWN {
             self.prefs.pressed = hit;
             if self.prefs.pressed.is_some() { SetCapture(m.hwnd); }
@@ -233,16 +270,31 @@ impl App {
         let Some(c)=hit else{return false};
         match c {
             Cmd::Preference("minimize", _) => { ShowWindow(m.hwnd, SW_MINIMIZE); return true; }
-            Cmd::Preference("close", _) => { ShowWindow(m.hwnd, SW_HIDE); return true; }
-            Cmd::Preference("section",i)=>{gallery::close();self.prefs.tab=i},
+            Cmd::Preference("close", _) => { close_pets(m.hwnd); ShowWindow(m.hwnd, SW_HIDE); return true; }
+            Cmd::Preference("section",i)=>{
+                close_pets(m.hwnd);
+                self.prefs.tab=i;
+                if i==4 && !self.prefs.smoke {studio::open();}
+            }
             Cmd::Preference("gallery",i)=>{
                 self.error.clear();
                 match gallery::command(i){
-                    Ok(true)=>{self.pet_frame=None;self.refresh();}
-                    Err(())=>self.error="无法保存皮肤，请重试".into(),
+                    Ok(true)=>{studio::open();self.pet_frame=None;self.refresh();}
+                    Err(reason)=>self.error=reason.into(),
                     _=>{}
                 }
-                if gallery::active(){SetTimer(m.hwnd,gallery::TIMER,150,None);}
+            }
+            Cmd::Preference("studio",i)=>{
+                self.error.clear();
+                if i == studio::CHOOSE_FILE {
+                    self.pick_pet_sheet(true);
+                } else {
+                    match studio::command(i) {
+                        Ok(true)=>{self.pet_frame=None;self.refresh();}
+                        Err(reason)=>self.error=reason.into(),
+                        _=>{}
+                    }
+                }
             }
             Cmd::Preference("appearance-local",i)=>{
                 self.prefs.values[i/5]=(i%5) as u8;
@@ -255,7 +307,7 @@ impl App {
                 }
                 self.refresh();
             }
-            Cmd::Appearance=>self.prefs.tab=4,
+            Cmd::Appearance=>{ self.prefs.tab=4; if !self.prefs.smoke {studio::open();} },
             Cmd::Notifications=>self.prefs.tab=3,
             Cmd::Display=>self.prefs.tab=1,
             Cmd::Connections=>self.prefs.tab=5,
@@ -265,6 +317,8 @@ impl App {
             }
             other=>self.act(other),
         }
+        if self.prefs.tab == 4 { pet_timer(m.hwnd); }
+        else { close_pets(m.hwnd); }
         self.paint_settings();
         true
     }

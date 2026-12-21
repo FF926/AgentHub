@@ -428,7 +428,7 @@ struct PanelReveal: Shape {
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let band = top && hub.option("notch") == 1 ?
-            TopBand(screen: screen, numbers: hub.snapshot.options.showUsage) : nil
+            TopBand(screen: screen, strip: hub.strip, focused: hub.focusedConversation) : nil
         if panel.hasShadow != (band == nil) { panel.hasShadow = band == nil }
         if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)

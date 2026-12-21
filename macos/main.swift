@@ -481,6 +481,34 @@ private func signalChange() { changes.add(data: 1) }
         print("AgentHub macOS automatic question, mute, keyboard, drafts, queue and stale actions passed")
     }
 
+    private func checkPetClips(_ panel: FloatingPanel) throws {
+        let fail = HubClient.Failure(message: "宠物图集、动作绑定或状态预览校验失败。")
+        let sheet = try CompanionSheet.decode(CompanionSheet.exportData())
+        guard sheet.width == 1536, sheet.height == 1872,
+              PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4],
+              PetMood.current(3) == .working, PetMood.current(4) == .waiting,
+              PetMood.current(7) == .waiting, PetMood.current(5) == .done,
+              PetMood.current(5, celebrating: true) == .celebrate,
+              PetMood.current(0, celebrating: true) == .idle
+        else { throw fail }
+        for row in CompanionSheet.counts.indices {
+            guard let last = CompanionSheet.tile(sheet, row, CompanionSheet.counts[row] - 1),
+                  last.isValid, last.size == NSSize(width: 192, height: 208) else { throw fail }
+        }
+        CompanionSheet.bind(.working, to: 2)
+        CompanionSheet.bind(.working, to: 9)
+        guard CompanionSheet.assignment(.working) == 2,
+              CompanionSheet.row(.waiting) == 6 else { throw fail }
+        CompanionSheet.bind(.working, to: nil)
+        guard CompanionSheet.assignment(.working) == nil else { throw fail }
+        let preferences = NSHostingView(rootView: PetPreferences(hub: hub))
+        preferences.sizingOptions = []
+        panel.contentView = preferences
+        panel.setContentSize(NSSize(width: 548, height: 720))
+        preferences.layoutSubtreeIfNeeded()
+        guard preferences.bounds.width > 0 else { throw fail }
+    }
+
     // In demo mode the Rust bridge keeps all changes to the skin in memory.
     private func checkPet(panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "水獭图层、待办提醒、动效或皮肤校验失败。")
@@ -488,6 +516,7 @@ private func signalChange() { changes.add(data: 1) }
               status.cue == hub.snapshot.requests.first?.request, !status.cue.isEmpty,
               status.count == hub.snapshot.requests.count, status.running == hub.snapshot.running
         else { throw fail }
+        try checkPetClips(panel)
         let resting = PetArtwork.pixels(0, 0)
         guard resting.count == 96 * 96 * 4, resting[3] == 0, resting.contains(255),
               PetArtwork.pixels(4, 0) != resting, PetArtwork.pixels(4, 2) != PetArtwork.pixels(4, 6),
@@ -501,6 +530,12 @@ private func signalChange() { changes.add(data: 1) }
                       running: Int(pose), theme: status.theme, mode: status.mode,
                       name: status.name, revision: status.revision, hasCustom: status.hasCustom)
         }
+        player.update(sample(5, "fresh-completion"), policy: .normal, muted: false)
+        guard player.celebrating else { throw fail }
+        player.update(sample(7, "new-approval"), policy: .normal, muted: false)
+        guard !player.celebrating else { throw fail }
+        player.update(sample(5, "quiet-completion"), policy: .still, muted: false)
+        guard !player.scheduled else { throw fail }
         for pose in UInt8(1)...3 {
             player.update(sample(pose), policy: .normal, muted: false)
             guard player.scheduled else { throw fail }

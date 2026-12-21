@@ -309,7 +309,19 @@ impl App {
             };
         let extent = if empty_strip { 54 } else { extent };
         let capsule = self.dock == Dock::Taskbar;
-        let extent = if capsule { self.band.slot.map_or(taskbar::WIDTH, |s| s.width) } else { extent };
+        // Keep the taskbar title paired with the conversation being read.
+        let selected = match &self.page {
+            Page::Detail(k) if capsule && open => resolve(&self.snapshot, k),
+            _ => None,
+        };
+        let target = selected.or(live);
+        let counts = show_badge(&self.snapshot);
+        let title = capsule.then(|| island::capsule_title(target, counts, running, wait, selected.is_some()));
+        let capacity = self.band.slot.map_or(taskbar::WIDTH, |s| s.width);
+        let extent = if let Some(label) = &title {
+            taskbar::content_width(d, label, if target.is_some() { 14 } else { -14 },
+                                   island::capsule_padding(target, counts), capacity)
+        } else { extent };
         const TIP: i32 = 347;
         let tooltip = self.preview.filter(|_| !open);
         let card = if open {
@@ -348,7 +360,10 @@ impl App {
             };
             let (center, up) = anchor.unwrap_or((width / 2, false));
             let x = |w| if capsule && self.band.slot.is_none() { 0 } else { clamp(center - w / 2, 0, width - w) };
-            let strip = Area(x(extent), if up { MAX_HEIGHT - H } else { 0 }, extent, H);
+            // Explorer anchors the child at the start of the available
+            // slot. Keep that exact origin when the popup takes its place.
+            let start = if capsule && anchor.is_some() { x(capacity) } else { x(extent) };
+            let strip = Area(start, if up { MAX_HEIGHT - H } else { 0 }, extent, H);
             let panel =
                 card.map(|(w, h)| Area(x(w), if up { strip.1 - GAP - h } else { H + GAP }, w, h));
             (strip, panel)
@@ -359,15 +374,9 @@ impl App {
         let height = (strip.1 + strip.3).max(panel.map_or(0, |p| p.1 + p.3));
         let mut f = Frame::with_size(d, width, height, strip, panel);
         f.notch = self.dock == Dock::Top && self.option("notch") == 1;
-        if capsule {
-            // Keep the taskbar label paired with the conversation being read.
-            // Notifications may select a different live row while it is open.
-            let selected = match &self.page {
-                Page::Detail(k) if open => resolve(&self.snapshot, k),
-                _ => None,
-            };
+        if let Some(label) = title {
             f.hit(strip, if selected.is_some() { Cmd::Fold } else { Cmd::Toggle });
-            island::capsule(&mut f, selected.or(live), show_badge(&self.snapshot), running, wait, selected.is_some());
+            island::capsule(&mut f, target, counts, label, wait, selected.is_some());
         } else {
             f.hit(strip, Cmd::Toggle);
             if empty_strip { f.otter(Area(strip.0+(strip.2-28)/2,strip.1+(strip.3-28)/2,28,28)); }
@@ -1885,7 +1894,11 @@ impl App {
             1 => self.display_preferences(&mut f, 174, 4),
             3 => self.notification_settings(&mut f, 174, 4),
             4 if gallery::active() => gallery::paint(&mut f),
-            4 => self.appearance(&mut f, 174, 4),
+            4 if studio::more() => {
+                self.appearance(&mut f, 174, 22);
+                studio::tools(&mut f);
+            }
+            4 => studio::paint(&mut f, self.pet_on, self.mode() == kinetics::Mode::Auto),
             5 => self.connections(&mut f, 174, 4),
             _ => {
                 for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期","弹窗大小","黑曜毛玻璃"].iter().enumerate() {

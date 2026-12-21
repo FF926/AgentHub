@@ -1599,7 +1599,8 @@ private struct Preferences: View {
                         Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8; advancedMotion = true }
                     }.padding().background(Color.card, in: RoundedRectangle(cornerRadius: 13))
                 }
-                if section <= 2 { DisplayChoices(hub: hub, section: section) }
+                if section <= 0 { DisplayChoices(hub: hub, section: 0) }
+                if section < 0 || section == 1 { DisplayChoices(hub: hub, section: 1) }
                 if section < 0 || section == 1 { NoticePreferences(hub: hub) }
                 if section < 0 || section == 2 {
                 Toggle("显示桌面宠物", isOn: $hub.pet)

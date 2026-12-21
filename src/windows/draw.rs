@@ -3,6 +3,9 @@
 use super::*;
 mod inbox;
 pub(super) mod gallery;
+pub(super) mod playback;
+pub(super) mod studio;
+use agenthub::pet::packs::{self, decode_sheet};
 pub(super) mod lake;
 mod rows;
 pub(super) const BASE: u32 = 0x1c1c1e;
@@ -641,6 +644,9 @@ impl Frame {
         self.ops
             .push(Op::Sprite(r, sheet_frame(pose,frame).unwrap_or_else(||agenthub::pet::render(pose, frame))));
     }
+    pub fn clip(&mut self, r: Area, row: usize, frame: u8) {
+        self.ops.push(Op::Sprite(r, playback::pixels(row, frame)));
+    }
     // Both the solid surface and the fractional edge must sample the
     // same endpoint colours, including a leading live activity if present.
     fn meter_hues(&self, area: Area) -> impl DoubleEndedIterator<Item = u32> + '_ {
@@ -1071,7 +1077,7 @@ impl Frame {
 pub(super) unsafe fn font(d: i32, size: i32) -> HFONT {
     make_font(d, size, false)
 }
-unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
+pub(super) unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
     // Keep the interface in the Windows UI family. Request the actual
     // semibold face for headings instead of synthesizing a heavy outline.
     let family = match (latin, size < 0) {
@@ -1967,60 +1973,65 @@ fn bounded_bytes(path:&std::path::Path)->Option<Vec<u8>>{
     (bytes.len()<=16777216).then_some(bytes)
 }
 pub(super) fn reset_sheet(){
-    gallery::set_idle(0);
     if has_sheet(){
+        playback::load(None, None, false);
         if let Some(p)=sheet_path(){let _=std::fs::remove_file(p);}
         SHEET.with(|v|v.borrow_mut().clear());
     }
 }
 pub(super) fn restore_sheet(){
-    gallery::restore_idle();
-    if let Some(p)=sheet_path(){if p.exists(){let _=open_sheet(&p,false);}}
+    if let Some(bytes) = sheet_path().and_then(|p| bounded_bytes(&p)) {
+        if let Some(pixels) = decode_sheet(&bytes) {
+            SHEET.with(|v| *v.borrow_mut() = pixels);
+            playback::load(Some(&bytes), None, true);
+            return;
+        }
+    }
+    playback::load(None, None, false);
 }
-#[cfg(all(target_env="msvc",target_arch="x86_64"))]
-pub(super) fn open_sheet(path:&std::path::Path,save:bool)->Option<()> {
-
+pub(super) fn read_sheet(path:&std::path::Path)->Option<(String,Vec<u8>,Vec<u8>)> {
+    let mut title = path.file_stem()?.to_string_lossy().into_owned();
     let mut bytes=bounded_bytes(path)?;
     if path.extension()?.to_str()?.eq_ignore_ascii_case("json") {
         if bytes.len()>131072{return None}
         let info:Value=serde_json::from_slice(&bytes).ok()?;
+        title = info["displayName"].as_str().or_else(|| info["name"].as_str())
+            .unwrap_or(&title).chars().take(64).collect();
         let name=info["spritesheetPath"].as_str().unwrap_or("spritesheet.webp");
         if name.contains(['/', '\\', ':']) || name.contains(".."){return None}
         bytes=bounded_bytes(&path.with_file_name(name))?;
     }
     let pixels=decode_sheet(&bytes)?;
-    install_sheet(&bytes,pixels,save)
+    Some((title, bytes, pixels))
 }
-#[cfg(all(target_env="msvc",target_arch="x86_64"))]
-fn decode_sheet(bytes:&[u8])->Option<Vec<u8>>{
-    unsafe extern "C" {fn agenthub_decode_sheet(data:*const u8,len:u32,out:*mut u8,capacity:u32)->bool;}
-    let mut pixels=vec![0u8;768*864*4];
-    if !unsafe{agenthub_decode_sheet(bytes.as_ptr(),bytes.len() as u32,pixels.as_mut_ptr(),pixels.len() as u32)}{return None}
-    Some(pixels)
+pub(super) fn create_sheet(name:&str, bytes:&[u8], pixels:Vec<u8>)->Result<(), &'static str> {
+    let pack = packs::create(name, bytes)?;
+    install_sheet(bytes, pixels, &pack)
 }
-#[cfg(not(all(target_env="msvc",target_arch="x86_64")))]
-fn decode_sheet(_:&[u8])->Option<Vec<u8>>{None}
-fn install_sheet(bytes:&[u8],pixels:Vec<u8>,save:bool)->Option<()> {
-    if save {
-        let p=sheet_path()?;
-        std::fs::create_dir_all(p.parent()?).ok()?;
-        std::fs::write(p,bytes).ok()?;
-    }
+fn install_sheet(bytes:&[u8],pixels:Vec<u8>,pack:&packs::Pack)->Result<(), &'static str> {
+    let p=sheet_path().ok_or("找不到本地宠物目录。")?;
+    std::fs::create_dir_all(p.parent().unwrap()).and_then(|_|std::fs::write(p,bytes))
+        .map_err(|_|"无法保存当前宠物。")?;
+    playback::load(Some(bytes), Some(pack), false);
     SHEET.with(|v|*v.borrow_mut()=pixels);
-    Some(())
+    Ok(())
 }
-#[cfg(not(all(target_env="msvc",target_arch="x86_64")))]
-pub(super) fn open_sheet(_:&std::path::Path,_:bool)->Option<()> {None}
 fn sheet_frame(pose:u8,frame:u8)->Option<Vec<u8>>{
     SHEET.with(|v|{
         let data=v.borrow();
         if data.is_empty(){return None}
-        let row=[gallery::idle(),7,1,2,6,4,0,8][pose.min(7) as usize];
+        let row = match pose {
+            1..=3 => playback::clip(1),
+            4 | 7 => playback::clip(2),
+            5 => playback::clip(3),
+            6 => 0,
+            _ => playback::clip(0),
+        };
         tile(&data,row,frame)
     })
 }
 fn tile(data:&[u8],row:usize,frame:u8)->Option<Vec<u8>>{
-        let col=frame.saturating_sub(1) as usize % [6,8,8,4,5,8,6,6,6][row];
+        let col=frame.saturating_sub(1) as usize % playback::FRAMES[row];
         let mut pixels=Vec::with_capacity(96*96*4);
         for y in 0..96 {
             let at=((row*96+y)*768+col*96)*4;

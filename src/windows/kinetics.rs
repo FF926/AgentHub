@@ -55,11 +55,13 @@ impl PetClock {
         true
     }
 
+    pub fn elapsed_ms(&self, now: Instant) -> u128 {
+        self.started.map_or(0, |t| now.saturating_duration_since(t).as_millis())
+    }
+
     /// (pose, frame, milliseconds to next change). None means no wakeup.
     pub fn sample(&self, now: Instant) -> (u8, u8, Option<u32>) {
-        let elapsed = self
-            .started
-            .map_or(0, |t| now.saturating_duration_since(t).as_millis());
+        let elapsed = self.elapsed_ms(now);
         if let Some(action) = self.action {
             let sample =
                 |period: u128, frame: u8| (action, frame, Some((period - elapsed % period) as u32));

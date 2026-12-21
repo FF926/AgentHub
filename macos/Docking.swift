@@ -7,11 +7,14 @@ struct TopBand: Equatable {
     let center: CGFloat
     let gap: CGFloat
     let height: CGFloat
-    let wing: CGFloat
-    let slot: CGFloat
-    var width: CGFloat { gap + 2 * wing }
+    let leftWing, rightWing: CGFloat
+    let statusWidth: CGFloat
+    let split: Int
+    let slots: [CGFloat]
+    var width: CGFloat { leftWing + gap + rightWing }
 
-    init(frame: CGRect, safeTop: CGFloat, leftWidth: CGFloat?, rightWidth: CGFloat?, numbers: Bool) {
+    init(frame: CGRect, safeTop: CGFloat, leftWidth: CGFloat?, rightWidth: CGFloat?,
+         meters: [CGFloat], active: Bool, focus: (agent: CGFloat, status: CGFloat)? = nil) {
         let w = frame.width
         let left = leftWidth ?? 0, right = rightWidth ?? 0
         let camera = w - left - right
@@ -20,19 +23,59 @@ struct TopBand: Equatable {
         // If AppKit temporarily omits either area during a display change,
         // keep a conservative, empty center until both metrics return.
         let reserve = measured ? camera : (hardware ? min(248, w * 0.38) : 0)
-        center = measured ? frame.minX + left + camera / 2 : frame.midX
+        let cameraCenter = measured ? frame.minX + left + camera / 2 : frame.midX
         gap = reserve > 0 ? ceil(reserve) + 12 : 4
         height = safeTop > 0 ? safeTop : 38
-        let room = floor(min(center - frame.minX, frame.maxX - center) - gap / 2)
-        let ideal: CGFloat = numbers ? 216 : 138
-        wing = min(ideal, max(1,room))
-        slot = max(26, floor((wing - 80) / 2))
+        let room = floor(min(cameraCenter - frame.minX, frame.maxX - cameraCenter) - gap / 2)
+        // Split by occupied width, not by provider count. A provider with
+        // no reading still needs only its icon even when numbers are on.
+        let status: CGFloat = active ? 54 : 32
+        statusWidth = status
+        func fit(_ widths: [CGFloat]) -> (Int, CGFloat, CGFloat) {
+            var a = 16 + status
+            var b = widths.reduce(CGFloat(16 + 32)) { $0 + 4 + $1 }
+            var best = (0, a, b)
+            for (index, item) in widths.enumerated() {
+                a += item + 4
+                b -= item + 4
+                if max(a, b) < max(best.1, best.2) { best = (index + 1, a, b) }
+            }
+            return best
+        }
+        if let focus {
+            split = 0
+            slots = []
+            leftWing = min(room, 16 + focus.agent)
+            rightWing = min(room, 16 + focus.status + 4 + 32)
+        } else {
+            var widths = meters
+            var best = fit(widths)
+            if max(best.1, best.2) > room {
+                widths = Array(repeating: 30, count: meters.count)
+                best = fit(widths)
+            }
+            slots = widths
+            split = best.0
+            leftWing = best.1
+            rightWing = best.2
+        }
+        // The empty gap, not the bounding box, is centered on the lens.
+        // An odd number of meters never needs a matching empty slot.
+        center = hardware ? cameraCenter + (rightWing - leftWing) / 2 : frame.midX
     }
 
-    @MainActor init(screen: NSScreen, numbers: Bool) {
+    @MainActor init(screen: NSScreen, strip: StripMetrics, focused: Session?) {
+        let focus = focused.map { row -> (agent: CGFloat, status: CGFloat) in
+            let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            let agent = (row.agent as NSString).size(withAttributes: [.font: font]).width
+            let status = (row.statusTitle as NSString).size(withAttributes: [.font: font]).width
+            return (ceil(agent) + 36, ceil(status) + 36)
+        }
         self.init(frame: screen.frame, safeTop: screen.safeAreaInsets.top,
                   leftWidth: screen.auxiliaryTopLeftArea?.width,
-                  rightWidth: screen.auxiliaryTopRightArea?.width, numbers: numbers)
+                  rightWidth: screen.auxiliaryTopRightArea?.width,
+                  meters: strip.agents.map { strip.showUsage ? $0.stripWidth : 30 },
+                  active: strip.activity != nil, focus: focus)
     }
 
     func frame(in screen: CGRect, cardWidth: CGFloat, extraHeight: CGFloat) -> CGRect {
@@ -83,6 +126,13 @@ struct NotchStrip: View {
     let band: TopBand
 
 
+    private var focused: Session? {
+        // Keep the detail label in its measured slot until the closing
+        // panel has released its frame and can fit the meter row again.
+        if hub.closingHUD, case .detail(let key) = hub.page { return hub.snapshot.find(key) }
+        return hub.focusedConversation
+    }
+
     private var status: some View {
         let state = hub.strip.activity
         return Group {
@@ -99,7 +149,7 @@ struct NotchStrip: View {
                 Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 28,height: 28)
             }
         }
-        .frame(width: 54, height: 34).clipped()
+        .frame(width: band.statusWidth, height: 34).clipped()
         .contentShape(Rectangle())
         .overlay(DragSurface(click: {
             if let state { hub.openIsland(state) } else { hub.openList(nil) }
@@ -115,10 +165,11 @@ struct NotchStrip: View {
 
     var body: some View {
         let agents = hub.strip.agents
-        let split = agents.count / 2
+        let split = min(band.split, agents.count)
+        let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
-                if let row = hub.focusedConversation {
+                if let row = focused {
                     HStack(spacing: 8) {
                         AgentLogo(agent: row.agent, side: 19)
                         Text(row.agent).font(.system(size: 12, weight: .semibold)).lineLimit(1)
@@ -130,29 +181,28 @@ struct NotchStrip: View {
                 } else {
                     status
                     ForEach(Array(agents.prefix(split))) { item in
-                        Quota(hub: hub, item: item, width: band.slot)
+                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
                     }
                 }
             }
-            .padding(.leading, 12).frame(width: band.wing,alignment: .trailing).clipped()
+            .padding(.leading, 16).frame(width: band.leftWing,alignment: .trailing).clipped()
             Color.clear.frame(width: band.gap).allowsHitTesting(false)
             HStack(spacing: 4) {
-                if let row = hub.focusedConversation {
+                if let row = focused {
                     Label(row.statusTitle, systemImage: row.symbol)
                         .font(.system(size: 12, weight: .medium)).foregroundColor(row.tint)
                         .lineLimit(1).padding(.leading, 9)
                 } else {
                     ForEach(Array(agents.dropFirst(split))) { item in
-                        Quota(hub: hub, item: item, width: band.slot)
+                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
                     }
                 }
-                Spacer(minLength: 0)
                 Button { hub.openList(nil) } label: {
                     Image(systemName: "list.bullet").font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.primary.opacity(0.78)).frame(width: 36,height: 26)
+                        .foregroundColor(.primary.opacity(0.78)).frame(width: 32,height: 26)
                 }.buttonStyle(.plain).help("全部智能体")
             }
-            .padding(.trailing, 15).frame(width: band.wing,alignment: .leading).clipped()
+            .padding(.trailing, 16).frame(width: band.rightWing,alignment: .leading).clipped()
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
@@ -177,18 +227,25 @@ enum DockChecks {
             for gap: CGFloat in [0, 180, 226] {
                 let left = (screen.width - gap) / 2 - 3
                 let right = screen.width - left - gap
-                for numbers in [false, true] {
+                let samples: [[CGFloat]] = [[], [30], [30,30], [30,30,30], [30,30,30,30], [73,30,88,30]]
+                var last: CGFloat = 0
+                for meters in samples {
                     let band = TopBand(frame: screen, safeTop: gap > 0 ? 36 : 0,
                                        leftWidth: gap > 0 ? left : nil, rightWidth: gap > 0 ? right : nil,
-                                       numbers: numbers)
+                                       meters: meters, active: false)
+                    guard band.slots == meters, band.width > last,
+                          band.width == band.gap + meters.reduce(CGFloat(96), { $0 + $1 + 4 })
+                    else { throw fail }
+                    last = band.width
                     for extra: CGFloat in [0, 34, 514] {
                         let rect = band.frame(in: screen, cardWidth: extra > 0 ? 560 : 0, extraHeight: extra)
                         guard rect.maxY == screen.maxY, rect.midX == band.center,
-                              screen.contains(rect), band.height == (gap > 0 ? 36 : 38), band.wing >= 2 * band.slot + 80
+                              screen.contains(rect), band.height == (gap > 0 ? 36 : 38)
                         else { throw fail }
                         if gap > 0 {
-                            guard rect.midX - band.gap/2 <= screen.minX + left,
-                                  rect.midX + band.gap/2 >= screen.maxX - right else { throw fail }
+                            let leading = rect.midX - band.width / 2 + band.leftWing
+                            guard leading <= screen.minX + left,
+                                  leading + band.gap >= screen.maxX - right else { throw fail }
                         }
                     }
                 }
@@ -206,8 +263,11 @@ enum DockChecks {
             }
         }
 
+        let strip = hub.strip
         let band = TopBand(frame: CGRect(x:0,y:0,width:1512,height:982), safeTop:37,
-                           leftWidth:666,rightWidth:666,numbers:true)
+                           leftWidth:666,rightWidth:666,
+                           meters:strip.agents.map { strip.showUsage ? $0.stripWidth : 30 },
+                           active:strip.activity != nil)
         guard hub.snapshot.demo, hub.strip.agents.count == 4 else { throw fail }
         let previous = hub.topBand
         defer { hub.topBand = previous }

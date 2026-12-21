@@ -9,7 +9,33 @@ pub(super) const VERIFY: u32 = WM_APP + 152;
 pub(super) const POLL: usize = 0x7145;
 pub(super) const WIDTH: i32 = 276;
 const COMPACT: i32 = 176;
+const MIN_WIDTH: i32 = 152;
 thread_local! { static BAR: RefCell<Frame> = RefCell::new(Frame::default()); }
+
+// Slot.width is available space in Explorer, not a request to fill it.
+// Measure the same font and single-line text as the paint pass, rounding
+// up in small steps so adjacent glyphs don't continuously resize the child.
+pub(super) fn content_width(d: i32, text: &str, font_size: i32, padding: i32, capacity: i32) -> i32 {
+    let mut rect = RECT::default();
+    let mut label = wide(text);
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() { return capacity; }
+        let font = draw::make_font(d, font_size, text.is_ascii());
+        if font.is_null() {
+            DeleteDC(dc);
+            return capacity;
+        }
+        let old = SelectObject(dc, font);
+        DrawTextW(dc, label.as_mut_ptr(), -1, &mut rect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteDC(dc);
+    }
+    let span = ((rect.right - rect.left) * 96 + d - 1) / d;
+    let needed = padding + span + 4;
+    (((needed + 7) / 8) * 8).max(MIN_WIDTH).min(capacity)
+}
 
 fn preference() -> Option<std::path::PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")?;
@@ -75,7 +101,7 @@ fn gap(left: i32, right: i32, width: i32, spans: &[(i32,i32)]) -> Option<i32> {
 // information displayed before moving the whole capsule above the bar.
 fn fit(left: i32, right: i32, dpi: i32, spans: &mut [(i32,i32)]) -> Option<(i32,i32)> {
     spans.sort_unstable();
-    [WIDTH, COMPACT].into_iter().find_map(|width| {
+    [WIDTH, COMPACT, MIN_WIDTH].into_iter().find_map(|width| {
         gap(left, right, px(dpi,width), spans).map(|x| (x,width))
     })
 }
@@ -254,7 +280,8 @@ impl App {
             return;
         }
         let child = self.band.child as HWND;
-        let pt = POINT { x:slot.x+px(slot.dpi,slot.width/2), y:slot.y+px(slot.dpi,22) };
+        let rect = bounds(child);
+        let pt = POINT { x:(rect.left+rect.right)/2, y:(rect.top+rect.bottom)/2 };
         let hit = WindowFromPoint(pt);
         if self.band.valid() && IsWindowVisible(child)!=0 && PtInRect(&bounds(child),pt)!=0 {
             if hit == child {
@@ -300,13 +327,14 @@ impl App {
         }
         let mut frame=self.layout(self.dpi);
         frame.cue=VIEW.with(|v|v.borrow().cue);
-        frame.region(child,1.);
-        BAR.with(|v|{v.replace(frame);});
+        let width = px(frame.dpi,frame.strip.2);
+        let height = px(frame.dpi,frame.strip.3);
+        BAR.with(|v|{v.replace(frame);v.borrow().region(child,1.);});
         SetLayeredWindowAttributes(child,0,self.alpha,LWA_ALPHA);
         if IsWindowVisible(child)==0 {
             self.band.armed=WindowFromPoint(cursor())!=self.hwnd;
         }
-        let ok=SetWindowPos(child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        let ok=SetWindowPos(child,HWND_TOP,0,0,width,height,SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
         PostMessageW(self.hwnd,VERIFY,0,0);
         if ok==0 || IsWindowVisible(child)==0 { return false }
         invalidate(child);
@@ -366,6 +394,15 @@ pub(super) unsafe fn smoke(owner:HWND)->bool {
     if fit(6,1400,96,&mut [(600,950),(0,160)])!=Some((160,WIDTH))
         || fit(6,1100,96,&mut [(0,900)])!=Some((900,COMPACT))
         || fit(6,1100,96,&mut [(0,980)]).is_some() {return false}
+    for dpi in [96, 120, 144, 192] {
+        let idle = content_width(dpi, "AgentHub", -14, 80, WIDTH);
+        let short = content_width(dpi, "Codex", 14, 84, WIDTH);
+        let long = content_width(dpi, "正在整理测试数据并检查所有桌面会话的更新状态", 14, 104, WIDTH);
+        if !(MIN_WIDTH..WIDTH).contains(&idle) || !(MIN_WIDTH..WIDTH).contains(&short)
+            || long != WIDTH || content_width(dpi, "测试状态栏自动缩短", 14, 104, COMPACT) > COMPACT {
+            return false;
+        }
+    }
     let mut band=Band{active:true,..Default::default()};
     let mut at=POINT{x:8,y:2};
     ClientToScreen(owner,&mut at);
@@ -386,6 +423,7 @@ mod tests {
         assert_eq!(fit(6,1400,96,&mut [(600,950),(0,160)]),Some((160,WIDTH)));
         assert_eq!(fit(6,1300,96,&mut [(0,900),(850,1010)]),Some((1010,WIDTH)));
         assert_eq!(fit(6,1100,96,&mut [(0,900)]),Some((900,COMPACT)));
+        assert_eq!(fit(6,1100,96,&mut [(0,940)]),Some((940,MIN_WIDTH)));
         assert_eq!(fit(6,1100,144,&mut [(0,900)]),None);
         assert_eq!(fit(-1600,-150,144,&mut [(-1600,-1270),(-950,-150)]),Some((-1270,COMPACT)));
     }
