@@ -20,7 +20,7 @@ pub(super) const THEMES: [&str;4] = ["湖光", "瓷白", "暮色", "黑曜"];
 const IDS: [&str;4] = ["lake", "porcelain", "twilight", "obsidian"];
 
 fn selected(value: Option<&str>) -> usize {
-    IDS.iter().position(|&id| Some(id) == value.map(str::trim)).unwrap_or(2)
+    IDS.iter().position(|&id| Some(id) == value.map(str::trim)).unwrap_or(3)
 }
 
 fn theme_path() -> Option<std::path::PathBuf> {
@@ -273,7 +273,7 @@ mod theme_tests {
             assert_eq!(selected(Some(id)),i);
         }
         for invalid in [None, Some(""), Some("material"), Some("5")] {
-            assert_eq!(selected(invalid),2);
+            assert_eq!(selected(invalid),3);
         }
     }
 }

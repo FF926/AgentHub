@@ -522,9 +522,9 @@ struct StripMetrics {
         self.activity = activity
         showUsage = labels
         self.limit = limit
-        width = base + items.reduce(CGFloat(0)) { $0 + (labels ? min(limit, $1.stripWidth) : 30) }
+        width = items.isEmpty && activity == nil ? 52 : base + items.reduce(CGFloat(0)) { $0 + (labels ? min(limit, $1.stripWidth) : 30) }
         railWidth = labels ? 112 : 52
-        railHeight = 22 + CGFloat(items.count * 40) + (activity == nil ? 0 : 41)
+        railHeight = 22 + CGFloat(max(1,items.count) * 40) + (activity == nil ? 0 : 41)
     }
 
     func quotaWidth(_ item: AgentInfo, vertical: Bool) -> CGFloat {
@@ -616,7 +616,13 @@ struct Snapshot: Decodable {
     }
     // Stable slots keep familiar apps accessible while quota refreshes or a
     // monitor reconnects. A missing reading has no arc or invented amount.
-    var stripAgents: [AgentInfo] { agents }
+    var stripAgents: [AgentInfo] {
+        agents.filter { item in
+            demo || item.detected == true || item.canStart == true || item.available == true ||
+            item.leading != nil || item.detail != nil || item.price != nil ||
+            sessions.contains { $0.agent == item.agent }
+        }
+    }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }
     }

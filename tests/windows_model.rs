@@ -368,7 +368,7 @@ fn compact_strip_hides_empty_slots_and_shows_only_available_readings() {
     assert_eq!(pill_value(provider(&snapshot, "Codex"), 0), "周 86%");
     assert_eq!(pill_value(provider(&snapshot, "ZCode"), 0), "$3.73");
     assert_eq!(pill_value(provider(&snapshot, "Claude Code"), 0), "");
-    assert_eq!(strip_agents(&json!({}), 0), AGENTS);
+    assert!(strip_agents(&json!({}), 0).is_empty());
 }
 
 #[test]

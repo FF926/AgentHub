@@ -126,10 +126,10 @@ struct ConversationText: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
-        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(theme.rawValue)" {
+        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
             (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:18)
             c.avatars=avatars
-            c.avatarKey="\(agent)-\(petRevision)-\(theme.rawValue)"
+            c.avatarKey="\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
             c.needsStyle=true
             if let layout=(scroll.documentView as? NSTextView)?.layoutManager as? BubbleLayout {
                 layout.logo=avatars ? (AppArtwork.provider(agent) ?? AppArtwork.application) : nil
@@ -153,13 +153,13 @@ struct ConversationText: NSViewRepresentable {
                 let start = i
                 if rows[i].role != "assistant" { visible.append(rows[i]); i += 1; continue }
                 while i < rows.count && rows[i].role == "assistant" { i += 1 }
-                visible.append(rows[i-1])
                 if i-start > 1 {
                     let open = opened.contains(start)
                     let title = (open ? "⌄  收起过程" : "›  查看过程") + " · \(i-start-1) 条"
                     visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))
                     if open { visible.append(contentsOf:rows[start..<(i-1)]) }
                 }
+                visible.append(rows[i-1])
             }
             return visible
         }

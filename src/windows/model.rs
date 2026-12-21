@@ -750,7 +750,7 @@ pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
         .into_iter()
         .filter(|&a| {
             let v = provider(snapshot, a);
-            v["detected"] == true
+            v["detected"] == true || v["available"] == true
                 || v["canStart"] == true
                 || n(v, "sessions") > 0
                 || sessions(snapshot).iter().any(|r| r["agent"] == a)
@@ -758,11 +758,7 @@ pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
                 || !pill_value(v, now).is_empty()
         })
         .collect();
-    if list.is_empty() {
-        AGENTS.to_vec()
-    } else {
-        list
-    }
+    list
 }
 
 /// A log event alone cannot authorize a response. Only a host with a live

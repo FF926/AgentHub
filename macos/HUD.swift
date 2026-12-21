@@ -237,6 +237,9 @@ struct Bar: View {
         if let activity = metrics.activity {
             IslandChip(hub: hub, activity: activity, vertical: vertical)
         }
+        if metrics.agents.isEmpty && metrics.activity == nil {
+            Image(nsImage:hub.icon).resizable().scaledToFit().frame(width:26,height:26)
+        }
         ForEach(metrics.agents) { item in
             Quota(hub: hub, item: item, width: metrics.quotaWidth(item, vertical: vertical))
         }
@@ -521,10 +524,8 @@ private struct ReplyEditor: View {
     }
 
     var body: some View {
-        let edge = RoundedRectangle(cornerRadius: hub.theme == .lake ? 23 : 15, style: .continuous)
-        let flush = hub.theme == .dusk
+        let edge = RoundedRectangle(cornerRadius: 15, style: .continuous)
         return HStack(alignment: .center, spacing: 8) {
-            if flush { Image(systemName: "arrowshape.turn.up.left").foregroundColor(.dim) }
             // Use the same font and inset as the field and stop growing after
             // four lines. Preserve the editor and its IME session on a restyle.
             Text(text.isEmpty ? " " : text + " ")
@@ -562,11 +563,11 @@ private struct ReplyEditor: View {
             .accessibilityLabel(Text(label)).help(label + "  ⌘↩")
             .disabled(!valid || busy).opacity(valid && !busy ? 1 : 0.48)
         }
-        .padding(.leading, flush ? 3 : 11).padding(.trailing, flush ? 3 : 8)
+        .padding(.leading, 11).padding(.trailing, 8)
         .padding(.vertical, 8)
-        .background(flush ? Color.clear : Color.card, in: edge)
+        .background(Color.card, in: edge)
         .overlay(edge.strokeBorder(focused ? Color.sky.opacity(0.7) : Color.primary.opacity(0.11),
-                                   lineWidth: flush ? 0 : 1))
+                                   lineWidth: 1))
     }
 }
 
@@ -754,10 +755,6 @@ private struct Detail: View {
     @State private var copied = false
     @State private var resetCopy: DispatchWorkItem?
 
-    private var sideTitle: Bool {
-        hub.theme == .dusk && !source && hub.panelWidth >= 560 && hub.cardHeight >= 340
-            && (hub.focusedConversation?.history?.last?.text.utf8.count ?? 0) <= 960
-    }
     private func reply(_ row: Session) -> String? {
         row.history?.last { $0.role == "assistant" && !$0.text.isEmpty }?.text
     }
@@ -801,57 +798,18 @@ private struct Detail: View {
     }
 
     private func identity(_ row: Session) -> some View {
-        let lake = hub.theme == .lake
-        let paper = hub.theme == .porcelain
-        let height = lake ? hub.coverHeight : 60
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Tool(system: "chevron.left", text: "返回会话") { hub.open(.list) }
-                if paper {
-                    Text(row.panelTitle)
-                        .font(.system(size: 18, weight: .semibold))
-                        .lineLimit(1).help(row.panelTitle)
-                } else {
-                    if !sideTitle && !lake {
-                        Text(row.panelTitle).font(.system(size:15,weight:.semibold)).lineLimit(1).truncationMode(.tail)
-                    } else if !row.lastUpdate.isEmpty {
-                        Text(row.lastUpdate).monospacedDigit().foregroundColor(.dim).lineLimit(1)
-                    }
-                }
+                Text(row.panelTitle).font(.system(size:15,weight:.semibold))
+                    .lineLimit(1).truncationMode(.tail).help(row.panelTitle)
                 Spacer(minLength: 0)
                 if source { Text("原文").font(.caption).foregroundColor(.dim) }
                 if row.historyLoading == true { ProgressView().controlSize(.small) }
                 actions(row)
             }
-            if lake {
-                Spacer(minLength: 0)
-                Text(row.panelTitle).font(.system(size: 21, weight: .semibold))
-                    .lineLimit(1).help(row.panelTitle).padding(.horizontal, 8)
-            }
         }
-        .padding(.horizontal, 2).padding(.vertical, 11)
-        .frame(height: height)
-    }
-
-    private func contextColumn(_ row: Session) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !row.project.isEmpty && row.project != row.agent {
-                Text(row.project).foregroundColor(.dim).font(.system(size: 12))
-                    .lineLimit(1).truncationMode(.middle).help(row.cwd)
-            }
-            Text(row.panelTitle).font(.system(size: 20, weight: .semibold))
-                .lineLimit(4).lineSpacing(3).help(row.panelTitle)
-            Label(row.statusTitle, systemImage: row.symbol)
-                .font(.system(size: 12, weight: .medium)).foregroundColor(row.tint)
-            if row.total > 0 && row.status == "running" {
-                Text("\(row.step) / \(row.total)").font(.system(size: 24, weight: .medium))
-                    .monospacedDigit()
-                ProgressView(value: Double(max(0, min(row.total, row.step))), total: Double(row.total))
-                    .tint(Color.running)
-            }
-        }
-        .padding(.top, 10).frame(width: 132, alignment: .leading)
-        .padding(.leading, 8)
+        .padding(.horizontal,2).frame(height:60)
     }
 
     private func copyMarkdown(_ row: Session) {
@@ -1128,7 +1086,6 @@ private struct Detail: View {
                             .padding(.horizontal, 8).padding(.bottom, 7)
                     }
                     HStack(alignment: .top, spacing: 15) {
-                        if sideTitle { contextColumn(row) }
                         if showEarlierTurns || (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
                             ConversationPane(hub: hub, row: row, jump: jump, source: source)
                         } else {
@@ -1141,7 +1098,7 @@ private struct Detail: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    if hub.theme == .dusk { Divider() }
+                    Divider()
                     VStack(alignment: .leading, spacing: 7) {
                         if showEarlierTurns && row.pending {
                             Button("返回当前请求") { showEarlierTurns = false }.buttonStyle(Chip(fg: .sky))
@@ -1940,7 +1897,7 @@ private struct Cards: View {
         .padding(.horizontal, displayFooter ? 12 : 15)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
         .background {
-            HubSurface(theme: hub.theme, accent: cardAccent,coverHeight: displayFooter ? 0 : hub.coverHeight)
+            HubSurface(theme: hub.theme, accent: cardAccent,coverHeight: displayFooter ? 0 : 60)
             if case .detail = hub.page, hub.theme == .obsidian, hub.theme.customBase == nil {
                 Color(rgb:0x19191b).opacity(0.94)
             }

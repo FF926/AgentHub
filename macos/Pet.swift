@@ -1,4 +1,53 @@
 import AppKit
+import ImageIO
+
+@MainActor enum CompanionSheet {
+    static let key="AgentHub.selectedSheet"
+    static var revision=0
+    static var image:CGImage? = {
+        guard !CommandLine.arguments.contains("--smoke-test"),
+              let url=UserDefaults.standard.url(forKey:key) else {return nil}
+        return try? read(url)
+    }()
+    static func read(_ url:URL) throws -> CGImage {
+        let bad=CocoaError(.fileReadCorruptFile)
+        func bytes(_ file:URL,_ limit:Int)throws -> Data {
+            let attrs=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+            guard file.isFileURL,attrs.isRegularFile==true,attrs.isSymbolicLink != true,
+                  let size=attrs.fileSize,size>0,size<=limit else {throw bad}
+            return try Data(contentsOf:file)
+        }
+        var sheet=url
+        if url.pathExtension.lowercased()=="json" {
+            guard let info=try JSONSerialization.jsonObject(with:bytes(url,131072)) as? [String:Any] else {throw bad}
+            let name=info["spritesheetPath"] as? String ?? "spritesheet.webp"
+            guard !name.contains("/"),!name.contains("\\"),!name.contains("..") else {throw bad}
+            sheet=url.deletingLastPathComponent().appendingPathComponent(name)
+        }
+        guard ["webp","png"].contains(sheet.pathExtension.lowercased()),
+              let src=CGImageSourceCreateWithData(try bytes(sheet,16777216) as CFData,nil),
+              let meta=CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
+              let w=meta[kCGImagePropertyPixelWidth] as? Int,let h=meta[kCGImagePropertyPixelHeight] as? Int,
+              w%8==0,h%9==0,w>=128,h>=144,w<=3072,h<=3744,
+              let cg=CGImageSourceCreateImageAtIndex(src,0,nil) else {throw bad}
+        return cg
+    }
+    static func select(_ url:URL?) throws {
+        image=try url.map {try read($0)}
+        if let url {UserDefaults.standard.set(url,forKey:key)}
+        else {UserDefaults.standard.removeObject(forKey:key)}
+        revision += 1
+    }
+    static func frame(_ pose:UInt8,_ tick:UInt8)->NSImage? {
+        guard let image else {return nil}
+        let row=[0,7,1,2,3,4,5,6][min(7,Int(pose))]
+        let count=[6,8,8,4,5,8,6,6,6][row]
+        let col=max(0,Int(tick)-1)%count
+        let w=image.width/8,h=image.height/9
+        guard let tile=image.cropping(to:CGRect(x:col*w,y:row*h,width:w,height:h)) else {return nil}
+        return NSImage(cgImage:tile,size:NSSize(width:96,height:96))
+    }
+}
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -80,6 +129,7 @@ enum PetArtwork {
     }
 
     static func image(_ pose: UInt8, _ frame: UInt8) -> NSImage? {
+        if let skin=CompanionSheet.frame(pose,frame) {return skin}
         let data = pixels(pose, frame)
         guard let source = CGDataProvider(data: data as CFData),
               let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -97,6 +147,7 @@ enum PetArtwork {
     @Published private(set) var image: NSImage?
     @Published private(set) var badge = Snapshot.Badge(count: 0, waiting: false)
     @Published private(set) var policy: MotionPolicy = .normal
+    private var sheetRevision = -1
     private var playback: PetPlayback?
     private var active = false
     private var animation: Task<Void, Never>?
@@ -129,7 +180,8 @@ enum PetArtwork {
         let badge = Snapshot.Badge(count: status.count, waiting: status.count > 0)
         if self.badge != badge { self.badge = badge }
         let next = PetPlayback(status, policy: policy, muted: muted)
-        guard !active || next != playback else { return }
+        guard !active || next != playback || sheetRevision != CompanionSheet.revision else { return }
+        sheetRevision=CompanionSheet.revision
         let clip = next.clip(after: playback, resuming: !active)
         let wasResting = sleeping
         stop()
@@ -244,6 +296,25 @@ struct PetPreferences: View {
     @ObservedObject var hub: HubState
     @State private var preview: NSImage?
 
+    @State private var sheetName = UserDefaults.standard.url(forKey:CompanionSheet.key)?.deletingLastPathComponent().lastPathComponent ?? ""
+    private func selectSheet(_ url:URL?) {
+        do {
+            try CompanionSheet.select(url)
+            sheetName=url?.deletingLastPathComponent().lastPathComponent ?? ""
+            preview=PetArtwork.image(0,0)
+            hub.objectWillChange.send()
+            hub.layout()
+        } catch {hub.message="请选择有效的 AgentPet pet.json 或 8×9 PNG/WebP 精灵图。"}
+    }
+    private func chooseSheet() {
+        let panel=NSOpenPanel()
+        panel.title="选择 AgentPet 皮肤 · pet.json 或 8×9 精灵图"
+        panel.allowedContentTypes=[.json,.png,.webP]
+        let root=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agentpet")
+        if FileManager.default.fileExists(atPath:root.path) {panel.directoryURL=root}
+        if panel.runModal() == .OK,let url=panel.url {selectSheet(url)}
+    }
+
     private func importSkin() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
@@ -255,7 +326,7 @@ struct PetPreferences: View {
         panel.allowsMultipleSelection = false
         panel.resolvesAliases = false
         if panel.runModal() == .OK, let url = panel.url, url.isFileURL {
-            _ = hub.perform("petSettings", ["importPath": url.path])
+            if hub.perform("petSettings", ["importPath": url.path]) {selectSheet(nil)}
         }
     }
 
@@ -270,7 +341,7 @@ struct PetPreferences: View {
                     Text("减少动态").tag("reduced")
                 }.pickerStyle(.segmented)
                 Picker("主题", selection: Binding(get: { pet.theme }, set: { value in
-                    _ = hub.perform("petSettings", ["theme": value])
+                    if hub.perform("petSettings", ["theme": value]) {selectSheet(nil)}
                 })) {
                     Text("经典").tag("classic")
                     Text("海洋").tag("ocean")
@@ -284,10 +355,17 @@ struct PetPreferences: View {
                     Text(pet.name).lineLimit(1).help(pet.name)
                     Spacer(minLength: 0)
                     Button("导入皮肤…") { importSkin() }.buttonStyle(Chip(fg: .sky))
-                    Button("恢复默认") { _ = hub.perform("petSettings", ["reset": true]) }
+                    Button("恢复默认") { selectSheet(nil); _ = hub.perform("petSettings", ["reset": true]) }
                         .buttonStyle(Chip())
                         .help("恢复经典主题和自动动效，保留导入的皮肤")
                 }
+                HStack {
+                    Link("AgentPet 皮肤库",destination:URL(string:"https://agentpet.thenightwatcher.online/gallery/")!)
+                    Spacer()
+                    Button("加载本地皮肤…") { chooseSheet() }
+                    if !sheetName.isEmpty { Button("切回内置") {selectSheet(nil)} }
+                }
+                if !sheetName.isEmpty { Text("AgentPet · "+sheetName).foregroundColor(.dim) }
                 Text("自动模式在工作、待回复、待审批和完成提示期间循环动作，闲置 45 秒后休息。低功耗时仅短暂提醒，减少动态时显示静态姿态。")
                     .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 if hub.snapshot.demo {

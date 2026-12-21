@@ -9,8 +9,8 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
     static let storageKey = "appearanceThemeV1"
     static func saved(in defaults: UserDefaults = .standard) -> HubTheme {
-        guard let raw = defaults.object(forKey: storageKey) as? Int else { return .dusk }
-        return HubTheme(rawValue: raw) ?? .dusk
+        guard let raw = defaults.object(forKey: storageKey) as? Int else { return .obsidian }
+        return HubTheme(rawValue: raw) ?? .obsidian
     }
     var name: String {
         switch self {
@@ -50,7 +50,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .obsidian: return Color(rgb: 0xf7f8fa)
         }
     }
-    var detailWidth: CGFloat { self == .dusk ? 586 : 478 }
+    var detailWidth: CGFloat { 478 }
     func detailHeight(width: CGFloat, session: Session) -> CGFloat {
         let concise = session.history?.count == 1 &&
             (session.history?.first?.text.utf8.count ?? 1024) <= 500 && !session.pending
@@ -60,17 +60,9 @@ enum HubTheme: Int, CaseIterable, Identifiable {
             // so that a short summary above a small table stays in view.
             let rows = session.history?.first?.md?.tables?.reduce(0) { $0 + $1.count } ?? 0
             let tableRoom = min(80, CGFloat(rows) * 16)
-            switch self {
-            case .lake: return 448 + max(0, tableRoom - 48)
-            case .porcelain, .obsidian: return 360 + tableRoom
-            case .dusk: return (width < 560 ? 370 : 346) + tableRoom
-            }
+            return 360 + tableRoom
         }
-        switch self {
-        case .lake: return 554
-        case .porcelain, .obsidian: return 450
-        case .dusk: return width < 560 ? 468 : 402
-        }
+        return 450
     }
     var ink: Color {
         if let c = Palette.read(self,"ink") { return Color(nsColor:c) }

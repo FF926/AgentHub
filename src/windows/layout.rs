@@ -181,13 +181,7 @@ fn panel_size(app: &App, count: usize) -> i32 {
         Page::Project(..) => 402,
         Page::Detail(k) => resolve(&app.snapshot, k).map_or(224, |t| {
             if shows_history(app, t) || (t["historyLoading"] == true && !pending(t)) {
-                // Reserve room for artwork without shrinking the transcript.
-                return match draw::theme() {
-                    0 => PANEL_MAX,
-                    3 if draw::lake::custom(3) && !pending(t) => 504,
-                    1 => 468,
-                    _ => 428,
-                };
+                return 468;
             }
             let body = expanded_text_height(&disclosure(t));
             let note = if app.detail_warning(t).is_some() { 28 } else { 0 };
@@ -303,6 +297,7 @@ impl App {
                 (a, label, p, span)
             })
             .collect();
+        let empty_strip = slots.is_empty() && live.is_none();
         let extent = lead
             + if side {
                 16 + slots
@@ -312,6 +307,7 @@ impl App {
             } else {
                 14 + slots.iter().map(|v| 39 + v.3).sum::<i32>()
             };
+        let extent = if empty_strip { 54 } else { extent };
         let capsule = self.dock == Dock::Taskbar;
         let extent = if capsule { self.band.slot.map_or(taskbar::WIDTH, |s| s.width) } else { extent };
         const TIP: i32 = 347;
@@ -374,6 +370,7 @@ impl App {
             island::capsule(&mut f, selected.or(live), show_badge(&self.snapshot), running, wait, selected.is_some());
         } else {
             f.hit(strip, Cmd::Toggle);
+            if empty_strip { f.otter(Area(strip.0+(strip.2-28)/2,strip.1+(strip.3-28)/2,28,28)); }
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);
             }
@@ -1641,23 +1638,8 @@ impl App {
         let editable = can_draft(t);
         let chat = shows_history(self, t);
         let agent = s(t, "agent");
-        let column = draw::theme() == 2 && chat && !pending(t) && !self.chat.source
-            && !local_composer(t) && history(t).last().is_some_and(|message| {
-                if s(message,"text").len() > 960 { return false; }
-                if island_progress(t).is_some() { return true; }
-                let Some(tables) = message["md"]["tables"].as_array() else { return false };
-                let [table] = tables.as_slice() else { return false };
-                table.as_array().is_some_and(|rows| rows.len() <= 5 && rows.first()
-                    .and_then(Value::as_array).is_some_and(|head| head.len() <= 3))
-            });
-        let photo = draw::theme() == 3 && draw::lake::custom(3);
-        let cover = (draw::theme() == 0 || photo) && chat && !pending(t);
-        let head = if !cover { DETAIL_HEAD } else if photo { 128 } else { COVER_HEIGHT };
-        let mut top = y + head;
-        if cover {
-            f.cover = Some(Area(x, y, W, head));
-            f.text(Area(x + 24, top - 53, W - 48, 36), headline(t), -22, WHITE);
-        }
+        let mut top=y+DETAIL_HEAD;
+        if draw::theme()==0 && chat && !pending(t) { f.cover=Some(Area(x,y,W,DETAIL_HEAD)); }
         tool(f, x + W - 51, y + 14, "more", WHITE, Cmd::DetailMenu(key.clone()));
 
         // Hovering a meter temporarily replaces the header only. This leaves
@@ -1677,24 +1659,7 @@ impl App {
             };
             let history_link = pending(t) && !chat && !history(t).is_empty();
             let right = if history_link { 333 } else if !feedback.is_empty() { 358 } else { 423 };
-            if draw::theme() == 1 {
-                f.text(Area(x + 53, y + 12, right - 53, 36), headline(t), -18, WHITE);
-            } else {
-                f.logo(Area(x + 52, y + 16, 28, 28), agent, false);
-                let subtitle = if cover || column || self.dock == Dock::Taskbar {
-                    age(t)
-                } else if headline(t) != agent {
-                    headline(t).to_owned()
-                } else {
-                    String::new()
-                };
-                let label = if subtitle.is_empty() {
-                    agent.to_owned()
-                } else {
-                    format!("{agent}  ·  {subtitle}")
-                };
-                f.text(Area(x + 91, y + 12, right - 91, 36), label, -16, WHITE);
-            }
+            f.text(Area(x + 53, y + 12, right - 53, 36), headline(t), -16, WHITE);
             if history_link {
                 let area = Area(x + 340, y + 14, 84, 32);
                 f.center(area, "历史消息", 13, SKY);
@@ -1714,41 +1679,7 @@ impl App {
         let form = foot - form_height(t, lines);
         if chat {
             let end = if pending(t) { foot - 60 } else { form };
-            // Dusk can pair a short result with its real task identity.
-            // Never derive totals by adding arbitrary Markdown cells.
-            let inset = if column && end-top >= 174 {
-                let left = x+24;
-                let mut yy = top+6;
-                let name = s(t,"project");
-                if !name.is_empty() && name!=headline(t) && name!=agent {
-                    f.text(Area(left,yy,104,22),name,12,FAINT);
-                    yy += 26;
-                }
-                let mut title = headline(t).trim();
-                for line in 0..3 {
-                    if title.is_empty() {break;}
-                    let mut units = 0;
-                    let split = if line==2 {title.len()} else {
-                        title.char_indices().find_map(|(i,ch)| {
-                            units += if ch.is_ascii() {1} else {2};
-                            (units>10 || ch=='\n').then_some(i)
-                        }).unwrap_or(title.len())
-                    };
-                    f.text(Area(left,yy,105,26), &title[..split], -18, WHITE);
-                    title=title[split..].trim_start();
-                    yy+=25;
-                }
-                let (state,ink,_)=status(t);
-                if let Some(value)=island_progress(t) {
-                    f.text(Area(left,yy+8,102,36), format!("{value}%"), -26, WHITE);
-                    f.fill(Area(left,yy+51,90,3),1,BTN);
-                    if value>0 {f.fill(Area(left,yy+51,(90*value/100).max(2),3),1,SKY);}
-                } else {
-                    f.text(Area(left,yy+8,103,23),state,13,ink);
-                }
-                118
-            } else { 0 };
-            f.chat = Some(Area(x + 24 + inset, top, W - 48 - inset, end - top - 16));
+            f.chat = Some(Area(x + 24, top, W - 48, end - top - 16));
             if pending(t) {
                 f.button(
                     Area(x + 326, foot - 52, 137, 34),
@@ -1863,12 +1794,8 @@ impl App {
                     f.hit(link, Cmd::Verify(key.clone()));
                 }
             }
-            let left = if draw::theme() == 2 {
-                f.fill(Area(x + 23, field, W - 46, 1), 0, DIVIDER);
-                f.glyph(Area(x + 24, field + 18, 20, 20), "reply", FAINT);
-                57
-            } else {
-                let radius = if draw::theme() == 0 { 26 } else { 16 };
+            let left = {
+                let radius = 16;
                 f.fill(Area(x + 16, field, W - 32, 52 + extra), radius, BTN);
                 f.fill(Area(x + 17, field + 1, W - 34, 50 + extra), radius - 1, INPUT);
                 34
@@ -1894,7 +1821,7 @@ impl App {
 }
 
 const DETAIL_HEAD: i32 = 64;
-const COVER_HEIGHT: i32 = 162;
+
 fn shows_history(app: &App, t: &Value) -> bool {
     !history(t).is_empty() && (app.reading || !pending(t))
 }

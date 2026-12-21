@@ -620,7 +620,8 @@ private func signalChange() { changes.add(data: 1) }
             renderer.display(scroll, agent:"Codex",rows:[step,message],jump:0)
             guard document.string.contains("查看过程"), !document.string.contains("中间记录"),
                   renderer.textView(document,clickedOnLink:"fold-0",at:0),
-                  document.string.contains("中间记录"),document.string.contains("收起过程") else {throw fail}
+                  document.string.contains("中间记录"),document.string.contains("收起过程"),
+                  (document.string as NSString).range(of:"中间记录").location < (document.string as NSString).range(of:flat.components(separatedBy:" │ ")[0]).location else {throw fail}
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1)
             let anchor = (document.string as NSString).range(of: "东 │ 西")
             guard anchor.location != NSNotFound, document.string.contains("🌏"),
