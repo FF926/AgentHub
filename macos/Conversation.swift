@@ -505,12 +505,13 @@ struct ConversationText: NSViewRepresentable {
             }
             currentAgent = agent
             allRows = rows
+            let oldCollapsed=collapsed
             let rows = folded(allRows)
             let toggled = self.source != source
             let restyle = needsStyle || self.theme != theme || lastInk != theme.transcriptInk
             needsStyle=false
             lastInk = theme.transcriptInk
-            let changed = previous != rows || ((scroll.documentView as? MessageDocument)?.layoutManager as? BubbleLayout)?.footer.compactMapValues({$0.0}) != collapsed
+            let changed = previous != rows || oldCollapsed != collapsed
             guard self.jump != jump || changed || toggled || restyle,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }

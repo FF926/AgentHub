@@ -229,6 +229,12 @@ impl App {
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
             let (sample, frame, delay) = self.motion.pet.sample(now);
+            let (sample,frame,delay)=if draw::has_sheet() && mode==Mode::Auto && !self.motion.smoke && pose!=6 {
+                let ms=if pose==0 {320}else{125};
+                let count=[[6,8,8,4,5,8,6,6,6][gallery::idle()],6,8,8,6,5,6,6][pose as usize];
+                let i=if tick && !changed {self.motion.sprite.1%count+1}else{1};
+                (pose,i,Some(ms))
+            }else{(sample,frame,delay)};
             self.motion.sprite = (sample, frame);
             if let Some(ms) = delay {
                 if SetTimer(self.hwnd, PET_ANIM, ms, None) == 0 {

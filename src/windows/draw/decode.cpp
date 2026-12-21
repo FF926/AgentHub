@@ -95,7 +95,7 @@ extern "C" bool agenthub_decode_sheet(const BYTE *data, UINT bytes, BYTE *out, U
     if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(f.GetAddressOf()))) ||
        FAILED(f->CreateStream(&stream)) ||
        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data),bytes)) ||
-       FAILED(f->CreateDecoderFromStream(stream.Get(),&GUID_VendorMicrosoft,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+       FAILED(f->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder)) ||
        FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
        w<128 || h<144 || w>3072 || h>3744 || w%8 || h%9 ||
        FAILED(f->CreateBitmapScaler(&scaled)) ||

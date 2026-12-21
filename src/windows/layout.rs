@@ -1189,12 +1189,7 @@ impl App {
                 },
             );
         }
-        let hint = if pet["hasCustom"] == true {
-            "导入新文件将替换已有的自定义主题。"
-        } else {
-            "AgentPet · pet.json / PNG / WebP"
-        };
-        f.text(Area(x + 20, y + 246, 302, 32), hint, 13, FAINT);
+        f.button(Area(x+20,y+246,302,32),"浏览 AgentPet 皮肤库",SKY,TILE,Cmd::Preference("gallery",0));
         f.button(
             Area(x + 336, y + 246, 128, 32),
             "导入主题…",
@@ -1891,6 +1886,7 @@ impl App {
             0 => self.settings(&mut f, 174, 4),
             1 => self.display_preferences(&mut f, 174, 4),
             3 => self.notification_settings(&mut f, 174, 4),
+            4 if gallery::active() => gallery::paint(&mut f),
             4 => self.appearance(&mut f, 174, 4),
             5 => self.connections(&mut f, 174, 4),
             _ => {

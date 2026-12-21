@@ -131,6 +131,7 @@ struct Span {
     start: i32,
     fold: Option<u64>,
     time_end: i32,
+    epoch:u64,
     mine: bool,
     key: u64,
 }
@@ -190,7 +191,7 @@ fn project(
                 let key=fingerprint(row) ^ (i as u64).rotate_left(32);
                 let expanded=opened.contains(&key);
                 fold=Some(key);
-                label=format!("{} · {count} 条",if expanded {"⌄ 收起过程"}else{"› 展开过程"});
+                if expanded {label=format!("⌄ 收起过程 · {count} 条");}
                 if !expanded {skip=last_end-1;}
             }
         }
@@ -223,10 +224,11 @@ fn project(
             start,
             fold,
             time_end: text.len() as i32,
+            epoch:row["at"].as_f64().unwrap_or_default() as u64,
             mine,
             key: fingerprint(row),
         });
-        if fold.is_some(){text.extend(br);}
+        if !label.is_empty(){text.extend(br);}
         let base = text.len();
         let mut was_cr = false;
         for unit in body.encode_utf16() {
@@ -287,11 +289,35 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
 }
 
 thread_local! {
+    static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
     static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool,i32)>>=const {RefCell::new(None)};
+}
+unsafe fn local_stamp(epoch:u64)->String{
+    #[link(name="kernel32")]
+    extern "system" {
+        fn FileTimeToLocalFileTime(src:*const FILETIME,dst:*mut FILETIME)->i32;
+        fn FileTimeToSystemTime(src:*const FILETIME,dst:*mut SYSTEMTIME)->i32;
+    }
+    if epoch==0 || epoch>253402300799{return String::new()}
+    let ticks=(epoch+11644473600)*10000000;
+    let utc=FILETIME{dwLowDateTime:ticks as u32,dwHighDateTime:(ticks>>32) as u32};
+    let mut file=FILETIME::default();
+    let mut t=SYSTEMTIME::default();
+    if FileTimeToLocalFileTime(&utc,&mut file)==0 || FileTimeToSystemTime(&file,&mut t)==0{return String::new()}
+    format!("{:02}/{:02}  {:02}:{:02}",t.wMonth,t.wDay,t.wHour,t.wMinute)
 }
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
     let result=DefSubclassProc(hwnd,msg,w,l);
+    if msg==WM_MOUSEMOVE {
+        let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
+        TrackMouseEvent(&mut track);
+        invalidate(hwnd);
+    }
+    if msg==WM_MOUSELEAVE {invalidate(hwnd)}
     if msg!=WM_PAINT {return result}
+    HINT.set(None);
+    let mut mouse=cursor();
+    ScreenToClient(hwnd,&mut mouse);
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
         let Some((spans,agent,dpi,icons,len))=state.as_ref() else{return};
@@ -305,7 +331,7 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
             p
         };
         for (i,item) in spans.iter().enumerate(){
-            let start=if item.fold.is_some(){item.time_end+1}else{item.start};
+            let start=if item.time_end>item.start{item.time_end+1}else{item.start};
             let end=spans.get(i+1).map_or(*len,|next|next.start-2);
             if end<=start {continue}
             let a=point(start);
@@ -320,7 +346,24 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
                 else {right=(b.x+px(*dpi,26)).min(client.right)}
             }
             draw::message_surface(dc,RECT{left,top:a.y-px(*dpi,5),right,bottom:b.y+px(*dpi,24)},*dpi,item.mine);
-            if *icons && a.y>=-px(*dpi,28) {
+            let bottom=b.y+px(*dpi,24);
+            if mouse.x>=0 && mouse.x<client.right && mouse.y>=a.y-px(*dpi,5) && mouse.y<bottom+px(*dpi,18) {
+                let mut line=local_stamp(item.epoch);
+                if let Some(key)=item.fold.filter(|_|item.time_end==item.start) {
+                    line=format!("› 查看过程    {line}");
+                    HINT.set(Some((left,bottom,left+px(*dpi,72),bottom+px(*dpi,18),key)));
+                }
+                if !line.is_empty(){
+                    let mut r=RECT{left:if item.mine {0}else{left},right:if item.mine {right}else{client.right},top:bottom,bottom:bottom+px(*dpi,17)};
+                    let small=draw::font(*dpi,11);
+                    let old=SelectObject(dc,small);
+                    SetBkMode(dc,TRANSPARENT as i32);
+                    SetTextColor(dc,rgb(themed(FAINT)));
+                    DrawTextW(dc,wide(&line).as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|if item.mine{DT_RIGHT}else{DT_LEFT});
+                    SelectObject(dc,old);DeleteObject(small);
+                }
+            }
+            if *icons && (item.mine || i==0 || spans[i-1].mine) && a.y>=-px(*dpi,28) {
                 draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,28)}else{0},a.y,*dpi,item.mine,agent);
             }
         }
@@ -449,6 +492,11 @@ impl Chat {
     }
     pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
         let pt=POINT{x:l as i16 as i32,y:(l>>16) as i16 as i32};
+        if let Some((x,y,r,b,key))=HINT.get(){
+            if pt.x>=x && pt.x<r && pt.y>=y && pt.y<b && self.spans.iter().any(|p|p.fold==Some(key)){
+                HINT.set(None);self.opened.push(key);return true
+            }
+        }
         let at=if self.rich {SendMessageW(self.hwnd,WM_USER+39,0,&pt as *const _ as isize) as i32}
             else {(SendMessageW(self.hwnd,0x00d7,0,l)&65535) as i32};
         let Some(p)=self.spans.iter().find(|p|p.fold.is_some() && at>=p.start && at<p.time_end) else{return false};
@@ -513,7 +561,8 @@ impl Chat {
         let [a, b] = range;
         let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2-if icons {80}else{48});
+        let (mut content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2-if icons {80}else{48});
+        if self.rich && !spans.is_empty(){content.insert(content.len()-1,13);}
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
         SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
@@ -545,7 +594,7 @@ impl Chat {
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 };
                 SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
-                if p.fold.is_some() {
+                if p.time_end>p.start {
                     self.select(p.start,p.time_end);
                     self.format(SCF_SELECTION,SKY,190,true);
                 }
@@ -564,7 +613,7 @@ impl Chat {
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
-        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons,self.text_len)));
+        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons,self.text_len-if self.rich && !spans.is_empty(){1}else{0})));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -681,10 +730,11 @@ mod tests {
                   json!({"role":"assistant","text":"步骤乙"}),json!({"role":"assistant","text":"答案"})];
         let (v,spans,_,_)=project(&rows,&[],true,false,420);
         let body=String::from_utf16(&v).unwrap();
+        assert!(!body.contains("过程"));
         assert!(body.contains("问题") && body.contains("答案") && !body.contains("步骤"));
         let (v,_,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420);
         let body=String::from_utf16(&v).unwrap();
-        assert!(body.contains("步骤甲") && body.contains("步骤乙") && body.contains("答案"));
+        assert!(body.find("步骤甲").unwrap()<body.find("步骤乙").unwrap() && body.find("步骤乙").unwrap()<body.find("答案").unwrap());
     }
     #[test]
     fn tables_follow_the_viewport_and_keep_the_original_source() {

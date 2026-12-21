@@ -4,6 +4,7 @@ import ImageIO
 @MainActor enum CompanionSheet {
     static let key="AgentHub.selectedSheet"
     static var revision=0
+    static var idle:Int {min(8,max(0,UserDefaults.standard.integer(forKey:"AgentHub.idleRow")))}
     static var image:CGImage? = {
         guard !CommandLine.arguments.contains("--smoke-test"),
               let url=UserDefaults.standard.url(forKey:key) else {return nil}
@@ -40,7 +41,7 @@ import ImageIO
     }
     static func frame(_ pose:UInt8,_ tick:UInt8)->NSImage? {
         guard let image else {return nil}
-        let row=[0,7,1,2,6,4,0,8][min(7,Int(pose))]
+        let row=[idle,7,1,2,6,4,0,8][min(7,Int(pose))]
         return tile(image,row,max(0,Int(tick)-1))
     }
     static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
@@ -193,7 +194,7 @@ enum PetArtwork {
         if self.policy != policy { self.policy = policy }
         if wasResting && next.pose == 0 { rest(); return }
         if CompanionSheet.image != nil && policy == .normal && (!muted || (1...3).contains(next.pose)) {
-            let count=[6,6,8,8,6,5,6,6][min(7,Int(next.pose))]
+            let count=[[6,8,8,4,5,8,6,6,6][CompanionSheet.idle],6,8,8,6,5,6,6][min(7,Int(next.pose))]
             play(next.pose,frames:Array(1...UInt8(count)))
         } else { play(clip.pose, frames: clip.frames) }
         if next.pose == 0 { armSleep() }
@@ -244,7 +245,12 @@ enum PetArtwork {
 
     func wake() {
         guard active, playback?.pose == 0 else { return }
-        if sleeping { sleeping = false; paint(0) }
+        if sleeping {
+            sleeping = false
+            if CompanionSheet.image != nil && policy == .normal {
+                play(0,frames:Array(1...UInt8([6,8,8,4,5,8,6,6,6][CompanionSheet.idle])))
+            } else {paint(0)}
+        }
         armSleep()
     }
 }
@@ -403,6 +409,7 @@ private struct SkinGallery:View {
     @State private var query=""
     @State private var page=0
     @State private var action=0
+    @State private var pin=false
     @State private var error=false
     @State private var retry=0
     var body:some View {
@@ -418,14 +425,18 @@ private struct SkinGallery:View {
             else if matches.isEmpty {Text("没有找到相关皮肤")}
             LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:12) {
                 ForEach(Array(matches.dropFirst(page*6).prefix(6))) {item in
-                    GalleryTile(item:item,action:action,apply:apply).id(item.slug)
+                    GalleryTile(item:item,action:action){url in
+                        UserDefaults.standard.set(pin ? action : 0,forKey:"AgentHub.idleRow")
+                        apply(url)
+                    }.id(item.slug)
                 }
             }
             Spacer()
+            Toggle("将当前预览动作设为闲置动作",isOn:$pin)
             HStack {Button("上一页"){page-=1}.disabled(page==0);Spacer()
                 Text("\(page+1) / \(max(1,(matches.count+5)/6))").foregroundColor(.secondary)
                 Spacer();Button("下一页"){page+=1}.disabled((page+1)*6>=matches.count)}
-        }.padding(20).frame(width:570,height:540)
+        }.padding(20).frame(width:570,height:580)
         .task(id:retry){
             struct Catalog:Decodable {let pets:[GalleryItem]}
             do {

@@ -177,6 +177,15 @@ impl App {
         invalidate(hwnd);
     }
     pub(super) unsafe fn preferences_message(&mut self,m:&MSG)->bool {
+        if m.message==WM_TIMER && m.wParam==gallery::TIMER {
+            if !gallery::active() || self.prefs.tab!=4 || IsWindowVisible(m.hwnd)==0 || IsIconic(m.hwnd)!=0 {
+                KillTimer(m.hwnd,gallery::TIMER);gallery::close();
+            } else {gallery::tick();self.paint_settings();}
+            return true
+        }
+        if self.prefs.tab==4 && gallery::active() && m.message==WM_CHAR && gallery::input(m.wParam as u32) {
+            self.paint_settings();return true
+        }
         if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {ShowWindow(m.hwnd,SW_HIDE);return true}
         let hit=CONTENT.with(|v|{
             let mut f=v.borrow_mut();
@@ -225,7 +234,16 @@ impl App {
         match c {
             Cmd::Preference("minimize", _) => { ShowWindow(m.hwnd, SW_MINIMIZE); return true; }
             Cmd::Preference("close", _) => { ShowWindow(m.hwnd, SW_HIDE); return true; }
-            Cmd::Preference("section",i)=>self.prefs.tab=i,
+            Cmd::Preference("section",i)=>{gallery::close();self.prefs.tab=i},
+            Cmd::Preference("gallery",i)=>{
+                self.error.clear();
+                match gallery::command(i){
+                    Ok(true)=>{self.pet_frame=None;self.refresh();}
+                    Err(())=>self.error="无法保存皮肤，请重试".into(),
+                    _=>{}
+                }
+                if gallery::active(){SetTimer(m.hwnd,gallery::TIMER,150,None);}
+            }
             Cmd::Preference("appearance-local",i)=>{
                 self.prefs.values[i/5]=(i%5) as u8;
                 if !self.prefs.smoke {
