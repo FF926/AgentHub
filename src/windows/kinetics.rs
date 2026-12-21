@@ -2,6 +2,8 @@
 //! skips missed frames instead of queuing redraws or extending the animation.
 use std::time::Instant;
 
+pub(crate) const SLEEP_AFTER_MS: u128 = 45_000;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Mode {
     #[default]
@@ -76,8 +78,8 @@ impl PetClock {
             }
         }
         match self.base {
-            0 if elapsed >= 45_000 => (6, 0, None),
-            0 => (0, 0, Some((45_000 - elapsed) as u32)),
+            0 if elapsed >= SLEEP_AFTER_MS => (6, 0, None),
+            0 => (0, 0, Some((SLEEP_AFTER_MS - elapsed) as u32)),
             pose => (pose, 0, None),
         }
     }

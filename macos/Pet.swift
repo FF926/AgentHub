@@ -4,15 +4,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum PetMood: Int, CaseIterable {
-    case idle, working, waiting, done, celebrate
-    var title: String { ["空闲", "进行中", "等待中", "完成", "庆祝"][rawValue] }
-    var defaultClip: Int { [0, 7, 6, 3, 4][rawValue] }
+    // The first five raw values are persisted in existing per-pet preferences.
+    case idle, working, waiting, done, celebrate, sleep, upgrade
+    var title: String { ["空闲", "进行中", "等待中", "完成", "庆祝", "睡眠", "升级"][rawValue] }
+    var defaultClip: Int { [0, 7, 6, 3, 4, 0, 4][rawValue] }
 
     static func current(_ pose: UInt8, celebrating: Bool = false) -> PetMood {
         switch pose {
         case 1...3: return .working
         case 4, 7: return .waiting
         case 5: return celebrating ? .celebrate : .done
+        case 6: return .sleep
         default: return .idle
         }
     }
@@ -22,6 +24,7 @@ enum PetMood: Int, CaseIterable {
     static let key="AgentHub.selectedSheet"
     static var revision=0
     static let counts = [6,8,8,4,5,8,6,6,6]
+    static let sheetNames = ["待机", "向右跑", "向左跑", "挥手", "跳跃", "失败", "等待", "工作", "审核"]
     static let characters = ["水獭", "大肥鱼", "小码", "橘团", "双星"]
     private static var character = -1
     private static var preferenceKey: String {
@@ -45,6 +48,12 @@ enum PetMood: Int, CaseIterable {
 
     static func row(_ mood: PetMood) -> Int {
         bindings[String(mood.rawValue)] ?? mood.defaultClip
+    }
+
+    static var animatedSleep: Bool { bindings[String(PetMood.sleep.rawValue)] != nil }
+    static func selectedRow(_ mood: PetMood) -> Int? {
+        if mood == .sleep && image == nil && !animatedSleep { return nil }
+        return row(mood)
     }
 
     static func bind(_ mood: PetMood, to index: Int?) {
@@ -113,13 +122,11 @@ enum PetMood: Int, CaseIterable {
     }
 
     static func nativeClip(_ row: Int, tick: Int) -> NSImage? {
-        let pose = UInt8([0,1,2,5,5,7,4,3,6][row])
-        let col = tick % counts[row]
-        return PetArtwork.native(pose, UInt8(1 + col * (row == 4 ? 2 : 1) % 12))
+        PetArtwork.nativeClip(UInt8(row), UInt8(tick % counts[row]))
     }
 
     static func assignment(_ mood: PetMood) -> Int? {
-        if image != nil || mood == .celebrate || mood == .done { return row(mood) }
+        if image != nil || [PetMood.celebrate, .done, .sleep, .upgrade].contains(mood) { return selectedRow(mood) }
         return bindings[String(mood.rawValue)]
     }
     static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
@@ -236,14 +243,26 @@ enum PetArtwork {
 
     static func image(_ pose: UInt8, _ frame: UInt8, celebrating: Bool = false) -> NSImage? {
         let mood = PetMood.current(pose, celebrating: celebrating)
-        if let row = CompanionSheet.assignment(mood), pose != 6 || CompanionSheet.image != nil {
+        if let row = CompanionSheet.assignment(mood) {
             return CompanionSheet.clip(row, tick: max(0, Int(frame) - 1))
         }
         return native(pose, frame)
     }
 
     static func native(_ pose: UInt8, _ frame: UInt8) -> NSImage? {
-        let data = pixels(pose, frame)
+        makeImage(pixels(pose, frame))
+    }
+
+    static func nativeClip(_ row: UInt8, _ tick: UInt8) -> NSImage? {
+        var data = Data(count: side * side * 4)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            guard let rgba = bytes.bindMemory(to: UInt8.self).baseAddress else { return }
+            hub_pet_clip(row, tick, rgba)
+        }
+        return makeImage(data)
+    }
+
+    private static func makeImage(_ data: Data) -> NSImage? {
         guard let source = CGDataProvider(data: data as CFData),
               let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
                                bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -267,20 +286,25 @@ enum PetArtwork {
     private var sleep: Task<Void, Never>?
     private var celebration: Task<Void, Never>?
     private var celebrateUntil: UInt64 = 0
+    private var lastCompletion: String?
     private var frames: [UInt8: NSImage] = [:]
     private(set) var sleeping = false
     private(set) var rendered = 0
     var celebrating: Bool { celebration != nil }
     var scheduled: Bool { animation != nil || sleep != nil || celebrating }
 
+    private func cancelAnimation() {
+        animation?.cancel()
+        animation = nil
+        frames.removeAll()
+    }
+
     func stop() {
         celebration?.cancel()
         celebration = nil
-        animation?.cancel()
+        cancelAnimation()
         sleep?.cancel()
-        animation = nil
         sleep = nil
-        frames.removeAll()
         active = false
         sleeping = false
     }
@@ -288,7 +312,7 @@ enum PetArtwork {
     private func paint(_ pose: UInt8, _ frame: UInt8 = 0) {
         // Cache at most one 12-frame action, invalidated on any pose, skin
         // or policy change. Never re-rasterize a repeating cycle.
-        let next = frames[frame] ?? PetArtwork.image(pose, frame, celebrating: celebration != nil)
+        let next = frames[frame] ?? PetArtwork.image(pose, frame, celebrating: celebrating)
         if policy == .normal && frame != 0 { frames[frame] = next }
         image = next
         rendered &+= 1
@@ -303,9 +327,13 @@ enum PetArtwork {
         sheetRevision=CompanionSheet.revision
         let clip = next.clip(after: playback, resuming: !active || changedSheet)
         let now = DispatchTime.now().uptimeNanoseconds
-        if next.pose != 5 || next.cue.isEmpty || policy != .normal || muted {
+        // Consuming muted cues keeps old celebrations from replaying on settings changes.
+        let confirmed = next.pose == 5 && !next.cue.isEmpty
+        let fresh = confirmed && next.cue != lastCompletion
+        if confirmed { lastCompletion = next.cue }
+        if !confirmed || policy != .normal || muted {
             celebrateUntil = 0
-        } else if next.cue != playback?.cue || playback?.pose != 5 {
+        } else if fresh {
             celebrateUntil = now + 3_000_000_000
         }
         let wasResting = sleeping
@@ -319,9 +347,7 @@ enum PetArtwork {
             celebration = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: remaining) } catch { return }
                 guard !Task.isCancelled, let self else { return }
-                self.animation?.cancel()
-                self.animation = nil
-                self.frames.removeAll()
+                self.cancelAnimation()
                 self.celebration = nil
                 self.begin(next, fallback: self.policy.frames(pose: 5))
             }
@@ -331,7 +357,7 @@ enum PetArtwork {
     }
 
     private func begin(_ next: PetPlayback, fallback: [UInt8]) {
-        let mood = PetMood.current(next.pose, celebrating: celebration != nil)
+        let mood = PetMood.current(next.pose, celebrating: celebrating)
         let activeCue = (1...3).contains(next.pose) || next.pose == 0 || (!next.muted && !next.cue.isEmpty)
         if let row = CompanionSheet.assignment(mood), policy == .normal, activeCue {
             let count = CompanionSheet.counts[row]
@@ -344,7 +370,8 @@ enum PetArtwork {
         paint(pose, first)
         let start = DispatchTime.now().uptimeNanoseconds
         let timing = policy
-        let period:UInt64 = CompanionSheet.image == nil ? timing.period : (pose==0 ? 320_000_000 : 125_000_000)
+        let period: UInt64 = pose == 6 ? 500_000_000 :
+            (CompanionSheet.image == nil ? timing.period : (pose == 0 ? 320_000_000 : 125_000_000))
         animation = Task { @MainActor [weak self] in
             // A delayed frame never causes a backlog on the main thread.
             var painted = 0
@@ -374,17 +401,20 @@ enum PetArtwork {
 
     func rest() {
         guard active, playback?.pose == 0, !sleeping else { return }
-        animation?.cancel()
-        animation = nil
+        cancelAnimation()
         sleep?.cancel()
         sleep = nil
         sleeping = true
-        paint(6)
+        let row = CompanionSheet.row(.sleep)
+        if policy == .normal && CompanionSheet.animatedSleep {
+            play(6, frames: Array(1...UInt8(CompanionSheet.counts[row])))
+        } else { paint(6) }
     }
 
     func wake() {
         guard active, playback?.pose == 0 else { return }
         if sleeping {
+            cancelAnimation()
             sleeping = false
             if let playback { begin(playback, fallback: []) }
         }
@@ -492,6 +522,7 @@ private struct PetThumbnail: View {
 private struct ClipPreview: View {
     let index: Int
     let playing: Bool
+    var sleeping = false
     @Environment(\.accessibilityReduceMotion) private var reduce
     @ViewBuilder private func frame(_ tick: Int) -> some View {
         if let image = CompanionSheet.clip(index, tick: tick) {
@@ -501,8 +532,9 @@ private struct ClipPreview: View {
     var body: some View {
         Group {
             if playing && !reduce {
-                TimelineView(.periodic(from: .now, by: 0.125)) { time in
-                    frame(Int(time.date.timeIntervalSince1970 * 8))
+                let interval = sleeping ? 0.5 : 0.125
+                TimelineView(.periodic(from: .now, by: interval)) { time in
+                    frame(Int(time.date.timeIntervalSince1970 / interval))
                 }
             } else { frame(0) }
         }
@@ -513,9 +545,13 @@ private struct ClipPreview: View {
 @MainActor
 private struct LivePetPreview: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var mood = PetMood.idle
+    @State private var mood: PetMood
     @State private var cycle = true
-    private let sequence: [PetMood] = [.idle, .working, .waiting, .celebrate, .done]
+    private let sequence: [PetMood] = [.idle, .working, .waiting, .celebrate, .done, .sleep, .upgrade]
+
+    init(initial: PetMood) {
+        _mood = State(initialValue: initial)
+    }
 
     var body: some View {
         VStack(spacing: 18) {
@@ -524,17 +560,25 @@ private struct LivePetPreview: View {
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            ClipPreview(index: CompanionSheet.row(mood), playing: true)
-                .frame(width: 138, height: 138)
+            VStack(spacing: 6) {
+                if let row = CompanionSheet.selectedRow(mood) {
+                    ClipPreview(index: row, playing: mood != .sleep || CompanionSheet.animatedSleep, sleeping: mood == .sleep)
+                        .frame(width: 138, height: 138)
+                    Text(CompanionSheet.sheetNames[row]).font(.callout).foregroundColor(.dim)
+                } else if let still = PetArtwork.native(6, 0) {
+                    Image(nsImage: still).resizable().interpolation(.none).scaledToFit().frame(width: 138, height: 138)
+                    Text("睡眠").font(.callout).foregroundColor(.dim)
+                }
+            }
             Picker("模拟状态", selection: Binding(get: { mood }, set: { mood = $0; cycle = false })) {
-                ForEach(sequence, id: \.self) { item in Text(item.title).tag(item) }
+                ForEach(PetMood.allCases, id: \.self) { item in Text(item.title).tag(item) }
             }.pickerStyle(.segmented).labelsHidden()
             HStack {
                 Toggle("自动演示", isOn: $cycle).toggleStyle(.switch)
                 Spacer()
                 Text("仅在此处模拟，不发送请求。").font(.caption).foregroundColor(.dim)
             }
-        }.padding(20).frame(width: 440)
+        }.padding(20).frame(width: 506)
         .task(id: cycle) {
             guard cycle else { return }
             while !Task.isCancelled {
@@ -724,7 +768,7 @@ struct PetPreferences: View {
         VStack(alignment: .leading, spacing: 10) {
             Picker("状态", selection: $mood) {
                 ForEach(PetMood.allCases, id: \.self) { item in Text(item.title).tag(item) }
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 398)
+            }.pickerStyle(.segmented).labelsHidden()
             HStack {
                 Text("悬停预览，点击为「\(mood.title)」指定动作。")
                     .font(.caption).foregroundColor(.dim)
@@ -734,11 +778,11 @@ struct PetPreferences: View {
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 73), spacing: 9)], spacing: 9) {
                 ForEach(CompanionSheet.counts.indices, id: \.self) { index in
-                    PetChoice(title: "剪辑 \(index + 1)", selected: CompanionSheet.row(mood) == index, action: {
+                    PetChoice(title: CompanionSheet.sheetNames[index], selected: CompanionSheet.selectedRow(mood) == index, action: {
                         CompanionSheet.bind(mood, to: index)
                         redraw()
                     }) { hovering in
-                        ClipPreview(index: index, playing: hovering)
+                        ClipPreview(index: index, playing: hovering, sleeping: mood == .sleep)
                     }
                 }
             }.id(CompanionSheet.revision)
@@ -787,7 +831,8 @@ struct PetPreferences: View {
                 HStack {
                     Button { modal = .preview } label: { Label("实时预览", systemImage: "sparkles") }
                         .buttonStyle(.borderedProminent)
-                    Text("模拟任务状态与完成时的庆祝动作").font(.callout).foregroundColor(.dim)
+                    Text(mood == .upgrade ? "升级动作仅在预览中播放。" : "从当前状态开始预览，空闲 45 秒后入睡。")
+                        .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
                 options(pet)
@@ -796,7 +841,7 @@ struct PetPreferences: View {
                 switch item {
                 case .gallery: SkinGallery { pack, pin in select(pack, idle: pin) }
                 case .create: CreatePet { select($0) }
-                case .preview: LivePetPreview()
+                case .preview: LivePetPreview(initial: mood)
                 }
             }
         }
@@ -825,7 +870,7 @@ private struct GalleryItem:Decodable,Identifiable {
             HStack {Text("AgentPet 皮肤库").font(.title2.bold()); Spacer(); Button("关闭"){dismiss()} }
             TextField("搜索名称",text:$query).onChange(of:query){_ in page=0}
             Picker("动作",selection:$action){
-                ForEach(Array(["待机","向右跑","向左跑","挥手","跳跃","失败","等待","工作","审核"].enumerated()),id:\.offset){ i,label in Text(label).tag(i) }
+                ForEach(Array(CompanionSheet.sheetNames.enumerated()),id:\.offset){ i,label in Text(label).tag(i) }
             }.pickerStyle(.segmented)
             if error { Button("图库加载失败，点击重试"){error=false;retry+=1} }
             else if list.isEmpty { ProgressView() }

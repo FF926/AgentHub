@@ -231,8 +231,9 @@ impl App {
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
             let (sample, frame, delay) = self.motion.pet.sample(now);
+            let elapsed = self.motion.pet.elapsed_ms(now);
             let (clip, frame, delay) = playback::sample(
-                (sample, frame, delay), self.motion.pet.elapsed_ms(now), mode == Mode::Auto,
+                (sample, frame, delay), elapsed, mode == Mode::Auto,
             );
             self.motion.clip = clip;
             self.motion.sprite = (sample, frame);

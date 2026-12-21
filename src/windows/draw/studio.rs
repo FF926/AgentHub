@@ -9,6 +9,13 @@ use std::{
 
 const PER_PAGE: usize = 4;
 pub(crate) const CHOOSE_FILE: usize = 41;
+const PREVIEW_ORDER: [usize; MOODS.len()] = [0, 1, 2, 4, 3, 5, 6];
+const PREVIEW_STEP_MS: u128 = 2_000;
+
+fn preview_mood(elapsed: u128) -> Option<usize> {
+    let step = usize::try_from(elapsed / PREVIEW_STEP_MS).ok()?;
+    PREVIEW_ORDER.get(step).copied()
+}
 
 #[derive(Default)]
 struct Creator {
@@ -25,6 +32,7 @@ struct Studio {
     mood: usize,
     hover: Option<(usize, Instant)>,
     preview: Option<Instant>,
+    single: bool,
     creator: Option<Creator>,
     more: bool,
     note: &'static str,
@@ -113,10 +121,13 @@ pub(crate) fn tick() {
                 Err(mpsc::TryRecvError::Disconnected) => state.pending = None,
             }
         }
-        if state
-            .preview
-            .is_some_and(|t| t.elapsed().as_millis() >= 10_000)
-        {
+        if state.preview.is_some_and(|t| {
+            if state.single {
+                t.elapsed().as_millis() >= PREVIEW_STEP_MS
+            } else {
+                preview_mood(t.elapsed().as_millis()).is_none()
+            }
+        }) {
             state.preview = None;
         }
     });
@@ -216,7 +227,7 @@ pub(crate) fn command(index: usize) -> Result<bool, &'static str> {
         let mut state = s.borrow_mut();
         state.note = "";
         state.hover = None;
-        if index != 30 {
+        if !matches!(index, 30 | 37) {
             state.preview = None;
         }
         match index {
@@ -232,12 +243,17 @@ pub(crate) fn command(index: usize) -> Result<bool, &'static str> {
                 }
                 return Ok(true);
             }
-            10..=14 => state.mood = index - 10,
+            10..=16 => state.mood = index - 10,
             20..=29 => {
                 playback::assign(state.mood, (index != 29).then_some(index - 20))?;
                 return Ok(true);
             }
-            30 => state.preview = state.preview.is_none().then(Instant::now),
+            30 | 37 => {
+                let single = index == 37;
+                state.preview =
+                    (state.preview.is_none() || state.single != single).then(Instant::now);
+                state.single = single;
+            }
             31 if state.page > 0 => {
                 state.page -= 1;
                 state.thumbnails();
@@ -447,7 +463,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         f.fill(Area(190, 254, 452, 205), 13, TILE);
         f.fill(Area(199, 262, 434, 30), 8, BTN);
         for (i, title) in MOODS.iter().enumerate() {
-            let a = Area(201 + i as i32 * 86, 264, 86, 26);
+            let a = Area(199 + i as i32 * 62, 264, 62, 26);
             let selected = state.mood == i;
             if selected {
                 f.fill(a, 7, PRIMARY);
@@ -463,17 +479,21 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         for row in 0..9 {
             let x = 199 + (row % 5) as i32 * 88;
             let y = 300 + (row / 5) as i32 * 78;
-            let selected = playback::clip(state.mood) == row;
+            let selected = !playback::native_sleep(state.mood) && playback::clip(state.mood) == row;
             let a = Area(x, y, 82, 72);
             card(f, a, selected);
+            let hover_period = if state.mood == 5 { 500 } else { 125 };
             let frame = state
                 .hover
                 .filter(|h| animate && h.0 == row)
-                .map_or(0, |h| (h.1.elapsed().as_millis() / 125 % 120) as u8 + 1);
+                .map_or(0, |h| {
+                    (h.1.elapsed().as_millis() / hover_period % playback::FRAMES[row] as u128) as u8
+                        + 1
+                });
             f.clip(Area(x + 18, y + 3, 46, 46), row, frame);
             f.center(
                 Area(x, y + 48, 82, 20),
-                format!("剪辑 {}", row + 1),
+                playback::SHEET_ACTIONS[row],
                 12,
                 if selected { WHITE } else { FAINT },
             );
@@ -482,32 +502,49 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         f.button(Area(551, 396, 82, 32), "还原动作", SKY, BTN, cmd(29));
         f.button(
             Area(190, 481, 100, 34),
-            if state.preview.is_some() {
+            if state.preview.is_some() && !state.single {
                 "停止预览"
             } else {
-                "实时预览"
+                "全部预览"
             },
             ON_PRIMARY,
             PRIMARY,
             cmd(30),
         );
         let elapsed = state.preview.map(|t| t.elapsed().as_millis());
-        let mood = elapsed.map_or(state.mood, |t| [0, 1, 2, 4, 3][(t / 2000 % 5) as usize]);
+        let mood = elapsed
+            .filter(|_| !state.single)
+            .and_then(preview_mood)
+            .unwrap_or(state.mood);
         let row = playback::clip(mood);
-        let frame = if animate {
-            elapsed.map_or(0, |t| (t % 2000 / 125) as u8 + 1)
+        let frame = if animate && (mood != 5 || playback::animated_sleep()) {
+            let period = if mood == 5 { 500 } else { 125 };
+            elapsed.map_or(0, |t| (t % PREVIEW_STEP_MS / period) as u8 + 1)
         } else {
             0
         };
-        f.clip(Area(303, 467, 60, 60), row, frame);
+        let preview_area = Area(303, 467, 60, 60);
+        let action = if playback::native_sleep(mood) {
+            f.sprite(preview_area, 6, 0);
+            "默认睡姿"
+        } else {
+            f.clip(preview_area, row, frame);
+            playback::SHEET_ACTIONS[row]
+        };
         let message = if elapsed.is_some() {
-            format!("{}  ·  剪辑 {}    本地模拟", MOODS[mood], row + 1)
+            format!("{}  ·  {}    本地预览", MOODS[mood], action)
         } else if !state.note.is_empty() {
             state.note.into()
         } else {
-            "依次预览五种状态，不发送通知。".into()
+            "依次预览七种状态，不发送通知。".into()
         };
-        f.text(Area(375, 471, 267, 51), message, 12, FAINT);
+        f.text(Area(375, 470, 267, 24), message, 12, FAINT);
+        let direct = if state.single && state.preview.is_some() {
+            "停止播放".to_string()
+        } else {
+            format!("播放{}", MOODS[state.mood])
+        };
+        f.button(Area(375, 498, 100, 28), direct, SKY, TILE, cmd(37));
     });
 }
 
@@ -534,7 +571,7 @@ mod tests {
         for dpi in [72, 96, 144, 192] {
             let mut f = Frame::with_size(dpi, 664, 562, Area(0, 0, 1, 1), None);
             paint(&mut f, true, true);
-            for action in (10..15).chain(20..31).chain([0, 32, 36, 40]) {
+            for action in (10..17).chain(20..31).chain([0, 32, 36, 37, 40]) {
                 let (a, _) = f.hits.iter().find(|(_, c)| *c == cmd(action)).unwrap();
                 let hit = f
                     .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
@@ -542,6 +579,33 @@ mod tests {
                 assert!(f.hits[hit].1 == cmd(action));
             }
         }
+        close();
+    }
+    #[test]
+    fn preview_visits_all_seven_states_and_new_tabs_select_independently() {
+        let mut visited = std::collections::HashSet::new();
+        for slot in 0..7 {
+            let mood = preview_mood(slot * PREVIEW_STEP_MS).unwrap();
+            assert!(visited.insert(mood));
+            assert_eq!(command(10 + mood), Ok(false));
+            assert_eq!(LOCAL.with(|s| s.borrow().mood), mood);
+        }
+        assert_eq!(preview_mood(13_999), Some(6));
+        assert_eq!(preview_mood(14_000), None);
+        close();
+    }
+    #[test]
+    fn selected_mood_plays_locally_without_starting_the_full_sequence() {
+        close();
+        assert_eq!(command(16), Ok(false));
+        assert_eq!(command(37), Ok(false));
+        LOCAL.with(|s| {
+            let state = s.borrow();
+            assert!(state.single && state.preview.is_some());
+            assert_eq!(state.mood, 6);
+        });
+        assert_eq!(command(37), Ok(false));
+        assert!(!needs_timer());
         close();
     }
     #[test]

@@ -485,14 +485,19 @@ private func signalChange() { changes.add(data: 1) }
         let fail = HubClient.Failure(message: "宠物图集、动作绑定或状态预览校验失败。")
         let sheet = try CompanionSheet.decode(CompanionSheet.exportData())
         guard sheet.width == 1536, sheet.height == 1872,
-              PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4],
+              PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4, 0, 4],
+              PetMood.allCases.map(\.rawValue) == Array(0...6),
+              Set(CompanionSheet.sheetNames).count == 9,
+              CompanionSheet.selectedRow(.sleep) == nil, !CompanionSheet.animatedSleep,
               PetMood.current(3) == .working, PetMood.current(4) == .waiting,
               PetMood.current(7) == .waiting, PetMood.current(5) == .done,
               PetMood.current(5, celebrating: true) == .celebrate,
-              PetMood.current(0, celebrating: true) == .idle
+              PetMood.current(6) == .sleep, PetMood.current(0, celebrating: true) == .idle
         else { throw fail }
         for row in CompanionSheet.counts.indices {
             guard let last = CompanionSheet.tile(sheet, row, CompanionSheet.counts[row] - 1),
+                  let native = CompanionSheet.nativeClip(row, tick: CompanionSheet.counts[row] - 1),
+                  native.isValid, native.size == NSSize(width: 96, height: 96),
                   last.isValid, last.size == NSSize(width: 192, height: 208) else { throw fail }
         }
         CompanionSheet.bind(.working, to: 2)
@@ -501,6 +506,13 @@ private func signalChange() { changes.add(data: 1) }
               CompanionSheet.row(.waiting) == 6 else { throw fail }
         CompanionSheet.bind(.working, to: nil)
         guard CompanionSheet.assignment(.working) == nil else { throw fail }
+        for state in PetMood.allCases {
+            let row = (state.defaultClip + 1) % 9
+            CompanionSheet.bind(state, to: row)
+            guard CompanionSheet.row(state) == row, CompanionSheet.assignment(state) == row else { throw fail }
+            CompanionSheet.bind(state, to: nil)
+            guard CompanionSheet.row(state) == state.defaultClip else { throw fail }
+        }
         let preferences = NSHostingView(rootView: PetPreferences(hub: hub))
         preferences.sizingOptions = []
         panel.contentView = preferences
@@ -532,7 +544,14 @@ private func signalChange() { changes.add(data: 1) }
         }
         player.update(sample(5, "fresh-completion"), policy: .normal, muted: false)
         guard player.celebrating else { throw fail }
+        CompanionSheet.bind(.upgrade, to: 1)
+        player.update(sample(5, "fresh-completion"), policy: .normal, muted: false)
+        guard player.celebrating, CompanionSheet.row(.celebrate) == 4,
+              CompanionSheet.row(.upgrade) == 1 else { throw fail }
+        CompanionSheet.bind(.upgrade, to: nil)
         player.update(sample(7, "new-approval"), policy: .normal, muted: false)
+        guard !player.celebrating else { throw fail }
+        player.update(sample(5, "fresh-completion"), policy: .normal, muted: false)
         guard !player.celebrating else { throw fail }
         player.update(sample(5, "quiet-completion"), policy: .still, muted: false)
         guard !player.scheduled else { throw fail }
@@ -557,9 +576,20 @@ private func signalChange() { changes.add(data: 1) }
                   reduced.clip(after: working).frames.isEmpty, quiet.clip(after: working).frames.isEmpty
             else { throw fail }
         }
+        player.update(sample(0), policy: .normal, muted: false)
+        player.rest()
+        guard player.sleeping, !player.scheduled else { throw fail }
+        for row in CompanionSheet.counts.indices {
+            CompanionSheet.bind(.sleep, to: row)
+            player.update(sample(0), policy: .normal, muted: false)
+            guard player.sleeping, player.scheduled, CompanionSheet.selectedRow(.sleep) == row else { throw fail }
+        }
+        player.wake()
+        guard !player.sleeping else { throw fail }
         player.update(sample(0), policy: .economical, muted: false)
         player.rest()
         guard player.sleeping, !player.scheduled else { throw fail }
+        CompanionSheet.bind(.sleep, to: nil)
         player.update(status, policy: .normal, muted: false)
         let draws = player.rendered
         for _ in 0..<100 { player.update(status, policy: .normal, muted: false) }

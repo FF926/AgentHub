@@ -50,6 +50,11 @@ impl Sprite<'_> {
         self.bun(x, 36, 12, 10, s.fur);
         self.bun(15, 43, 5, 3, s.cream);
         self.bun(29, 43, 5, 3, s.cream);
+        self.companion_head(kind, y, phase, blink, look, s);
+    }
+
+    fn companion_head(&mut self, kind: u8, y: i32, phase: i32, blink: bool, look: i32, s: Skin) {
+        let x = 22;
         let mut eyes = INK;
         match kind {
             1 => {
@@ -371,12 +376,7 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
         a.body(s, phase);
         a.head(s, height, look, p == 6 || f == 7, p == 5);
     } else {
-        s.fur = match kind {
-            1 => 0x438BFF,
-            2 => 0xECF1FF,
-            3 => 0xFF9264,
-            _ => 0x75B6FF,
-        };
+        s.fur = companion_color(kind);
         a.companion(kind, height, phase, p == 6 || f == 7, look, s);
     }
     a.hands(s, p, f);
@@ -391,4 +391,123 @@ pub(super) fn draw(rgba: &mut [u8], s: Skin, pose: u8, frame: u8) {
         },
     );
     a.signal(s, p, f);
+}
+
+fn companion_color(kind: u8) -> u32 {
+    match kind {
+        1 => 0x438BFF,
+        2 => 0xECF1FF,
+        3 => 0xFF9264,
+        _ => 0x75B6FF,
+    }
+}
+
+/// Animated sheet rows use their own timeline; the existing eight task
+/// poses remain stable for the HUD, reminders and reduced-motion fallback.
+pub(super) fn clip(rgba: &mut [u8], mut s: Skin, row: usize, tick: usize) {
+    let f = (1 + tick * 12 / super::CLIP_FRAMES[row]) as u8;
+    let kind = super::skin::character();
+    if kind != 0 {
+        s.fur = companion_color(kind);
+    }
+    match row {
+        1 | 2 | 4 => {
+            let mut a = Sprite(rgba);
+            let jump = row == 4;
+            // A stride has two contacts and two airborne intervals. Offset
+            // the forepaws against the feet and keep a trailing tail.
+            let stride = if jump {
+                0
+            } else {
+                [5, 3, 0, -3, -5, -3, 0, 3][tick]
+            };
+            let lift = if jump {
+                [0, 3, 5, 3, 0][tick]
+            } else {
+                [0, 1, 2, 1][tick % 4]
+            };
+            let y = 35 - lift;
+            let gaze = if jump { 0 } else { 2 };
+            let shadow = shade(s.fur, INK, 2);
+            if kind == 0 {
+                a.bun(11, y + 3, 9, 3, shadow);
+                a.bun(5, y + 1 - stride / 3, 4, 3, s.fur);
+            }
+            a.bun(22, y, 11, 9, s.fur);
+            a.oval(23, y + 2, 7, 6, s.cream);
+            for side in [-1, 1] {
+                let x = 22 + side * (7 + stride);
+                let foot = y + 8 - (side * stride).max(0) / 2;
+                a.bun(x, foot, 4, 3, s.cream);
+                a.bar(x - 1, foot + 1, 3, 1, ROSE);
+            }
+            // Ears and antennae stay inside the tile even at the apex.
+            let head = 21 - lift.min(if kind == 2 { 3 } else { 5 });
+            if kind == 0 {
+                a.head(s, head, gaze, false, jump);
+            } else {
+                a.companion_head(kind, head, 0, jump && tick == 2, gaze, s);
+            }
+            for side in [-1, 1] {
+                let x = 22 + side * (if jump { 15 } else { 11 - stride });
+                let paw = if jump {
+                    y - 4 - lift
+                } else {
+                    y - 1 + side * stride / 3
+                };
+                a.bun(x, paw, 4, 4, s.fur);
+                a.oval(x, paw, 2, 2, s.cream);
+            }
+            if jump {
+                a.star(41, 11 - lift, APPROVAL);
+                if lift > 0 {
+                    a.star(5, 6 + lift, COMPLETE);
+                }
+            } else {
+                a.bar(2, y - 5, 3 + lift, 1, s.accent);
+                a.bar(1, y - 2, 5 - lift, 1, PAPER);
+                if row == 2 {
+                    // Exact opposite direction, including footfall and gaze.
+                    for line in rgba.chunks_exact_mut(96 * 4) {
+                        for x in 0..48 {
+                            for c in 0..4 {
+                                line.swap(4 * x + c, 4 * (95 - x) + c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        5 => {
+            let mut a = Sprite(rgba);
+            let drop = [0, 1, 2, 3, 3, 3, 2, 1][tick];
+            if kind == 0 {
+                a.body(s, 0);
+                a.head(s, 19 + drop, 0, true, false);
+            } else {
+                a.companion(kind, 19 + drop, 0, true, 0, s);
+            }
+            a.hands(s, 0, 0);
+            a.laptop(s, 0);
+            a.bun(39, 9 + drop, 6, 6, 0xEA635D);
+            for d in -2..=2 {
+                a.bar(39 + d, 9 + drop + d, 2, 1, PAPER);
+                a.bar(39 - d, 9 + drop + d, 2, 1, PAPER);
+            }
+            a.oval(13, 23 + tick as i32, 1, 2, QUESTION);
+        }
+        // Idle, wave, wait for an answer, type, review an approval.
+        _ => draw(
+            rgba,
+            s,
+            match row {
+                3 => 5,
+                6 => 4,
+                7 => 1,
+                8 => 7,
+                _ => 0,
+            },
+            f,
+        ),
+    }
 }

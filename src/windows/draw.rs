@@ -2024,7 +2024,7 @@ fn sheet_frame(pose:u8,frame:u8)->Option<Vec<u8>>{
             1..=3 => playback::clip(1),
             4 | 7 => playback::clip(2),
             5 => playback::clip(3),
-            6 => 0,
+            6 => playback::clip(5),
             _ => playback::clip(0),
         };
         tile(&data,row,frame)

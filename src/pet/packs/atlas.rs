@@ -73,13 +73,10 @@ pub(super) fn prepare(
 /// Export the currently configured native character. Use a 192×208 cell with
 /// eight transparent pixels above and below the doubled 96×96 artwork.
 pub fn builtin_sheet() -> Vec<u8> {
-    const POSES: [u8; 9] = [0, 1, 2, 5, 5, 7, 4, 3, 6];
-    const FRAMES: [u32; 9] = [6, 8, 8, 4, 5, 8, 6, 6, 6];
     let mut sheet = RgbaImage::new(STANDARD.0, STANDARD.1);
-    for (row, pose) in POSES.into_iter().enumerate() {
-        for col in 0..FRAMES[row] {
-            let frame = 1 + (col as u8 * if row == 4 { 2 } else { 1 }) % 12;
-            let bytes = crate::pet::render(pose, frame);
+    for (row, count) in crate::pet::CLIP_FRAMES.into_iter().enumerate() {
+        for col in 0..count {
+            let bytes = crate::pet::render_clip(row, col);
             let tile = RgbaImage::from_raw(96, 96, bytes).expect("native RGBA dimensions");
             let tile = image::imageops::resize(&tile, 192, 192, FilterType::Nearest);
             image::imageops::replace(&mut sheet, &tile, col as i64 * 192, row as i64 * 208 + 8);

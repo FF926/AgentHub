@@ -1,7 +1,6 @@
 use super::*;
 use std::{io::Read,os::windows::process::CommandExt,process::{Command,Stdio},sync::mpsc::{self,Receiver}};
 pub(crate) const TIMER:usize=0x5139;
-const ACTIONS:[&str;9]=["待机","右跑","左跑","挥手","跳跃","失败","等待","工作","审核"];
 
 #[derive(Default)]
 struct Browser {
@@ -127,7 +126,7 @@ pub(crate) fn paint(f:&mut Frame){
         f.button(Area(190,56,86,30),"‹ 返回",SKY,TILE,cmd(1));
         f.text(Area(285,56,295,30),if b.query.is_empty(){"直接键入以搜索皮肤".into()}else{format!("搜索  {}",b.query)},13,FAINT);
         f.button(Area(578,56,62,30),"清空",SKY,TILE,cmd(5));
-        for (i,label) in ACTIONS.iter().enumerate(){
+        for (i,label) in playback::SHEET_ACTIONS.iter().enumerate(){
             let a=Area(190+i as i32*50,96,48,28);
             f.button(a,*label,WHITE,if i==b.action{SELECTED}else{TILE},cmd(10+i))
         }

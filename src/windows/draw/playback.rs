@@ -1,11 +1,22 @@
-//! Five user-facing states share nine clips. Keep these choices local to
+//! Seven user-facing states share nine clips. Keep these choices local to
 //! AgentHub; neither an imported pack nor a preview can change task state.
 use super::*;
 use agenthub::pet::packs;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-pub(crate) const MOODS: [&str; 5] = ["空闲", "进行中", "等待中", "完成", "庆祝"];
+pub(crate) const MOODS: [&str; 7] = ["空闲", "进行中", "等待中", "完成", "庆祝", "睡眠", "升级"];
+pub(crate) const SHEET_ACTIONS: [&str; 9] = [
+    "待机",
+    "向右跑",
+    "向左跑",
+    "挥手",
+    "跳跃",
+    "失败",
+    "等待",
+    "工作",
+    "审核",
+];
 const CHARACTERS: [(&str, &str); 5] = [
     ("otter", "水獭"),
     ("whale", "大肥鱼"),
@@ -13,20 +24,28 @@ const CHARACTERS: [(&str, &str); 5] = [
     ("orange", "橘团"),
     ("twins", "双星"),
 ];
-const DEFAULTS: [usize; 5] = [0, 7, 6, 3, 4];
-const NATIVE: [u8; 9] = [0, 1, 2, 5, 5, 7, 4, 3, 6];
-pub(crate) const FRAMES: [usize; 9] = [6, 8, 8, 4, 5, 8, 6, 6, 6];
+// Keep the original five slots in place when loading old profiles.
+const DEFAULTS: [usize; MOODS.len()] = [0, 7, 6, 3, 4, 0, 4];
+pub(crate) const FRAMES: [usize; 9] = agenthub::pet::CLIP_FRAMES;
 
 #[derive(Default)]
 struct Profile {
     key: String,
     name: String,
     path: Option<PathBuf>,
-    clips: [Option<usize>; 5],
+    clips: [Option<usize>; MOODS.len()],
 }
 thread_local! {
     static ACTIVE: RefCell<Profile> = RefCell::new(Profile::default());
     static CHARACTER: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn native_sleep(mood: usize) -> bool {
+    mood == 5 && !has_sheet() && !animated_sleep()
+}
+
+pub(crate) fn animated_sleep() -> bool {
+    ACTIVE.with(|p| p.borrow().clips[5].is_some())
 }
 
 pub(crate) fn select_character(snapshot: &Value) -> bool {
@@ -56,6 +75,15 @@ fn write(profile: &Profile) -> Option<()> {
     std::fs::write(file, value.to_string()).ok()
 }
 
+fn saved_clips(data: &Value) -> [Option<usize>; MOODS.len()] {
+    std::array::from_fn(|i| {
+        data["clips"][i]
+            .as_u64()
+            .filter(|n| *n < FRAMES.len() as u64)
+            .map(|n| n as usize)
+    })
+}
+
 pub(crate) fn load(bytes: Option<&[u8]>, pack: Option<&packs::Pack>, restore: bool) {
     // Key by content, not a remote slug or display name. Switching apps or
     // directories therefore keeps the same individual pet's assignments.
@@ -71,12 +99,7 @@ pub(crate) fn load(bytes: Option<&[u8]>, pack: Option<&packs::Pack>, restore: bo
         ..Default::default()
     };
     if let Some(data) = saved {
-        for (i, slot) in profile.clips.iter_mut().enumerate() {
-            *slot = data["clips"][i]
-                .as_u64()
-                .filter(|n| *n < 9)
-                .map(|n| n as usize);
-        }
+        profile.clips = saved_clips(&data);
         profile.name = data["name"]
             .as_str()
             .unwrap_or_default()
@@ -127,13 +150,7 @@ pub(crate) fn pixels(row: usize, frame: u8) -> Vec<u8> {
     SHEET.with(|v| {
         let sheet = v.borrow();
         if sheet.is_empty() {
-            let stride = if row == 4 { 2 } else { 1 };
-            let frame = if frame == 0 {
-                0
-            } else {
-                ((frame - 1) % 12) * stride % 12 + 1
-            };
-            agenthub::pet::render(NATIVE[row], frame)
+            agenthub::pet::render_clip(row, frame.saturating_sub(1) as usize)
         } else {
             tile(&sheet, row, frame).unwrap_or_default()
         }
@@ -147,6 +164,7 @@ fn mood(pose: u8, animated: bool, elapsed: u128) -> Option<usize> {
         4 | 7 => Some(2),
         5 if animated && elapsed < 3000 => Some(4),
         5 => Some(3),
+        6 => Some(5),
         _ => None,
     }
 }
@@ -165,14 +183,30 @@ pub(crate) fn sample(
     let sheet = has_sheet();
     // Preserve native concurrency, approval and question variants until
     // the user explicitly binds a clip to that state.
-    if !sheet && custom.is_none() && state < 3 {
+    if !sheet && custom.is_none() && (state < 3 || state == 5) {
         return (None, frame, delay);
     }
     let row = custom.unwrap_or(DEFAULTS[state]);
+    if pose == 6 {
+        // Native snoozing is one still. Other sleep clips run at 2 fps
+        // without restarting the idle clock or delaying a wake/cue.
+        if !auto || custom.is_none() {
+            return (Some(row), 0, None);
+        }
+        let t = elapsed
+            .checked_sub(kinetics::SLEEP_AFTER_MS)
+            .unwrap_or(elapsed);
+        let count = FRAMES[row];
+        return (
+            Some(row),
+            (t / 500 % count as u128) as u8 + 1,
+            Some((500 - t % 500) as u32),
+        );
+    }
     if !auto || (pose != 0 && frame == 0) {
         return (Some(row), frame, delay);
     }
-    let count = if sheet { FRAMES[row] } else { 12 };
+    let count = FRAMES[row];
     let ms = if !sheet {
         80
     } else if row == 0 {
@@ -213,14 +247,58 @@ mod tests {
         assert_eq!(builtin_name(), "水獭");
     }
     #[test]
-    fn confirmed_completion_celebrates_once_and_no_other_state_does() {
+    fn confirmed_completion_celebrates_without_triggering_manual_mood() {
         assert_eq!(mood(5, true, 2999), Some(4));
         assert_eq!(mood(5, true, 3000), Some(3));
         assert_eq!(mood(5, false, 0), Some(3));
-        for pose in [0, 1, 2, 3, 4, 6, 7] {
-            assert_ne!(mood(pose, true, 0), Some(4));
+        assert_eq!(mood(6, false, 0), Some(5));
+        for pose in 0..8 {
+            assert_ne!(mood(pose, true, 0), Some(6));
         }
-        assert_eq!(mood(6, true, 0), None);
+    }
+    #[test]
+    fn legacy_profiles_and_named_actions_remain_compatible() {
+        let saved = saved_clips(&json!({"clips":[1,2,3,4,5]}));
+        assert_eq!(
+            saved,
+            [Some(1), Some(2), Some(3), Some(4), Some(5), None, None]
+        );
+        assert_eq!(saved_clips(&json!({"clips":saved})), saved);
+        let extended = saved_clips(&json!({"clips":[0,1,2,3,4,5,6]}));
+        assert_eq!(extended[5], Some(5));
+        assert_eq!(extended[6], Some(6));
+        assert_eq!(DEFAULTS, [0, 7, 6, 3, 4, 0, 4]);
+        assert_eq!(
+            SHEET_ACTIONS
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            9
+        );
+        assert!(SHEET_ACTIONS.iter().all(|name| !name.is_empty()));
+    }
+    #[test]
+    fn animated_sleep_caps_at_two_fps_until_woken() {
+        let mut clock = kinetics::PetClock::default();
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        clock.observe(start, 0, "", kinetics::Mode::Auto);
+        ACTIVE.with(|p| p.borrow_mut().clips[5] = Some(1));
+        assert_eq!(clock.sample(at(44_999)), (0, 0, Some(1)));
+        for (ms, frame, delay) in [(45_000, 1, 500), (45_499, 1, 1), (45_500, 2, 500)] {
+            let now = at(ms);
+            assert_eq!(
+                sample(clock.sample(now), clock.elapsed_ms(now), true),
+                (Some(1), frame, Some(delay))
+            );
+        }
+        assert_eq!(
+            sample(clock.sample(at(45_000)), 45_000, false),
+            (Some(1), 0, None)
+        );
+        assert!(clock.wake(at(46_000)));
+        assert_eq!(clock.sample(at(46_000)), (0, 0, Some(45_000)));
+        ACTIVE.with(|p| *p.borrow_mut() = Profile::default());
     }
     #[test]
     fn bindings_preserve_native_variants_sleep_and_motion_policy() {
@@ -233,14 +311,25 @@ mod tests {
             );
             assert_eq!(sample((pose, 0, None), 0, false), (Some(3), 0, None));
         }
+        assert!(native_sleep(5));
         assert_eq!(sample((6, 0, None), 45000, true), (None, 0, None));
+        for row in 0..9 {
+            ACTIVE.with(|p| p.borrow_mut().clips[5] = Some(row));
+            assert!(!native_sleep(5));
+            let elapsed = 45_000 + 500 * FRAMES[row] as u128;
+            assert_eq!(
+                sample((6, 0, None), elapsed, true),
+                (Some(row), 1, Some(500))
+            );
+        }
         ACTIVE.with(|p| *p.borrow_mut() = Profile::default());
     }
     #[test]
     fn native_preview_wraps_without_falling_back_to_the_still() {
         for row in 0..9 {
-            assert_eq!(pixels(row, 1), pixels(row, 13));
-            assert_eq!(pixels(row, 12), pixels(row, 120));
+            let count = FRAMES[row] as u8;
+            assert_eq!(pixels(row, 1), pixels(row, count + 1));
+            assert_eq!(pixels(row, count), pixels(row, count * 2));
         }
     }
 }

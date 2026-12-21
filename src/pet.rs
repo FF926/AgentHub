@@ -11,6 +11,31 @@ pub const POSE_COUNT: u8 = 8;
 pub const FRAME_COUNT: u8 = 13;
 const LEN: usize = SIDE * SIDE * 4;
 
+/// Frame counts for AgentPet/Codex sprite rows, in display order.
+pub const CLIP_FRAMES: [usize; 9] = [6, 8, 8, 4, 5, 8, 6, 6, 6];
+
+/// A clip is independent of the hub's live pose. Previewing a failure,
+/// for example, never publishes a task failure.
+pub fn render_clip(row: usize, tick: usize) -> Vec<u8> {
+    let mut rgba = vec![0; LEN];
+    let row = if row < CLIP_FRAMES.len() { row } else { 0 };
+    let count = CLIP_FRAMES[row];
+    art::clip(&mut rgba, skin::skin(), row, tick % count);
+    rgba
+}
+
+/// # Safety
+/// Non-null rgba points to a writable 96 × 96 straight RGBA frame.
+#[no_mangle]
+pub unsafe extern "C" fn hub_pet_clip(row: u8, tick: u8, rgba: *mut u8) {
+    if !rgba.is_null() {
+        let _ = std::panic::catch_unwind(|| {
+            let frame = render_clip(row.into(), tick.into());
+            unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), rgba, LEN) };
+        });
+    }
+}
+
 /// Return straight RGBA bytes. Frame 0 is the reduced-motion still.
 /// Unknown poses use idle, and an unknown frame selects the still.
 pub fn render(pose: u8, frame: u8) -> Vec<u8> {
@@ -45,6 +70,26 @@ pub unsafe extern "C" fn hub_pet(pose: u8, frame: u8, rgba: *mut u8) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn all_nine_clips_move_loop_and_match_the_swift_surface() {
+        let mut shapes = HashSet::new();
+        for (row, count) in CLIP_FRAMES.into_iter().enumerate() {
+            let first = render_clip(row, 0);
+            assert!(shapes.insert(first.clone()), "duplicate row {row}");
+            assert_eq!(first, render_clip(row, count));
+            let mut moved = false;
+            for tick in 0..count {
+                let frame = render_clip(row, tick);
+                let mut native = vec![0; LEN];
+                unsafe { hub_pet_clip(row as u8, tick as u8, native.as_mut_ptr()) };
+                assert_eq!(native, frame);
+                assert!(frame.chunks_exact(4).any(|p| p[3] != 0));
+                moved |= frame != first;
+            }
+            assert!(moved, "row {row} cannot be a single still");
+        }
+    }
 
     fn region(rgba: &[u8], x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
         (y..y + h)
