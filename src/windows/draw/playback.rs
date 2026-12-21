@@ -6,6 +6,13 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 pub(crate) const MOODS: [&str; 5] = ["空闲", "进行中", "等待中", "完成", "庆祝"];
+const CHARACTERS: [(&str, &str); 5] = [
+    ("otter", "水獭"),
+    ("whale", "大肥鱼"),
+    ("code", "小码"),
+    ("orange", "橘团"),
+    ("twins", "双星"),
+];
 const DEFAULTS: [usize; 5] = [0, 7, 6, 3, 4];
 const NATIVE: [u8; 9] = [0, 1, 2, 5, 5, 7, 4, 3, 6];
 pub(crate) const FRAMES: [usize; 9] = [6, 8, 8, 4, 5, 8, 6, 6, 6];
@@ -19,6 +26,19 @@ struct Profile {
 }
 thread_local! {
     static ACTIVE: RefCell<Profile> = RefCell::new(Profile::default());
+    static CHARACTER: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn select_character(snapshot: &Value) -> bool {
+    let id = snapshot["pet"]["display"]["character"]
+        .as_u64()
+        .filter(|v| *v < CHARACTERS.len() as u64)
+        .unwrap_or(0) as usize;
+    CHARACTER.replace(id) != id
+}
+
+pub(crate) fn builtin_name() -> &'static str {
+    CHARACTERS[CHARACTER.get()].1
 }
 
 fn profile_path(key: &str) -> Option<PathBuf> {
@@ -39,7 +59,10 @@ fn write(profile: &Profile) -> Option<()> {
 pub(crate) fn load(bytes: Option<&[u8]>, pack: Option<&packs::Pack>, restore: bool) {
     // Key by content, not a remote slug or display name. Switching apps or
     // directories therefore keeps the same individual pet's assignments.
-    let key = bytes.map_or_else(|| "otter".into(), |b| format!("{:x}", Sha256::digest(b)));
+    let key = bytes.map_or_else(
+        || CHARACTERS[CHARACTER.get()].0.to_owned(),
+        |b| format!("{:x}", Sha256::digest(b)),
+    );
     let saved: Option<Value> = profile_path(&key)
         .and_then(|p| bounded_bytes(&p))
         .and_then(|v| serde_json::from_slice(&v).ok());
@@ -176,6 +199,19 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn builtin_labels_and_profiles_follow_the_selected_character() {
+        let mut keys = std::collections::HashSet::new();
+        for (i, (key, name)) in CHARACTERS.iter().enumerate() {
+            let snapshot = json!({"pet":{"display":{"character":i}}});
+            select_character(&snapshot);
+            assert_eq!(builtin_name(), *name);
+            assert!(keys.insert(*key));
+            assert!(!select_character(&snapshot));
+        }
+        select_character(&Value::Null);
+        assert_eq!(builtin_name(), "水獭");
+    }
     #[test]
     fn confirmed_completion_celebrates_once_and_no_other_state_does() {
         assert_eq!(mood(5, true, 2999), Some(4));

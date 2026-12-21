@@ -486,6 +486,10 @@ impl App {
 
     unsafe fn apply_snapshot(&mut self, next: Value) -> Value {
         let before = std::mem::replace(&mut self.snapshot, next);
+        if !self.prefs.smoke && playback::select_character(&self.snapshot) && !draw::has_sheet() {
+            playback::load(None, None, false);
+            self.pet_frame = None;
+        }
         self.arm_expiry();
         let count = self.task_rows().len();
         self.scroll.clamp(count);
@@ -3578,6 +3582,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
     SendMessageW(input, EM_SETLIMITTEXT, 32768, 0);
     SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
     let snapshot = agenthub::request(json!({"op":"snapshot"}));
+    playback::select_character(&snapshot);
     let demo_launch = snapshot["demo"] == true;
     let dock = taskbar::restore(smoke);
     let mut app = App {

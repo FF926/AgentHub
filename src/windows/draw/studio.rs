@@ -180,7 +180,10 @@ fn export(target: &str) -> Result<&'static str, &'static str> {
         }
         (playback::selection().0, bytes)
     } else {
-        ("AgentHub 水獭".to_string(), packs::builtin_sheet())
+        (
+            format!("AgentHub {}", playback::builtin_name()),
+            packs::builtin_sheet(),
+        )
     };
     let pack = packs::export(&name, &bytes, target)?;
     if target == "codex" {
@@ -362,7 +365,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
                 .map_or("AgentHub", |p| p.source.as_str());
             format!("{} · {}", label(&name), source)
         } else {
-            "水獭 · AgentHub".into()
+            format!("{} · AgentHub", playback::builtin_name())
         };
         f.text(Area(275, 54, 159, 30), selected_name, 12, FAINT);
         if state.pages() > 1 {
@@ -394,7 +397,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         for slot in 0..PER_PAGE {
             let i = state.page * PER_PAGE + slot;
             let (title, selected) = if i == 0 {
-                ("水獭", !has_sheet())
+                (playback::builtin_name(), !has_sheet())
             } else if let Some(p) = state.pets.get(i - 1) {
                 (p.name.as_str(), path.as_ref() == Some(&p.path))
             } else {
@@ -489,7 +492,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             cmd(30),
         );
         let elapsed = state.preview.map(|t| t.elapsed().as_millis());
-        let mood = elapsed.map_or(state.mood, |t| (t / 2000 % 5) as usize);
+        let mood = elapsed.map_or(state.mood, |t| [0, 1, 2, 4, 3][(t / 2000 % 5) as usize]);
         let row = playback::clip(mood);
         let frame = if animate {
             elapsed.map_or(0, |t| (t % 2000 / 125) as u8 + 1)

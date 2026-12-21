@@ -107,6 +107,28 @@ mod tests {
     }
 
     #[test]
+    fn webp_import_preserves_bytes_and_all_nine_rows() {
+        let mut atlas = RgbaImage::new(128, 144);
+        for (x, y, pixel) in atlas.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x / 16) as u8, (y / 16) as u8, 5, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .write_image(atlas.as_raw(), 128, 144, ExtendedColorType::Rgba8)
+            .unwrap();
+        let (original, ext) = prepare(&bytes, false).unwrap();
+        assert_eq!(ext, "webp");
+        assert_eq!(original.as_ref(), bytes.as_slice());
+        let pixels = decode_sheet(&bytes).unwrap();
+        for row in 0..9 {
+            for col in 0..8 {
+                let at = ((row * 96 + 48) * 768 + col * 96 + 48) * 4;
+                assert_eq!(&pixels[at..at + 4], &[col as u8, row as u8, 5, 255]);
+            }
+        }
+    }
+
+    #[test]
     fn resize_for_codex_only_and_reject_corrupt_or_blank_images() {
         let mut img = RgbaImage::new(128, 144);
         assert!(load(&png(&img).unwrap()).is_none());
