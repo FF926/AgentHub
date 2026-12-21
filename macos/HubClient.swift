@@ -625,8 +625,8 @@ struct Snapshot: Decodable {
     // The launcher can still use CLI detection independently of this list.
     func visibleSession(_ row: Session) -> Bool {
         if demo || row.pending || row.sendingDesktop { return true }
-        if row.originalDesktop && row.verified == true { return true }
         if row.status == "stale" { return false }
+        if row.originalDesktop && row.verified == true { return true }
         if row.liveHook == true { return true }
         // A desktop database may outlive the signed-in app. A managed CLI
         // task and an observed Codex/Claude log do not require that bridge.

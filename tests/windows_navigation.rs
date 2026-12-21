@@ -69,7 +69,7 @@ fn bubble_and_notification_distinguish_a_live_question_from_a_completion() {
     done["nativeKey"] = json!("open:7:done:project");
     let native = native();
     let q = json!({"id":"pending","request":"1","status":"question","options":["一","二"],"readonly":false,"canOpen":true,"nativeKey":"session"});
-    let mut snapshot = json!({"demo":false,"sessions":[done,native,q],"alertSeq":0});
+    let mut snapshot = json!({"demo":false,"desktop":{"zcodeConnected":true},"sessions":[done,native,q],"alertSeq":0});
     alerts.observe(&snapshot, false);
     snapshot["alertSeq"] = json!(1);
     snapshot["alerts"] = json!([{"id":"done","request":"","seq":1,"kind":"done"}]);
@@ -80,6 +80,10 @@ fn bubble_and_notification_distinguish_a_live_question_from_a_completion() {
     snapshot["sessions"] = json!([done, native]);
     assert_eq!(inbox_target(&snapshot, &alerts).unwrap(), target(&native));
     snapshot["sessions"] = json!([done,{"id":"log","status":"approval","readonly":true}]);
+    assert_eq!(inbox_target(&snapshot, &alerts).unwrap(), target(&done));
+    snapshot["desktop"]["zcodeConnected"] = json!(false);
+    assert!(inbox_target(&snapshot, &alerts).is_none());
+    snapshot["desktop"]["zcodeConnected"] = json!(true);
     assert_eq!(inbox_target(&snapshot, &alerts).unwrap(), target(&done));
     alerts.read(&target(&done), &snapshot);
     assert!(inbox_target(&snapshot, &alerts).is_none());

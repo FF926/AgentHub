@@ -312,14 +312,14 @@ fn desktop_online(snapshot: &Value, name: &str) -> bool {
 // A stale record, installed executable or cached billing sample isn't a channel.
 pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
     if snapshot["demo"] == true || pending(row)
-        || row["delivery"] == "pending" || (row["relay"] == "desktop" && row["verified"] == true)
+        || row["delivery"] == "pending"
     {
         return true;
     }
     if row["status"] == "stale" {
         return false;
     }
-    if row["liveHook"] == true {
+    if row["liveHook"] == true || (row["relay"] == "desktop" && row["verified"] == true) {
         return true;
     }
     // Desktop-only records require a connected host. Managed sessions and

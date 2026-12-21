@@ -38,6 +38,9 @@ enum NoticeChecks {
         }
         values["sourceId"] = "zcode:session-for-notice-test"
         values["request"] = "history-token"
+        values["status"] = "running"
+        values["liveHook"] = false
+        values["verified"] = false
         let working = try sample()
         values["status"] = "question"
         values["request"] = ""
@@ -59,16 +62,22 @@ enum NoticeChecks {
         guard !hint.interactive, hint.activeWaiting, hint.canOpenOriginal,
               live.interactive, live.sameConversation(as: hint) else { throw fail }
 
+        let peer = try JSONDecoder().decode(Snapshot.Desktop.self, from:
+            Data(#"{"agyInstalled":false,"agyConnected":false,"zcodeConnected":true}"#.utf8))
         func feed(_ row: Session, seq: UInt64, events: [HubAlert],
                   _ options: NotificationOptions = NotificationOptions()) -> Snapshot {
             Snapshot(sessions: [row], notice: "", revision: seq, demo: false, watching: true,
-                     providers: demo.providers, notifications: options, alerts: events, alertSeq: seq)
+                     providers: demo.providers, desktop: peer, notifications: options, alerts: events, alertSeq: seq)
         }
         func event(_ row: Session, _ seq: UInt64, _ kind: String) -> HubAlert {
             HubAlert(id: row.id, request: row.request, kind: kind, seq: seq)
         }
         var baseline = feed(working, seq: 0, events: [])
         baseline.notifications?.showUsage = true
+        var offline = baseline
+        offline.desktop = nil
+        guard offline.stripAgents.isEmpty, offline.sorted.isEmpty,
+              baseline.stripAgents.map(\.agent) == ["ZCode"] else { throw fail }
         var opt = NotificationOptions()
         opt.popupWaiting = false
         opt.showCounts = false
