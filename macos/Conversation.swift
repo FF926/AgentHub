@@ -23,6 +23,11 @@ private extension HubTheme {
 
 @MainActor private final class BubbleLayout: NSLayoutManager {
     var messages:[(Int,Bool)] = []
+    var headers=Set<Int>()
+    var footer=[Int:(String?,String?)]()
+    var pointer:NSPoint?
+    var target:(NSRect,String)?
+    var hintColor=NSColor.secondaryLabelColor
     var pet:NSImage?
     var logo:NSImage?
     var light=false
@@ -40,7 +45,7 @@ private extension HubTheme {
                 guard rect.insetBy(dx:-50,dy:-18).intersects(dirty) else {continue}
                 if disclosure { continue }
                 let mine=item.1
-                let image=mine ? pet : logo
+                let image=mine ? pet : (headers.contains(i) ? logo : nil)
                 let limit=box.containerSize.width
                 let contentWidth=min(limit,ceil(rect.width))
                 let w=max(46,contentWidth+24)
@@ -50,6 +55,14 @@ private extension HubTheme {
                 let tint:NSColor = mine ? .controlAccentColor : (light ? .black : .white)
                 tint.withAlphaComponent(mine ? (light ? 0.14 : 0.28) : (light ? 0.055 : 0.09)).setFill()
                 NSBezierPath(roundedRect:bubble,xRadius:15,yRadius:15).fill()
+                if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+16 {
+                    let label=([key == nil ? nil : "› 查看过程",time].compactMap{$0}.joined(separator:"   ") as NSString)
+                    let attrs:[NSAttributedString.Key:Any]=[.font:NSFont.systemFont(ofSize:10),.foregroundColor:hintColor]
+                    let size=label.size(withAttributes:attrs)
+                    let r=NSRect(x:mine ? bubble.maxX-size.width : bubble.minX+5,y:bubble.maxY+1,width:size.width+2,height:15)
+                    label.draw(at:r.origin,withAttributes:attrs)
+                    if let key {target=(NSRect(x:r.minX-4,y:r.minY-1,width:65,height:16),key)}
+                }
                 if let image {
                     let avatar=NSRect(x:mine ? bubble.maxX+9 : bubble.minX-39,
                                       y:bubble.minY+1,width:30,height:30)
@@ -65,9 +78,36 @@ private extension HubTheme {
 // TextKit clips layout-manager background drawing to its text container.
 // Paint the message chrome in the document view, including its avatar gutters.
 @MainActor private final class MessageDocument: NSTextView {
+    private var tracking:NSTrackingArea?
+    var toggle:((String)->Void)?
+    override func updateTrackingAreas(){
+        super.updateTrackingAreas()
+        if let tracking {removeTrackingArea(tracking)}
+        let area=NSTrackingArea(rect:.zero,options:[.activeAlways,.inVisibleRect,.mouseMoved,.mouseEnteredAndExited],owner:self,userInfo:nil)
+        tracking=area
+        addTrackingArea(area)
+    }
+    override func mouseMoved(with event:NSEvent){
+        super.mouseMoved(with:event)
+        if let layout=layoutManager as? BubbleLayout {
+            let p=convert(event.locationInWindow,from:nil)
+            if layout.target?.0.contains(p)==true {NSCursor.pointingHand.set()}
+            if layout.pointer?.y != p.y {layout.pointer=p;setNeedsDisplay(visibleRect)}
+        }
+    }
+    override func mouseExited(with event:NSEvent){
+        (layoutManager as? BubbleLayout)?.pointer=nil
+        setNeedsDisplay(visibleRect)
+        super.mouseExited(with:event)
+    }
+    override func mouseDown(with event:NSEvent){
+        if let (hit,key)=(layoutManager as? BubbleLayout)?.target,hit.contains(convert(event.locationInWindow,from:nil)){toggle?(key);return}
+        super.mouseDown(with:event)
+    }
     override func draw(_ dirtyRect:NSRect) {
         if let layout=layoutManager as? BubbleLayout, let container=textContainer {
             layout.ensureLayout(for:container)
+            layout.target=nil
             layout.paintMessages(in:dirtyRect,at:textContainerOrigin)
         }
         super.draw(dirtyRect)
@@ -97,6 +137,9 @@ struct ConversationText: NSViewRepresentable {
         let box=NSTextContainer(containerSize:NSSize(width:420,height:CGFloat.greatestFiniteMagnitude))
         layout.addTextContainer(box)
         let document=MessageDocument(frame:NSRect(x:0,y:0,width:420,height:100),textContainer:box)
+        document.toggle={ [weak document,weak coordinator=context.coordinator] key in
+            if let document { _=coordinator?.textView(document,clickedOnLink:key,at:0) }
+        }
         document.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
         scroll.documentView=document
         scroll.drawsBackground = false
@@ -127,7 +170,7 @@ struct ConversationText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
         if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
-            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:18)
+            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:26)
             c.avatars=avatars
             c.avatarKey="\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
             c.needsStyle=true
@@ -146,7 +189,9 @@ struct ConversationText: NSViewRepresentable {
         private var opened = Set<Int>()
         private var allRows:[HistoryMessage] = []
         private var currentAgent = ""
+        private var collapsed=[Int:String]()
         private func folded(_ rows:[HistoryMessage]) -> [HistoryMessage] {
+            collapsed.removeAll()
             var visible:[HistoryMessage] = []
             var i = 0
             while i < rows.count {
@@ -156,7 +201,8 @@ struct ConversationText: NSViewRepresentable {
                 if i-start > 1 {
                     let open = opened.contains(start)
                     let title = (open ? "⌄  收起过程" : "›  查看过程") + " · \(i-start-1) 条"
-                    visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))
+                    if open {visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))}
+                    else {collapsed[visible.count]="fold-\(start)"}
                     if open { visible.append(contentsOf:rows[start..<(i-1)]) }
                 }
                 visible.append(rows[i-1])
@@ -417,7 +463,7 @@ struct ConversationText: NSViewRepresentable {
                             if end>=start+count+1 {
                                 let last=paragraph.mutableCopy() as! NSMutableParagraphStyle
                                 let footer=index+1<entries.count && entries[index+1].role.hasPrefix("fold-")
-                                last.paragraphSpacing = footer ? 13 : 26
+                                last.paragraphSpacing = footer ? 30 : 32
                                 result.addAttribute(.paragraphStyle,value:last,range:range)
                             } else if range.length==1 && !source {
                                 let gap=NSMutableParagraphStyle()
@@ -464,7 +510,7 @@ struct ConversationText: NSViewRepresentable {
             let restyle = needsStyle || self.theme != theme || lastInk != theme.transcriptInk
             needsStyle=false
             lastInk = theme.transcriptInk
-            let changed = previous != rows
+            let changed = previous != rows || ((scroll.documentView as? MessageDocument)?.layoutManager as? BubbleLayout)?.footer.compactMapValues({$0.0}) != collapsed
             guard self.jump != jump || changed || toggled || restyle,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }
@@ -512,6 +558,13 @@ struct ConversationText: NSViewRepresentable {
                 text.textStorage?.setAttributedString(render(rows, agent: agent))
                 if let layout=manager as? BubbleLayout {
                     layout.messages=zip(starts,rows).map { ($0.0,$0.1.mine) }
+                    layout.headers.removeAll()
+                    layout.footer.removeAll()
+                    layout.hintColor=theme.transcriptSecondary
+                    for (i,row) in rows.enumerated() where !row.role.hasPrefix("fold-") {
+                        if i==0 || rows[i-1].role != row.role {layout.headers.insert(i)}
+                        layout.footer[i]=(collapsed[i],row.at>0 ? row.displayTime : nil)
+                    }
                     layout.light=theme.scheme == .light
                     text.needsDisplay=true
                 }

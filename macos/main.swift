@@ -618,7 +618,7 @@ private func signalChange() { changes.add(data: 1) }
                 md: HistoryMessage.Markdown(text: flat, runs: [], tables: [ranges]))
             let step = HistoryMessage(role:"assistant",text:"中间记录",at:0,md:nil)
             renderer.display(scroll, agent:"Codex",rows:[step,message],jump:0)
-            guard document.string.contains("查看过程"), !document.string.contains("中间记录"),
+            guard !document.string.contains("查看过程"), !document.string.contains("中间记录"),
                   renderer.textView(document,clickedOnLink:"fold-0",at:0),
                   document.string.contains("中间记录"),document.string.contains("收起过程"),
                   (document.string as NSString).range(of:"中间记录").location < (document.string as NSString).range(of:flat.components(separatedBy:" │ ")[0]).location else {throw fail}

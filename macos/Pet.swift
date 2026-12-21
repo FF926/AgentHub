@@ -40,9 +40,12 @@ import ImageIO
     }
     static func frame(_ pose:UInt8,_ tick:UInt8)->NSImage? {
         guard let image else {return nil}
-        let row=[0,7,1,2,3,4,5,6][min(7,Int(pose))]
+        let row=[0,7,1,2,6,4,0,8][min(7,Int(pose))]
+        return tile(image,row,max(0,Int(tick)-1))
+    }
+    static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
         let count=[6,8,8,4,5,8,6,6,6][row]
-        let col=max(0,Int(tick)-1)%count
+        let col=tick%count
         let w=image.width/8,h=image.height/9
         guard let tile=image.cropping(to:CGRect(x:col*w,y:row*h,width:w,height:h)) else {return nil}
         return NSImage(cgImage:tile,size:NSSize(width:96,height:96))
@@ -189,7 +192,10 @@ enum PetArtwork {
         active = true
         if self.policy != policy { self.policy = policy }
         if wasResting && next.pose == 0 { rest(); return }
-        play(clip.pose, frames: clip.frames)
+        if CompanionSheet.image != nil && policy == .normal && (!muted || (1...3).contains(next.pose)) {
+            let count=[6,6,8,8,6,5,6,6][min(7,Int(next.pose))]
+            play(next.pose,frames:Array(1...UInt8(count)))
+        } else { play(clip.pose, frames: clip.frames) }
         if next.pose == 0 { armSleep() }
     }
 
@@ -198,13 +204,13 @@ enum PetArtwork {
         paint(pose, first)
         let start = DispatchTime.now().uptimeNanoseconds
         let timing = policy
-        let period = timing.period
+        let period:UInt64 = CompanionSheet.image == nil ? timing.period : (pose==0 ? 320_000_000 : 125_000_000)
         animation = Task { @MainActor [weak self] in
             // A delayed frame never causes a backlog on the main thread.
             var painted = 0
             while !Task.isCancelled && self != nil {
                 let elapsed = DispatchTime.now().uptimeNanoseconds - start
-                guard let index = timing.frameIndex(elapsed: elapsed, count: frames.count) else { break }
+                guard let index = timing.frameIndex(elapsed: elapsed / period * timing.period, count: frames.count) else { break }
                 if index != painted {
                     self?.paint(pose, frames[index])
                     painted = index
@@ -296,6 +302,7 @@ struct PetPreferences: View {
     @ObservedObject var hub: HubState
     @State private var preview: NSImage?
 
+    @State private var browsing=false
     @State private var sheetName = UserDefaults.standard.url(forKey:CompanionSheet.key)?.deletingLastPathComponent().lastPathComponent ?? ""
     private func selectSheet(_ url:URL?) {
         do {
@@ -352,7 +359,7 @@ struct PetPreferences: View {
                     Image(nsImage: preview ?? hub.icon)
                         .resizable().interpolation(.none).frame(width: 40, height: 40)
                         .task(id: pet.revision) { preview = PetArtwork.image(0, 0) }
-                    Text(pet.name).lineLimit(1).help(pet.name)
+                    Text(sheetName.isEmpty ? pet.name : sheetName).lineLimit(1).help(pet.name)
                     Spacer(minLength: 0)
                     Button("导入皮肤…") { importSkin() }.buttonStyle(Chip(fg: .sky))
                     Button("恢复默认") { selectSheet(nil); _ = hub.perform("petSettings", ["reset": true]) }
@@ -360,7 +367,13 @@ struct PetPreferences: View {
                         .help("恢复经典主题和自动动效，保留导入的皮肤")
                 }
                 HStack {
-                    Link("AgentPet 皮肤库",destination:URL(string:"https://agentpet.thenightwatcher.online/gallery/")!)
+                    Button("浏览 AgentPet 皮肤库") { browsing=true }
+                        .sheet(isPresented:$browsing) {
+                            SkinGallery { url in
+                                selectSheet(url)
+                                if UserDefaults.standard.url(forKey:CompanionSheet.key)==url { browsing=false }
+                            }
+                        }
                     Spacer()
                     Button("加载本地皮肤…") { chooseSheet() }
                     if !sheetName.isEmpty { Button("切回内置") {selectSheet(nil)} }
@@ -373,6 +386,107 @@ struct PetPreferences: View {
                         .font(.callout).foregroundColor(.honey)
                 }
             }
+        }
+    }
+}
+
+private struct GalleryItem:Decodable,Identifiable {
+    let slug:String
+    let name:String?
+    var id:String {slug}
+    var title:String {name ?? slug}
+}
+private struct SkinGallery:View {
+    let apply:(URL)->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var list:[GalleryItem]=[]
+    @State private var query=""
+    @State private var page=0
+    @State private var action=0
+    @State private var error=false
+    @State private var retry=0
+    var body:some View {
+        let matches=list.filter {query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.slug.localizedCaseInsensitiveContains(query)}
+        VStack(spacing:14) {
+            HStack {Text("AgentPet 皮肤库").font(.title2.bold()); Spacer(); Button("关闭"){dismiss()} }
+            TextField("搜索名称",text:$query).onChange(of:query){_ in page=0}
+            Picker("动作",selection:$action){
+                ForEach(Array(["待机","向右跑","向左跑","挥手","跳跃","失败","等待","工作","审核"].enumerated()),id:\.offset){ i,label in Text(label).tag(i) }
+            }.pickerStyle(.segmented)
+            if error { Button("图库加载失败，点击重试"){error=false;retry+=1} }
+            else if list.isEmpty { ProgressView() }
+            else if matches.isEmpty {Text("没有找到相关皮肤")}
+            LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:12) {
+                ForEach(Array(matches.dropFirst(page*6).prefix(6))) {item in
+                    GalleryTile(item:item,action:action,apply:apply).id(item.slug)
+                }
+            }
+            Spacer()
+            HStack {Button("上一页"){page-=1}.disabled(page==0);Spacer()
+                Text("\(page+1) / \(max(1,(matches.count+5)/6))").foregroundColor(.secondary)
+                Spacer();Button("下一页"){page+=1}.disabled((page+1)*6>=matches.count)}
+        }.padding(20).frame(width:570,height:540)
+        .task(id:retry){
+            struct Catalog:Decodable {let pets:[GalleryItem]}
+            do {
+                let bytes=try await galleryData("pets.json")
+                var seen=Set<String>()
+                list=try JSONDecoder().decode(Catalog.self,from:bytes).pets.filter {
+                    $0.slug.range(of:"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$",options:.regularExpression) != nil && seen.insert($0.slug).inserted
+                }
+                error=list.isEmpty
+            } catch {self.error=true}
+        }
+    }
+}
+private func galleryData(_ path:String) async throws -> Data {
+    let url=URL(string:"https://agentpet.thenightwatcher.online/api/"+path)!
+    let (stream,response)=try await URLSession.shared.bytes(for:URLRequest(url:url,timeoutInterval:20))
+    guard (response as? HTTPURLResponse)?.statusCode==200,response.url?.host==url.host,response.url?.scheme=="https",
+          response.expectedContentLength<=16777216 else {throw URLError(.badServerResponse)}
+    var data=Data()
+    for try await byte in stream {
+        if data.count>=16777216 {throw URLError(.dataLengthExceedsMaximum)}
+        data.append(byte)
+    }
+    return data
+}
+private struct GalleryTile:View {
+    let item:GalleryItem
+    let action:Int
+    let apply:(URL)->Void
+    @State private var image:CGImage?
+    @State private var file:URL?
+    @State private var failed=false
+    @State private var retry=0
+    var body:some View {
+        VStack(spacing:5){
+            Group {
+                if let image {
+                    TimelineView(.periodic(from:.now,by:0.15)){ context in
+                        if let tile=CompanionSheet.tile(image,action,Int(context.date.timeIntervalSince1970/0.15)){
+                            Image(nsImage:tile).resizable().scaledToFit()
+                        }
+                    }
+                } else if failed {Button("重新加载"){failed=false;retry+=1}}
+                else {ProgressView()}
+            }.frame(width:94,height:94)
+            Text(item.title).lineLimit(1)
+            Button("应用皮肤"){if let file {apply(file)}}.disabled(file==nil)
+        }.padding(8).frame(maxWidth:.infinity).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:14))
+        .task(id:retry){
+            do {
+                let folder=try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
+                    .appendingPathComponent("AgentHub/Skins/"+item.slug)
+                let dest=folder.appendingPathComponent("sheet.webp")
+                if let existing=try? CompanionSheet.read(dest) {image=existing;file=dest;return}
+                let data=try await galleryData("sprite/"+item.slug)
+                try Task.checkCancellation()
+                try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+                try data.write(to:dest,options:.atomic)
+                image=try CompanionSheet.read(dest)
+                file=dest
+            } catch {failed=true}
         }
     }
 }
