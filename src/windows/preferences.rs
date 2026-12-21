@@ -81,6 +81,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
 impl Preferences {
     pub fn new(smoke:bool)->Self {
         draw::lake::init(smoke);
+        if !smoke {draw::restore_sheet();}
         let mut values=[4,4,4,1,2,2,1];
         if !smoke {
             if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|matches!(v.len(),4|6|7) && v.iter().all(|n|*n<=4)) {

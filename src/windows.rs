@@ -1545,12 +1545,14 @@ impl App {
                 }
             }
             Cmd::PetTheme(theme) => {
+                draw::reset_sheet(); self.pet_frame=None;
                 self.operation(json!({"op":"petSettings","theme":theme}));
             }
             Cmd::PetMode(mode) => {
                 self.operation(json!({"op":"petSettings","mode":mode}));
             }
             Cmd::ResetSkin => {
+                draw::reset_sheet(); self.pet_frame=None;
                 self.operation(json!({"op":"petSettings","reset":true}));
             }
             Cmd::ImportSkin => self.import_skin(),

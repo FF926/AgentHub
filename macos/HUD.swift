@@ -1291,7 +1291,8 @@ private struct UsageView: View {
         ScrollViewReader { scroller in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(hub.snapshot.agents) { item in
+                    if hub.snapshot.stripAgents.isEmpty { Text("暂无已接入的智能体").foregroundStyle(.secondary).padding() }
+                    ForEach(hub.snapshot.stripAgents) { item in
                         AgentUsage(hub: hub, item: item).id(item.agent)
                         Divider().padding(.horizontal, 8)
                     }

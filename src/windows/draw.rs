@@ -638,7 +638,7 @@ impl Frame {
     }
     pub fn sprite(&mut self, r: Area, pose: u8, frame: u8) {
         self.ops
-            .push(Op::Sprite(r, agenthub::pet::render(pose, frame)));
+            .push(Op::Sprite(r, sheet_frame(pose,frame).unwrap_or_else(||agenthub::pet::render(pose, frame))));
     }
     // Both the solid surface and the fractional edge must sample the
     // same endpoint colours, including a leading live activity if present.
@@ -1885,4 +1885,65 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool) {
         }
     }
     BitBlt(dc,r.left,r.top,w,h,dst.dc,0,0,SRCCOPY);
+}
+
+thread_local! { static SHEET:RefCell<Vec<u8>>=const {RefCell::new(Vec::new())}; }
+pub(super) fn has_sheet()->bool {SHEET.with(|v|!v.borrow().is_empty())}
+fn sheet_path()->Option<std::path::PathBuf>{
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentHub").join("companion.sheet"))
+}
+fn bounded_bytes(path:&std::path::Path)->Option<Vec<u8>>{
+    use std::io::Read;
+    let meta=path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len()>16777216 {return None}
+    let mut bytes=Vec::new();
+    std::fs::File::open(path).ok()?.take(16777217).read_to_end(&mut bytes).ok()?;
+    (bytes.len()<=16777216).then_some(bytes)
+}
+pub(super) fn reset_sheet(){
+    if has_sheet(){
+        if let Some(p)=sheet_path(){let _=std::fs::remove_file(p);}
+        SHEET.with(|v|v.borrow_mut().clear());
+    }
+}
+pub(super) fn restore_sheet(){
+    if let Some(p)=sheet_path(){if p.exists(){let _=open_sheet(&p,false);}}
+}
+#[cfg(all(target_env="msvc",target_arch="x86_64"))]
+pub(super) fn open_sheet(path:&std::path::Path,save:bool)->Option<()> {
+    unsafe extern "C" {fn agenthub_decode_sheet(data:*const u8,len:u32,out:*mut u8,capacity:u32)->bool;}
+    let mut bytes=bounded_bytes(path)?;
+    if path.extension()?.to_str()?.eq_ignore_ascii_case("json") {
+        if bytes.len()>131072{return None}
+        let info:Value=serde_json::from_slice(&bytes).ok()?;
+        let name=info["spritesheetPath"].as_str().unwrap_or("spritesheet.webp");
+        if name.contains(['/', '\\', ':']) || name.contains(".."){return None}
+        bytes=bounded_bytes(&path.with_file_name(name))?;
+    }
+    let mut pixels=vec![0u8;768*864*4];
+    if !unsafe{agenthub_decode_sheet(bytes.as_ptr(),bytes.len() as u32,pixels.as_mut_ptr(),pixels.len() as u32)}{return None}
+    if save {
+        let p=sheet_path()?;
+        std::fs::create_dir_all(p.parent()?).ok()?;
+        std::fs::write(p,bytes).ok()?;
+    }
+    SHEET.with(|v|*v.borrow_mut()=pixels);
+    Some(())
+}
+#[cfg(not(all(target_env="msvc",target_arch="x86_64")))]
+pub(super) fn open_sheet(_:&std::path::Path,_:bool)->Option<()> {None}
+fn sheet_frame(pose:u8,frame:u8)->Option<Vec<u8>>{
+    SHEET.with(|v|{
+        let data=v.borrow();
+        if data.is_empty(){return None}
+        let row=[0usize,7,1,2,3,4,5,6][pose.min(7) as usize];
+        let col=frame.saturating_sub(1) as usize % [6,8,8,4,5,8,6,6,6][row];
+        let mut pixels=Vec::with_capacity(96*96*4);
+        for y in 0..96 {
+            let at=((row*96+y)*768+col*96)*4;
+            pixels.extend_from_slice(&data[at..at+384]);
+        }
+        for p in pixels.chunks_exact_mut(4){if p[3]<96{p[3]=0}}
+        Some(pixels)
+    })
 }

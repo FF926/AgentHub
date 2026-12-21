@@ -1,4 +1,4 @@
-// No shell codecs or filenames: only the two built-in WIC decoders can see
+// No shell codecs or filenames: the two built-in cover decoders see
 // the selected bytes. The caller owns the fixed-size premultiplied output.
 #include <windows.h>
 #include <wincodec.h>
@@ -77,4 +77,30 @@ extern "C" bool agenthub_decode_cover(const BYTE *data, UINT bytes, UINT width, 
         FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
     return SUCCEEDED(converter->CopyPixels(nullptr, width * 4, capacity, out));
+}
+
+extern "C" bool agenthub_decode_sheet(const BYTE *data, UINT bytes, BYTE *out, UINT capacity) {
+    using Microsoft::WRL::ComPtr;
+    if (!out || !data || bytes<16 || bytes>16777216 || capacity!=768*864*4) return false;
+    bool png = !memcmp(data,"\x89PNG\r\n\x1a\n",8);
+    bool webp = !memcmp(data,"RIFF",4) && !memcmp(data+8,"WEBP",4);
+    if (!png && !webp) return false;
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapScaler> scaled;
+    ComPtr<IWICFormatConverter> converted;
+    UINT w=0,h=0;
+    if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(f.GetAddressOf()))) ||
+       FAILED(f->CreateStream(&stream)) ||
+       FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data),bytes)) ||
+       FAILED(f->CreateDecoderFromStream(stream.Get(),&GUID_VendorMicrosoft,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+       FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
+       w<128 || h<144 || w>3072 || h>3744 || w%8 || h%9 ||
+       FAILED(f->CreateBitmapScaler(&scaled)) ||
+       FAILED(scaled->Initialize(frame.Get(),768,864,WICBitmapInterpolationModeFant)) ||
+       FAILED(f->CreateFormatConverter(&converted)) ||
+       FAILED(converted->Initialize(scaled.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))) return false;
+    return SUCCEEDED(converted->CopyPixels(nullptr,768*4,capacity,out));
 }

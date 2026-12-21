@@ -171,7 +171,7 @@ fn options(t: &Value) -> Vec<&str> {
 fn panel_size(app: &App, count: usize) -> i32 {
     match &app.page {
         Page::Tasks => panel_height(count),
-        Page::Usage => HEAD + USAGE_ROW * 4 + FOOT,
+        Page::Usage => HEAD + USAGE_ROW * (strip_agents(&app.snapshot, std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()).len().max(1) as i32) + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
         Page::Notifications | Page::Display => 554,
@@ -769,7 +769,11 @@ impl App {
     }
 
     fn usage(&self, f: &mut Frame, x: i32, y: i32, now: u64) {
-        for (i, agent) in AGENTS.into_iter().enumerate() {
+        let agents = strip_agents(&self.snapshot, now);
+        if agents.is_empty() {
+            f.text(Area(x + 16, y + HEAD + 12, 240, 24), "暂无已接入的智能体", 13, FAINT);
+        }
+        for (i, agent) in agents.into_iter().enumerate() {
             let v = provider(&self.snapshot, agent);
             let top = y + HEAD + i as i32 * USAGE_ROW;
             if i > 0 {
@@ -1137,7 +1141,7 @@ impl App {
         f.sprite(Area(x + 36, y + 75, 96, 96), pose, 0);
         f.text(
             Area(x + 150, y + 77, 297, 26),
-            format!("{}  ·  {}", s(pet, "name"), label),
+            format!("{}  ·  {}", if draw::has_sheet() {"AgentPet"}else{s(pet, "name")}, label),
             -16,
             WHITE,
         );
@@ -1188,7 +1192,7 @@ impl App {
         let hint = if pet["hasCustom"] == true {
             "导入新文件将替换已有的自定义主题。"
         } else {
-            "自定义主题（JSON）"
+            "AgentPet · pet.json / PNG / WebP"
         };
         f.text(Area(x + 20, y + 246, 302, 32), hint, 13, FAINT);
         f.button(

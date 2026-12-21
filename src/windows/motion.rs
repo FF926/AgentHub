@@ -301,8 +301,8 @@ impl App {
     }
 
     pub(super) unsafe fn import_skin(&mut self) {
-        let title = wide("导入水獭主题");
-        let filter = wide("AgentHub 主题 (*.json)\0*.json\0");
+        let title = wide("导入 AgentHub / AgentPet 皮肤");
+        let filter = wide("AgentHub / AgentPet 皮肤\0*.json;*.png;*.webp\0");
         let mut file = vec![0u16; 32768];
         let mut dialog = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -328,7 +328,12 @@ impl App {
             self.error = "无法读取文件名。".into();
             return;
         };
-        self.operation(json!({"op":"petSettings","importPath":path}));
+        let file=std::path::Path::new(&path);
+        if file.file_name().is_some_and(|n|n=="pet.json") || !path.to_lowercase().ends_with(".json") {
+            if draw::open_sheet(file,true).is_none(){ self.error="请选择 8×9 PNG 精灵图或系统支持的 WebP。".into(); }
+            self.pet_frame=None;
+            self.refresh();
+        } else if self.operation(json!({"op":"petSettings","importPath":path})) {draw::reset_sheet();self.pet_frame=None;self.refresh();}
     }
 }
 
