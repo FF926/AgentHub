@@ -26,7 +26,23 @@ private extension HubTheme {
     var headers=Set<Int>()
     var footer=[Int:(String?,String?)]()
     var pointer:NSPoint?
-    var target:(NSRect,String)?
+    var targets:[(NSRect,String)]=[]
+    var steps=Set<Int>()
+    var userTint=NSColor.controlAccentColor
+    private func arrow(_ center:NSPoint, expanded:Bool) {
+        let path=NSBezierPath()
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.lineWidth=1.4
+        let offsets:[(CGFloat,CGFloat)]=expanded ? [(-3,-1.5),(0,1.5),(3,-1.5)] : [(-1.5,-3),(1.5,0),(-1.5,3)]
+        for (i,offset) in offsets.enumerated() {
+            let point=NSPoint(x:center.x+offset.0,y:center.y+offset.1)
+            if i==0 {path.move(to:point)} else {path.line(to:point)}
+        }
+        hintColor.setStroke()
+        path.stroke()
+    }
+    func hit(_ point:NSPoint)->String? { targets.first(where:{$0.0.contains(point)})?.1 }
     var hintColor=NSColor.secondaryLabelColor
     var pet:NSImage?
     var logo:NSImage?
@@ -38,12 +54,27 @@ private extension HubTheme {
             for (i,item) in messages.enumerated() {
                 let end=i+1<messages.count ? messages[i+1].0 : storage.length
                 guard end>item.0, item.0 < storage.length, end<=storage.length else {continue}
-                let disclosure=(storage.attribute(.link,at:item.0,effectiveRange:nil) as? String)?.hasPrefix("fold-") == true
+                let link=storage.attribute(.link,at:item.0,effectiveRange:nil) as? String
                 let glyphs=glyphRange(forCharacterRange:NSRange(location:item.0,length:max(1,end-item.0-1)),actualCharacterRange:nil)
                 guard glyphs.length > 0, NSIntersectionRange(visible,glyphs).length>0 else {continue}
                 let rect=boundingRect(forGlyphRange:glyphs,in:box).offsetBy(dx:origin.x,dy:origin.y)
                 guard rect.insetBy(dx:-50,dy:-18).intersects(dirty) else {continue}
-                if disclosure { continue }
+                if let link, link.hasPrefix("fold-") {
+                    let hit=NSRect(x:origin.x-10,y:rect.midY-10,width:56,height:20)
+                    targets.append((hit,link))
+                    if let pointer,hit.contains(pointer) {
+                        hintColor.withAlphaComponent(0.09).setFill()
+                        NSBezierPath(roundedRect:hit,xRadius:6,yRadius:6).fill()
+                    }
+                    arrow(NSPoint(x:origin.x+1,y:rect.midY),expanded:true)
+                    continue
+                }
+                if steps.contains(i) {
+                    let rail=NSRect(x:origin.x,y:rect.minY-2,width:1.5,height:rect.height+4)
+                    hintColor.withAlphaComponent(0.26).setFill()
+                    NSBezierPath(roundedRect:rail,xRadius:0.75,yRadius:0.75).fill()
+                    continue
+                }
                 let mine=item.1
                 let image=mine ? pet : (headers.contains(i) ? logo : nil)
                 let limit=box.containerSize.width
@@ -52,16 +83,31 @@ private extension HubTheme {
                 let edge=mine ? origin.x+limit+10 : origin.x-10
                 let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-8,
                                   width:w,height:max(34,ceil(rect.height)+16))
-                let tint:NSColor = mine ? .controlAccentColor : (light ? .black : .white)
+                let tint:NSColor = mine ? userTint : (light ? .black : .white)
                 tint.withAlphaComponent(mine ? (light ? 0.14 : 0.28) : (light ? 0.055 : 0.09)).setFill()
                 NSBezierPath(roundedRect:bubble,xRadius:15,yRadius:15).fill()
-                if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+16 {
-                    let label=([key == nil ? nil : "› 查看过程",time].compactMap{$0}.joined(separator:"   ") as NSString)
-                    let attrs:[NSAttributedString.Key:Any]=[.font:NSFont.systemFont(ofSize:10),.foregroundColor:hintColor]
-                    let size=label.size(withAttributes:attrs)
-                    let r=NSRect(x:mine ? bubble.maxX-size.width : bubble.minX+5,y:bubble.maxY+1,width:size.width+2,height:15)
-                    label.draw(at:r.origin,withAttributes:attrs)
-                    if let key {target=(NSRect(x:r.minX-4,y:r.minY-1,width:65,height:16),key)}
+                // Use the existing gap. Moving across the label never relays out the text.
+                if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+17 {
+                    let y=bubble.maxY+1
+                    let attrs:[NSAttributedString.Key:Any]=[.font:NSFont.systemFont(ofSize:10.5,weight:.medium),.foregroundColor:hintColor]
+                    var x=bubble.minX+6
+                    if let key {
+                        let hit=NSRect(x:bubble.minX,y:y,width:51,height:16)
+                        targets.append((hit,key))
+                        if hit.contains(p) {
+                            hintColor.withAlphaComponent(0.09).setFill()
+                            NSBezierPath(roundedRect:hit,xRadius:5,yRadius:5).fill()
+                        }
+                        arrow(NSPoint(x:x+5,y:y+8),expanded:false)
+                        ("过程" as NSString).draw(at:NSPoint(x:x+14,y:y+1),withAttributes:attrs)
+                        x=hit.maxX+6
+                    }
+                    if let time {
+                        let stamp=time as NSString
+                        let font=NSFont.monospacedDigitSystemFont(ofSize:10,weight:.regular)
+                        let style:[NSAttributedString.Key:Any]=[.font:font,.foregroundColor:hintColor.withAlphaComponent(0.56)]
+                        stamp.draw(at:NSPoint(x:mine ? bubble.maxX-stamp.size(withAttributes:style).width-5 : x,y:y+2),withAttributes:style)
+                    }
                 }
                 if let image {
                     let avatar=NSRect(x:mine ? bubble.maxX+9 : bubble.minX-39,
@@ -70,6 +116,62 @@ private extension HubTheme {
                     image.draw(in:avatar.insetBy(dx:inset,dy:inset),from:.zero,operation:.sourceOver,
                                fraction:1,respectFlipped:true,hints:nil)
                 }
+            }
+        }
+    }
+}
+
+// AppKit owns trackpad gestures. Only smooth discrete wheels and short
+// disclosure moves, always relative to the last visible pixel.
+@MainActor private final class TranscriptScroll: NSScrollView {
+    var enabled=true {didSet {if !enabled {stop()}}}
+    private var trajectory:SessionWheel?
+    private var movement:Task<Void,Never>?
+    private var lastY:CGFloat?
+    func stop() {
+        movement?.cancel()
+        movement=nil
+        trajectory=nil
+        lastY=nil
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {stop()}
+    }
+    override func scrollWheel(with event:NSEvent) {
+        guard enabled,SessionWheel.advanced,!event.hasPreciseScrollingDeltas,
+              event.momentumPhase.isEmpty, event.scrollingDeltaY != 0,
+              event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty else {
+            stop()
+            super.scrollWheel(with:event)
+            return
+        }
+        glide(-event.scrollingDeltaY * 28)
+    }
+    func glide(_ delta:CGFloat) {
+        let limit=max(0,contentView.documentRect.height-contentView.bounds.height)
+        let now=DispatchTime.now().uptimeNanoseconds
+        let from=contentView.bounds.minY
+        let ease=SessionWheel(from:from,delta:delta,limit:limit,prior:trajectory,start:now)
+        guard from != ease.target else {stop();return}
+        trajectory=ease
+        lastY=from
+        if movement != nil {return}
+        let fps=max(60,min(120,window?.screen?.maximumFramesPerSecond ?? 60))
+        let interval=UInt64(1_000_000_000/fps)
+        movement=Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self,let ease=self.trajectory else {return}
+                let clip=self.contentView
+                if let y=self.lastY,abs(y-clip.bounds.minY)>1 {self.stop();return}
+                let t=DispatchTime.now().uptimeNanoseconds
+                var bounds=clip.bounds
+                bounds.origin.y=ease.position(at:t)
+                clip.scroll(to:clip.constrainBoundsRect(bounds).origin)
+                self.reflectScrolledClipView(clip)
+                self.lastY=clip.bounds.minY
+                if bounds.minY==ease.target {self.stop();return}
+                do {try await Task.sleep(nanoseconds:interval)} catch {return}
             }
         }
     }
@@ -91,8 +193,8 @@ private extension HubTheme {
         super.mouseMoved(with:event)
         if let layout=layoutManager as? BubbleLayout {
             let p=convert(event.locationInWindow,from:nil)
-            if layout.target?.0.contains(p)==true {NSCursor.pointingHand.set()}
-            if layout.pointer?.y != p.y {layout.pointer=p;setNeedsDisplay(visibleRect)}
+            if layout.hit(p) != nil {NSCursor.pointingHand.set()}
+            if layout.pointer?.y != p.y || layout.pointer.flatMap({layout.hit($0)}) != layout.hit(p) {layout.pointer=p;setNeedsDisplay(visibleRect)}
         }
     }
     override func mouseExited(with event:NSEvent){
@@ -101,13 +203,17 @@ private extension HubTheme {
         super.mouseExited(with:event)
     }
     override func mouseDown(with event:NSEvent){
-        if let (hit,key)=(layoutManager as? BubbleLayout)?.target,hit.contains(convert(event.locationInWindow,from:nil)){toggle?(key);return}
+        (enclosingScrollView as? TranscriptScroll)?.stop()
+        if let key=(layoutManager as? BubbleLayout)?.hit(convert(event.locationInWindow,from:nil)) {toggle?(key);return}
         super.mouseDown(with:event)
     }
     override func draw(_ dirtyRect:NSRect) {
         if let layout=layoutManager as? BubbleLayout, let container=textContainer {
             layout.ensureLayout(for:container)
-            layout.target=nil
+            layout.targets.removeAll(keepingCapacity:true)
+            if layout.pointer != nil, let window {
+                layout.pointer=convert(window.mouseLocationOutsideOfEventStream,from:nil)
+            }
             layout.paintMessages(in:dirtyRect,at:textContainerOrigin)
         }
         super.draw(dirtyRect)
@@ -125,11 +231,12 @@ struct ConversationText: NSViewRepresentable {
     let jump: Int
     var source = false
     var theme: HubTheme = .dusk
+    var motionAllowed = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = TranscriptScroll()
         let storage=NSTextStorage()
         context.coordinator.storage=storage
         let layout=BubbleLayout()
@@ -169,6 +276,7 @@ struct ConversationText: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
+        (scroll as? TranscriptScroll)?.enabled=motionAllowed && SessionWheel.advanced
         if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
             (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:26)
             c.avatars=avatars
@@ -187,11 +295,14 @@ struct ConversationText: NSViewRepresentable {
         var avatars=false, needsStyle=false
         var avatarKey=""
         private var opened = Set<Int>()
+        private var focusFold:String?
         private var allRows:[HistoryMessage] = []
         private var currentAgent = ""
         private var collapsed=[Int:String]()
+        private var steps=Set<Int>()
         private func folded(_ rows:[HistoryMessage]) -> [HistoryMessage] {
             collapsed.removeAll()
+            steps.removeAll()
             var visible:[HistoryMessage] = []
             var i = 0
             while i < rows.count {
@@ -200,10 +311,14 @@ struct ConversationText: NSViewRepresentable {
                 while i < rows.count && rows[i].role == "assistant" { i += 1 }
                 if i-start > 1 {
                     let open = opened.contains(start)
-                    let title = (open ? "⌄  收起过程" : "›  查看过程") + " · \(i-start-1) 条"
+                    let title = "过程"
                     if open {visible.append(HistoryMessage(role:"fold-\(start)",text:title,at:0,md:nil))}
                     else {collapsed[visible.count]="fold-\(start)"}
-                    if open { visible.append(contentsOf:rows[start..<(i-1)]) }
+                    if open {
+                        let first=visible.count
+                        visible.append(contentsOf:rows[start..<(i-1)])
+                        steps.formUnion(first..<visible.count)
+                    }
                 }
                 visible.append(rows[i-1])
             }
@@ -214,12 +329,8 @@ struct ConversationText: NSViewRepresentable {
                   let index = Int(label.dropFirst(5)), let scroll = view.enclosingScrollView,
                   let jump else { return false }
             if !opened.insert(index).inserted { opened.remove(index) }
+            focusFold=label
             display(scroll,agent:currentAgent,rows:allRows,jump:jump,source:source,theme:theme)
-            let rowsAbove = previous.firstIndex { $0.role == label }
-            DispatchQueue.main.async { [weak self, weak view] in
-                guard let self, let view, let rowsAbove, self.starts.indices.contains(rowsAbove) else {return}
-                view.scrollRangeToVisible(NSRange(location:self.starts[rowsAbove],length:1))
-            }
             return true
         }
         private var previous: [HistoryMessage] = []
@@ -417,10 +528,12 @@ struct ConversationText: NSViewRepresentable {
                 starts.append(result.length)
                 if entry.role.hasPrefix("fold-") {
                     let foldStyle=NSMutableParagraphStyle()
-                    foldStyle.paragraphSpacing=17
+                    foldStyle.firstLineHeadIndent=12
+                    foldStyle.headIndent=12
+                    foldStyle.paragraphSpacing=8
                     result.append(NSAttributedString(string:entry.text,attributes:[
                         .paragraphStyle:foldStyle,
-                        .link:entry.role, .font:NSFont.systemFont(ofSize:11,weight:.regular),
+                        .link:entry.role, .font:NSFont.systemFont(ofSize:10.5,weight:.medium),
                         .foregroundColor:theme.transcriptSecondary]))
                     result.append(NSAttributedString(string:"\n",attributes:[.paragraphStyle:foldStyle]))
                     continue
@@ -444,11 +557,18 @@ struct ConversationText: NSViewRepresentable {
                 }
                 let count = result.length - start - 1
                 defer {
+                    if steps.contains(index) && markup?.tables?.isEmpty != false {
+                        let stepRange=NSRange(location:start,length:count)
+                        result.addAttribute(.foregroundColor,value:theme.transcriptInk.withAlphaComponent(0.67),range:stepRange)
+                        if !source {
+                            result.addAttribute(.font,value:NSFont.systemFont(ofSize:12.5),range:stepRange)
+                        }
+                    }
                     if markup?.tables?.isEmpty != false {
                         let paragraph = NSMutableParagraphStyle()
                         paragraph.alignment = entry.mine ? .right : .left
                         paragraph.paragraphSpacing = 2
-                        paragraph.headIndent = entry.mine ? 40 : 0
+                        paragraph.headIndent = entry.mine ? 40 : (steps.contains(index) ? 12 : 0)
                         paragraph.firstLineHeadIndent = paragraph.headIndent
                         paragraph.tailIndent = entry.mine ? 0 : -22
                         paragraph.lineSpacing = 3
@@ -463,7 +583,7 @@ struct ConversationText: NSViewRepresentable {
                             if end>=start+count+1 {
                                 let last=paragraph.mutableCopy() as! NSMutableParagraphStyle
                                 let footer=index+1<entries.count && entries[index+1].role.hasPrefix("fold-")
-                                last.paragraphSpacing = footer ? 30 : 32
+                                last.paragraphSpacing = steps.contains(index) ? (steps.contains(index+1) ? 10 : 19) : (footer ? 27 : 33)
                                 result.addAttribute(.paragraphStyle,value:last,range:range)
                             } else if range.length==1 && !source {
                                 let gap=NSMutableParagraphStyle()
@@ -517,6 +637,9 @@ struct ConversationText: NSViewRepresentable {
                   let manager = text.layoutManager, let container = text.textContainer else { return }
             text.linkTextAttributes = [.foregroundColor:theme.transcriptSecondary,.underlineStyle:0,.cursor:NSCursor.pointingHand]
             let viewport = scroll.contentView.bounds
+            let disclosure=focusFold
+            focusFold=nil
+            (scroll as? TranscriptScroll)?.stop()
             let themeOnly = restyle && !changed && !toggled && self.jump == jump
             let atBottom = self.jump != jump || previous.isEmpty ||
                 text.bounds.height - viewport.maxY < (themeOnly ? 1 : 16)
@@ -562,8 +685,10 @@ struct ConversationText: NSViewRepresentable {
                     layout.headers.removeAll()
                     layout.footer.removeAll()
                     layout.hintColor=theme.transcriptSecondary
+                    layout.steps=steps
+                    layout.userTint=Palette.read(theme,"button") ?? NSColor.controlAccentColor
                     for (i,row) in rows.enumerated() where !row.role.hasPrefix("fold-") {
-                        if i==0 || rows[i-1].role != row.role {layout.headers.insert(i)}
+                        if !steps.contains(i) {layout.headers.insert(i)}
                         layout.footer[i]=(collapsed[i],row.at>0 ? row.displayTime : nil)
                     }
                     layout.light=theme.scheme == .light
@@ -598,6 +723,20 @@ struct ConversationText: NSViewRepresentable {
                         let start = self.starts[position.index] + selected.location
                         if start >= 0, start + selected.length <= text.string.utf16.count {
                             text.setSelectedRange(NSRange(location: start, length: selected.length))
+                        }
+                    }
+                }
+                if let disclosure {
+                    let header=rows.firstIndex(where:{$0.role==disclosure})
+                    if let index=header ?? self.collapsed.first(where:{$0.value==disclosure})?.key {
+                        let y=self.y(index,manager)+text.textContainerOrigin.y
+                        let destination=min(bottom,max(0,y-16))
+                        let current=scroll.contentView.bounds.minY
+                        // Bring long steps into view without losing the user's place on a short turn.
+                        target=min(destination,max(0,atBottom ? bottom : viewport.minY))
+                        if let smooth=scroll as? TranscriptScroll,smooth.enabled,abs(target-current)<=SessionWheel.row*3 {
+                            smooth.glide(target-current)
+                            return
                         }
                     }
                 }

@@ -756,7 +756,7 @@ impl Frame {
                         let hue = self.card_tint.or(self.lead_tint);
                         // On the list, keep the selected tab brighter than
                         // its neighbours even with a very bright agent hue.
-                        let weight = if self.rows.is_some() { 0.48 } else { 1. };
+                        let weight = if self.rows.is_some() || self.chat.is_some() { 0.48 } else { 1. };
                         surf.ambient(r, end.min(r.top + px(d, 220)), hue, weight);
                     }
                 }
@@ -1860,6 +1860,62 @@ mod tests {
     }
 }
 
+/// A pair of native client renders lives only for the short wheel transition.
+/// Never copy pixels from a screen DC or any other window.
+pub(super) struct TranscriptImage(Dib);
+impl TranscriptImage {
+    pub(super) unsafe fn render(hwnd: HWND, r: RECT, decorate: impl FnOnce(HDC)) -> Option<Self> {
+        let mut bitmap=Dib::new(r.right,r.bottom,themed(BASE))?;
+        SendMessageW(hwnd,WM_PRINTCLIENT,bitmap.dc as usize,0x04|0x08); // PRF_CLIENT | PRF_ERASEBKGND
+        bitmap.pending=true;
+        let base=themed(BASE);
+        if bitmap.surface().data.iter().all(|&p|p&0xffffff==base){return None}
+        decorate(bitmap.dc);
+        Some(Self(bitmap))
+    }
+    pub(super) unsafe fn current(&self,next:&Self,distance:i32,remaining:i32)->Option<Self>{
+        let dst=Dib::new(self.0.width,self.0.height,themed(BASE))?;
+        self.present(dst.dc,next,distance,remaining);
+        Some(Self(dst))
+    }
+    pub(super) unsafe fn present(&self, target:HDC, next:&Self, distance:i32, remaining:i32) {
+        let (w,h)=(self.0.width,self.0.height);
+        // The destination supplies all overlapping content. Only a narrow strip
+        // of the previous viewport is needed on the trailing edge.
+        let tail=remaining.abs().min(h);
+        let (dest,src,old_dest,old_src)=if remaining>=0 {
+            (tail,0,0,(distance-tail).max(0))
+        } else {
+            (0,tail,h-tail,(h+distance).max(0))
+        };
+        BitBlt(target,0,dest,w,h-tail,next.0.dc,0,src,SRCCOPY);
+        if tail>0 {BitBlt(target,0,old_dest,w,tail,self.0.dc,0,old_src,SRCCOPY);}
+    }
+}
+
+pub(super) unsafe fn process_arrow(dc:HDC,x:i32,y:i32,d:i32,open:bool,over:bool) {
+    let edge=px(d,12);
+    if let Some(mut dib)=Dib::new(edge,edge,themed(BASE)){
+        dib.surface().glyph(Area(0,0,12,12).scaled(d),if open{"down"}else{"right"},themed(if over{WHITE}else{FAINT}));
+        BitBlt(dc,x,y,edge,edge,dib.dc,0,0,SRCCOPY);
+    }
+}
+
+pub(super) unsafe fn process_rail(dc:HDC,x:i32,top:i32,bottom:i32,d:i32) {
+    let brush=GetStockObject(DC_BRUSH) as HBRUSH;
+    let width=px(d,1).max(1);
+    let dot=px(d,2);
+    let mid=top+px(d,8);
+    SetDCBrushColor(dc,rgb(themed(mix(BASE,FAINT,0.30))));
+    FillRect(dc,&RECT{left:x,top:mid,right:x+width,bottom},brush);
+    SetDCBrushColor(dc,rgb(themed(FAINT)));
+    let old=SelectObject(dc,brush);
+    let pen=SelectObject(dc,GetStockObject(NULL_PEN));
+    Ellipse(dc,x-dot,mid-dot,x+dot+1,mid+dot+1);
+    SelectObject(dc,pen);
+    SelectObject(dc,old);
+}
+
 pub(super) unsafe fn chat_avatar(dc:HDC,x:i32,y:i32,d:i32,mine:bool,agent:&str) {
     let side=px(d,28);
     let Some(mut dst)=Dib::new(side,side,themed(BASE)) else{return};
@@ -1869,17 +1925,26 @@ pub(super) unsafe fn chat_avatar(dc:HDC,x:i32,y:i32,d:i32,mine:bool,agent:&str) 
     f.render(&mut dst,true);
     BitBlt(dc,x,y,side,side,dst.dc,0,0,SRCCOPY);
 }
-pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool) {
+pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
+    let top=r.top.max(0);
+    let bottom=r.bottom.min(height);
+    // Keep allocations bounded by the viewport even for long markdown answers.
+    let span=r.bottom-r.top;
+    let original_top=r.top;
+    let r=RECT{top,bottom,..r};
     let (w,h)=(r.right-r.left,r.bottom-r.top);
     let base=themed(BASE);
     let Some(mut dst)=Dib::new(w,h,base) else{return};
     if BitBlt(dst.dc,0,0,w,h,dc,r.left,r.top,SRCCOPY)==0{return}
     dst.pending=true;
     let surf=dst.surface();
-    let tint=blend(base,themed(if mine{SKY}else{WHITE}),if mine{0.17}else{0.07});
-    let radius=px(d,12).min(h/2).min(w/2);
+    // Use the same theme surface as cards. Respect a custom button tint on outgoing replies.
+    let tint=if mine {blend(base,CUSTOM.get()[1].unwrap_or_else(||themed(SKY)),0.17)}else{themed(TILE)};
+    let radius=px(d,12).min(span/2).min(w/2);
+    let offset=top-original_top;
     for y in 0..h {
-        let dy=(radius-y.min(h-1-y)).max(0);
+        let y_in_bubble=offset+y;
+        let dy=(radius-y_in_bubble.min(span-1-y_in_bubble)).max(0);
         let inset=radius-((radius*radius-dy*dy) as f32).sqrt() as i32;
         for p in &mut surf.data[(y*w+inset) as usize..((y+1)*w-inset) as usize] {
             if *p & 0xffffff == base {*p=tint}

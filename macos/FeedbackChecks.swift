@@ -105,15 +105,16 @@ enum FeedbackChecks {
     private static func scrollChecks() throws {
         let fail = HubClient.Failure(message: "会话滚动反向、边界或顺序锁定异常。")
         let down = SessionWheel(from: 100, delta: 90, limit: 600, prior: nil, start: 0)
-        let positions = (0...12).map { down.position(at: UInt64($0) * 10_000_000) }
+        let positions = (0...19).map { down.position(at: UInt64($0) * 10_000_000) }
         guard positions.first == 100, positions.last == 190, positions == positions.sorted(),
+              down.tangent(at: SessionWheel.duration) == 0,
               positions[3] > 100, positions[3] < 190 else { throw fail }
         let current = positions[3]
         let again = SessionWheel(from: current, delta: 30, limit: 600, prior: down, start: 30_000_000)
         let up = SessionWheel(from: current, delta: -30, limit: 600, prior: again, start: 0)
         let top = SessionWheel(from: 30, delta: -200, limit: 100, prior: nil, start: 0)
         let bottom = SessionWheel(from: 30, delta: 200, limit: 100, prior: nil, start: 0)
-        let glide = (3...15).map { again.position(at: UInt64($0) * 10_000_000) }
+        let glide = (3...22).map { again.position(at: UInt64($0) * 10_000_000) }
         guard abs(again.tangent(at: 30_000_000) - down.tangent(at: 30_000_000)) < 0.001,
               glide == glide.sorted(), glide.last == 220,
               again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,

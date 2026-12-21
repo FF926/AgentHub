@@ -312,7 +312,7 @@ struct HubAlert: Decodable, Equatable {
     var waiting: Bool { kind == "waiting" }
 
     func resolve(_ snapshot: Snapshot) -> Session? {
-        guard let row = snapshot.find(key) else { return nil }
+        guard let row = snapshot.find(key), snapshot.visibleSession(row) else { return nil }
         if waiting { return row.activeWaiting ? row : nil }
         return kind == "done" && row.status == "done" && !row.sendingDesktop ? row : nil
     }
@@ -487,7 +487,7 @@ struct IslandActivity: Equatable {
               let state = pet.state, let phase = Phase(rawValue: state),
               let id = pet.id, !id.isEmpty, let request = pet.request,
               let row = snapshot.find(RequestKey(id: id, request: request)),
-              row.status == state, !row.pending || row.activeWaiting else { return nil }
+              snapshot.visibleSession(row), row.status == state, !row.pending || row.activeWaiting else { return nil }
         self.key = row.key
         self.agent = row.agent
         self.phase = phase
@@ -570,13 +570,13 @@ struct Snapshot: Decodable {
         requests.first(where: { $0.activeWaiting }) ??
             sessions.first(where: { $0.activeWaiting && $0.nativePending == true })
     }
-    var running: Int { sessions.filter { $0.status == "running" }.count }
+    var running: Int { sessions.filter { $0.status == "running" && visibleSession($0) }.count }
     var sorted: [Session] {
         func rank(_ s: Session) -> Int {
             if s.pending { return s.interactive ? 0 : 1 }
             return s.status == "running" ? 2 : 3
         }
-        return sessions.sorted { a, b in
+        return sessions.filter(visibleSession).sorted { a, b in
             let left = rank(a), right = rank(b)
             if left != right { return left < right }
             if left == 0 { return earlierRequest(a, b) }
@@ -614,13 +614,32 @@ struct Snapshot: Decodable {
             return item
         }
     }
-    // Stable slots keep familiar apps accessible while quota refreshes or a
-    // monitor reconnects. A missing reading has no arc or invented amount.
+    private func online(_ name: String) -> Bool {
+        switch name {
+        case "ZCode": return desktop?.zcodeConnected == true
+        case "Antigravity": return desktop?.agyConnected == true
+        default: return false
+        }
+    }
+    // Keep the raw snapshot for draft reconciliation if a transport drops.
+    // The launcher can still use CLI detection independently of this list.
+    func visibleSession(_ row: Session) -> Bool {
+        if demo || row.pending || row.sendingDesktop { return true }
+        if row.originalDesktop && row.verified == true { return true }
+        if row.status == "stale" { return false }
+        if row.liveHook == true { return true }
+        // A desktop database may outlive the signed-in app. A managed CLI
+        // task and an observed Codex/Claude log do not require that bridge.
+        if (row.agent == "ZCode" && row.sourceId?.hasPrefix("zcode:") == true) ||
+            (row.agent == "Antigravity" && row.agyOrigin == "app") {
+            return online(row.agent)
+        }
+        return true
+    }
     var stripAgents: [AgentInfo] {
         agents.filter { item in
-            demo || item.detected == true || item.canStart == true || item.available == true ||
-            item.leading != nil || item.detail != nil || item.price != nil ||
-            sessions.contains { $0.agent == item.agent }
+            demo || online(item.agent) ||
+            sessions.contains { $0.agent == item.agent && visibleSession($0) }
         }
     }
     func find(_ key: RequestKey) -> Session? {

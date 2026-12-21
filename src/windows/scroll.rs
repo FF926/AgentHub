@@ -16,6 +16,13 @@ fn limit(count: usize) -> f64 {
     (count.saturating_sub(VISIBLE) as f64) * f64::from(TASK_ROW_HEIGHT)
 }
 
+/// Time-based ease with a soft start and zero velocity and acceleration at rest.
+/// Both the task viewport and the native text overlay use this same curve.
+pub(super) fn glide_remaining(t:f64)->f64 {
+    let u=t.clamp(0.,1.);
+    (1.-u).powi(3)*(1.+3.*u)
+}
+
 impl Scroll {
     pub fn first(&self) -> usize {
         self.shown.round() as usize / TASK_ROW_HEIGHT as usize
@@ -86,8 +93,7 @@ impl Scroll {
             if t >= 1. {
                 return false;
             }
-            // Cubic glide with zero terminal velocity and no overshoot.
-            remaining += step * (1. - t).powi(2) * (1. + 0.5 * t);
+            remaining += step * glide_remaining(t);
             true
         });
         self.shown = self.destination - remaining;
@@ -98,6 +104,16 @@ impl Scroll {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn shared_glide_is_monotone_and_has_no_initial_kick() {
+        assert_eq!(glide_remaining(-0.1),1.);
+        assert_eq!(glide_remaining(1.2),0.);
+        assert!(glide_remaining(0.01)>0.999);
+        for step in 0..100 {
+            assert!(glide_remaining(step as f64/100.)>=glide_remaining((step+1) as f64/100.));
+        }
+    }
 
     #[test]
     fn touchpad_deltas_accumulate_and_reverse_without_whole_page_jumps() {

@@ -81,7 +81,7 @@ enum Page: Equatable {
         DispatchQueue.main.asyncAfter(deadline: .now() + enterDelay, execute: job)
     }
     func countFor(_ name: String) -> (Int, Bool) {
-        let items = snapshot.sessions.filter { $0.agent == name }
+        let items = snapshot.sessions.filter { $0.agent == name && snapshot.visibleSession($0) }
         let pending = items.filter { $0.pending }.count
         return (pending + items.filter { !$0.pending && unread.contains($0.key) }.count,pending > 0)
     }
@@ -339,7 +339,7 @@ enum Page: Equatable {
         var keys: [RequestKey] = unread.compactMap { key in
             guard let old = prior.find(key),
                   let current = next.sessions.first(where: { $0.id == old.id }),
-                  current.status == "done", current.sameConversation(as: old) else { return nil }
+                  current.status == "done", next.visibleSession(current), current.sameConversation(as: old) else { return nil }
             return current.key
         }
         for event in events.sorted(by: { $0.seq < $1.seq }) where !event.waiting {

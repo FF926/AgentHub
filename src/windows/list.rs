@@ -25,6 +25,7 @@ impl App {
         let rows = || {
             sessions(&self.snapshot)
                 .iter()
+                .filter(|r| visible_session(&self.snapshot,r))
                 .filter(|r| name.is_none_or(|a| r["agent"] == a))
         };
         self.tab = if rows().any(pending) {
@@ -87,7 +88,7 @@ impl App {
             Instant::now(),
             delta,
             self.task_order.len(),
-            self.mode() == kinetics::Mode::Auto,
+            self.mode() == kinetics::Mode::Auto && self.prefs.values[7]!=0,
         );
         if !was && self.scroll.moving() && SetTimer(self.hwnd, LIST_ANIM, 16, None) == 0 {
             self.scroll.finish();

@@ -53,7 +53,8 @@ import SwiftUI
 /// the displayed position, so a fast down/up does not coast the wrong way.
 struct SessionWheel {
     static let row: CGFloat = 105
-    static let duration: UInt64 = 120_000_000
+    static var advanced: Bool { UserDefaults.standard.object(forKey:"advancedMotion") as? Bool ?? true }
+    static let duration: UInt64 = 190_000_000
     let start: UInt64
     let from, target: CGFloat
     private let slope: CGFloat
@@ -71,7 +72,7 @@ struct SessionWheel {
         if let prior, remainder * delta > 0, end != from {
             slope = min(3, max(0, prior.tangent(at: start) / (end - from)))
         } else {
-            slope = 1.5
+            slope = 0.95
         }
     }
 
@@ -173,7 +174,7 @@ struct SessionWheel {
         self.order = order
         attach()
         scroll?.scrollerKnobStyle = hub.theme == .porcelain ? .dark : .light
-        if !enabled || MotionPolicy.current(hub.snapshot.pet) != .normal { stopWheel() }
+        if !enabled || !SessionWheel.advanced || MotionPolicy.current(hub.snapshot.pet) != .normal { stopWheel() }
         let old = ids
         ids = next
         guard old != next else { return }
@@ -256,14 +257,14 @@ struct SessionWheel {
         else { return false }
         generation &+= 1
         // AppKit already supplies precise scrolling and trackpad momentum.
-        guard !event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
+        guard SessionWheel.advanced, !event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
               event.scrollingDeltaY != 0, view.documentView?.isFlipped == true,
               MotionPolicy.current(hub?.snapshot.pet) == .normal else { stopWheel(); return false }
         let limit = view.contentView.documentRect.height - view.contentView.bounds.height
         guard limit > 0 else { stopWheel(); return false }
         let now = DispatchTime.now().uptimeNanoseconds
-        let delta = -event.scrollingDeltaY * 30
+        let delta = -event.scrollingDeltaY * 28
         if let wheel, (wheel.target - view.contentView.bounds.minY) * delta > 0 {
             move(view, to: wheel.position(at: now))
         }

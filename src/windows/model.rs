@@ -300,9 +300,43 @@ pub fn project_agent(t: &Value) -> Option<&'static str> {
     AGENTS.into_iter().find(|&name| s(t, "agent") == name)
 }
 
+fn desktop_online(snapshot: &Value, name: &str) -> bool {
+    match name {
+        "ZCode" => snapshot["desktop"]["zcodeConnected"] == true,
+        "Antigravity" => snapshot["desktop"]["agyConnected"] == true,
+        _ => false,
+    }
+}
+
+// Keep the underlying sessions intact for draft reconciliation and operations.
+// A stale record, installed executable or cached billing sample isn't a channel.
+pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
+    if snapshot["demo"] == true || pending(row)
+        || row["delivery"] == "pending" || (row["relay"] == "desktop" && row["verified"] == true)
+    {
+        return true;
+    }
+    if row["status"] == "stale" {
+        return false;
+    }
+    if row["liveHook"] == true {
+        return true;
+    }
+    // Desktop-only records require a connected host. Managed sessions and
+    // observed Codex or Claude transcripts don't require a desktop bridge.
+    let name = s(row, "agent");
+    if (name == "ZCode" && s(row, "sourceId").starts_with("zcode:"))
+        || (name == "Antigravity" && row["agyOrigin"] == "app")
+    {
+        return desktop_online(snapshot, name);
+    }
+    true
+}
+
 pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
     let mut rows: Vec<_> = sessions(snapshot)
         .iter()
+        .filter(|t| visible_session(snapshot, t))
         .filter(|t| match tab {
             1 => pending(t),
             2 => s(t, "status") == "running",
@@ -745,20 +779,14 @@ pub fn pill_value(v: &Value, now: u64) -> String {
     }
 }
 
-pub fn strip_agents(snapshot: &Value, now: u64) -> Vec<&'static str> {
-    let list: Vec<_> = AGENTS
+pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
+    AGENTS
         .into_iter()
-        .filter(|&a| {
-            let v = provider(snapshot, a);
-            v["detected"] == true || v["available"] == true
-                || v["canStart"] == true
-                || n(v, "sessions") > 0
-                || sessions(snapshot).iter().any(|r| r["agent"] == a)
-                || !usage_detail(v, now).is_empty()
-                || !pill_value(v, now).is_empty()
+        .filter(|&name| {
+            snapshot["demo"] == true || desktop_online(snapshot, name)
+                || sessions(snapshot).iter().any(|r| r["agent"] == name && visible_session(snapshot, r))
         })
-        .collect();
-    list
+        .collect()
 }
 
 /// A log event alone cannot authorize a response. Only a host with a live
@@ -991,7 +1019,7 @@ pub fn activity_row(snapshot: &Value) -> Option<&Value> {
         return None;
     }
     let row = resolve(snapshot, &target(pet))?;
-    if row["status"] != pet["state"] || row["maintenance"] == true {
+    if !visible_session(snapshot, row) || row["status"] != pet["state"] || row["maintenance"] == true {
         return None;
     }
     match s(row, "status") {
@@ -1104,7 +1132,7 @@ impl Alerts {
         self.unread.retain(|id, (_, source)| {
             sessions(snapshot)
                 .iter()
-                .any(|r| s(r, "id") == id && s(r, "sourceId") == source && r["status"] == "done")
+                .any(|r| s(r, "id") == id && s(r, "sourceId") == source && r["status"] == "done" && visible_session(snapshot, r))
         });
         if seq == last {
             return None;
@@ -1121,7 +1149,7 @@ impl Alerts {
             };
             let waiting = match s(event, "kind") {
                 "waiting" if waiting_notice(row) => true,
-                "done" if row["status"] == "done" && row["delivery"] != "pending" => {
+                "done" if row["status"] == "done" && row["delivery"] != "pending" && visible_session(snapshot, row) => {
                     let entry = self.unread.entry(key.id.clone()).or_default();
                     if incoming > entry.0 {
                         *entry = (incoming, s(row, "sourceId").into());
@@ -1153,7 +1181,7 @@ impl Alerts {
     pub fn latest_unread(&self, snapshot: &Value) -> Option<Target> {
         sessions(snapshot)
             .iter()
-            .filter(|r| r["status"] == "done")
+            .filter(|r| r["status"] == "done" && visible_session(snapshot, r))
             .filter_map(|r| {
                 let (seq, source) = self.unread.get(s(r, "id"))?;
                 (s(r, "sourceId") == source).then(|| (*seq, target(r)))
@@ -1165,7 +1193,7 @@ impl Alerts {
     pub fn agent_badge(&self, snapshot: &Value, name: &str) -> (usize, bool) {
         let mut count = 0;
         let mut waiting = false;
-        for r in sessions(snapshot).iter().filter(|r| r["agent"] == name) {
+        for r in sessions(snapshot).iter().filter(|r| r["agent"] == name && visible_session(snapshot, r)) {
             if waiting_notice(r) {
                 waiting = true;
                 count += 1
@@ -1264,7 +1292,7 @@ pub fn breath_level(ms: u128) -> u8 {
 
 pub fn stable_done(snapshot:&Value,key:&Target)->bool {
     let Some(row)=resolve(snapshot,key) else{return false};
-    row["status"]=="done" && row["delivery"]!="pending" &&
+    visible_session(snapshot,row) && row["status"]=="done" && row["delivery"]!="pending" &&
         !sessions(snapshot).iter().any(|other| (other["status"]=="running" || waiting_notice(other))
             && same_notice_thread(row,other))
 }

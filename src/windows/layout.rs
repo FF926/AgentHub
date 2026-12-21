@@ -251,7 +251,7 @@ impl App {
     fn compose(&self, d: i32, anchor: Option<(i32, bool)>) -> Frame {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
         let open = self.expanded && !self.hidden;
-        let data = sessions(&self.snapshot);
+        let data = filtered(&self.snapshot, 0);
         let rows = self.task_rows();
         let prompt = prompt::Prompt::new(self);
         let ph = prompt.as_ref().map_or_else(
@@ -444,8 +444,8 @@ impl App {
             f.hit(Area(x + 11, y + 5, TIP - 22, H - 10), Cmd::Usage);
             return f;
         }
-        if let Page::Detail(key) = &self.page {
-            f.card_tint = resolve(&self.snapshot, key).map(|row| island::accent(s(row, "agent")));
+        if draw::theme()==0 && matches!(self.page, Page::Tasks | Page::Detail(_)) && prompt.is_none() {
+            f.cover=Some(Area(x,y,W,DETAIL_HEAD));
         }
         if let Some(prompt) = prompt {
             prompt.draw(self, &mut f, x, y);
@@ -623,7 +623,7 @@ impl App {
 
     fn tasks(&self, f: &mut Frame, x: i32, y: i32, rows: &[&Value]) {
         if rows.is_empty() {
-            let first = sessions(&self.snapshot).is_empty();
+            let first = filtered(&self.snapshot, 0).is_empty();
             f.otter(Area(x + 211, y + 60, 62, 62));
             f.center(
                 Area(x + 12, y + 125, W - 24, 24),
@@ -1637,7 +1637,6 @@ impl App {
         let editable = can_draft(t);
         let chat = shows_history(self, t);
         let mut top=y+DETAIL_HEAD;
-        if draw::theme()==0 && chat && !pending(t) { f.cover=Some(Area(x,y,W,DETAIL_HEAD)); }
         tool(f, x + W - 51, y + 14, "more", WHITE, Cmd::DetailMenu(key.clone()));
 
         // Hovering a meter temporarily replaces the header only. This leaves
@@ -1890,7 +1889,7 @@ impl App {
             5 => self.connections(&mut f, 174, 4),
             _ => {
                 for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期","弹窗大小","黑曜毛玻璃"].iter().enumerate() {
-                    let y = 62 + i as i32 * 52;
+                    let y = 58 + i as i32 * 49;
                     f.fill(Area(190, y, 452, 48), 12, TILE);
                     f.text(Area(200, y, 114, 48), *label, -14, WHITE);
                     f.fill(Area(315, y + 7, 318, 34), 9, BASE);
@@ -1914,12 +1913,14 @@ impl App {
                     ("移出收起","leave",["150 ms","380 ms","800 ms","1.5 秒"]),
                     ("完成后收起","dismiss",["手动","3 秒","6 秒","10 秒"])
                 ].into_iter().enumerate(){
-                    let y=374+i as i32*42;
+                    let y=352+i as i32*37;
                     f.text(Area(200,y,104,42),label,14,WHITE);
                     notifications::segments(&mut f,Area(190,y,452,42),&values,self.option(key),|j|Cmd::Preference(key,j));
                 }
-                f.text(Area(200,502,240,34),"聊天头像 · 智能体 / 桌宠",14,WHITE);
-                notifications::segments(&mut f,Area(190,498,452,42),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
+                f.text(Area(200,467,240,34),"聊天头像 · 智能体 / 桌宠",14,WHITE);
+                notifications::segments(&mut f,Area(190,463,452,42),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
+                f.text(Area(200,504,182,32),"高级动画",14,WHITE);
+                notifications::segments(&mut f,Area(190,500,452,40),&["关闭","开启"],self.prefs.values[7] as usize,|j|Cmd::Preference("appearance-local",35+j));
             }
         }
         if !self.error.is_empty() {

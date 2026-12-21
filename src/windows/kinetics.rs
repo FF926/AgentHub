@@ -143,16 +143,19 @@ impl Panel {
             return end;
         };
         let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
-        let t = ms / if self.open { 165. } else { 135. };
+        let t = f64::from(ms) / if self.open { 208. } else { 158. };
         if t >= 1. {
             self.transition = None;
             self.presented = end;
             return end;
         }
-        // Match the CodeIsland Windows cubic ease-out in both directions.
-        // Animate the mask only so the native controls keep an opaque backing.
-        let eased = 1. - (1. - t).powi(3);
-        self.presented = origin + (end - origin) * eased;
+        // Zero velocity at both ends. Opening peaks slightly earlier than closing.
+        let eased = if self.open {
+            1. - (1. - t).powi(3) * (1. + 3. * t)
+        } else {
+            t * t * (3. - 2. * t)
+        };
+        self.presented = (f64::from(origin) + f64::from(end - origin) * eased) as f32;
         self.presented
     }
 }
@@ -305,7 +308,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, true);
         let mid = panel.position(at(75));
-        assert!((mid - (1_f32 - 75. / 135.).powi(3)).abs() < 0.0001);
+        assert!((0.5..0.56).contains(&mid));
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
         let mut previous = mid;

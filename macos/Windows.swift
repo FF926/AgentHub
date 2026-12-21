@@ -190,13 +190,12 @@ struct PanelReveal: Shape {
                 do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            // CodeIsland's standard springs. Clamp the revealed surface at
-            // full size and hold the host through the critically damped tail.
+            // Lead gently into the reveal and decelerate into the final surface.
             let curve: Animation = expanded
-                ? .spring(response: 0.26, dampingFraction: 0.82, blendDuration: 0)
-                : .spring(response: 0.21, dampingFraction: 1.0, blendDuration: 0)
+                ? .timingCurve(0.18, 0.04, 0.18, 1, duration: 0.224)
+                : .timingCurve(0.38, 0, 0.44, 1, duration: 0.165)
             withAnimation(curve) { self?.revealed = expanded }
-            do { try await Task.sleep(nanoseconds: expanded ? 290_000_000 : 265_000_000) }
+            do { try await Task.sleep(nanoseconds: expanded ? 230_000_000 : 172_000_000) }
             catch { return }
             guard !Task.isCancelled, let self else { return }
             self.moving = false
@@ -413,7 +412,7 @@ struct PanelReveal: Shape {
         let policy = MotionPolicy.current(hub.snapshot.pet)
         if hub.rimMotionAllowed != (policy == .normal) { hub.rimMotionAllowed = policy == .normal }
         if policy != .normal { hub.stopPulse() }
-        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal) {
+        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal && SessionWheel.advanced) {
             [weak self] in self?.place()
         }
         hub.closingHUD = motion.holdingFrame

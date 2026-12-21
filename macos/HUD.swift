@@ -584,7 +584,7 @@ private struct ConversationPane: View {
         VStack(spacing: 0) {
             if !rows.isEmpty {
                 GeometryReader { size in
-                    ConversationText(agent: row.agent, petRevision:hub.snapshot.pet?.revision ?? 0, rows: rows, jump: jump, source: source, theme: hub.theme)
+                    ConversationText(agent: row.agent, petRevision:hub.snapshot.pet?.revision ?? 0, rows: rows, jump: jump, source: source, theme: hub.theme, motionAllowed: MotionPolicy.current(hub.snapshot.pet) == .normal)
                         .frame(width: size.size.width, height: size.size.height)
                 }
             } else {
@@ -1296,7 +1296,7 @@ private struct UsageView: View {
                         AgentUsage(hub: hub, item: item).id(item.agent)
                         Divider().padding(.horizontal, 8)
                     }
-                    if !hub.snapshot.sessions.isEmpty { TokenBreakdown(hub: hub) }
+                    if !hub.snapshot.sorted.isEmpty { TokenBreakdown(hub: hub) }
                 }.padding(.bottom, 10)
             }
             .onAppear {
@@ -1552,6 +1552,7 @@ private struct Preferences: View {
     @AppStorage("stripAlpha") private var strip = 1.0
     @AppStorage("cardAlpha") private var card = 1.0
     @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("advancedMotion") private var advancedMotion = true
     @AppStorage("rimPower") private var power = 1.0
     @AppStorage("rimPeriod") private var period = 2.8
     private func adjust(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, seconds: Bool = false) -> some View {
@@ -1572,6 +1573,8 @@ private struct Preferences: View {
                 VStack(alignment:.leading,spacing:12) {
                     Text("弹窗与聊天").font(.headline)
                     Toggle("显示头像（智能体图标和我的桌宠）",isOn:$avatars)
+                    Toggle("高级动画",isOn:$advancedMotion)
+                        .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
                     PopupControls(hub: hub)
                     adjust("弹窗不透明度", $card, 0.3...1)
                     DisplayChoices(hub:hub,section:4)
@@ -1593,7 +1596,7 @@ private struct Preferences: View {
                         adjust("悬浮条不透明度", $strip, 0.3...1)
                         adjust("外圈呼吸强度", $power, 0...1.5)
                         adjust("呼吸周期", $period, 1...6, seconds: true)
-                        Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8 }
+                        Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8; advancedMotion = true }
                     }.padding().background(Color.card, in: RoundedRectangle(cornerRadius: 13))
                 }
                 if section <= 2 { DisplayChoices(hub: hub, section: section) }
@@ -1860,12 +1863,6 @@ private struct Cards: View {
         .padding(.horizontal, 12).padding(.bottom, 5).frame(height: 42)
     }
 
-    private var cardAccent: Color? {
-        if case .detail(let key) = hub.page, let row = hub.snapshot.find(key) {
-            return IslandActivity.accent(row.agent)
-        }
-        return hub.strip.activity?.accent
-    }
     private var displayFooter: Bool {
         if case .detail = hub.page { return false }
         return true
@@ -1898,10 +1895,7 @@ private struct Cards: View {
         .padding(.horizontal, displayFooter ? 12 : 15)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
         .background {
-            HubSurface(theme: hub.theme, accent: cardAccent,coverHeight: displayFooter ? 0 : 60)
-            if case .detail = hub.page, hub.theme == .obsidian, hub.theme.customBase == nil {
-                Color(rgb:0x19191b).opacity(0.94)
-            }
+            HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent, coverHeight: 54)
         }
         .clipShape(surface, style: FillStyle(antialiased: true))
         .overlay(surface.strokeBorder(Color.primary.opacity(0.115), lineWidth: 1))
@@ -1931,7 +1925,7 @@ struct HUD: View {
                 }
             }
             .opacity(cardAlpha)
-            .scaleEffect(motion.revealed ? 1 : 0.96, anchor:
+            .scaleEffect(motion.revealed ? 1 : 0.976, anchor:
                 hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
             .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
             .transition(.identity)

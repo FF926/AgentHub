@@ -2090,6 +2090,11 @@ impl App {
         }
         // Check hit testing at different scale factors without executing a click.
         self.snapshot["demo"] = json!(false);
+        self.snapshot["desktop"] = json!({"agyConnected":true,"zcodeConnected":true});
+        self.snapshot["sessions"] = json!([
+            {"id":"smoke-codex","agent":"Codex","status":"running"},
+            {"id":"smoke-claude","agent":"Claude Code","status":"running"}
+        ]);
         for dpi in [96, 144, 192] {
             let frame = self.layout(dpi);
             for target in std::iter::once(None).chain(AGENTS.into_iter().map(Some)) {
@@ -3347,7 +3352,8 @@ impl App {
                         && (m.hwnd != self.input
                             || PtInRect(&bounds(self.chat.hwnd), cursor()) != 0)
                     {
-                        self.chat.scroll(lines);
+                        let smooth = self.prefs.values[7]!=0 && self.mode()==kinetics::Mode::Auto && !self.prefs.smoke;
+                        self.chat.wheel(lines, smooth);
                     } else {
                         let ctrl = if m.hwnd == self.input {
                             self.input

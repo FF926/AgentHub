@@ -125,7 +125,7 @@ impl App {
     pub(super) unsafe fn panel_position(&mut self) -> Option<(f32, bool)> {
         let now = Instant::now();
         let open = self.expanded && !self.hidden;
-        let animate = !self.hidden && !self.motion.smoke && self.mode() == Mode::Auto;
+        let animate = self.prefs.values[7]!=0 && !self.hidden && !self.motion.smoke && self.mode() == Mode::Auto;
         let panel = &mut self.motion.panel;
         let moving = panel.moving();
         panel.target(now, open, animate);

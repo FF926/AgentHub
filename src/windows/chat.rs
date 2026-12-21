@@ -4,6 +4,7 @@
 use super::*;
 mod tables;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
 use windows_sys::Win32::{
     System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX},
@@ -132,6 +133,7 @@ struct Span {
     fold: Option<u64>,
     time_end: i32,
     epoch:u64,
+    process:bool,
     mine: bool,
     key: u64,
 }
@@ -145,6 +147,7 @@ pub(super) struct Chat {
     id: String,
     signature: u64,
     opened: Vec<u64>,
+    jump_fold:Option<u64>,
     spans: Vec<Span>,
     last_top: i32,
     text_len: i32,
@@ -191,7 +194,7 @@ fn project(
                 let key=fingerprint(row) ^ (i as u64).rotate_left(32);
                 let expanded=opened.contains(&key);
                 fold=Some(key);
-                if expanded {label=format!("⌄ 收起过程 · {count} 条");}
+                if expanded {label="过程　".to_owned();}
                 if !expanded {skip=last_end-1;}
             }
         }
@@ -225,6 +228,7 @@ fn project(
             fold,
             time_end: text.len() as i32,
             epoch:row["at"].as_f64().unwrap_or_default() as u64,
+            process:i+1<last_end && skip<=i,
             mine,
             key: fingerprint(row),
         });
@@ -289,6 +293,7 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
 }
 
 thread_local! {
+    static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
     static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
     static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool,i32)>>=const {RefCell::new(None)};
 }
@@ -306,7 +311,51 @@ unsafe fn local_stamp(epoch:u64)->String{
     if FileTimeToLocalFileTime(&utc,&mut file)==0 || FileTimeToSystemTime(&file,&mut t)==0{return String::new()}
     format!("{:02}/{:02}  {:02}:{:02}",t.wMonth,t.wDay,t.wHour,t.wMinute)
 }
+const CHAT_TIMER:usize=0x45a9;
+struct Glide {
+    from:TranscriptImage,
+    to:TranscriptImage,
+    started:Instant,
+    distance:i32,
+}
+impl Glide {
+    fn remaining(&self)->i32 {
+        (self.distance as f64 * scroll::glide_remaining(self.started.elapsed().as_secs_f64()/0.155)).round() as i32
+    }
+}
+
+unsafe fn stop_glide(hwnd:HWND){
+    if GLIDE.with(|slot|slot.try_borrow_mut().ok().and_then(|mut g|g.take())).is_some(){
+        KillTimer(hwnd,CHAT_TIMER);
+        invalidate(hwnd);
+    }
+}
+
+unsafe fn char_point(hwnd:HWND,index:i32)->POINT {
+    let mut p=POINT::default();
+    SendMessageW(hwnd,WM_USER+38,&mut p as *mut POINT as usize,index as isize);
+    p
+}
+
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
+    if msg==WM_TIMER && w==CHAT_TIMER {
+        if GLIDE.with(|v|v.borrow().as_ref().is_none_or(|g|g.remaining()==0)){
+            stop_glide(hwnd);
+        } else {invalidate(hwnd)}
+        return 0
+    }
+    if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_KEYDOWN|WM_SIZE|WM_DESTROY|WM_KILLFOCUS){
+        stop_glide(hwnd);
+    }
+    if msg==WM_PAINT && GLIDE.with(|v|{
+        let Ok(g)=v.try_borrow() else{return false};
+        let Some(glide)=g.as_ref() else{return false};
+        let mut ps=PAINTSTRUCT::default();
+        let dc=BeginPaint(hwnd,&mut ps);
+        if !dc.is_null(){glide.from.present(dc,&glide.to,glide.distance,glide.remaining());}
+        EndPaint(hwnd,&ps);
+        true
+    }) {return 0}
     let result=DefSubclassProc(hwnd,msg,w,l);
     if msg==WM_MOUSEMOVE {
         let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
@@ -318,23 +367,36 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     HINT.set(None);
     let mut mouse=cursor();
     ScreenToClient(hwnd,&mut mouse);
+    let dc=GetDC(hwnd);
+    if !dc.is_null(){
+        decorate(hwnd,dc,mouse);
+        ReleaseDC(hwnd,dc);
+    }
+    result
+}
+unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
         let Some((spans,agent,dpi,icons,len))=state.as_ref() else{return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
-        let dc=GetDC(hwnd);
-        if dc.is_null(){return}
-        let point=|index:i32|{
-            let mut p=POINT::default();
-            SendMessageW(hwnd,WM_USER+38,&mut p as *mut POINT as usize,index as isize);
-            p
-        };
+        let point=|index:i32|char_point(hwnd,index);
         for (i,item) in spans.iter().enumerate(){
             let start=if item.time_end>item.start{item.time_end+1}else{item.start};
             let end=spans.get(i+1).map_or(*len,|next|next.start-2);
             if end<=start {continue}
             let a=point(start);
+            if item.time_end>item.start && a.y>=-px(*dpi,4) && a.y<client.bottom+px(*dpi,30) {
+                let p=point(item.start);
+                let hot=mouse.x>=p.x-px(*dpi,5) && mouse.x<p.x+px(*dpi,52)
+                    && mouse.y>=p.y-px(*dpi,3) && mouse.y<p.y+px(*dpi,18);
+                draw::process_arrow(dc,p.x+px(*dpi,26),p.y+px(*dpi,2),*dpi,true,hot);
+                if hot {
+                    if let Some(key)=item.fold {
+                        HINT.set(Some((p.x-px(*dpi,5),p.y-px(*dpi,3),p.x+px(*dpi,52),p.y+px(*dpi,18),key)));
+                    }
+                }
+            }
             if a.y>=client.bottom {break}
             let b=point(end-1);
             if b.y < -px(*dpi,32){continue}
@@ -345,13 +407,20 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
                 if item.mine {left=(a.x-px(*dpi,10)).max(0)}
                 else {right=(b.x+px(*dpi,26)).min(client.right)}
             }
-            draw::message_surface(dc,RECT{left,top:a.y-px(*dpi,5),right,bottom:b.y+px(*dpi,24)},*dpi,item.mine);
+            if item.process {
+                draw::process_rail(dc,pad+px(*dpi,11),a.y,b.y+px(*dpi,20),*dpi);
+            } else {
+                draw::message_surface(dc,RECT{left,top:a.y-px(*dpi,5),right,bottom:b.y+px(*dpi,24)},*dpi,item.mine,client.bottom);
+            }
             let bottom=b.y+px(*dpi,24);
             if mouse.x>=0 && mouse.x<client.right && mouse.y>=a.y-px(*dpi,5) && mouse.y<bottom+px(*dpi,18) {
                 let mut line=local_stamp(item.epoch);
                 if let Some(key)=item.fold.filter(|_|item.time_end==item.start) {
-                    line=format!("› 查看过程    {line}");
-                    HINT.set(Some((left,bottom,left+px(*dpi,72),bottom+px(*dpi,18),key)));
+                    left+=px(*dpi,6);
+                    let hot=mouse.x>=left-px(*dpi,5) && mouse.x<left+px(*dpi,48) && mouse.y>=bottom;
+                    draw::process_arrow(dc,left+px(*dpi,25),bottom+px(*dpi,3),*dpi,false,hot);
+                    line=format!("过程　　　 {line}");
+                    HINT.set(Some((left-px(*dpi,5),bottom,left+px(*dpi,48),bottom+px(*dpi,18),key)));
                 }
                 if !line.is_empty(){
                     let mut r=RECT{left:if item.mine {0}else{left},right:if item.mine {right}else{client.right},top:bottom,bottom:bottom+px(*dpi,17)};
@@ -367,9 +436,7 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
                 draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,28)}else{0},a.y,*dpi,item.mine,agent);
             }
         }
-        ReleaseDC(hwnd,dc);
     });
-    result
 }
 impl Chat {
     pub(super) unsafe fn create(parent: HWND) -> Self {
@@ -422,6 +489,7 @@ impl Chat {
             id: String::new(),
             signature: 0,
             opened: Vec::new(),
+            jump_fold:None,
             spans: Vec::new(),
             last_top: 0,
             text_len: 0,
@@ -479,10 +547,43 @@ impl Chat {
     pub(super) unsafe fn first(&self) -> i32 {
         SendMessageW(self.hwnd, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32
     }
+    pub(super) unsafe fn wheel(&mut self,lines:i32,smooth:bool) {
+        if !smooth || !self.rich || self.id.is_empty() || GetCapture()==self.hwnd {
+            self.scroll(lines);
+            return
+        }
+        let hwnd=self.hwnd;
+        let mut client=RECT::default();
+        GetClientRect(hwnd,&mut client);
+        let anchor=SendMessageW(hwnd,EM_LINEINDEX,self.first() as usize,0) as i32;
+        if anchor<0 || client.bottom<1 {self.scroll(lines);return}
+        let before=char_point(hwnd,anchor);
+        let render=||TranscriptImage::render(hwnd,client,|dc|decorate(hwnd,dc,POINT{x:-1,y:-1}));
+        let (frame,remaining)=if let Some(last)=GLIDE.take(){
+            KillTimer(hwnd,CHAT_TIMER);
+            let left=last.remaining();
+            (last.from.current(&last.to,last.distance,left),left)
+        }else{(render(),0)};
+        // RichEdit remains the authority for line breaks, caret and selection.
+        // Interpolate between its viewport renders, without truncating large
+        // transcripts to EM_GETSCROLLPOS's 16-bit coordinates.
+        HINT.set(None);
+        SendMessageW(hwnd,EM_LINESCROLL,0,lines as isize);
+        let distance=before.y.saturating_sub(char_point(hwnd,anchor).y).saturating_add(remaining);
+        invalidate(hwnd);
+        let Some(from)=frame else{return};
+        if distance==0 || distance.saturating_abs()>=client.bottom {return}
+        let Some(to)=render() else{return};
+        if SetTimer(hwnd,CHAT_TIMER,12,None)!=0 {
+            GLIDE.set(Some(Glide{from,to,distance,started:Instant::now()}));
+        }
+    }
     pub(super) unsafe fn scroll(&mut self, lines: i32) {
+        stop_glide(self.hwnd);
         SendMessageW(self.hwnd, EM_LINESCROLL, 0, lines as isize);
     }
     pub(super) unsafe fn bottom(&mut self) {
+        stop_glide(self.hwnd);
         // An enormous EM_LINESCROLL can place the last line at the very top
         // in an EDIT. Scrolling the final caret keeps the viewport filled.
         self.select(self.text_len, self.text_len);
@@ -491,16 +592,21 @@ impl Chat {
         self.last_top = self.first();
     }
     pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
+        stop_glide(self.hwnd);
         let pt=POINT{x:l as i16 as i32,y:(l>>16) as i16 as i32};
         if let Some((x,y,r,b,key))=HINT.get(){
             if pt.x>=x && pt.x<r && pt.y>=y && pt.y<b && self.spans.iter().any(|p|p.fold==Some(key)){
-                HINT.set(None);self.opened.push(key);return true
+                HINT.set(None);
+                if self.opened.contains(&key){self.opened.retain(|k|*k!=key)}else{self.opened.push(key)}
+                self.jump_fold=Some(key);
+                return true
             }
         }
         let at=if self.rich {SendMessageW(self.hwnd,WM_USER+39,0,&pt as *const _ as isize) as i32}
             else {(SendMessageW(self.hwnd,0x00d7,0,l)&65535) as i32};
         let Some(p)=self.spans.iter().find(|p|p.fold.is_some() && at>=p.start && at<p.time_end) else{return false};
         let key=p.fold.unwrap();
+        self.jump_fold=Some(key);
         if self.opened.contains(&key){self.opened.retain(|k|*k!=key)}else{self.opened.push(key)}
         true
     }
@@ -508,6 +614,8 @@ impl Chat {
         if self.id.is_empty() {
             return;
         }
+        stop_glide(self.hwnd);
+        HINT.set(None);
         ShowWindow(self.hwnd, SW_HIDE);
         SetWindowTextW(self.hwnd, wide("").as_ptr());
         self.id.clear();
@@ -527,7 +635,7 @@ impl Chat {
         agent: &str,
         icons:bool,
     ) -> bool {
-        if self.id!=id {self.opened.clear();}
+        if self.id!=id {self.opened.clear();self.jump_fold=None;}
         let mut h = DefaultHasher::new();
         icons.hash(&mut h);
         self.opened.hash(&mut h);
@@ -545,6 +653,8 @@ impl Chat {
             place_child(self.hwnd, area, dpi);
             return true;
         }
+        stop_glide(self.hwnd);
+        HINT.set(None);
         let first = self.first();
         let anchor = SendMessageW(self.hwnd, EM_LINEINDEX, first as _, 0) as i32;
         let mut range = [0i32; 2];
@@ -594,9 +704,20 @@ impl Chat {
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 };
                 SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
+                if p.process {
+                    let start=if p.time_end>p.start {p.time_end+1}else{p.start};
+                    self.select(start,end-1);
+                    self.format(SCF_SELECTION,FAINT,205,false);
+                    let offset=ParaFormat{
+                        size:size_of::<ParaFormat>() as u32,mask:1,
+                        indents:[if icons{900}else{435},0,0],
+                        ..ParaFormat::default()
+                    };
+                    SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&offset as *const _ as isize);
+                }
                 if p.time_end>p.start {
                     self.select(p.start,p.time_end);
-                    self.format(SCF_SELECTION,SKY,190,true);
+                    self.format(SCF_SELECTION,FAINT,170,false);
                 }
             }
             for mark in marks {
@@ -625,6 +746,16 @@ impl Chat {
         if !follow {
             let target = shift(anchor).map_or(first, |at| self.line(at));
             self.scroll(target - self.first());
+        }
+        if let Some(key)=self.jump_fold.take() {
+            if let Some(item)=spans.iter().find(|p|p.fold==Some(key)) {
+                // Bring a newly revealed timeline into view without losing the
+                // user's place when the whole turn already fits.
+                let top=char_point(self.hwnd,item.start).y;
+                if top<0 || top>=px(dpi,area.3-24) {
+                    self.scroll(self.line(item.start)-self.first());
+                }
+            }
         }
         self.id = id.to_owned();
         self.signature = signature;
@@ -732,8 +863,11 @@ mod tests {
         let body=String::from_utf16(&v).unwrap();
         assert!(!body.contains("过程"));
         assert!(body.contains("问题") && body.contains("答案") && !body.contains("步骤"));
-        let (v,_,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420);
+        assert!(spans.iter().all(|s|!s.process));
+        let (v,open,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420);
+        assert_eq!(open.iter().map(|s|s.process).collect::<Vec<_>>(),[false,true,true,false]);
         let body=String::from_utf16(&v).unwrap();
+        assert!(!body.contains("收起过程") && !body.contains("条"));
         assert!(body.find("步骤甲").unwrap()<body.find("步骤乙").unwrap() && body.find("步骤乙").unwrap()<body.find("答案").unwrap());
     }
     #[test]
