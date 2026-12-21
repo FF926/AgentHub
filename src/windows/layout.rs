@@ -1937,7 +1937,10 @@ impl App {
             }
         }
         if !self.error.is_empty() {
-            let a = Area(191, 533, 448, 24);
+            let a = if tab == 4 && gallery::active() {
+                f.fill(Area(194,506,443,34),9,BASE);
+                Area(205,507,421,32)
+            } else { Area(191, 533, 448, 24) };
             f.text(a, &self.error, 12, RED);
             f.hit(a, Cmd::Notice(self.error.clone()));
         }

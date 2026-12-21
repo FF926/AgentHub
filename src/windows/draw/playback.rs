@@ -15,7 +15,7 @@ pub(crate) const SHEET_ACTIONS: [&str; 9] = [
     "失败",
     "等待",
     "工作",
-    "审核",
+    "审阅",
 ];
 const CHARACTERS: [(&str, &str); 5] = [
     ("otter", "水獭"),
@@ -130,6 +130,9 @@ pub(crate) fn selection() -> (String, Option<PathBuf>) {
 }
 
 pub(crate) fn assign(mood: usize, row: Option<usize>) -> Result<(), &'static str> {
+    if mood >= MOODS.len() || row.is_some_and(|r| frame_count(r) == 0) {
+        return Err("当前宠物没有这个动作。");
+    }
     ACTIVE.with(|p| {
         let mut profile = p.borrow_mut();
         let old = profile.clips;
@@ -143,7 +146,14 @@ pub(crate) fn assign(mood: usize, row: Option<usize>) -> Result<(), &'static str
 }
 
 pub(crate) fn clip(mood: usize) -> usize {
-    ACTIVE.with(|p| p.borrow().clips[mood].unwrap_or(DEFAULTS[mood]))
+    let row = ACTIVE.with(|p| p.borrow().clips[mood].unwrap_or(DEFAULTS[mood]));
+    SHEET_FRAMES.get().map_or(row, |map| map.resolve(row))
+}
+
+pub(crate) fn frame_count(row: usize) -> usize {
+    SHEET_FRAMES
+        .get()
+        .map_or_else(|| FRAMES.get(row).copied().unwrap_or(0), |map| map.len(row))
 }
 
 pub(crate) fn pixels(row: usize, frame: u8) -> Vec<u8> {
@@ -152,7 +162,10 @@ pub(crate) fn pixels(row: usize, frame: u8) -> Vec<u8> {
         if sheet.is_empty() {
             agenthub::pet::render_clip(row, frame.saturating_sub(1) as usize)
         } else {
-            tile(&sheet, row, frame).unwrap_or_default()
+            SHEET_FRAMES
+                .get()
+                .and_then(|map| map.tile(&sheet, row, frame))
+                .unwrap_or_default()
         }
     })
 }
@@ -186,7 +199,7 @@ pub(crate) fn sample(
     if !sheet && custom.is_none() && (state < 3 || state == 5) {
         return (None, frame, delay);
     }
-    let row = custom.unwrap_or(DEFAULTS[state]);
+    let row = clip(state);
     if pose == 6 {
         // Native snoozing is one still. Other sleep clips run at 2 fps
         // without restarting the idle clock or delaying a wake/cue.
@@ -196,7 +209,7 @@ pub(crate) fn sample(
         let t = elapsed
             .checked_sub(kinetics::SLEEP_AFTER_MS)
             .unwrap_or(elapsed);
-        let count = FRAMES[row];
+        let count = frame_count(row);
         return (
             Some(row),
             (t / 500 % count as u128) as u8 + 1,
@@ -206,7 +219,7 @@ pub(crate) fn sample(
     if !auto || (pose != 0 && frame == 0) {
         return (Some(row), frame, delay);
     }
-    let count = FRAMES[row];
+    let count = frame_count(row);
     let ms = if !sheet {
         80
     } else if row == 0 {

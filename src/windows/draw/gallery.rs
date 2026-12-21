@@ -1,161 +1,562 @@
+//! The gallery is a virtual list. Snapshot the visible IDs into hit commands
+//! so a delayed click can never apply a different pet after search or scrolling.
 use super::*;
-use std::{io::Read,os::windows::process::CommandExt,process::{Command,Stdio},sync::mpsc::{self,Receiver}};
-pub(crate) const TIMER:usize=0x5139;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+pub(crate) mod search;
+mod source;
+#[cfg(test)]
+mod tests;
+mod view;
 
+pub(crate) const TIMER: usize = 0x5139;
+const TOP: i32 = 165;
+const HEIGHT: i32 = 378;
+const ROW: i32 = 63;
+const TRACK: Area = Area(640, TOP, 12, HEIGHT);
+const INSPECT: usize = 100;
+const GET: usize = 100_000;
+const CACHE_COUNT: usize = 32;
+const RAW_BUDGET: usize = 16 * 1024 * 1024;
+const SETTLE: Duration = Duration::from_millis(165);
+
+#[derive(Clone)]
+struct Entry {
+    slug: String,
+    name: String,
+    author: String,
+    category: usize,
+    search: String,
+    installed: Option<packs::Pack>,
+}
+#[derive(Default)]
+struct Index {
+    entries: Vec<Entry>,
+    local: HashMap<String, packs::Pack>,
+    supplement: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Thumb,
+    Inspect,
+    Get,
+}
+struct Asset {
+    bytes: Arc<Vec<u8>>,
+    pixels: Vec<u8>,
+    frames: Option<SheetFrames>,
+    icon: Vec<u8>,
+    id: String,
+    pack: Option<packs::Pack>,
+}
+struct Thumbnail {
+    index: usize,
+    icon: Vec<u8>,
+    bytes: Option<Arc<Vec<u8>>>,
+}
+struct Job {
+    index: usize,
+    purpose: Purpose,
+    stale: Arc<AtomicBool>,
+    rx: Receiver<Result<Asset, &'static str>>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stale.store(true, Ordering::Relaxed);
+    }
+}
+struct Sheet {
+    frames: SheetFrames,
+    pixels: Vec<u8>,
+}
 #[derive(Default)]
 struct Browser {
-    catalog:Vec<(String,String)>,
-    query:String,
-    page:usize,
-    action:usize,
-    pin:bool,
-    frame:u8,
-    pending:Option<Receiver<(usize,Option<Vec<u8>>)>>,
-    cards:Vec<Card>,
-    failed:bool,
-}
-#[derive(Default)]
-struct Card {
-    name:String,
-    bytes:Vec<u8>,
-    pixels:Vec<u8>,
-    failed:bool,
+    index: Index,
+    manifest: Option<Receiver<Index>>,
+    community: Option<Receiver<Vec<Entry>>>,
+    failed: bool,
+    query: String,
+    category: usize,
+    matches: Vec<usize>,
+    offset: f64,
+    slide: Option<(Instant, f64, f64)>,
+    settle: Option<Instant>,
+    dragging: Option<i32>,
+    thumbs: VecDeque<Thumbnail>,
+    jobs: Vec<Job>,
+    errors: HashSet<usize>,
+    inspect: Option<usize>,
+    sheet: Option<Sheet>,
+    fetching: Option<usize>,
+    idle_choice: Option<usize>,
+    animate: bool,
+    action: usize,
+    pin: bool,
+    frame: u8,
 }
 thread_local! {static STATE:RefCell<Option<Browser>>=const{RefCell::new(None)};}
-pub(crate) fn active()->bool {STATE.with(|s|s.borrow().is_some())}
-pub(crate) fn close(){STATE.with(|s|*s.borrow_mut()=None)}
-fn fetch(path:&str)->Option<Vec<u8>>{
-    #[link(name="kernel32")]
-    extern "system" {fn GetSystemDirectoryW(buf:*mut u16,len:u32)->u32;}
-    let mut buf=[0u16;512];
-    let len=unsafe{GetSystemDirectoryW(buf.as_mut_ptr(),512)} as usize;
-    if len==0 || len>=512{return None}
-    let tool=std::path::PathBuf::from(String::from_utf16(&buf[..len]).ok()?).join("curl.exe");
-    let mut proc=Command::new(tool).args(["-q","--fail","--silent","--max-time","20","--max-filesize","16777216","--proto","=https"])
-        .arg(format!("https://agentpet.thenightwatcher.online/api/{path}"))
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
-    let mut bytes=Vec::new();
-    let result=proc.stdout.take()?.take(16777217).read_to_end(&mut bytes);
-    let ok=proc.wait().ok()?.success();
-    (result.is_ok() && ok && bytes.len()<=16777216 && !bytes.is_empty()).then_some(bytes)
+fn with<T: Default>(f: impl FnOnce(&mut Browser) -> T) -> T {
+    STATE.with(|s| s.borrow_mut().as_mut().map(f).unwrap_or_default())
 }
-fn catalog(data:&[u8])->Vec<(String,String)> {
-    let Ok(v)=serde_json::from_slice::<Value>(data) else{return vec![]};
-    let mut seen=std::collections::HashSet::new();
-    v["pets"].as_array().into_iter().flatten().filter_map(|pet|{
-        let slug=pet["slug"].as_str()?;
-        if slug.len()>81 || !slug.as_bytes().first()?.is_ascii_alphanumeric() ||
-           !slug.bytes().all(|c|c.is_ascii_alphanumeric() || b"._-".contains(&c)) || !seen.insert(slug) {return None}
-        Some((slug.to_owned(),pet["name"].as_str().unwrap_or(slug).chars().filter(|c|!c.is_control()).take(64).collect()))
-    }).collect()
+pub(crate) fn active() -> bool {
+    STATE.with(|s| s.borrow().is_some())
 }
-impl Browser{
-    fn matches(&self)->impl Iterator<Item=&(String,String)> {
-        self.catalog.iter().filter(|(id,n)|self.query.is_empty() || id.to_lowercase().contains(&self.query) || n.to_lowercase().contains(&self.query))
+pub(crate) fn close() {
+    STATE.with(|s| *s.borrow_mut() = None)
+}
+pub(crate) fn listing() -> bool {
+    with(|b| b.inspect.is_none())
+}
+pub(crate) fn interval() -> Option<u32> {
+    with(|b| b.interval())
+}
+pub(crate) fn query(text: String) {
+    with(|b| {
+        if b.query != text {
+            b.query = text;
+            b.filter();
+        }
+    })
+}
+pub(crate) fn back() {
+    if listing() {
+        close()
+    } else {
+        with(|b| b.inspect(None))
     }
-    fn load(&mut self){
-        let entries:Vec<_>=self.matches().skip(self.page*6).take(6).cloned().collect();
-        self.cards=entries.iter().map(|(_,name)|Card{name:name.clone(),..Default::default()}).collect();
-        let (tx,rx)=mpsc::channel();
-        self.pending=Some(rx);
-        self.failed=false;
-        let manifest=self.catalog.is_empty();
-        std::thread::spawn(move||{
-            if manifest {let _=tx.send((6,fetch("pets.json")));return}
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if tx.send((7,None)).is_err(){return}
-            for (i,(id,_)) in entries.into_iter().enumerate(){
-                if tx.send((i,fetch(&format!("sprite/{id}")))).is_err(){break}
+}
+pub(crate) fn wheel(delta: i16, smooth: bool) {
+    with(|b| {
+        b.scroll(
+            -f64::from(delta) * f64::from(ROW) / 120.,
+            smooth && delta % 120 == 0,
+        )
+    })
+}
+pub(crate) fn keyboard(key: u16) -> bool {
+    with(|b| {
+        if b.inspect.is_some() {
+            return false;
+        }
+        let step = match key {
+            VK_UP => -ROW,
+            VK_DOWN => ROW,
+            VK_PRIOR => -HEIGHT,
+            VK_NEXT => HEIGHT,
+            VK_HOME => -b.limit(),
+            VK_END => b.limit(),
+            _ => return false,
+        };
+        b.scroll(f64::from(step), false);
+        true
+    })
+}
+
+impl Browser {
+    // Add new community packs after the primary list has become interactive.
+    // Do not move rows under the cursor or invalidate visible hit targets.
+    fn append_community(&mut self, entries: Vec<Entry>) {
+        let mut ids: HashSet<_> = self.index.entries.iter().map(|e| e.slug.clone()).collect();
+        let needle = self.query.trim().to_lowercase();
+        for e in entries {
+            if !ids.insert(e.slug.clone()) {
+                continue;
             }
-        });
-    }
-    fn tick(&mut self){
-        self.frame=self.frame.wrapping_add(1);
-        let Some((i,v))=self.pending.as_ref().and_then(|rx|rx.try_recv().ok()) else{return};
-        if i==6{
-            self.catalog=catalog(&v.unwrap_or_default());
-            if self.catalog.is_empty(){self.failed=true}else{self.load()}
-        }else if let Some(card)=self.cards.get_mut(i){
-            card.bytes=v.unwrap_or_default();
-            if let Some(pixels)=decode_sheet(&card.bytes){card.pixels=pixels}else{card.failed=true}
-        }
-    }
-}
-pub(crate) fn tick(){STATE.with(|s|{if let Some(b)=s.borrow_mut().as_mut(){b.tick()}})}
-pub(crate) fn input(c:u32)->bool{
-    STATE.with(|s|{
-        let mut state=s.borrow_mut();
-        let Some(b)=state.as_mut() else{return false};
-        if b.catalog.is_empty(){return false}
-        if c==8 {b.query.pop();}
-        else if let Some(ch)=char::from_u32(c).filter(|ch|!ch.is_control() && b.query.len()<64){b.query.push(ch);b.query=b.query.to_lowercase()}
-        else{return false}
-        b.page=0;b.load();true
-    })
-}
-pub(crate) fn command(i:usize)->Result<bool,&'static str>{
-    STATE.with(|s|{
-        let mut state=s.borrow_mut();
-        if i==0 {let mut b=Browser::default();b.load();*state=Some(b);return Ok(false)}
-        if i==1 {*state=None;return Ok(false)}
-        let Some(b)=state.as_mut() else{return Ok(false)};
-        match i{
-            2 if b.page>0=>{b.page-=1;b.load()}
-            3 if b.matches().count()>(b.page+1)*6=>{b.page+=1;b.load()}
-            4=>b.load(),
-            6=>b.pin=!b.pin,
-            5=>{b.query.clear();b.page=0;b.load()}
-            10..=18=>{b.action=i-10;b.frame=1}
-            20..=25=>{
-                let c=b.cards.get(i-20).ok_or("请重新选择宠物。")?;
-                if c.pixels.is_empty(){return Err("图集尚未加载完成。")}
-                create_sheet(&c.name,&c.bytes,c.pixels.clone())?;
-                if b.pin {playback::assign(0,Some(b.action))?;}
-                *state=None;return Ok(true)
+            if (self.category == 0 || e.category == self.category) && e.search.contains(&needle) {
+                self.matches.push(self.index.entries.len());
             }
-            _=>{}
+            self.index.entries.push(e);
         }
-        Ok(false)
-    })
-}
-pub(crate) fn paint(f:&mut Frame){
-    STATE.with(|s|{
-        let state=s.borrow();
-        let Some(b)=state.as_ref() else{return};
-        let cmd=|i|Cmd::Preference("gallery",i);
-        f.button(Area(190,56,86,30),"‹ 返回",SKY,TILE,cmd(1));
-        f.text(Area(285,56,295,30),if b.query.is_empty(){"直接键入以搜索皮肤".into()}else{format!("搜索  {}",b.query)},13,FAINT);
-        f.button(Area(578,56,62,30),"清空",SKY,TILE,cmd(5));
-        for (i,label) in playback::SHEET_ACTIONS.iter().enumerate(){
-            let a=Area(190+i as i32*50,96,48,28);
-            f.button(a,*label,WHITE,if i==b.action{SELECTED}else{TILE},cmd(10+i))
-        }
-        for (i,c) in b.cards.iter().enumerate(){
-            let x=190+(i%3) as i32*152;
-            let y=134+(i/3) as i32*172;
-            f.fill(Area(x,y,144,164),12,TILE);
-            f.center(Area(x+4,y+96,136,26),&c.name,13,WHITE);
-            if !c.pixels.is_empty(){
-                if let Some(p)=tile(&c.pixels,b.action,b.frame){f.ops.push(Op::Sprite(Area(x+24,y,96,96),p))}
-                f.button(Area(x+16,y+125,112,30),"下载并使用",SKY,BASE,cmd(i+20));
-            }else if c.failed{f.button(Area(x+16,y+39,112,32),"加载失败 · 重试",FAINT,BASE,cmd(4))}
-            else{f.center(Area(x,y+35,144,30),"加载中…",13,FAINT)}
-        }
-        if b.failed {f.button(Area(270,265,292,34),"图库加载失败，点击重试",SKY,TILE,cmd(4))}
-        else if b.cards.is_empty(){f.center(Area(190,255,450,40),if b.catalog.is_empty(){"正在加载图库…"}else{"没有找到相关皮肤"},14,FAINT)}
-        f.button(Area(290,492,250,32),if b.pin{"✓ 闲置时使用当前动作"}else{"闲置时使用当前动作"},if b.pin{SKY}else{FAINT},TILE,cmd(6));
-        let pages=b.matches().count().div_ceil(6).max(1);
-        if b.page>0 {f.button(Area(190,487,86,32),"上一页",SKY,TILE,cmd(2))}
-        f.center(Area(280,463,270,26),format!("AgentPet    {} / {}",b.page+1,pages),13,FAINT);
-        if b.page+1<pages {f.button(Area(554,487,86,32),"下一页",SKY,TILE,cmd(3))}
-    })
-}
-#[cfg(test)]
-mod tests{
-    #[test]
-    fn accepts_gallery_ids_only(){
-        let list=super::catalog(br#"{"pets":[{"slug":"test-1"},{"slug":"test-1"},{"slug":"../a"},{"slug":"a?b"},{"slug":"a.b","name":"Good"}]}"#);
-        assert_eq!(list.len(),2);
-        assert_eq!(list[1].1,"Good");
     }
+    fn filter(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        self.matches = self
+            .index
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                (self.category == 0 || e.category == self.category) && e.search.contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.offset = 0.;
+        self.slide = None;
+        self.dragging = None;
+        self.defer();
+    }
+    fn defer(&mut self) {
+        self.settle = Some(Instant::now() + SETTLE);
+    }
+    fn limit(&self) -> i32 {
+        (self.matches.len() as i32 * ROW - HEIGHT).max(0)
+    }
+    fn visible(&self) -> impl Iterator<Item = (usize, i32)> + '_ {
+        let offset = self.offset.round() as i32;
+        self.matches
+            .iter()
+            .copied()
+            .enumerate()
+            .skip((offset / ROW) as usize)
+            .map(move |(n, i)| (i, TOP + n as i32 * ROW - offset))
+            .take_while(|(_, y)| *y < TOP + HEIGHT)
+    }
+    fn scroll(&mut self, step: f64, smooth: bool) {
+        if self.inspect.is_some() {
+            return;
+        }
+        let start = self
+            .slide
+            .filter(|(_, _, end)| (*end - self.offset) * step > 0.)
+            .map_or(self.offset, |v| v.2);
+        let end = (start + step).clamp(0., f64::from(self.limit()));
+        self.slide = None;
+        if smooth && end != self.offset {
+            self.slide = Some((Instant::now(), self.offset, end))
+        } else {
+            self.offset = end
+        }
+        self.defer();
+    }
+    fn handle(&self) -> Option<Area> {
+        let max = self.limit();
+        if max == 0 {
+            return None;
+        }
+        let size = (HEIGHT * HEIGHT / (max + HEIGHT)).max(25);
+        let pos = (self.offset * f64::from(HEIGHT - size) / f64::from(max)).round() as i32;
+        Some(Area(TRACK.0 + 4, TOP + pos, 4, size))
+    }
+    fn inspect(&mut self, index: Option<usize>) {
+        self.inspect = index;
+        self.sheet = None;
+        self.slide = None;
+        self.settle = None;
+        self.pin = false;
+        self.action = 0;
+        self.frame = 1;
+        if let Some(i) = index {
+            self.errors.remove(&i);
+        }
+    }
+    fn remember(&mut self, thumb: Thumbnail) {
+        self.thumbs.retain(|t| t.index != thumb.index);
+        self.thumbs.push_front(thumb);
+        self.thumbs.truncate(CACHE_COUNT);
+        let mut budget = RAW_BUDGET;
+        for t in &mut self.thumbs {
+            let size = t.bytes.as_ref().map_or(0, |v| v.len());
+            if size > budget {
+                t.bytes = None
+            } else {
+                budget -= size
+            }
+        }
+    }
+    fn thumb(&self, index: usize) -> Option<&Thumbnail> {
+        self.thumbs.iter().find(|t| t.index == index)
+    }
+    fn missing(&self, i: usize) -> bool {
+        self.thumb(i).is_none() && !self.errors.contains(&i)
+    }
+    fn interval(&self) -> Option<u32> {
+        if self.slide.is_some() {
+            return Some(16);
+        }
+        if self.failed {
+            return None;
+        }
+        if self.index.entries.is_empty()
+            || self.index.supplement
+            || self.community.is_some()
+            || !self.jobs.is_empty()
+            || self.fetching.is_some()
+            || self.inspect.is_some_and(|i| {
+                !self.errors.contains(&i)
+                    && self
+                        .sheet
+                        .as_ref()
+                        .is_none_or(|s| self.animate && s.frames.len(self.action) > 1)
+            })
+            || (self.inspect.is_none() && self.visible().any(|(i, _)| self.missing(i)))
+        {
+            Some(100)
+        } else {
+            None
+        }
+    }
+    fn schedule(&mut self) {
+        if self.failed {
+            return;
+        }
+        if self.index.entries.is_empty() {
+            if self.manifest.is_none() {
+                self.manifest = source::start(source::manifest);
+            }
+            return;
+        }
+        if self.index.supplement && self.fetching.is_none() && self.inspect.is_none() {
+            if let Some(rx) = source::start(source::community) {
+                self.index.supplement = false;
+                self.community = Some(rx);
+            }
+        }
+        let mut needs = Vec::new();
+        if let Some(id) = self.fetching {
+            needs.push((id, Purpose::Get));
+        }
+        if let Some(i) = self.inspect {
+            if self.sheet.is_none() && !self.errors.contains(&i) {
+                needs.push((i, Purpose::Inspect))
+            }
+        } else if self.slide.is_none()
+            && self.dragging.is_none()
+            && self.settle.is_none_or(|t| Instant::now() >= t)
+        {
+            needs.extend(
+                self.visible()
+                    .filter(|(i, _)| self.missing(*i))
+                    .map(|(i, _)| (i, Purpose::Thumb)),
+            );
+        }
+        for (i, purpose) in needs {
+            if self.jobs.len() >= 2 {
+                break;
+            }
+            if self.jobs.iter().any(|job| job.index == i) {
+                continue;
+            }
+            let entry = self.index.entries[i].clone();
+            let bytes = self.thumb(i).and_then(|t| t.bytes.clone());
+            let stale = Arc::new(AtomicBool::new(false));
+            let token = stale.clone();
+            let Some(rx) = source::start(move || source::load(entry, bytes, purpose, &token))
+            else {
+                break;
+            };
+            self.jobs.push(Job {
+                index: i,
+                purpose,
+                rx,
+                stale,
+            });
+        }
+    }
+    fn needed(&self, i: usize, purpose: Purpose) -> bool {
+        match purpose {
+            Purpose::Get => self.fetching == Some(i),
+            Purpose::Inspect => self.inspect == Some(i),
+            Purpose::Thumb => {
+                self.inspect == Some(i)
+                    || self.fetching == Some(i)
+                    || (self.inspect.is_none() && self.visible().any(|(v, _)| v == i))
+            }
+        }
+    }
+    fn tick(&mut self, animate: bool) -> Update {
+        let mut update = Update::default();
+        self.animate = animate;
+        if let Some((start, from, to)) = self.slide {
+            let t = start.elapsed().as_secs_f64() / 0.14;
+            self.offset = to + (from - to) * scroll::glide_remaining(t);
+            if t >= 1. {
+                self.slide = None;
+            }
+            update.dirty = true;
+        }
+        if let Some(sheet) = self.sheet.as_ref().filter(|_| animate) {
+            let n = sheet.frames.len(self.action).max(1) as u8;
+            self.frame = self.frame % n + 1;
+            update.dirty = n > 1;
+        }
+        if let Some(rx) = &self.manifest {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return update,
+                result => {
+                    self.index = result.unwrap_or_default();
+                    self.manifest = None;
+                    self.failed = self.index.entries.is_empty();
+                    self.filter();
+                    self.settle = None;
+                    update.dirty = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.community {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                result => {
+                    self.community = None;
+                    self.append_community(result.unwrap_or_default());
+                    update.dirty = true;
+                }
+            }
+        }
+        for slot in (0..self.jobs.len()).rev() {
+            let job = &self.jobs[slot];
+            if !self.needed(job.index, job.purpose) {
+                self.jobs.swap_remove(slot);
+                continue;
+            }
+            let result = match job.rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Err("加载失败，请重试。"),
+                Err(TryRecvError::Empty) => continue,
+            };
+            let job = self.jobs.swap_remove(slot);
+            let i = job.index;
+            update.dirty = true;
+            if job.purpose == Purpose::Get {
+                self.fetching = None
+            }
+            let asset = match result {
+                Ok(asset) => asset,
+                Err(reason) => {
+                    self.errors.insert(i);
+                    if job.purpose == Purpose::Get {
+                        update.error = Some(reason);
+                    }
+                    continue;
+                }
+            };
+            self.errors.remove(&i);
+            if let Some(pack) = asset.pack {
+                let result = install_sheet(&asset.bytes, asset.pixels, &pack);
+                if let Err(reason) = result {
+                    update.error = Some(reason);
+                    self.errors.insert(i);
+                    continue;
+                }
+                if let Some(row) = self.idle_choice.take() {
+                    if let Err(reason) = playback::assign(0, Some(row)) {
+                        update.error = Some(reason)
+                    }
+                }
+                self.index.entries[i].installed = Some(pack);
+                self.inspect(None);
+                update.installed = true;
+            } else {
+                if let Some(p) = self.index.local.get(&asset.id) {
+                    self.index.entries[i].installed = Some(p.clone());
+                }
+                if let Some(frames) = asset.frames {
+                    self.action = frames.first();
+                    self.sheet = Some(Sheet {
+                        frames,
+                        pixels: asset.pixels,
+                    });
+                }
+            }
+            self.remember(Thumbnail {
+                index: i,
+                icon: asset.icon,
+                bytes: Some(asset.bytes),
+            });
+        }
+        self.schedule();
+        update
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Update {
+    pub dirty: bool,
+    pub installed: bool,
+    pub error: Option<&'static str>,
+}
+pub(crate) fn tick(animate: bool) -> Update {
+    with(|b| b.tick(animate))
+}
+
+pub(crate) fn pointer(message: u32, x: i32, y: i32) -> bool {
+    with(|b| {
+        if b.inspect.is_some() {
+            return false;
+        }
+        let Some(handle) = b.handle() else {
+            return false;
+        };
+        match message {
+            WM_LBUTTONDOWN if TRACK.contains(x, y) => {
+                b.slide = None;
+                b.dragging = Some(if handle.contains(handle.0, y) {
+                    y - handle.1
+                } else {
+                    handle.3 / 2
+                });
+            }
+            WM_MOUSEMOVE | WM_LBUTTONUP if b.dragging.is_some() => {}
+            WM_CAPTURECHANGED => {
+                b.dragging = None;
+                return false;
+            }
+            _ => return false,
+        }
+        let span = HEIGHT - handle.3;
+        let pos = (y - TOP - b.dragging.unwrap_or(0)).clamp(0, span);
+        b.offset = f64::from(pos) * f64::from(b.limit()) / f64::from(span);
+        b.defer();
+        if message == WM_LBUTTONUP {
+            b.dragging = None;
+        }
+        true
+    })
+}
+
+pub(crate) fn command(i: usize) {
+    if i == 0 {
+        let mut b = Browser::default();
+        b.schedule();
+        STATE.with(|s| *s.borrow_mut() = Some(b));
+        return;
+    }
+    if i == 1 {
+        close();
+        return;
+    }
+    with(|b| {
+        match i {
+            2 => b.inspect(None),
+            3 => b.failed = false,
+            4 => {
+                b.query.clear();
+                b.filter();
+            }
+            5 => b.pin = !b.pin,
+            6 => {
+                if let Some(id) = b.inspect {
+                    b.inspect(Some(id))
+                }
+            }
+            10..=13 => {
+                b.category = i - 10;
+                b.filter()
+            }
+            20..=28 => {
+                if b.sheet.as_ref().is_some_and(|s| s.frames.has(i - 20)) {
+                    b.action = i - 20;
+                    b.frame = 1;
+                }
+            }
+            GET.. if i - GET < b.index.entries.len() && b.fetching.is_none() => {
+                b.errors.remove(&(i - GET));
+                b.idle_choice = (b.inspect == Some(i - GET) && b.pin).then_some(b.action);
+                b.fetching = Some(i - GET);
+            }
+            INSPECT..GET if i - INSPECT < b.index.entries.len() && b.fetching.is_none() => {
+                b.inspect(Some(i - INSPECT))
+            }
+            _ => {}
+        }
+        b.schedule();
+    });
+}
+pub(crate) fn paint(f: &mut Frame) {
+    with(|b| view::paint(f, b));
 }

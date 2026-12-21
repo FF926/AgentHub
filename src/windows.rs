@@ -3288,6 +3288,7 @@ impl App {
             self.refresh(); return true;
         }
         if self.band.child!=0 && m.hwnd as usize==self.band.child {return self.band_input(m)}
+        if gallery::search::owns(m.hwnd) {return self.gallery_edit_message(m)}
         if !m.hwnd.is_null() && m.hwnd==self.prefs.hwnd {return self.preferences_message(m)}
         if m.message==LOST_FOCUS {
             self.outside_click(GetForegroundWindow());

@@ -476,9 +476,9 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             );
             f.hit(a, cmd(i + 10));
         }
-        for row in 0..9 {
-            let x = 199 + (row % 5) as i32 * 88;
-            let y = 300 + (row / 5) as i32 * 78;
+        for (slot, row) in (0..9).filter(|&r| playback::frame_count(r) > 0).enumerate() {
+            let x = 199 + (slot % 5) as i32 * 88;
+            let y = 300 + (slot / 5) as i32 * 78;
             let selected = !playback::native_sleep(state.mood) && playback::clip(state.mood) == row;
             let a = Area(x, y, 82, 72);
             card(f, a, selected);
@@ -487,7 +487,8 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
                 .hover
                 .filter(|h| animate && h.0 == row)
                 .map_or(0, |h| {
-                    (h.1.elapsed().as_millis() / hover_period % playback::FRAMES[row] as u128) as u8
+                    (h.1.elapsed().as_millis() / hover_period % playback::frame_count(row) as u128)
+                        as u8
                         + 1
                 });
             f.clip(Area(x + 18, y + 3, 46, 46), row, frame);

@@ -1529,6 +1529,10 @@ impl Surface<'_> {
             }
         };
         match name {
+            "search" => {
+                draw(10.,10.,10.,10.,6.8,2.);
+                draw(15.,15.,21.,21.,0.,2.);
+            }
             "ellipsis" | "more" => {
                 for x in [4.5, 12., 19.5] {
                     draw(x, 12., x, 12., 0., 3.5);
@@ -1959,7 +1963,12 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
     BitBlt(dc,r.left,r.top,w,h,dst.dc,0,0,SRCCOPY);
 }
 
-thread_local! { static SHEET:RefCell<Vec<u8>>=const {RefCell::new(Vec::new())}; }
+mod sheet_frames;
+use sheet_frames::SheetFrames;
+thread_local! {
+    static SHEET:RefCell<Vec<u8>>=const {RefCell::new(Vec::new())};
+    static SHEET_FRAMES:Cell<Option<SheetFrames>>=const {Cell::new(None)};
+}
 pub(super) fn has_sheet()->bool {SHEET.with(|v|!v.borrow().is_empty())}
 fn sheet_path()->Option<std::path::PathBuf>{
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentHub").join("companion.sheet"))
@@ -1977,14 +1986,19 @@ pub(super) fn reset_sheet(){
         playback::load(None, None, false);
         if let Some(p)=sheet_path(){let _=std::fs::remove_file(p);}
         SHEET.with(|v|v.borrow_mut().clear());
+        SHEET_FRAMES.set(None);
     }
 }
 pub(super) fn restore_sheet(){
     if let Some(bytes) = sheet_path().and_then(|p| bounded_bytes(&p)) {
         if let Some(pixels) = decode_sheet(&bytes) {
-            SHEET.with(|v| *v.borrow_mut() = pixels);
-            playback::load(Some(&bytes), None, true);
-            return;
+            let frames = SheetFrames::scan(&pixels);
+            if frames.has(frames.first()) {
+                SHEET_FRAMES.set(Some(frames));
+                SHEET.with(|v| *v.borrow_mut() = pixels);
+                playback::load(Some(&bytes), None, true);
+                return;
+            }
         }
     }
     playback::load(None, None, false);
@@ -2009,10 +2023,13 @@ pub(super) fn create_sheet(name:&str, bytes:&[u8], pixels:Vec<u8>)->Result<(), &
     install_sheet(bytes, pixels, &pack)
 }
 fn install_sheet(bytes:&[u8],pixels:Vec<u8>,pack:&packs::Pack)->Result<(), &'static str> {
+    let frames = SheetFrames::scan(&pixels);
+    if !frames.has(frames.first()) { return Err("图集中没有可显示的动作。"); }
     let p=sheet_path().ok_or("找不到本地宠物目录。")?;
     std::fs::create_dir_all(p.parent().unwrap()).and_then(|_|std::fs::write(p,bytes))
         .map_err(|_|"无法保存当前宠物。")?;
     playback::load(Some(bytes), Some(pack), false);
+    SHEET_FRAMES.set(Some(frames));
     SHEET.with(|v|*v.borrow_mut()=pixels);
     Ok(())
 }
@@ -2027,16 +2044,9 @@ fn sheet_frame(pose:u8,frame:u8)->Option<Vec<u8>>{
             6 => playback::clip(5),
             _ => playback::clip(0),
         };
-        tile(&data,row,frame)
+        SHEET_FRAMES.get()?.tile(&data,row,frame)
     })
 }
 fn tile(data:&[u8],row:usize,frame:u8)->Option<Vec<u8>>{
-        let col=frame.saturating_sub(1) as usize % playback::FRAMES[row];
-        let mut pixels=Vec::with_capacity(96*96*4);
-        for y in 0..96 {
-            let at=((row*96+y)*768+col*96)*4;
-            pixels.extend_from_slice(&data[at..at+384]);
-        }
-        for p in pixels.chunks_exact_mut(4){if p[3]<96{p[3]=0}}
-        Some(pixels)
+    SheetFrames::scan(data).tile(data,row,frame)
 }

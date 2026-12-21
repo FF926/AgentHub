@@ -24,7 +24,10 @@ enum PetMood: Int, CaseIterable {
     static let key="AgentHub.selectedSheet"
     static var revision=0
     static let counts = [6,8,8,4,5,8,6,6,6]
-    static let sheetNames = ["待机", "向右跑", "向左跑", "挥手", "跳跃", "失败", "等待", "工作", "审核"]
+    static let sheetNames = ["待机", "向右跑", "向左跑", "挥手", "跳跃", "失败", "等待", "工作", "审阅"]
+    private static var frames = image.map(SheetFrames.init)
+    static var availableRows: [Int] { counts.indices.filter { frames?.has($0) ?? true } }
+    static func frameCount(_ row: Int) -> Int { frames?.count(row) ?? counts[row] }
     static let characters = ["水獭", "大肥鱼", "小码", "橘团", "双星"]
     private static var character = -1
     private static var preferenceKey: String {
@@ -47,7 +50,8 @@ enum PetMood: Int, CaseIterable {
     }
 
     static func row(_ mood: PetMood) -> Int {
-        bindings[String(mood.rawValue)] ?? mood.defaultClip
+        let requested = bindings[String(mood.rawValue)] ?? mood.defaultClip
+        return frames?.resolve(requested) ?? requested
     }
 
     static var animatedSleep: Bool { bindings[String(PetMood.sleep.rawValue)] != nil }
@@ -57,7 +61,7 @@ enum PetMood: Int, CaseIterable {
     }
 
     static func bind(_ mood: PetMood, to index: Int?) {
-        if let index, !counts.indices.contains(index) { return }
+        if let index, !availableRows.contains(index) { return }
         bindings[String(mood.rawValue)] = index
         if !CommandLine.arguments.contains("--smoke-test") {
             UserDefaults.standard.set(bindings, forKey: preferenceKey)
@@ -109,7 +113,11 @@ enum PetMood: Int, CaseIterable {
         return cg
     }
     static func select(_ url:URL?) throws {
-        image=try url.map {try read($0)}
+        let selected = try url.map { try read($0) }
+        let map = selected.map(SheetFrames.init)
+        if let map, !map.has(map.first) { throw CocoaError(.fileReadCorruptFile) }
+        image = selected
+        frames = map
         if let url {UserDefaults.standard.set(url,forKey:key)}
         else {UserDefaults.standard.removeObject(forKey:key)}
         bindings = loadBindings()
@@ -117,7 +125,7 @@ enum PetMood: Int, CaseIterable {
     }
 
     static func clip(_ row: Int, tick: Int) -> NSImage? {
-        if let image { return tile(image, row, tick) }
+        if let image, let frames { return frames.tile(image, row, tick) }
         return nativeClip(row, tick: tick)
     }
 
@@ -130,11 +138,7 @@ enum PetMood: Int, CaseIterable {
         return bindings[String(mood.rawValue)]
     }
     static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
-        let count=counts[row]
-        let col=tick%count
-        let w=image.width/8,h=image.height/9
-        guard let tile=image.cropping(to:CGRect(x:col*w,y:row*h,width:w,height:h)) else {return nil}
-        return NSImage(cgImage:tile,size:NSSize(width:w,height:h))
+        SheetFrames(image).tile(image, row, tick)
     }
 
     nonisolated static func exportData(from url: URL? = nil) throws -> Data {
@@ -151,8 +155,12 @@ enum PetMood: Int, CaseIterable {
     // A tile cropped directly from the sheet retains the full image. Store
     // only an independent 64 px thumbnail for each visible library card.
     nonisolated static func thumbnail(_ url: URL) -> CGImage? {
-        guard let sheet = try? read(url),
-              let frame = sheet.cropping(to: CGRect(x: 0, y: 0, width: sheet.width / 8, height: sheet.height / 9)),
+        guard let sheet = try? read(url) else { return nil }
+        return thumbnail(sheet)
+    }
+
+    nonisolated static func thumbnail(_ sheet: CGImage) -> CGImage? {
+        guard let frame = SheetFrames(sheet).crop(sheet, 0, 0),
               let canvas = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
                                      space: CGColorSpaceCreateDeviceRGB(),
                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -360,8 +368,8 @@ enum PetArtwork {
         let mood = PetMood.current(next.pose, celebrating: celebrating)
         let activeCue = (1...3).contains(next.pose) || next.pose == 0 || (!next.muted && !next.cue.isEmpty)
         if let row = CompanionSheet.assignment(mood), policy == .normal, activeCue {
-            let count = CompanionSheet.counts[row]
-            play(next.pose, frames: Array(1...UInt8(count)))
+            let count = CompanionSheet.frameCount(row)
+            play(next.pose, frames: count > 1 ? Array(1...UInt8(count)) : [])
         } else { play(next.pose, frames: fallback) }
     }
 
@@ -406,8 +414,8 @@ enum PetArtwork {
         sleep = nil
         sleeping = true
         let row = CompanionSheet.row(.sleep)
-        if policy == .normal && CompanionSheet.animatedSleep {
-            play(6, frames: Array(1...UInt8(CompanionSheet.counts[row])))
+        if policy == .normal && CompanionSheet.animatedSleep && CompanionSheet.frameCount(row) > 1 {
+            play(6, frames: Array(1...UInt8(CompanionSheet.frameCount(row))))
         } else { paint(6) }
     }
 
@@ -777,7 +785,7 @@ struct PetPreferences: View {
                     .buttonStyle(.link).font(.caption)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 73), spacing: 9)], spacing: 9) {
-                ForEach(CompanionSheet.counts.indices, id: \.self) { index in
+                ForEach(CompanionSheet.availableRows, id: \.self) { index in
                     PetChoice(title: CompanionSheet.sheetNames[index], selected: CompanionSheet.selectedRow(mood) == index, action: {
                         CompanionSheet.bind(mood, to: index)
                         redraw()
@@ -839,116 +847,11 @@ struct PetPreferences: View {
             }
             .sheet(item: $modal) { item in
                 switch item {
-                case .gallery: SkinGallery { pack, pin in select(pack, idle: pin) }
+                case .gallery: SkinGallery(installed: choices, current: selection) { pack, pin in select(pack, idle: pin) }
                 case .create: CreatePet { select($0) }
                 case .preview: LivePetPreview(initial: mood)
                 }
             }
-        }
-    }
-}
-
-private struct GalleryItem:Decodable,Identifiable {
-    let slug:String
-    let name:String?
-    var id:String {slug}
-    var title:String {name ?? slug}
-}
-@MainActor private struct SkinGallery:View {
-    let apply:(InstalledPet, Int?)->Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var list:[GalleryItem]=[]
-    @State private var query=""
-    @State private var page=0
-    @State private var action=0
-    @State private var pin=false
-    @State private var error=false
-    @State private var retry=0
-    var body:some View {
-        let matches=list.filter {query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.slug.localizedCaseInsensitiveContains(query)}
-        VStack(spacing:14) {
-            HStack {Text("AgentPet 皮肤库").font(.title2.bold()); Spacer(); Button("关闭"){dismiss()} }
-            TextField("搜索名称",text:$query).onChange(of:query){_ in page=0}
-            Picker("动作",selection:$action){
-                ForEach(Array(CompanionSheet.sheetNames.enumerated()),id:\.offset){ i,label in Text(label).tag(i) }
-            }.pickerStyle(.segmented)
-            if error { Button("图库加载失败，点击重试"){error=false;retry+=1} }
-            else if list.isEmpty { ProgressView() }
-            else if matches.isEmpty {Text("没有找到相关皮肤")}
-            LazyVGrid(columns:Array(repeating:GridItem(.flexible()),count:3),spacing:12) {
-                ForEach(Array(matches.dropFirst(page*6).prefix(6))) {item in
-                    GalleryTile(item:item,action:action){pack in
-                        apply(pack, pin ? action : nil)
-                    }.id(item.slug)
-                }
-            }
-            Spacer()
-            Toggle("将当前预览动作设为闲置动作",isOn:$pin)
-            HStack {Button("上一页"){page-=1}.disabled(page==0);Spacer()
-                Text("\(page+1) / \(max(1,(matches.count+5)/6))").foregroundColor(.secondary)
-                Spacer();Button("下一页"){page+=1}.disabled((page+1)*6>=matches.count)}
-        }.padding(20).frame(width:570,height:580)
-        .task(id:retry){
-            struct Catalog:Decodable {let pets:[GalleryItem]}
-            do {
-                let bytes=try await galleryData("pets.json")
-                var seen=Set<String>()
-                list=try JSONDecoder().decode(Catalog.self,from:bytes).pets.filter {
-                    $0.slug.range(of:"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$",options:.regularExpression) != nil && seen.insert($0.slug).inserted
-                }
-                error=list.isEmpty
-            } catch {self.error=true}
-        }
-    }
-}
-private func galleryData(_ path:String) async throws -> Data {
-    let url=URL(string:"https://agentpet.thenightwatcher.online/api/"+path)!
-    let (stream,response)=try await URLSession.shared.bytes(for:URLRequest(url:url,timeoutInterval:20))
-    guard (response as? HTTPURLResponse)?.statusCode==200,response.url?.host==url.host,response.url?.scheme=="https",
-          response.expectedContentLength<=16777216 else {throw URLError(.badServerResponse)}
-    var data=Data()
-    for try await byte in stream {
-        if data.count>=16777216 {throw URLError(.dataLengthExceedsMaximum)}
-        data.append(byte)
-    }
-    return data
-}
-@MainActor private struct GalleryTile:View {
-    let item:GalleryItem
-    let action:Int
-    let apply:(InstalledPet)->Void
-    @State private var image:CGImage?
-    @State private var pending:Data?
-    @State private var saveError=false
-    @State private var failed=false
-    @State private var retry=0
-    var body:some View {
-        VStack(spacing:5){
-            Group {
-                if let image {
-                    TimelineView(.periodic(from:.now,by:0.15)){ context in
-                        if let tile=CompanionSheet.tile(image,action,Int(context.date.timeIntervalSince1970/0.15)){
-                            Image(nsImage:tile).resizable().scaledToFit()
-                        }
-                    }
-                } else if failed {Button("重新加载"){failed=false;retry+=1}}
-                else {ProgressView()}
-            }.frame(width:94,height:94)
-            Text(item.title).lineLimit(1)
-            Button(saveError ? "保存失败，重试" : "下载并使用"){
-                guard let pending else {return}
-                do {
-                    apply(try PetPacks.create(name:item.title,data:pending))
-                } catch {saveError=true}
-            }.disabled(pending==nil)
-        }.padding(8).frame(maxWidth:.infinity).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:14))
-        .task(id:retry){
-            do {
-                let data=try await galleryData("sprite/"+item.slug)
-                try Task.checkCancellation()
-                image=try CompanionSheet.decode(data)
-                pending=data
-            } catch {failed=true}
         }
     }
 }

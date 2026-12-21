@@ -484,6 +484,7 @@ private func signalChange() { changes.add(data: 1) }
     private func checkPetClips(_ panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "宠物图集、动作绑定或状态预览校验失败。")
         let sheet = try CompanionSheet.decode(CompanionSheet.exportData())
+        try SkinGallery.check(panel: panel, sheet: sheet)
         guard sheet.width == 1536, sheet.height == 1872,
               PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4, 0, 4],
               PetMood.allCases.map(\.rawValue) == Array(0...6),

@@ -51,9 +51,9 @@ fn caption(dpi: i32, p: POINT) -> bool {
 }
 
 unsafe fn pet_timer(hwnd: HWND) {
-    if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 &&
-        (gallery::active() || studio::needs_timer()) {
-        SetTimer(hwnd, gallery::TIMER, 100, None);
+    let interval=if gallery::active(){gallery::interval()}else{studio::needs_timer().then_some(100)};
+    if let Some(ms)=interval.filter(|_|IsWindowVisible(hwnd)!=0 && IsIconic(hwnd)==0){
+        SetTimer(hwnd, gallery::TIMER, ms, None);
     } else {
         KillTimer(hwnd, gallery::TIMER);
     }
@@ -62,11 +62,19 @@ unsafe fn pet_timer(hwnd: HWND) {
 unsafe fn close_pets(hwnd: HWND) {
     KillTimer(hwnd, gallery::TIMER);
     gallery::close();
+    gallery::search::close();
     studio::close();
 }
 
 unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
+        WM_COMMAND if (w >> 16)==0x0300 && gallery::search::owns(l as HWND)=>{
+            PostMessageW(hwnd,gallery::search::EDIT_CHANGED,0,0);
+            0
+        }
+        WM_CTLCOLOREDIT if gallery::search::owns(l as HWND)=>gallery::search::brush(w as HDC),
+        WM_CAPTURECHANGED => {gallery::pointer(msg,0,0);0}
+        WM_DESTROY=>{close_pets(hwnd);0}
         // The caption and its two controls live in the same client surface
         // as the sidebar. Windows still owns the drag loop and Alt+F4.
         WM_NCHITTEST => {
@@ -80,6 +88,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
             let d = scale((w & 0xffff) as i32, screen);
             let (width, height) = (px(d, WIDTH), px(d, HEIGHT));
             SCALE.set(d);
+            gallery::search::sync(hwnd,d);
             CONTENT.with(|v| v.borrow_mut().dpi = d);
             SetWindowPos(hwnd, null_mut(), r.left.min(screen.right - width).max(screen.left),
                 r.top.min(screen.bottom - height).max(screen.top), width, height,
@@ -151,7 +160,7 @@ impl App {
             let r=work(cursor());
             let d = scale(GetDpiForWindow(self.hwnd) as i32, r);
             SCALE.set(d);
-            let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+            let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let (w, h) = (px(d, WIDTH), px(d, HEIGHT));
             self.prefs.hwnd=CreateWindowExW(WS_EX_APPWINDOW,class.as_ptr(),wide("AgentHub 设置").as_ptr(),style,
                 (r.left+r.right-w)/2,(r.top+r.bottom-h)/2,w,h,null_mut(),null_mut(),instance,null());
@@ -188,6 +197,7 @@ impl App {
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null() || IsWindowVisible(hwnd)==0{return}
+        gallery::search::sync(hwnd,SCALE.get());
         let mut next=self.preferences_frame(SCALE.get());
         CONTENT.with(|v| {
             let mut old=v.borrow_mut();
@@ -197,19 +207,60 @@ impl App {
         });
         invalidate(hwnd);
     }
+    pub(super) unsafe fn gallery_edit_message(&mut self,m:&MSG)->bool {
+        if m.message==WM_KEYDOWN && m.wParam==VK_A as usize && GetKeyState(VK_CONTROL as i32)<0 {
+            SendMessageW(m.hwnd,EM_SETSEL,0,-1);return true
+        }
+        if m.message==WM_MOUSEWHEEL || (m.message==WM_KEYDOWN &&
+            matches!(m.wParam as u16,VK_TAB|VK_ESCAPE|VK_PRIOR|VK_NEXT|VK_UP|VK_DOWN)) {
+            let mut routed=*m;
+            routed.hwnd=self.prefs.hwnd;
+            if m.wParam==VK_TAB as usize {SetFocus(routed.hwnd);}
+            self.preferences_message(&routed);
+            return true
+        }
+        false
+    }
     pub(super) unsafe fn preferences_message(&mut self,m:&MSG)->bool {
         if m.message==WM_TIMER && m.wParam==gallery::TIMER {
             if self.prefs.tab!=4 || IsWindowVisible(m.hwnd)==0 || IsIconic(m.hwnd)!=0 {
                 KillTimer(m.hwnd,gallery::TIMER);
             } else {
-                if gallery::active() {gallery::tick();} else {studio::tick();}
-                self.paint_settings();
-                if !gallery::active() && !studio::needs_timer() {KillTimer(m.hwnd,gallery::TIMER);}
+                if gallery::active() {
+                    let update=gallery::tick(self.mode()==kinetics::Mode::Auto);
+                    if let Some(reason)=update.error{self.error=reason.into();}
+                    if update.installed{studio::open();self.pet_frame=None;self.refresh();}
+                    else if update.dirty{self.paint_settings();}
+                } else {studio::tick();self.paint_settings();}
+                pet_timer(m.hwnd);
             }
             return true
         }
-        if self.prefs.tab==4 && m.message==WM_CHAR &&
-            (if gallery::active() { gallery::input(m.wParam as u32) } else { studio::input(m.wParam as u32) }) {
+        if gallery::active() {
+            let mut handled=true;
+            match m.message{
+                gallery::search::EDIT_CHANGED=>gallery::search::filter(),
+                WM_MOUSEWHEEL=>{
+                    let smooth = self.prefs.values[7]!=0 && self.mode()==kinetics::Mode::Auto;
+                    gallery::wheel((m.wParam>>16) as i16,smooth);
+                }
+                WM_KEYDOWN if m.wParam==VK_ESCAPE as usize=>gallery::back(),
+                WM_KEYDOWN if gallery::keyboard(m.wParam as u16)=>{},
+                WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP=>{
+                    let coord=|v:isize| (v as i16 as i32)*96/SCALE.get();
+                    handled=gallery::pointer(m.message,coord(m.lParam),coord(m.lParam>>16));
+                    if handled && m.message==WM_LBUTTONDOWN {self.prefs.pressed=None;SetCapture(m.hwnd);}
+                    if handled && m.message==WM_LBUTTONUP && GetCapture()==m.hwnd {ReleaseCapture();}
+                }
+                _=>handled=false,
+            }
+            if handled {
+                self.paint_settings();
+                pet_timer(m.hwnd);
+                return true
+            }
+        }
+        if self.prefs.tab==4 && !gallery::active() && m.message==WM_CHAR && studio::input(m.wParam as u32) {
             self.paint_settings();return true
         }
         if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {close_pets(m.hwnd);ShowWindow(m.hwnd,SW_HIDE);return true}
@@ -278,11 +329,8 @@ impl App {
             }
             Cmd::Preference("gallery",i)=>{
                 self.error.clear();
-                match gallery::command(i){
-                    Ok(true)=>{studio::open();self.pet_frame=None;self.refresh();}
-                    Err(reason)=>self.error=reason.into(),
-                    _=>{}
-                }
+                gallery::command(i);
+                if i==4{gallery::search::clear();}
             }
             Cmd::Preference("studio",i)=>{
                 self.error.clear();

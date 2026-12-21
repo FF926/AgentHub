@@ -496,7 +496,34 @@ pub(super) fn clip(rgba: &mut [u8], mut s: Skin, row: usize, tick: usize) {
             }
             a.oval(13, 23 + tick as i32, 1, 2, QUESTION);
         }
-        // Idle, wave, wait for an answer, type, review an approval.
+        8 => {
+            // Review inspects the work. The padlock belongs exclusively
+            // to the live approval signal, never to this optional clip.
+            let mut a = Sprite(rgba);
+            let look = [-1, 0, 1, 1, 0, -1][tick];
+            let dip = [0, 1, 1, 2, 1, 0][tick];
+            if kind == 0 {
+                a.body(s, 0);
+                a.head(s, 19 + dip, look, false, false);
+            } else {
+                a.companion(kind, 19 + dip, 0, false, look, s);
+            }
+            a.hands(s, 0, 0);
+            a.laptop(s, 0);
+            let x = 30 + look * 3;
+            let y = 22 + dip;
+            for d in 4..=11 {
+                a.bar(x + d - 1, y + d - 1, 4, 4, INK);
+                a.bar(x + d, y + d, 2, 2, s.accent);
+            }
+            a.bun(x, y, 8, 8, PAPER);
+            a.oval(x, y, 6, 6, shade(QUESTION, PAPER, 3));
+            a.oval(x + look, y, 3, 4, INK);
+            a.bar(x + look - 1, y - 2, 2, 2, PAPER);
+            a.bar(x - 5, y - 3, 2, 1, PAPER);
+            a.bun(x + 10, y + 10, 4, 3, s.fur);
+        }
+        // Idle, wave, wait for an answer, type.
         _ => draw(
             rgba,
             s,
@@ -504,7 +531,6 @@ pub(super) fn clip(rgba: &mut [u8], mut s: Skin, row: usize, tick: usize) {
                 3 => 5,
                 6 => 4,
                 7 => 1,
-                8 => 7,
                 _ => 0,
             },
             f,
