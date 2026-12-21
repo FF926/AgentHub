@@ -80,6 +80,9 @@ enum IslandChecks {
         var sample = Snapshot(sessions: [running, done], notice: "", revision: 1, demo: false,
                               watching: true, pet: disabled.pet, notifications: disabled.notifications,
                               alerts: [], alertSeq: 0)
+        guard event.resolve(sample)==nil else {throw HubClient.Failure(message:"断开的桌面会话仍可触发完成通知。")}
+        sample.desktop = try JSONDecoder().decode(Snapshot.Desktop.self, from:
+            Data(#"{"agyInstalled":true,"agyConnected":true,"zcodeConnected":true}"#.utf8))
         let intermediate = HubAlert(id:running.id,request:running.request,kind:"done",seq:2)
         guard intermediate.resolve(sample) == nil, event.resolve(sample) != nil else { throw fail }
         sample.pet?.id = running.id

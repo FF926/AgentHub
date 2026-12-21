@@ -305,7 +305,8 @@ private func signalChange() { changes.add(data: 1) }
             ] as [[String: Any]]
         ]
         let sample = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: payload))
-        guard var agy = sample.agents.first(where: { $0.agent == "Antigravity" }),
+        guard sample.stripAgents.isEmpty,
+              var agy = sample.agents.first(where: { $0.agent == "Antigravity" }),
               var zcode = sample.agents.first(where: { $0.agent == "ZCode" }),
               sample.refreshTitle?.contains("Antigravity") == true,
               sample.nextExpiry(after: now) == now + 60, sample.nextExpiry(after: now + 60) == now + 180,

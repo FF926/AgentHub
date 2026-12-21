@@ -64,10 +64,12 @@ enum NoticeChecks {
 
         let peer = try JSONDecoder().decode(Snapshot.Desktop.self, from:
             Data(#"{"agyInstalled":false,"agyConnected":false,"zcodeConnected":true}"#.utf8))
+        let agyPeer = try JSONDecoder().decode(Snapshot.Desktop.self, from:
+            Data(#"{"agyInstalled":true,"agyConnected":true,"zcodeConnected":false}"#.utf8))
         func feed(_ row: Session, seq: UInt64, events: [HubAlert],
                   _ options: NotificationOptions = NotificationOptions()) -> Snapshot {
             Snapshot(sessions: [row], notice: "", revision: seq, demo: false, watching: true,
-                     providers: demo.providers, desktop: peer, notifications: options, alerts: events, alertSeq: seq)
+                     providers: demo.providers, desktop: row.agent == "Antigravity" ? agyPeer : peer, notifications: options, alerts: events, alertSeq: seq)
         }
         func event(_ row: Session, _ seq: UInt64, _ kind: String) -> HubAlert {
             HubAlert(id: row.id, request: row.request, kind: kind, seq: seq)
