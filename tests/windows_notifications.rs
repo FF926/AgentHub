@@ -181,6 +181,9 @@ fn simultaneous_requests_use_one_toast_and_unread_badges_follow_live_cards() {
 fn hiding_strip_numbers_does_not_remove_tools_or_hide_usage_detail() {
     let row = json!({"agent":"ZCode","quota":87,"detected":true});
     let mut snapshot = json!({"providers":[row]});
+    assert!(strip_agents(&snapshot, 40).is_empty(), "cached usage is not a connection");
+    snapshot["desktop"]=json!({"zcodeConnected":true});
+    assert_eq!(strip_agents(&snapshot, 40), vec!["ZCode"]);
     assert!(show_badge(&snapshot));
     assert!(strip_value(&snapshot, &row, 40).is_empty());
     snapshot["notifications"]=json!({"showUsage":true});
