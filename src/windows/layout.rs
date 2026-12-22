@@ -190,6 +190,36 @@ fn panel_size(app: &App, count: usize) -> i32 {
     }
 }
 
+// Anchor the rendered island, not the logical host. Rounding the host and
+// the two strip edges independently can shift its centre by a whole pixel
+// as the notification width or popup zoom changes on a fractional DPI.
+fn top_host_left(work: RECT, strip: Area, dpi: i32, host_width: i32) -> i32 {
+    let pixels = strip.scaled(dpi);
+    let midpoint = work.left + (work.right - work.left) / 2;
+    let offset = pixels.left + (pixels.right - pixels.left) / 2;
+    clamp(midpoint - offset, work.left, work.right - host_width)
+}
+
+#[test]
+fn top_strip_stays_centred_at_fractional_dpi_across_notifications_and_popup_zoom() {
+    for left in [-2560, 0, 1921] {
+        for width in [1920, 2561] {
+            let work = RECT { left, top: 0, right: left + width, bottom: 1440 };
+            for dpi in [96, 120, 144, 192] {
+                for zoom in [100, 105, 120, 150] {
+                    let d = dpi * zoom / 100;
+                    for extent in 53..=W {
+                        let strip = Area(W / 2 - extent / 2, 0, extent, H);
+                        let x = top_host_left(work, strip, d, px(d, W));
+                        let bounds = strip.scaled(d);
+                        assert_eq!(x + (bounds.left + bounds.right) / 2, left + width / 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The island's size is independent of the open work panel. Unknown providers
 // stay accessible from Usage without occupying an empty numeric slot.
 impl App {
@@ -220,7 +250,7 @@ impl App {
                 self.position.y - if up { px(d, MAX_HEIGHT - H) } else { 0 },
             ),
             Dock::Taskbar => (r.left + px(d, 12), r.bottom - h - px(d, 6)),
-            Dock::Top => ((r.left + r.right - w) / 2, r.top),
+            Dock::Top => (r.left, r.top), // aligned to the actual strip after layout
             Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
             Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
         };
@@ -232,6 +262,7 @@ impl App {
             W / 2
         };
         let frame = self.compose(d, Some((center, up || self.dock == Dock::Taskbar)));
+        let x = if self.dock == Dock::Top { top_host_left(r, frame.strip, d, w) } else { x };
         (
             frame,
             RECT {

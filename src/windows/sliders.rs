@@ -101,11 +101,14 @@ impl Slider {
             value
         }
     }
-    fn preview(self, app: &App) -> u8 {
+    pub(super) fn preview(self, app: &App) -> u8 {
         app.prefs
             .drag
             .filter(|d| d.control == self)
             .map_or_else(|| self.value(app), |d| d.value)
+    }
+    pub(super) fn alpha(self, app: &App) -> u8 {
+        ((u16::from(self.preview(app)) * 255 + 50) / 100) as u8
     }
     fn at(self, track: Area, dpi: i32, x: i32) -> u8 {
         let (lo, hi) = self.range();
@@ -258,7 +261,33 @@ impl App {
         }
         if glass { VIEW.with(|v| v.borrow_mut().cache_transition(false)); }
         self.refresh();
-        if glass { invalidate(self.hwnd); }
+        if glass { self.repaint_material(); }
+    }
+
+    unsafe fn repaint_material(&self) {
+        for hwnd in [self.hwnd, self.input, self.detail, self.chat.hwnd] {
+            if !hwnd.is_null() { invalidate(hwnd); }
+        }
+    }
+
+    // Mouse capture can be lost without a commit. Read the drag each time
+    // so release, Escape and capture loss all restore the saved material.
+    unsafe fn preview_slider(&mut self, control: Slider, settings: bool) {
+        let material = matches!(control, Slider::Glass | Slider::Panel | Slider::Strip);
+        if control == Slider::Glass {
+            preferences::preview_glass(control.preview(self));
+            VIEW.with(|v| v.borrow_mut().cache_transition(false));
+        }
+        if settings {
+            self.paint_settings();
+            if material {
+                self.sync_material();
+                self.backdrop.follow(self.hwnd);
+            }
+        } else {
+            self.refresh();
+        }
+        if control == Slider::Glass { self.repaint_material(); }
     }
 
     unsafe fn commit_slider(&mut self, s: Slider, value: u8) {
@@ -287,11 +316,7 @@ impl App {
                 if GetCapture() == m.hwnd {
                     ReleaseCapture();
                 }
-                if settings {
-                    self.paint_settings()
-                } else {
-                    self.refresh()
-                }
+                self.preview_slider(d.control, settings);
                 return matches!(m.message, LOST_CAPTURE | WM_LBUTTONUP | WM_KEYDOWN);
             }
             if matches!(m.message, WM_MOUSEMOVE | WM_LBUTTONUP) {
@@ -299,15 +324,15 @@ impl App {
                 if m.message == WM_LBUTTONUP {
                     self.prefs.drag = None;
                     ReleaseCapture();
-                    self.commit_slider(d.control, value);
+                    if value == d.control.value(self) {
+                        self.preview_slider(d.control, settings);
+                    } else {
+                        self.commit_slider(d.control, value);
+                    }
                 } else if d.value != value {
                     d.value = value;
                     self.prefs.drag = Some(d);
-                    if settings {
-                        self.paint_settings()
-                    } else {
-                        self.refresh()
-                    }
+                    self.preview_slider(d.control, settings);
                 }
                 return true;
             }
@@ -360,11 +385,7 @@ impl App {
                 dpi,
                 value,
             });
-            if settings {
-                self.paint_settings()
-            } else {
-                self.refresh()
-            }
+            self.preview_slider(control, settings);
         }
         true
     }

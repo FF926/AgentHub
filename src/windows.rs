@@ -851,14 +851,7 @@ impl App {
         let Some((amount, animate)) = self.panel_position() else {
             return;
         };
-        let alpha=((self.prefs.values[self.expanded as usize] as u16 * 255 + 50) / 100) as u8;
-        let alpha = self.backdrop.configure(draw::theme() == 3 && !self.prefs.smoke && !self.hidden && self.prefs.values[5]>0, alpha,self.prefs.values[5]);
-        if alpha!=self.alpha {
-            let style=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,style | WS_EX_LAYERED as isize);
-            SetLayeredWindowAttributes(self.hwnd,0,alpha,LWA_ALPHA);
-            self.alpha=alpha;
-        }
+        self.sync_material();
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
         let scale=if self.expanded {i32::from(self.prefs.values[4])}else{100};
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)

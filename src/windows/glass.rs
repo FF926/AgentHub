@@ -3,27 +3,142 @@
 // directly behind it. No desktop readback, screenshots or polling.
 use super::*;
 
-// DWM chooses the blur kernel. The foreground remains legible at the
-// highest setting, with the old midpoint still close to 85% coverage.
+// DWM owns the blur kernel. Crossfade the neutral tint and the native
+// material, rather than multiplying two percentages into the text alpha.
+// Do not further attenuate low-opacity HUDs (their child controls are GDI).
 fn coverage(opacity: u8, strength: u8) -> u8 {
-    let transmission = (u32::from(strength.min(100)) * 80 + 50) / 100;
-    ((u32::from(opacity) * (255 - transmission) + 127) / 255) as u8
+    let available = u16::from(opacity.saturating_sub(120));
+    opacity - ((available * u16::from(strength.min(100)) * 3 + 200) / 400) as u8
 }
 
-#[test]
-fn glass_coverage_is_bounded_and_monotone() {
-    for opacity in [0, 102, 180, 255] {
-        assert_eq!(coverage(opacity, 0), opacity);
-        assert_eq!(coverage(opacity, 255), coverage(opacity, 100));
-        assert!((1..=100).all(|i| coverage(opacity, i) <= coverage(opacity, i - 1)));
-    }
-    assert_eq!(coverage(255, 50), 215);
+// The same neutral surface is painted by the list, chat, settings and the
+// fallback on Windows versions without a transient system backdrop. Keep
+// the standard midpoint very dark, with more diffusion at the upper end.
+pub(super) fn surface_tint(color: u32, strength: u8) -> u32 {
+    let s = u32::from(strength.min(100));
+    let lift = (s * s * 25 + 5000) / 10000;
+    color + lift * 0x010101
 }
 
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
     fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const [i32; 4]) -> i32;
+}
+
+unsafe fn material(hwnd: HWND, enabled: bool) -> bool {
+    const SYSTEM_BACKDROP_TYPE: u32 = 38;
+    const TRANSIENT_WINDOW: i32 = 3;
+    const NONE: i32 = 1;
+    let kind = if enabled { TRANSIENT_WINDOW } else { NONE };
+    let margins = [if enabled { -1 } else { 0 }; 4];
+    if DwmSetWindowAttribute(hwnd, SYSTEM_BACKDROP_TYPE, &kind, size_of::<i32>() as u32) < 0 {
+        return false;
+    }
+    if DwmExtendFrameIntoClientArea(hwnd, &margins) < 0 {
+        DwmSetWindowAttribute(hwnd, SYSTEM_BACKDROP_TYPE, &NONE, size_of::<i32>() as u32);
+        return false;
+    }
+    enabled
+}
+
+// The independent settings window is ordinary GDI. Enable glass on its
+// own HWND, and use premultiplied coverage for its background pixels only.
+// No second topmost window can be left behind when preferences move.
+thread_local! {
+    static SETTINGS: Cell<(bool, bool, u8)> = const { Cell::new((false, false, 255)) };
+}
+pub(super) unsafe fn settings_material(hwnd: HWND, enabled: bool, opacity: u8) {
+    let (requested, active, _) = SETTINGS.get();
+    let active = if requested == enabled { active } else { material(hwnd, enabled) };
+    SETTINGS.set((enabled, active, opacity));
+}
+pub(super) fn settings_pixels(pixels: &mut [u32]) {
+    let (_, active, opacity) = SETTINGS.get();
+    if !active { return; }
+    let strength = preferences::glass_strength();
+    let alpha = coverage(opacity, strength);
+    let base = themed(BASE);
+    let side = themed(mix(BASE, 0x252527, 0.75));
+    let tile = themed(TILE);
+    let ground = outline::premultiply(base, alpha);
+    let rail = outline::premultiply(side, alpha);
+    let card = outline::premultiply(tile, alpha.max(166));
+    for pixel in pixels {
+        let c = *pixel & 0xffffff;
+        *pixel = if c == base { ground } else if c == side { rail } else if c == tile { card }
+            else { 0xff000000 | c };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_mix_preserves_low_opacity_and_has_a_visible_range() {
+        for opacity in 0..=255 {
+            assert_eq!(coverage(opacity, 0), opacity);
+            assert_eq!(coverage(opacity, 255), coverage(opacity, 100));
+            for i in 1..=100 {
+                let a = coverage(opacity, i);
+                assert!(a <= coverage(opacity, i - 1));
+                assert!(a >= opacity.min(120));
+                if opacity > 0 { assert!(a >= coverage(opacity - 1, i)); }
+            }
+        }
+        assert!(coverage(255, 1) - coverage(255, 99) >= 95);
+        assert!(coverage(224, 1) - coverage(224, 99) >= 74);
+        assert!(coverage(224, 100) < coverage(255, 100));
+    }
+
+    #[test]
+    fn fallback_is_neutral_and_respects_custom_colors_and_other_themes() {
+        let previous = theme();
+        let colors = CUSTOM.replace([None; 3]);
+        let saved = preferences::glass_strength();
+        set_theme(3);
+        preferences::preview_glass(1);
+        let clear = themed(BASE);
+        let ink = themed(WHITE);
+        preferences::preview_glass(99);
+        assert!(themed(BASE) >= clear + 0x161616);
+        assert_eq!(themed(WHITE), ink);
+        assert_eq!(contrast(themed(TILE)), 0xffffff);
+        CUSTOM.set([Some(0xf0f0ed), None, None]);
+        assert_eq!(themed(BASE), 0xf0f0ed);
+        CUSTOM.set([None; 3]);
+        set_theme(2);
+        let twilight = themed(BASE);
+        preferences::preview_glass(0);
+        assert_eq!(themed(BASE), twilight);
+        preferences::preview_glass(saved);
+        set_theme(previous);
+        CUSTOM.set(colors);
+    }
+
+    #[test]
+    fn preferences_glass_does_not_fade_foreground_or_mutate_plain_gdi() {
+        let previous = theme();
+        let colors = CUSTOM.replace([None; 3]);
+        let saved = preferences::glass_strength();
+        set_theme(3);
+        preferences::preview_glass(99);
+        let source = [themed(BASE), themed(TILE), themed(WHITE), themed(FAINT), 0x24c68f];
+        let mut pixels = source;
+        let state = SETTINGS.replace((true, false, 224));
+        settings_pixels(&mut pixels);
+        assert_eq!(pixels, source);
+        SETTINGS.set((true, true, 224));
+        settings_pixels(&mut pixels);
+        assert_eq!(pixels[0], outline::premultiply(source[0], coverage(224, 99)));
+        assert!((pixels[1] >> 24) < 255);
+        for i in 2..source.len() { assert_eq!(pixels[i], source[i] | 0xff000000); }
+        SETTINGS.set(state);
+        preferences::preview_glass(saved);
+        set_theme(previous);
+        CUSTOM.set(colors);
+    }
 }
 
 unsafe extern "system" fn background_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -63,12 +178,9 @@ impl Backdrop {
         );
         if panel.is_null() { return panel; }
         const DARK_MODE: u32 = 20;
-        const SYSTEM_BACKDROP_TYPE: u32 = 38;
-        const TRANSIENT_WINDOW: i32 = 3;
         let len = size_of::<i32>() as u32;
         if DwmSetWindowAttribute(panel, DARK_MODE, &1, len) < 0
-            || DwmSetWindowAttribute(panel, SYSTEM_BACKDROP_TYPE, &TRANSIENT_WINDOW, len) < 0
-            || DwmExtendFrameIntoClientArea(panel, &[-1; 4]) < 0
+            || !material(panel, true)
         {
             DestroyWindow(panel);
             return null_mut();
@@ -77,7 +189,7 @@ impl Backdrop {
     }
 
     pub(super) unsafe fn configure(&mut self, enabled: bool, opacity: u8, strength:u8) -> u8 {
-        if !enabled {
+        if !enabled || strength == 0 {
             if self.attempted { *self = Self::default(); }
             return opacity;
         }
@@ -116,6 +228,24 @@ impl Drop for Backdrop {
 }
 
 impl App {
+    pub(super) unsafe fn sync_material(&mut self) {
+        let strength = Slider::Glass.preview(self);
+        let opacity = if self.expanded { Slider::Panel } else { Slider::Strip };
+        let alpha = self.backdrop.configure(
+            draw::theme() == 3 && !self.prefs.smoke && !self.hidden,
+            opacity.alpha(self), strength,
+        );
+        if alpha != self.alpha {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if style & WS_EX_LAYERED as isize == 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+            }
+            if SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA) != 0 {
+                self.alpha = alpha;
+            }
+        }
+    }
+
     pub(super) unsafe fn change_photo(&mut self, reset: bool) {
         use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::UI::Controls::Dialogs::{

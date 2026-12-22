@@ -109,7 +109,12 @@ pub(super) fn themed(token: u32) -> u32 {
         layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f, 0xffd56c],
         other => return other,
     };
-    colors[base.map_or_else(theme, |c| if contrast(c)==0 {1} else {2})]
+    let index = base.map_or_else(theme, |c| if contrast(c)==0 {1} else {2});
+    if index == 3 && matches!(token, BASE | TILE | INPUT | BTN | SELECTED | 0x252527) {
+        glass::surface_tint(colors[index], preferences::glass_strength())
+    } else {
+        colors[index]
+    }
 }
 // Resolve before mixing, since the resulting colour is no longer a token.
 pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
@@ -1002,6 +1007,9 @@ impl Frame {
                 blit(dst);
             } else if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
                 self.render(&mut dst, pet);
+                if matches!(self.ops.first(), Some(Op::SettingsSurface(_))) {
+                    glass::settings_pixels(dst.surface().data);
+                }
                 blit(&dst);
             }
         }

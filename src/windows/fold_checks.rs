@@ -41,6 +41,12 @@ impl App {
                     self.expanded = show;
                     self.preview = tip;
                     let (next, frame) = self.anchored_layout(d, r);
+                    let strip = next.strip.scaled(d);
+                    if dock == Dock::Top
+                        && frame.left + (strip.left + strip.right) / 2 != r.left + (r.right - r.left) / 2
+                    {
+                        return smoke_failure();
+                    }
                     if !same_host(frame, host)
                         || next.strip != opened.strip
                         || px(d, next.width) > frame.right - frame.left

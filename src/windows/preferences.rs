@@ -10,6 +10,7 @@ thread_local! {
     static GLASS: Cell<u8> = const { Cell::new(50) };
 }
 pub(super) fn glass_strength() -> u8 { GLASS.get() }
+pub(super) fn preview_glass(value: u8) { GLASS.set(value.min(100)); }
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
@@ -79,7 +80,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
         }
         WM_CTLCOLOREDIT if gallery::search::owns(l as HWND)=>gallery::search::brush(w as HDC),
         WM_CAPTURECHANGED => {gallery::pointer(msg,0,0);PostMessageW(hwnd,sliders::LOST_CAPTURE,0,0);0}
-        WM_DESTROY=>{close_pets(hwnd);0}
+        WM_DESTROY=>{glass::settings_material(hwnd,false,255);close_pets(hwnd);0}
         // The caption and its two controls live in the same client surface
         // as the sidebar. Windows still owns the drag loop and Alt+F4.
         WM_NCHITTEST => {
@@ -210,6 +211,10 @@ impl App {
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd=self.prefs.hwnd;
         if hwnd.is_null() || IsWindowVisible(hwnd)==0{return}
+        glass::settings_material(
+            hwnd, !self.prefs.smoke && draw::theme() == 3 && glass_strength() > 0,
+            Slider::Panel.alpha(self),
+        );
         gallery::search::sync(hwnd,SCALE.get());
         let mut next=self.preferences_frame(SCALE.get());
         CONTENT.with(|v| {
