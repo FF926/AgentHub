@@ -1575,15 +1575,12 @@ struct SettingsPane: View {
 }
 
 @MainActor
-private struct Preferences: View {
-    var section: Int = -1
+struct StripControls: View {
     @AppStorage("stripAlpha") private var strip = 1.0
-    @AppStorage("chatAvatars") private var avatars = true
-    @AppStorage("advancedMotion") private var advancedMotion = true
     @AppStorage("rimPower") private var power = 1.0
     @AppStorage("rimPeriod") private var period = 2.8
     @ObservedObject var hub: HubState
-    private var stripControls: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Text("悬浮条与呼吸").font(.headline)
@@ -1600,20 +1597,16 @@ private struct Preferences: View {
             SettingSlider(title: "呼吸周期", value: $period, limits: 1...6, step: 0.1,
                           readout: String(format: "%.1f 秒", period))
             DisplayChoices(hub: hub, section: 0)
-            Divider()
-            Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
-                if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
-            })) {
-                ForEach(Placement.allCases, id: \.self) { place in
-                    Text(place == .top && hub.option("notch") == 1 ? "顶部灵动岛" : place.rawValue).tag(place)
-                }
-            }.pickerStyle(.segmented)
-                .help("拖动图标到屏幕边缘可自动吸附。顶部灵动岛为摄像头预留空间。")
-            Toggle("在 Dock 显示 AgentHub", isOn: Binding(
-                get: { hub.showInDock }, set: { hub.setDockVisible($0) }
-            )).help("关闭后仍可点击菜单栏中的水獭图标。")
         }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
+}
+
+@MainActor
+private struct Preferences: View {
+    var section: Int = -1
+    @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("advancedMotion") private var advancedMotion = true
+    @ObservedObject var hub: HubState
 
     var body: some View {
         ScrollView {
@@ -1625,11 +1618,12 @@ private struct Preferences: View {
                         PopupControls(hub: hub)
                         DisplayChoices(hub: hub, section: 4)
                         Divider()
-                        Toggle("显示头像（智能体图标和我的桌宠）", isOn: $avatars)
-                        Toggle("高级动画", isOn: $advancedMotion)
+                        SettingSwitch(title: "显示聊天头像", isOn: $avatars)
+                            .help("智能体使用应用图标，你的消息使用当前桌宠。")
+                        SettingSwitch(title: "高级动画", isOn: $advancedMotion)
                             .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
                     }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    stripControls
+                    StripControls(hub: hub)
                 }
                 if section < 0 || section == 1 { DisplayChoices(hub: hub, section: 1) }
                 if section < 0 || section == 1 { NoticePreferences(hub: hub) }

@@ -21,6 +21,18 @@ private extension HubTheme {
     }
 }
 
+/// TextKit lays out text only. Include the painted edges and the hover strip
+/// in the distance between paragraphs from different turns.
+private enum MessageSpacing {
+    static let padding: CGFloat = 8
+    static let footer: CGFloat = 17
+    static let between = padding * 2 + footer
+    static let avatar: CGFloat = 30
+    static let avatarGap: CGFloat = 7
+    static let edge: CGFloat = 10
+    static let avatarInset = edge + avatar + avatarGap + 9
+}
+
 @MainActor private final class BubbleLayout: NSLayoutManager {
     var messages:[(Int,Bool)] = []
     var headers=Set<Int>()
@@ -80,14 +92,14 @@ private extension HubTheme {
                 let limit=box.containerSize.width
                 let contentWidth=min(limit,ceil(rect.width))
                 let w=max(46,contentWidth+24)
-                let edge=mine ? origin.x+limit+10 : origin.x-10
-                let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-8,
-                                  width:w,height:max(34,ceil(rect.height)+16))
+                let edge=mine ? origin.x+limit+MessageSpacing.edge : origin.x-MessageSpacing.edge
+                let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-MessageSpacing.padding,
+                                  width:w,height:max(34,ceil(rect.height)+2*MessageSpacing.padding))
                 let tint:NSColor = mine ? userTint : (light ? .black : .white)
                 tint.withAlphaComponent(mine ? (light ? 0.14 : 0.28) : (light ? 0.055 : 0.09)).setFill()
                 NSBezierPath(roundedRect:bubble,xRadius:15,yRadius:15).fill()
                 // Use the existing gap. Moving across the label never relays out the text.
-                if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+17 {
+                if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+MessageSpacing.footer {
                     let y=bubble.maxY+1
                     let attrs:[NSAttributedString.Key:Any]=[.font:NSFont.systemFont(ofSize:10.5,weight:.medium),.foregroundColor:hintColor]
                     var x=bubble.minX+6
@@ -110,8 +122,10 @@ private extension HubTheme {
                     }
                 }
                 if let image {
-                    let avatar=NSRect(x:mine ? bubble.maxX+9 : bubble.minX-39,
-                                      y:bubble.minY+1,width:30,height:30)
+                    let size = MessageSpacing.avatar
+                    let gap = MessageSpacing.avatarGap
+                    let avatar=NSRect(x:mine ? bubble.maxX+gap : bubble.minX-gap-size,
+                                      y:bubble.minY+1,width:size,height:size)
                     let inset:CGFloat=1
                     image.draw(in:avatar.insetBy(dx:inset,dy:inset),from:.zero,operation:.sourceOver,
                                fraction:1,respectFlipped:true,hints:nil)
@@ -214,7 +228,9 @@ private extension HubTheme {
             if layout.pointer != nil, let window {
                 layout.pointer=convert(window.mouseLocationOutsideOfEventStream,from:nil)
             }
-            layout.paintMessages(in:dirtyRect,at:textContainerOrigin)
+            // A scroll can invalidate only a narrow strip. Keep hit targets
+            // for the remainder of the viewport, too.
+            layout.paintMessages(in:visibleRect.union(dirtyRect),at:textContainerOrigin)
         }
         super.draw(dirtyRect)
     }
@@ -278,7 +294,7 @@ struct ConversationText: NSViewRepresentable {
         let c=context.coordinator
         (scroll as? TranscriptScroll)?.enabled=motionAllowed && SessionWheel.advanced
         if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
-            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? 53 : 16,height:26)
+            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? MessageSpacing.avatarInset : 16,height:26)
             c.avatars=avatars
             c.avatarKey="\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
             c.needsStyle=true
@@ -514,6 +530,48 @@ struct ConversationText: NSViewRepresentable {
             }
         }
 
+        // Replacing a flat Markdown table with NSTextTableBlock cells changes
+        // the UTF-16 offsets. Walk the final paragraphs, preserving each cell's
+        // text block but always spacing the message's own terminating paragraph.
+        private func spaceMessage(in result: NSMutableAttributedString, from start: Int,
+                                  mine: Bool, step: Bool, spacing: CGFloat) {
+            let body = NSMutableParagraphStyle()
+            body.alignment = mine ? .right : .left
+            body.paragraphSpacing = 2
+            body.headIndent = mine ? 40 : (step ? 12 : 0)
+            body.firstLineHeadIndent = body.headIndent
+            body.tailIndent = mine ? 0 : -22
+            body.lineSpacing = 3
+
+            let string = result.string as NSString
+            var cursor = start
+            while cursor < result.length {
+                let range = string.paragraphRange(for: NSRange(location: cursor, length: 1))
+                let end = NSMaxRange(range)
+                guard end > cursor else { break }
+                let existing = result.attribute(.paragraphStyle, at: cursor, effectiveRange: nil) as? NSParagraphStyle
+                cursor = end
+                if let existing, !existing.textBlocks.isEmpty { continue }
+                let last = end == result.length
+                if !source && range.length == 1 && (!last || range.location > start) {
+                    // A table already ends with a cell newline. Keep the
+                    // message terminator outside the table without a blank row.
+                    let gap = NSMutableParagraphStyle()
+                    gap.maximumLineHeight = last ? 1 : 5
+                    gap.minimumLineHeight = gap.maximumLineHeight
+                    gap.paragraphSpacing = last ? spacing : 0
+                    result.addAttributes([.paragraphStyle: gap, .font: NSFont.systemFont(ofSize: last ? 1 : 4)],
+                                         range: range)
+                } else if last {
+                    let tail = body.mutableCopy() as! NSMutableParagraphStyle
+                    tail.paragraphSpacing = spacing
+                    result.addAttribute(.paragraphStyle, value: tail, range: range)
+                } else {
+                    result.addAttribute(.paragraphStyle, value: body, range: range)
+                }
+            }
+        }
+
         private func render(_ entries: [HistoryMessage], agent: String) -> NSAttributedString {
             let result = NSMutableAttributedString(string: "")
 
@@ -556,55 +614,34 @@ struct ConversationText: NSViewRepresentable {
                     }
                 }
                 let count = result.length - start - 1
-                defer {
-                    if steps.contains(index) && markup?.tables?.isEmpty != false {
-                        let stepRange=NSRange(location:start,length:count)
-                        result.addAttribute(.foregroundColor,value:theme.transcriptInk.withAlphaComponent(0.67),range:stepRange)
-                        if !source {
-                            result.addAttribute(.font,value:NSFont.systemFont(ofSize:12.5),range:stepRange)
-                        }
+                if let markup, !markup.text.isEmpty {
+                    for run in markup.runs where run.style > 0 && run.start >= 0 &&
+                            run.len > 0 && run.start <= count && run.len <= count - run.start {
+                        let style = byStyle[run.style] ?? attributes(run.style)
+                        byStyle[run.style] = style
+                        result.addAttributes(style, range: NSRange(location: start + run.start, length: run.len))
                     }
-                    if markup?.tables?.isEmpty != false {
-                        let paragraph = NSMutableParagraphStyle()
-                        paragraph.alignment = entry.mine ? .right : .left
-                        paragraph.paragraphSpacing = 2
-                        paragraph.headIndent = entry.mine ? 40 : (steps.contains(index) ? 12 : 0)
-                        paragraph.firstLineHeadIndent = paragraph.headIndent
-                        paragraph.tailIndent = entry.mine ? 0 : -22
-                        paragraph.lineSpacing = 3
-                        let body=NSRange(location:start,length:count+1)
-                        result.addAttribute(.paragraphStyle,value:paragraph,range:body)
-                        let string=result.string as NSString
-                        var cursor=start
-                        while cursor < start+count+1 {
-                            let range=string.paragraphRange(for:NSRange(location:cursor,length:1))
-                            let end=NSMaxRange(range)
-                            if end<=cursor {break}
-                            if end>=start+count+1 {
-                                let last=paragraph.mutableCopy() as! NSMutableParagraphStyle
-                                let footer=index+1<entries.count && entries[index+1].role.hasPrefix("fold-")
-                                last.paragraphSpacing = steps.contains(index) ? (steps.contains(index+1) ? 10 : 19) : (footer ? 27 : 33)
-                                result.addAttribute(.paragraphStyle,value:last,range:range)
-                            } else if range.length==1 && !source {
-                                let gap=NSMutableParagraphStyle()
-                                gap.maximumLineHeight=5
-                                gap.minimumLineHeight=5
-                                result.addAttributes([.paragraphStyle:gap,.font:NSFont.systemFont(ofSize:4)],range:range)
-                            }
-                            cursor=end
-                        }
+                    if let tables = markup.tables, !tables.isEmpty {
+                        formatTables(tables, in: result, start: start, count: count)
                     }
                 }
-                guard let markup, !markup.text.isEmpty else { continue }
-                for run in markup.runs where run.style > 0 && run.start >= 0 &&
-                        run.len > 0 && run.start <= count && run.len <= count - run.start {
-                    let style = byStyle[run.style] ?? attributes(run.style)
-                    byStyle[run.style] = style
-                    result.addAttributes(style, range: NSRange(location: start + run.start, length: run.len))
+                let step = steps.contains(index)
+                if step && markup?.tables?.isEmpty != false {
+                    let stepRange = NSRange(location: start, length: count)
+                    result.addAttribute(.foregroundColor, value: theme.transcriptInk.withAlphaComponent(0.67), range: stepRange)
+                    if !source {
+                        result.addAttribute(.font, value: NSFont.systemFont(ofSize: 12.5), range: stepRange)
+                    }
                 }
-                if let tables = markup.tables, !tables.isEmpty {
-                    formatTables(tables, in: result, start: start, count: count)
+                let spacing: CGFloat
+                if index + 1 == entries.count {
+                    spacing = 0  // The text view's bottom inset already includes the last footer.
+                } else if step {
+                    spacing = steps.contains(index + 1) ? 10 : 19
+                } else {
+                    spacing = entries[index + 1].role.hasPrefix("fold-") ? 27 : MessageSpacing.between
                 }
+                spaceMessage(in: result, from: start, mine: entry.mine, step: step, spacing: spacing)
             }
             result.endEditing()
             return result

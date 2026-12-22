@@ -75,12 +75,8 @@ struct DisplayChoices: View {
         })
     }
     private func picker(_ title: String, _ key: String, _ labels: [String]) -> some View {
-        HStack {
-            Text(title).frame(width: 86, alignment: .leading)
-            Picker(title, selection: field(key)) {
-                ForEach(labels.indices, id: \.self) { i in Text(labels[i]).tag(i) }
-            }.labelsHidden().pickerStyle(.segmented)
-        }
+        SettingSegments(title: title, selection: field(key),
+                        options: labels.indices.map { ($0, labels[$0]) }, theme: hub.theme)
     }
     private func adjust(_ title: String, _ key: HUDAdjustment, _ unit: String) -> some View {
         let current = hub.adjustment(key)
@@ -96,9 +92,23 @@ struct DisplayChoices: View {
                 adjust("光晕大小", .radius, "pt")
                     .disabled(hub.option("breath_when") == 0)
                 Divider()
-                picker("顶部外形", "notch", ["胶囊", "刘海"])
-                picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
-                picker("额度告警点", "dots", ["隐藏", "显示"])
+                SettingSegments(title: "悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
+                    if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
+                }), options: Placement.allCases.map { ($0, $0.rawValue) }, theme: hub.theme,
+                   symbols: ["rectangle.topthird.inset.filled", "arrow.up.and.down.and.arrow.left.and.right",
+                             "rectangle.lefthalf.inset.filled", "rectangle.righthalf.inset.filled"])
+                    .help("拖动图标到屏幕边缘可自动吸附。顶部灵动岛为摄像头预留空间。")
+                SettingSegments(title: "顶部外形", selection: field("notch"),
+                                options: [(0, "胶囊"), (1, "刘海")], theme: hub.theme,
+                                symbols: ["capsule.fill", "rectangle.tophalf.inset.filled"])
+                picker("呼吸效果", "breath_when", ["关闭", "待处理", "运行中", "两者"])
+                Divider()
+                SettingSwitch(title: "显示额度告警点", isOn: Binding(
+                    get: { hub.option("dots") == 1 }, set: { field("dots").wrappedValue = $0 ? 1 : 0 }
+                ))
+                SettingSwitch(title: "在 Dock 显示 AgentHub", isOn: Binding(
+                    get: { hub.showInDock }, set: { hub.setDockVisible($0) }
+                )).help("关闭后仍可点击菜单栏中的水獭图标。")
             }
             if section == 4 {
                 adjust("悬停展开", .enter, "ms")
@@ -110,7 +120,7 @@ struct DisplayChoices: View {
             picker("桌宠动作", "action", ["跟随任务","打字","巡视","忙碌"])
             }
             if section < 0 || section == 1 {
-            Toggle("系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
+            SettingSwitch(title: "系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
                 if !enabled || hub.snapshot.demo {
                     field("system").wrappedValue = enabled ? 1 : 0
                 } else {

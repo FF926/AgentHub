@@ -1971,11 +1971,13 @@ impl App {
                 }
                 f.text(Area(191,419,220,24),"聊天与动效",-13,FAINT);
                 f.fill(Area(190,444,452,88),12,TILE);
-                f.text(Area(204,444,240,44),"显示聊天头像",14,WHITE);
-                notifications::segments(&mut f,Area(190,444,452,44),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
                 f.fill(Area(204,488,424,1),0,mix(TILE,FAINT,0.12));
-                f.text(Area(204,488,182,44),"高级动画",14,WHITE);
-                notifications::segments(&mut f,Area(190,488,452,44),&["关闭","开启"],self.prefs.values[7] as usize,|j|Cmd::Preference("appearance-local",35+j));
+                for (index, label) in [(6, "显示聊天头像"), (7, "高级动画")] {
+                    let y = 444 + (index as i32 - 6) * 44;
+                    f.text(Area(204, y, 240, 44), label, 14, WHITE);
+                    notifications::toggle(&mut f, Area(190, y, 452, 44), self.prefs.values[index] != 0,
+                        |next| Cmd::Preference("appearance-local", index * 5 + next));
+                }
             }
         }
         if !self.error.is_empty() {

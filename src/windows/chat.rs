@@ -19,6 +19,8 @@ const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
 const EM_SETPARAFORMAT: u32 = WM_USER + 71;
 const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
+const EM_SETZOOM: u32 = WM_USER + 225;
+const FOOTER_DIP: i32 = 20;
 const SCF_SELECTION: usize = 1;
 const SCF_ALL: usize = 4;
 // Up to 256 rendered 64 KiB messages, including Markdown table padding
@@ -130,12 +132,20 @@ impl Mark {
 #[derive(Clone, Copy)]
 struct Span {
     start: i32,
+    end: i32, // Exclusive. A CR and a dedicated footer follow each RichEdit body.
+    breaks: usize,
     fold: Option<u64>,
     time_end: i32,
     epoch:u64,
     process:bool,
     mine: bool,
     key: u64,
+}
+
+impl Span {
+    fn body_start(&self) -> i32 {
+        self.time_end + i32::from(self.time_end > self.start)
+    }
 }
 
 pub(super) struct Chat {
@@ -223,15 +233,7 @@ fn project(
         }
         let start = text.len() as i32;
         text.extend(label.encode_utf16());
-        spans.push(Span {
-            start,
-            fold,
-            time_end: text.len() as i32,
-            epoch:row["at"].as_f64().unwrap_or_default() as u64,
-            process:i+1<last_end && skip<=i,
-            mine,
-            key: fingerprint(row),
-        });
+        let time_end = text.len() as i32;
         if !label.is_empty(){text.extend(br);}
         let base = text.len();
         let mut was_cr = false;
@@ -268,6 +270,17 @@ fn project(
             }
             tables::reflow(md, width, &mut text, base, &mut marks, first, &mut tabs);
         }
+        spans.push(Span {
+            start,
+            end: text.len() as i32,
+            breaks: text[base..].iter().filter(|&&unit| unit == 13).count(),
+            fold,
+            time_end,
+            epoch:row["at"].as_f64().unwrap_or_default() as u64,
+            process:i+1<last_end && skip<=i,
+            mine,
+            key: fingerprint(row),
+        });
     }
     text.push(0);
     (text, spans, marks, tabs)
@@ -295,7 +308,7 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
 thread_local! {
     static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
     static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
-    static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool,i32)>>=const {RefCell::new(None)};
+    static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool)>>=const {RefCell::new(None)};
 }
 unsafe fn local_stamp(epoch:u64)->String{
     #[link(name="kernel32")]
@@ -337,6 +350,46 @@ unsafe fn char_point(hwnd:HWND,index:i32)->POINT {
     p
 }
 
+// Only shrink a bubble when every displayed line has a measurable hard end.
+// On a soft wrap, EM_POSFROMCHAR at the break belongs to the *next* line.
+// RichEdit's paragraph indents already give those answers their full width.
+unsafe fn fit_bubble(hwnd: HWND, item: &Span, dpi: i32, rect: &mut RECT) {
+    if item.breaks > 24 {
+        return;
+    }
+    let line = |at| SendMessageW(hwnd, EM_EXLINEFROMCHAR, 0, at as isize);
+    let first = line(item.body_start());
+    if first < 0 || line(item.end) - first != item.breaks as isize {
+        return;
+    }
+    let inset = px(dpi, 11);
+    let mut edge = if item.mine { rect.right } else { rect.left };
+    let mut start = item.body_start();
+    for i in 0..=item.breaks {
+        let end = if i == item.breaks {
+            item.end
+        } else {
+            let at = SendMessageW(hwnd, EM_LINEINDEX, first as usize + i + 1, 0) as i32;
+            if at <= start || at > item.end {
+                return;
+            }
+            at - 1
+        };
+        if item.mine {
+            edge = edge.min(char_point(hwnd, start).x - inset);
+        } else {
+            edge = edge.max(char_point(hwnd, end).x + inset);
+        }
+        start = end + 1;
+    }
+    let minimum = px(dpi, 32);
+    if item.mine {
+        rect.left = rect.left.max(edge.min(rect.right - minimum));
+    } else {
+        rect.right = rect.right.min(edge.max(rect.left + minimum));
+    }
+}
+
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
     if msg==WM_TIMER && w==CHAT_TIMER {
         if GLIDE.with(|v|v.borrow().as_ref().is_none_or(|g|g.remaining()==0)){
@@ -347,7 +400,12 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_KEYDOWN|WM_SIZE|WM_DESTROY|WM_KILLFOCUS){
         stop_glide(hwnd);
     }
-    if msg==WM_PAINT && GLIDE.with(|v|{
+    // Decorations recolor the underlying native background. A partial repaint
+    // after scrolling must not reuse an older bubble or hover label as input.
+    if msg == WM_PAINT && w == 0 {
+        invalidate(hwnd);
+    }
+    if msg==WM_PAINT && w==0 && GLIDE.with(|v|{
         let Ok(g)=v.try_borrow() else{return false};
         let Some(glide)=g.as_ref() else{return false};
         let mut ps=PAINTSTRUCT::default();
@@ -356,7 +414,13 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
         EndPaint(hwnd,&ps);
         true
     }) {return 0}
-    let result=DefSubclassProc(hwnd,msg,w,l);
+    // A supplied DC is an off-screen repaint. RichEdit may ignore WM_PAINT's
+    // wParam and leave the previous viewport in that bitmap.
+    let result = if msg == WM_PAINT && w != 0 {
+        DefSubclassProc(hwnd, WM_PRINTCLIENT, w, 0x04 | 0x08) // PRF_CLIENT | PRF_ERASEBKGND
+    } else {
+        DefSubclassProc(hwnd, msg, w, l)
+    };
     if msg==WM_MOUSEMOVE {
         let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
         TrackMouseEvent(&mut track);
@@ -367,24 +431,23 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     HINT.set(None);
     let mut mouse=cursor();
     ScreenToClient(hwnd,&mut mouse);
-    let dc=GetDC(hwnd);
+    let dc=if w==0 {GetDC(hwnd)} else {w as HDC};
     if !dc.is_null(){
         decorate(hwnd,dc,mouse);
-        ReleaseDC(hwnd,dc);
+        if w==0 {ReleaseDC(hwnd,dc);}
     }
     result
 }
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some((spans,agent,dpi,icons,len))=state.as_ref() else{return};
+        let Some((spans,agent,dpi,icons))=state.as_ref() else{return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
         for (i,item) in spans.iter().enumerate(){
-            let start=if item.time_end>item.start{item.time_end+1}else{item.start};
-            let end=spans.get(i+1).map_or(*len,|next|next.start-2);
-            if end<=start {continue}
+            let start = item.body_start();
+            if item.end <= start {continue}
             let a=point(start);
             if item.time_end>item.start && a.y>=-px(*dpi,4) && a.y<client.bottom+px(*dpi,30) {
                 let p=point(item.start);
@@ -398,42 +461,50 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                 }
             }
             if a.y>=client.bottom {break}
-            let b=point(end-1);
-            if b.y < -px(*dpi,32){continue}
+            // EM_POSFROMCHAR returns a line origin, not the glyph bottom.
+            // The next paragraph starts after all leading, fallback fonts,
+            // headings and row padding, even when the last line wraps.
+            let bottom = point(item.end + 1).y;
+            let footer = bottom + px(*dpi, FOOTER_DIP);
+            if footer <= 0 || bottom <= a.y {continue}
             let pad=px(*dpi,if *icons {34}else{3});
-            let mut left=if item.mine {px(*dpi,26)}else{pad};
-            let mut right=client.right-if item.mine {pad}else{px(*dpi,26)};
-            if a.y==b.y {
-                if item.mine {left=(a.x-px(*dpi,10)).max(0)}
-                else {right=(b.x+px(*dpi,26)).min(client.right)}
-            }
+            let mut bubble = RECT {
+                left: if item.mine { px(*dpi, 26) } else { pad },
+                right: client.right - if item.mine { pad } else { px(*dpi, 26) },
+                top: a.y,
+                bottom,
+            };
             if item.process {
-                draw::process_rail(dc,pad+px(*dpi,11),a.y,b.y+px(*dpi,20),*dpi);
-            } else {
-                draw::message_surface(dc,RECT{left,top:a.y-px(*dpi,5),right,bottom:b.y+px(*dpi,24)},*dpi,item.mine,client.bottom);
+                draw::process_rail(dc,pad+px(*dpi,11),a.y,bottom,*dpi);
+            } else if bottom > 0 {
+                fit_bubble(hwnd, item, *dpi, &mut bubble);
+                draw::message_surface(dc,bubble,*dpi,item.mine,client.bottom);
             }
-            let bottom=b.y+px(*dpi,24);
-            if mouse.x>=0 && mouse.x<client.right && mouse.y>=a.y-px(*dpi,5) && mouse.y<bottom+px(*dpi,18) {
-                let mut line=local_stamp(item.epoch);
-                if let Some(key)=item.fold.filter(|_|item.time_end==item.start) {
-                    left+=px(*dpi,6);
-                    let hot=mouse.x>=left-px(*dpi,5) && mouse.x<left+px(*dpi,48) && mouse.y>=bottom;
-                    draw::process_arrow(dc,left+px(*dpi,25),bottom+px(*dpi,3),*dpi,false,hot);
-                    line=format!("过程　　　 {line}");
-                    HINT.set(Some((left-px(*dpi,5),bottom,left+px(*dpi,48),bottom+px(*dpi,18),key)));
-                }
-                if !line.is_empty(){
-                    let mut r=RECT{left:if item.mine {0}else{left},right:if item.mine {right}else{client.right},top:bottom,bottom:bottom+px(*dpi,17)};
+            if mouse.x>=0 && mouse.x<client.right && mouse.y>=a.y && mouse.y<footer {
+                let line=local_stamp(item.epoch);
+                let fold = item.fold.filter(|_|item.time_end==item.start);
+                if !line.is_empty() || fold.is_some() {
+                    let mut r=RECT{left:if item.mine {0}else{pad+px(*dpi,5)},right:if item.mine {bubble.right-px(*dpi,5)}else{client.right},top:bottom,bottom:footer};
                     let small=draw::font(*dpi,11);
                     let old=SelectObject(dc,small);
                     SetBkMode(dc,TRANSPARENT as i32);
+                    if let Some(key) = fold {
+                        let left = r.left;
+                        let right = left + px(*dpi, 41);
+                        let hot = mouse.x >= pad && mouse.x < right && mouse.y >= bottom;
+                        SetTextColor(dc, rgb(themed(if hot { WHITE } else { FAINT })));
+                        DrawTextW(dc, wide("过程").as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                        draw::process_arrow(dc, left + px(*dpi, 24), bottom + px(*dpi, 4), *dpi, false, hot);
+                        HINT.set(Some((pad, bottom, right, footer, key)));
+                        r.left = left + px(*dpi, 47);
+                    }
                     SetTextColor(dc,rgb(themed(FAINT)));
                     DrawTextW(dc,wide(&line).as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|if item.mine{DT_RIGHT}else{DT_LEFT});
                     SelectObject(dc,old);DeleteObject(small);
                 }
             }
             if *icons && (item.mine || i==0 || spans[i-1].mine) && a.y>=-px(*dpi,28) {
-                draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,28)}else{0},a.y,*dpi,item.mine,agent);
+                draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,29)}else{px(*dpi,1)},a.y+px(*dpi,2),*dpi,item.mine,agent);
             }
         }
     });
@@ -515,18 +586,31 @@ impl Chat {
         );
     }
 
+    unsafe fn set_paragraph(&self, mut fmt: ParaFormat) {
+        fmt.size = size_of::<ParaFormat>() as u32;
+        SendMessageW(self.hwnd, EM_SETPARAFORMAT, 0, &fmt as *const _ as isize);
+    }
+
     unsafe fn paragraphs(&self, stops: &[i32], after: i32) {
         let mut fmt = ParaFormat {
-            size: size_of::<ParaFormat>() as u32,
-            mask: 0x10 | 0x80 | 0x100, // PFM_TABSTOPS | SPACEAFTER | LINESPACING
+            mask: 0x10 | 0x40 | 0x80 | 0x100, // tab stops, spacing before/after, native single leading
             tab_count: stops.len() as i16,
             after,
-            rule: 5,
-            line_spacing: 23, // 1.15 lines
             ..ParaFormat::default()
         };
         fmt.stops[..stops.len()].copy_from_slice(stops);
-        SendMessageW(self.hwnd, EM_SETPARAFORMAT, 0, &fmt as *const _ as isize);
+        self.set_paragraph(fmt);
+    }
+
+    // Only empty paragraphs use fixed leading. Text always grows with the font.
+    unsafe fn spacer(&self, start: i32, end: i32, dip: i32) {
+        self.select(start, end);
+        self.set_paragraph(ParaFormat {
+            mask: 0x100,
+            rule: 4,
+            line_spacing: dip * 15,
+            ..ParaFormat::default()
+        });
     }
 
     unsafe fn select(&self, from: i32, to: i32) {
@@ -686,27 +770,48 @@ impl Chat {
         }
         if self.rich {
             SendMessageW(self.hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
+            // Native twips already include monitor DPI. Apply only the extra
+            // zoom used by the popup, including the work-area size cap.
+            let native = GetDpiForWindow(self.hwnd).max(1);
+            SendMessageW(self.hwnd, EM_SETZOOM, dpi as usize, native as isize);
             self.format(SCF_ALL, WHITE, 225, false);
             self.select(0, -1);
-            self.paragraphs(&[], if self.source { 0 } else { 20 });
+            self.paragraphs(&[], 0);
             for tab in &tabs {
                 self.select(tab.start, tab.end);
-                self.paragraphs(&tab.stops, 96);
+                self.paragraphs(&tab.stops, 30);
             }
-            for (i,p) in spans.iter().enumerate() {
-                // Apply only PFM_ALIGNMENT. Preserve table tab stops and paragraph spacing.
-                let end=spans.get(i+1).map_or(content.len() as i32-1, |next|next.start-1);
-                self.select(p.start,end);
-                let alignment=ParaFormat {
-                    size:size_of::<ParaFormat>() as u32, mask:8|1|2|0x40,
-                    before:if i==0 {100}else{60},
+            let mut gap_budget = 512;
+            for p in &spans {
+                let start = p.body_start();
+                if p.end <= start {continue}
+                self.select(p.start, p.end);
+                self.set_paragraph(ParaFormat {
+                    mask: 8 | 1 | 2, // alignment and indents, preserving table stops
                     indents:if p.mine {[540,if icons{660}else{195},0]}else{[if icons{660}else{195},540,0]},
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
-                };
-                SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&alignment as *const _ as isize);
+                });
+                // Pad the outer edges once per bubble, never every hard break.
+                self.select(start, start + 1);
+                self.set_paragraph(ParaFormat {mask: 0x40, before: 45, ..ParaFormat::default()});
+                self.select(p.end - 1, p.end);
+                self.set_paragraph(ParaFormat {mask: 0x80, after: 60, ..ParaFormat::default()});
+                let footer = p.end + 1;
+                self.spacer(footer, (footer + 1).min(content.len() as i32 - 1), FOOTER_DIP);
+                // Keep paragraph and stacked-table separators selectable, but
+                // don't spend a full text line on each blank row in preview.
+                if !self.source && p.breaks > 1 && gap_budget > 0 {
+                    for (offset, pair) in content[start as usize..p.end as usize].windows(2).enumerate() {
+                        if pair == [13, 13] {
+                            let at = start + offset as i32 + 1;
+                            self.spacer(at, at + 1, 8);
+                            gap_budget -= 1;
+                            if gap_budget == 0 {break}
+                        }
+                    }
+                }
                 if p.process {
-                    let start=if p.time_end>p.start {p.time_end+1}else{p.start};
-                    self.select(start,end-1);
+                    self.select(start,p.end);
                     self.format(SCF_SELECTION,FAINT,205,false);
                     let offset=ParaFormat{
                         size:size_of::<ParaFormat>() as u32,mask:1,
@@ -734,7 +839,7 @@ impl Chat {
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
-        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons,self.text_len-if self.rich && !spans.is_empty(){1}else{0})));
+        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons)));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -805,6 +910,43 @@ pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_bubble_footer_and_compact_rows_follow_popup_zoom() {
+        let rows = [
+            json!({"role":"user","text":"显示示例"}),
+            json!({"role":"assistant","text":"准备中"}),
+            json!({"role":"assistant","text":"North\n北区\n\nSouth\n南区"}),
+            json!({"role":"user","text":"完成"}),
+        ];
+        unsafe {
+            // A hidden host exercises the same RichEdit used on screen.
+            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
+                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!host.is_null());
+            let mut chat = Chat::create(host);
+            assert!(chat.rich);
+            let font = draw::font(96, 14);
+            for (dpi, icons) in [(96, true), (120, false), (144, true)] {
+                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", icons));
+                assert_eq!(chat.spans.len(), 3);
+                let point = |i| char_point(chat.hwnd, i);
+                let item = &chat.spans[1];
+                assert!(item.fold.is_some());
+                let footer = point(item.end + 1).y;
+                let gap = point(chat.spans[2].start).y - footer;
+                assert!((gap - px(dpi, FOOTER_DIP)).abs() <= 1);
+                let mut rect = RECT { left: px(dpi, if icons { 34 } else { 3 }),
+                    right: px(dpi, 410), top: point(item.start).y, bottom: footer };
+                fit_bubble(chat.hwnd, item, dpi, &mut rect);
+                assert!(rect.right > point(item.end).x && rect.right < px(dpi, 240));
+                assert!(point(item.start).x >= rect.left + px(dpi, 9));
+            }
+            chat.hide();
+            DestroyWindow(host);
+            DeleteObject(font);
+        }
+    }
+
     #[test]
     fn anchors_follow_utf16_and_prepended_messages() {
         assert_eq!(size_of::<CharFormat>(), 116);

@@ -11,6 +11,26 @@ fn coverage(opacity: u8, strength: u8) -> u8 {
     opacity - ((available * u16::from(strength.min(100)) * 3 + 200) / 400) as u8
 }
 
+// None means direct composition. Some(0) keeps the theme's exact opacity
+// over a diffused desktop, with no additional Obsidian tint or attenuation.
+// Otherwise a bright toolbar behind a translucent panel cuts straight
+// through the title, RichEdit transcript and composer in one sharp band.
+fn backdrop_strength(theme: usize, expanded: bool, opacity: u8, glass: u8) -> Option<u8> {
+    if theme == 3 {
+        (glass > 0).then_some(glass)
+    } else {
+        (expanded && opacity < 255).then_some(0)
+    }
+}
+
+// If the system cannot diffuse a non-glass panel, let through only a
+// quarter of the requested desktop contrast near opaque, rising to 40%
+// at the lowest slider setting. The saved percentage stays unchanged.
+fn fallback_coverage(opacity: u8) -> u8 {
+    let gap = 255 - u32::from(opacity);
+    (255 - (gap * (255 + gap) + 510) / 1020) as u8
+}
+
 // The same neutral surface is painted by the list, chat, settings and the
 // fallback on Windows versions without a transient system backdrop. Keep
 // the standard midpoint very dark, with more diffusion at the upper end.
@@ -74,6 +94,38 @@ pub(super) fn settings_pixels(pixels: &mut [u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_themes_shield_the_entire_panel_without_using_obsidian_strength() {
+        for theme in 0..=2 {
+            for glass in [0, 1, 50, 99, 100] {
+                assert_eq!(backdrop_strength(theme, true, 217, glass), Some(0));
+                assert_eq!(backdrop_strength(theme, true, 255, glass), None);
+                assert_eq!(backdrop_strength(theme, false, 217, glass), None);
+            }
+        }
+        assert_eq!(backdrop_strength(3, true, 217, 0), None);
+        assert_eq!(backdrop_strength(3, true, 255, 99), Some(99));
+        assert_eq!(backdrop_strength(3, false, 217, 1), Some(1));
+        assert_eq!(coverage(217, 0), 217);
+    }
+
+    #[test]
+    fn unsupported_dwm_limits_unfiltered_contrast_but_keeps_opacity_adjustable() {
+        assert_eq!(fallback_coverage(255), 255);
+        assert!(fallback_coverage(217) >= 243);
+        assert!(fallback_coverage(102) < 210);
+        for opacity in 102..=254 {
+            assert!(fallback_coverage(opacity) >= opacity);
+            assert!(fallback_coverage(opacity) <= fallback_coverage(opacity + 1));
+        }
+        let mut failed = Backdrop { attempted: true, surface: null_mut() };
+        unsafe {
+            assert_eq!(failed.configure(217, Some(0)), fallback_coverage(217));
+            assert_eq!(failed.configure(217, Some(99)), 217);
+            assert_eq!(failed.configure(217, None), 217);
+        }
+    }
 
     #[test]
     fn native_mix_preserves_low_opacity_and_has_a_visible_range() {
@@ -188,18 +240,20 @@ impl Backdrop {
         panel
     }
 
-    pub(super) unsafe fn configure(&mut self, enabled: bool, opacity: u8, strength:u8) -> u8 {
-        if !enabled || strength == 0 {
+    unsafe fn configure(&mut self, opacity: u8, strength: Option<u8>) -> u8 {
+        let Some(strength) = strength else {
             if self.attempted { *self = Self::default(); }
             return opacity;
-        }
+        };
         if !self.attempted {
             self.attempted = true;
             self.surface = Self::create();
         }
-        // The system adds the remaining material. If unavailable, leave
-        // the dark fallback and the user's opacity untouched.
-        if self.surface.is_null() { opacity } else { coverage(opacity, strength) }
+        if self.surface.is_null() {
+            if strength == 0 { fallback_coverage(opacity) } else { opacity }
+        } else {
+            coverage(opacity, strength)
+        }
     }
 
     pub(super) unsafe fn hide(&self) {
@@ -229,12 +283,12 @@ impl Drop for Backdrop {
 
 impl App {
     pub(super) unsafe fn sync_material(&mut self) {
-        let strength = Slider::Glass.preview(self);
-        let opacity = if self.expanded { Slider::Panel } else { Slider::Strip };
-        let alpha = self.backdrop.configure(
-            draw::theme() == 3 && !self.prefs.smoke && !self.hidden,
-            opacity.alpha(self), strength,
-        );
+        let slider = if self.expanded { Slider::Panel } else { Slider::Strip };
+        let opacity = slider.alpha(self);
+        let strength = if self.prefs.smoke || self.hidden { None } else {
+            backdrop_strength(draw::theme(), self.expanded, opacity, Slider::Glass.preview(self))
+        };
+        let alpha = self.backdrop.configure(opacity, strength);
         if alpha != self.alpha {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             if style & WS_EX_LAYERED as isize == 0 {

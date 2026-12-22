@@ -32,6 +32,11 @@ fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
     f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
 }
 
+pub(super) fn toggle(f: &mut Frame, row: Area, on: bool, command: impl FnOnce(usize) -> Cmd) {
+    switch(f, row, on);
+    f.hit(row, command(usize::from(!on)));
+}
+
 pub(super) fn segments(
     f: &mut Frame,
     Area(x, y, w, height): Area,
@@ -52,7 +57,7 @@ pub(super) fn segments(
         if i == selected {
             f.fill(Area(start + 2, y + 8, end - start - 4, 26), 6, SELECTED);
         }
-        f.center(area, label, 13, if i == selected { WHITE } else { FAINT });
+        f.center(area, label, if i == selected { -13 } else { 13 }, if i == selected { WHITE } else { FAINT });
         f.hit(Area(start, y + 3, end - start, 36), command(i));
     }
 }
@@ -151,7 +156,7 @@ impl App {
             ("顶部样式", "notch", &["胶囊", "刘海"]),
             ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
             ("光晕大小", "breath_size", &[]),
-            ("额度提醒点", "dots", &["隐藏", "显示"]),
+            ("显示额度告警点", "dots", &[]),
             ("悬停展开", "enter", &[]),
             ("移出收起", "leave", &[]),
             ("完成后收起", "dismiss", &[]),
@@ -189,6 +194,7 @@ impl App {
             } else {
                 match key {
                     "breath_size" => Slider::Halo.paint(self, f, row),
+                    "dots" => toggle(f, row, self.option(key) == 1, |j| Cmd::Preference(key, j)),
                     "enter" => Slider::Enter.paint(self, f, row),
                     "leave" => Slider::Leave.paint(self, f, row),
                     "dismiss" => Slider::Dismiss.paint(self, f, row),

@@ -300,6 +300,13 @@ struct HubSurface: View {
             }
         }
         .opacity(opaque || theme == .obsidian ? 1 : alpha)
+        .background {
+            // Diffuse the desktop beneath the entire translucent card. Keep
+            // the title, transcript and editor on the same uninterrupted plane.
+            if !opaque && theme != .obsidian && alpha < 1 {
+                GlassMaterial(light: theme.scheme == .light, tuning: GlassTuning(strength: 1.4))
+            }
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -320,6 +327,7 @@ struct ThemeChoices: View {
                 if theme == .obsidian { BlackGlass(swatch: true) }
                 else { HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0) }
             }
+                .environment(\.materialAlpha, 1)
                 .frame(maxWidth: .infinity).frame(height: hub.theme == .obsidian ? 48 : 78)
                 .overlay(alignment: .bottomLeading) {
                     HStack(spacing: 4) {
@@ -429,6 +437,99 @@ enum Palette {
     }
 }
 
+/// Limit the width of short choices, even when the settings window grows.
+/// The selected background slides independently of the text and hit areas.
+struct SettingSegments<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(Value, String)]
+    let theme: HubTheme
+    var symbols: [String] = []
+    @Namespace private var highlight
+    @State private var hover: Value?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("advancedMotion") private var motion = true
+
+    private var custom: Bool { Palette.read(theme, "button") != nil }
+    private var fill: Color {
+        if custom { return theme.send }
+        return theme.scheme == .dark ? Color.white.opacity(0.19) : .white
+    }
+    private func item(_ index: Int) -> some View {
+        let (value, label) = options[index]
+        let selected = selection == value
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return Button {
+            if !selected { selection = value }
+        } label: {
+            HStack(spacing: 5) {
+                if symbols.indices.contains(index) {
+                    Image(systemName: symbols[index]).font(.system(size: 11)).accessibilityHidden(true)
+                }
+                Text(label).font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .foregroundColor(selected && custom ? theme.buttonInk : theme.ink)
+            .opacity(selected || hover == value ? 1 : 0.73)
+            .frame(maxWidth: .infinity, minHeight: 26)
+            .background {
+                if selected {
+                    shape.fill(fill)
+                        .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                        .matchedGeometryEffect(id: "selection", in: highlight)
+                } else if hover == value {
+                    shape.fill(Color.primary.opacity(0.065))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hover = value } else if hover == value { hover = nil }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).fixedSize().accessibilityHidden(true)
+            Spacer(minLength: 0)
+            HStack(spacing: 2) {
+                ForEach(options.indices, id: \.self) { item($0) }
+            }
+            .padding(3)
+            .frame(maxWidth: options.count == 2 ? 168 : 296)
+            .layoutPriority(1)
+            .background(Color.black.opacity(theme.scheme == .dark ? 0.26 : 0.065),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .animation(motion && !reduceMotion ? .easeOut(duration: 0.15) : nil, value: selection)
+            .onMoveCommand { direction in
+                guard let index = options.firstIndex(where: { $0.0 == selection }),
+                      direction == .left || direction == .right else { return }
+                let next = index + (direction == .right ? 1 : -1)
+                if options.indices.contains(next) { selection = options[next].0 }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(Text(title))
+        }
+    }
+}
+
+struct SettingSwitch: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle()).onTapGesture { isOn.toggle() }
+                .accessibilityHidden(true)
+            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+        .frame(minHeight: 24)
+    }
+}
+
 /// Keep the readout outside the track so dragging never shifts its endpoints.
 /// Only fixed presets have tick marks. Fine controls snap in the binding.
 struct SettingSlider: View {
@@ -512,13 +613,11 @@ struct PaletteControls: View {
     private var mixer: some View {
         VStack(spacing: 10) {
             HStack {
-                Picker("调节颜色", selection: $field) {
-                    Text("背景").tag("base")
-                    Text("按钮").tag("button")
-                    Text("文字").tag("ink")
-                }.labelsHidden().pickerStyle(.segmented)
                 Text("#" + components.map { String(format: "%02X", Int($0.rounded())) }.joined())
                     .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                SettingSegments(title: "调色", selection: $field,
+                                options: [("base", "背景"), ("button", "按钮"), ("ink", "文字")],
+                                theme: hub.theme)
             }
             channel("红色", 0, .red)
             channel("绿色", 1, .green)

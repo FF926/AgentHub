@@ -741,6 +741,29 @@ private func signalChange() { changes.add(data: 1) }
             }
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, source: true)
             guard document.string.contains(message.text) else { throw fail }
+
+            // A table can finish the reply or be followed by prose. Either
+            // way the next turn must clear both bubble edges and the footer.
+            let followUp = HistoryMessage(role: "user", text: "请帮我打包", at: 1, md: nil)
+            for suffix in ["", "\n\n云端记录仍然会保留。"] {
+                let reply = HistoryMessage(role: "assistant", text: message.text + suffix, at: 1,
+                    md: HistoryMessage.Markdown(text: flat + suffix, runs: [], tables: [ranges]))
+                renderer.display(scroll, agent: "Codex", rows: [step, reply, followUp], jump: 2)
+                let start = (document.string as NSString).range(of: followUp.text).location
+                guard start != NSNotFound, start > 1,
+                      let tail = document.textStorage?.attribute(.paragraphStyle, at: start - 1,
+                                                                 effectiveRange: nil) as? NSParagraphStyle,
+                      tail.textBlocks.isEmpty, tail.paragraphSpacing >= 33,
+                      let manager = document.layoutManager, let container = document.textContainer else { throw fail }
+                manager.ensureLayout(for: container)
+                let prior = manager.glyphRange(forCharacterRange: NSRange(location: 0, length: start - 1),
+                                               actualCharacterRange: nil)
+                let next = manager.glyphRange(forCharacterRange: NSRange(location: start, length: followUp.text.utf16.count),
+                                              actualCharacterRange: nil)
+                let gap = manager.boundingRect(forGlyphRange: next, in: container).minY
+                        - manager.boundingRect(forGlyphRange: prior, in: container).maxY
+                guard gap >= 30 else { throw HubClient.Failure(message: "表格回复与下一条气泡间距异常，正文间距 \(gap) pt。") }
+            }
         }
     }
 
@@ -913,6 +936,23 @@ private func signalChange() { changes.add(data: 1) }
         host.cacheDisplay(in: host.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else { throw fail }
         try png.write(to: directory.appendingPathComponent("agenthub-mac-theme-settings.png"), options: .atomic)
+        // The strip card is normally below the fold. Also exercise its layout
+        // at the minimum settings width, including the new segment controls.
+        let strip = StripControls(hub: hub).frame(width: 448).padding(16)
+            .background(hub.theme.backdrop).foregroundColor(hub.theme.ink)
+            .environment(\.colorScheme, hub.theme.scheme).environment(\.hubButton, hub.theme.controlTint)
+            .tint(hub.theme.controlTint).defaultAppStorage(prefs)
+        let compact = NSHostingView(rootView: strip)
+        let size = compact.fittingSize
+        guard size.width == 480, size.height > 250, size.height < 550 else { throw fail }
+        compact.sizingOptions = []
+        panel.contentView = compact
+        panel.setContentSize(size)
+        compact.layoutSubtreeIfNeeded()
+        guard let card = compact.bitmapImageRepForCachingDisplay(in: compact.bounds) else { throw fail }
+        compact.cacheDisplay(in: compact.bounds, to: card)
+        guard let preview = card.representation(using: .png, properties: [:]) else { throw fail }
+        try preview.write(to: directory.appendingPathComponent("agenthub-mac-theme-strip.png"), options: .atomic)
         print("AgentHub macOS Obsidian settings preview 105% / 88% / 63% passed")
     }
 
