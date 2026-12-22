@@ -824,8 +824,8 @@ private func signalChange() { changes.add(data: 1) }
         print("AgentHub macOS four themes, custom pictures, bundled cover, active thread and draft continuity passed")
     }
 
-    /// Exercise the native material on an empty test panel. Query the filter
-    /// after layout so the test can distinguish a real radius from a fallback.
+    /// Exercise the actual SwiftUI surface and preference binding in a
+    /// private suite. Neither the user's settings nor their desktop is read.
     private func checkGlass() throws {
         let fail = HubClient.Failure(message: "毛玻璃半径、透明度或混合强度异常。")
         let curve = (0...100).map { GlassTuning(strength: Double($0) / 50) }
@@ -835,22 +835,50 @@ private func signalChange() { changes.add(data: 1) }
               (1...100).allSatisfy({ curve[$0].radius > curve[$0 - 1].radius }),
               hub_material_radius(CALayer(), 10) < 0 else { throw fail }
         guard FeedbackChecks.useSnapshot else { return }
+        let suite = "AgentHub.glass.\(UUID().uuidString)"
+        guard let prefs = UserDefaults(suiteName: suite) else { throw fail }
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set(0.0, forKey: "glassStrength")
         let window = FloatingPanel(name: "AgentHub Glass Check")
-        let view = AdjustableGlass(frame: NSRect(x: 0, y: 0, width: 260, height: 100))
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.wantsLayer = true
-        window.contentView = view
+        let surface = HubSurface(theme: .obsidian)
+            .environment(\.materialAlpha, 0.88)
+            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .defaultAppStorage(prefs)
+        let host = HUDHost(rootView: surface)
+        host.usePanelGeometry()
+        window.contentView = host
+        window.setContentSize(NSSize(width: 478, height: 340))
         defer { window.close() }
         if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
             window.orderFrontRegardless()
         }
+        func glass(_ parent: NSView) -> AdjustableGlass? {
+            if let effect = parent as? AdjustableGlass { return effect }
+            for child in parent.subviews {
+                if let view = glass(child) { return view }
+            }
+            return nil
+        }
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         for percent in [0, 1, 50, 99, 1, 0] {
             let settings = curve[percent]
-            view.configure(settings, light: false)
-            view.layoutSubtreeIfNeeded()
-            window.displayIfNeeded()
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+            prefs.set(Double(percent) / 50, forKey: "glassStrength")
+            let off = percent == 0 || reduced
+            let deadline = Date(timeIntervalSinceNow: 0.6)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
+                if off ? glass(host) == nil : glass(host)?.tuning == settings { break }
+            } while Date() < deadline
+            if off {
+                guard glass(host) == nil else { throw fail }
+                print("AgentHub glass \(percent)% native layer off, reduced transparency \(reduced)")
+                continue
+            }
+            guard let view = glass(host), view.tuning == settings, view.bounds.width > 400,
+                  view.bounds.height > 300 else { throw fail }
+            view.refreshRadius()
             if let actual = view.appliedRadius {
                 guard abs(actual - settings.radius) < 0.001 else { throw fail }
                 print("AgentHub glass \(percent)% native radius \(actual)")

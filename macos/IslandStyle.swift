@@ -110,7 +110,7 @@ struct GlassTuning: Equatable {
 @MainActor
 final class AdjustableGlass: NSVisualEffectView {
     private(set) var appliedRadius: Double?
-    private var tuning = GlassTuning(strength: 0)
+    private(set) var tuning = GlassTuning(strength: 0)
 
     func configure(_ next: GlassTuning, light: Bool) {
         let style: NSVisualEffectView.Material = light ? .popover : .hudWindow
@@ -128,7 +128,13 @@ final class AdjustableGlass: NSVisualEffectView {
         super.updateLayer()
         refreshRadius()
     }
-    private func refreshRadius() {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        // AppKit may install the backdrop after the first display pass.
+        DispatchQueue.main.async { [weak self] in self?.refreshRadius() }
+    }
+    func refreshRadius() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -142,14 +148,23 @@ final class AdjustableGlass: NSVisualEffectView {
 }
 
 @MainActor
+private final class GlassHost: NSView {
+    let effect = AdjustableGlass(frame: .zero)
+    override func layout() {
+        super.layout()
+        if effect.frame != bounds { effect.frame = bounds }
+        effect.refreshRadius()
+    }
+}
+
+@MainActor
 private struct GlassMaterial: NSViewRepresentable {
     let light: Bool
     let tuning: GlassTuning
-    func makeCoordinator() -> AdjustableGlass { AdjustableGlass(frame: .zero) }
-    func makeNSView(context: Context) -> NSView {
+    func makeNSView(context: Context) -> GlassHost {
         // Keep SwiftUI's opacity and the backdrop's opacity independent.
-        let host = NSView(frame: .zero)
-        let effect = context.coordinator
+        let host = GlassHost(frame: .zero)
+        let effect = host.effect
         effect.blendingMode = .behindWindow
         effect.state = .active
         effect.wantsLayer = true
@@ -157,8 +172,8 @@ private struct GlassMaterial: NSViewRepresentable {
         host.addSubview(effect)
         return host
     }
-    func updateNSView(_ view: NSView, context: Context) {
-        context.coordinator.configure(tuning, light: light)
+    func updateNSView(_ view: GlassHost, context: Context) {
+        view.effect.configure(tuning, light: light)
     }
 }
 

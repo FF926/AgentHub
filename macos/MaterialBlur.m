@@ -6,36 +6,41 @@
 // filter on the backdrop. Only touch filters of our empty visual-effect view,
 // never the window, the title bar or a layer containing foreground content.
 // Return the radius read back, or -1 to request the ordinary material blend.
+static BOOL matches(id value, double radius) {
+    return [value isKindOfClass:NSNumber.class] && fabs([value doubleValue] - radius) < 0.001;
+}
+
 static double tune(CALayer *layer, NSString *key, double radius) {
-    NSArray *filters = [layer valueForKey:key];
+    NSArray *filters = [key isEqualToString:@"filters"] ? layer.filters : layer.backgroundFilters;
     for (NSUInteger i = 0; i < filters.count; ++i) {
         @try {
             id filter = filters[i];
-            NSString *type = [filter respondsToSelector:@selector(type)] ? [filter valueForKey:@"type"] : nil;
             NSString *name = [filter respondsToSelector:@selector(name)] ? [filter valueForKey:@"name"] : nil;
-            if (![type isEqualToString:@"gaussianBlur"] && ![name isEqualToString:@"gaussianBlur"] &&
-                ![name isEqualToString:@"CIGaussianBlur"] && ![name isEqualToString:@"blur"]) continue;
-            NSNumber *old = [filter valueForKey:@"inputRadius"];
-            if (![old isKindOfClass:NSNumber.class]) continue;
-            if (fabs(old.doubleValue - radius) < 0.001) return old.doubleValue;
-
-            if (name.length && ![name containsString:@"."]) {
-                NSString *path = [NSString stringWithFormat:@"%@.%@.inputRadius", key, name];
-                [layer setValue:@(radius) forKeyPath:path];
-            } else {
-                // An unnamed filter has no addressable layer key path.
-                // Never change a potentially shared material recipe in place.
-                id local = [filter copy];
-                if (!local || local == filter) continue;
-                [local setValue:@(radius) forKey:@"inputRadius"];
-                NSMutableArray *updated = [filters mutableCopy];
-                updated[i] = local;
-                [layer setValue:updated forKey:key];
+            if (![@"gaussianBlur" isEqual:name] && ![@"CIGaussianBlur" isEqual:name] && ![@"blur" isEqual:name]) {
+                if (![filter respondsToSelector:@selector(type)] ||
+                    ![@"gaussianBlur" isEqual:[filter valueForKey:@"type"]]) continue;
             }
+            // A material can store the override on its layer while the
+            // immutable filter object still reports its original radius.
+            if ([name isKindOfClass:NSString.class] && name.length && ![name containsString:@"."]) {
+                @try {
+                    NSString *path = [NSString stringWithFormat:@"%@.%@.inputRadius", key, name];
+                    if (matches([layer valueForKeyPath:path], radius)) return radius;
+                    [layer setValue:@(radius) forKeyPath:path];
+                    if (matches([layer valueForKeyPath:path], radius)) return radius;
+                } @catch (NSException *exception) {
+                    // Some backdrops only support replacing the filter array.
+                }
+            }
+            if (matches([filter valueForKey:@"inputRadius"], radius)) return radius;
+            id local = [filter copy];
+            if (!local || local == filter) continue;
+            [local setValue:@(radius) forKey:@"inputRadius"];
+            NSMutableArray *updated = [filters mutableCopy];
+            updated[i] = local;
+            [layer setValue:updated forKey:key];
             NSArray *after = [layer valueForKey:key];
-            NSNumber *applied = [after[i] valueForKey:@"inputRadius"];
-            if ([applied isKindOfClass:NSNumber.class] && fabs(applied.doubleValue - radius) < 0.001)
-                return applied.doubleValue;
+            if (matches([after[i] valueForKey:@"inputRadius"], radius)) return radius;
         } @catch (NSException *exception) {
             // The system material's internal layout is not an AppKit contract.
             // Unsupported filter keys must never crash a user's window.
