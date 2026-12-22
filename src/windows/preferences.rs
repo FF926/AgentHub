@@ -38,6 +38,7 @@ pub(super) const WIDTH: i32 = 664;
 pub(super) const HEIGHT: i32 = 562;
 pub(super) const MINIMIZE: Area = Area(570, 12, 38, 36);
 pub(super) const CLOSE: Area = Area(610, 12, 38, 36);
+pub(super) const RESET_SLIDERS: Area = Area(464, 14, 92, 32);
 
 fn scale(dpi: i32, screen: RECT) -> i32 {
     dpi.clamp(72, 480)
@@ -51,7 +52,7 @@ fn caption(dpi: i32, p: POINT) -> bool {
         let r = a.scaled(dpi);
         (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
     };
-    inside(Area(0, 0, WIDTH, 56)) && !inside(MINIMIZE) && !inside(CLOSE)
+    inside(Area(0, 0, WIDTH, 56)) && !inside(MINIMIZE) && !inside(CLOSE) && !inside(RESET_SLIDERS)
 }
 
 unsafe fn pet_timer(hwnd: HWND) {
@@ -366,6 +367,7 @@ impl App {
             Cmd::Preference("palette",i @ 0..=2)=>self.prefs.color_editor=Some(i),
             Cmd::Preference("picker",i)=>self.edit_palette(i),
             Cmd::Preference("color-done",_)=>self.prefs.color_editor=None,
+            Cmd::Preference("reset-sliders",_)=>self.reset_sliders(),
             Cmd::Preference("appearance-local",i)=>{
                 self.prefs.values[i/5]=(i%5) as u8;
                 if let Err(e)=self.prefs.save_values(){self.error=e.to_string();}
@@ -398,7 +400,7 @@ mod theme_tests {
             assert!(caption(dpi, point(64, 30)));
             assert!(caption(dpi, point(420, 20)));
             assert!(!caption(dpi, point(90, 62)));
-            for button in [MINIMIZE, CLOSE] {
+            for button in [MINIMIZE, CLOSE, RESET_SLIDERS] {
                 assert!(!caption(dpi, point(button.0 + 10, button.1 + 10)));
             }
         }

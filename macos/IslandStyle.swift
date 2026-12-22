@@ -507,7 +507,9 @@ struct HubPrimary: ViewModifier {
             SettingSlider(title: "弹窗大小", value: $size, limits: 0.9...1.4)
             SettingSlider(title: "弹窗不透明度", value: $opacity, limits: 0.3...1)
             if hub.theme == .obsidian {
-                SettingSlider(title: "毛玻璃强度", value: $glass, limits: 0...2)
+                // Keep the original 0...2 preference and show the same scale as Windows.
+                SettingSlider(title: "毛玻璃强度", value: $glass, limits: 0...2, step: 0.02,
+                              readout: String(format: "%.0f%%", glass * 50))
                     .help("桌面模糊由 macOS 控制。滑块调节玻璃材质的混合强度和背景图片的模糊程度。")
             }
         }.onChange(of: size) { _ in hub.layout() }

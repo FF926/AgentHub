@@ -1900,6 +1900,11 @@ impl App {
         }
         f.text(Area(21, 516, 132, 28), concat!("版本 ", env!("CARGO_PKG_VERSION")), 12, FAINT);
         f.text(Area(191, 12, 358, 36), pages[tab].0, -19, WHITE);
+        if matches!(tab, 1 | 2) && self.prefs.color_editor.is_none() {
+            let reset = preferences::RESET_SLIDERS;
+            f.center(reset, "重置滑块", 13, SKY);
+            f.hit(reset, Cmd::Preference("reset-sliders", tab));
+        }
         f.fill(Area(MINIMIZE.0 + 13, MINIMIZE.1 + 18, 12, 1), 0, WHITE);
         f.glyph(Area(CLOSE.0 + 9, CLOSE.1 + 8, 20, 20), "close", WHITE);
         f.hit(MINIMIZE, Cmd::Preference("minimize", 0));
@@ -1916,24 +1921,29 @@ impl App {
             4 => studio::paint(&mut f, self.pet_on, self.mode() == kinetics::Mode::Auto),
             5 => self.connections(&mut f, 174, 4),
             _ => {
-                for (i,(control,label)) in Slider::PANELS.into_iter().enumerate() {
-                    let y = 60 + i as i32 * 43 + if i>=6 { 14 } else if i>=4 { 7 } else { 0 };
-                    if let Some(rows)=match i {0=>Some(4),4=>Some(2),6=>Some(3),_=>None} {
-                        f.fill(Area(190,y,452,43*rows),12,TILE);
+                for (i,(control,label)) in Slider::POPUP.into_iter().enumerate() {
+                    let y = 76 + i as i32 * 50 + if i>=3 { 34 } else { 0 };
+                    if i % 3 == 0 {
+                        let heading = if i == 0 { "弹窗外观" } else { "展开与收起" };
+                        f.text(Area(191,y-25,220,24),heading,-13,FAINT);
+                        f.fill(Area(190,y,452,150),12,TILE);
                     }else{
                         f.fill(Area(204,y,424,1),0,mix(TILE,FAINT,0.12));
                     }
-                    f.text(Area(204,y,110,43),label,14,WHITE);
+                    f.text(Area(204,y,110,50),label,14,WHITE);
                     if control==Slider::Glass && draw::theme()!=3 {
-                        f.text(Area(320,y,300,43),"仅黑曜 · 在「外观与交互」中切换主题",13,FAINT);
+                        f.text(Area(320,y,300,50),"仅黑曜 · 在「外观与交互」中切换主题",13,FAINT);
                     } else {
-                        control.paint(self,&mut f,Area(190,y,452,43));
+                        control.paint(self,&mut f,Area(190,y,452,50));
                     }
                 }
-                f.text(Area(200,467,240,34),"聊天头像 · 智能体 / 桌宠",14,WHITE);
-                notifications::segments(&mut f,Area(190,463,452,42),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
-                f.text(Area(200,504,182,32),"高级动画",14,WHITE);
-                notifications::segments(&mut f,Area(190,500,452,40),&["关闭","开启"],self.prefs.values[7] as usize,|j|Cmd::Preference("appearance-local",35+j));
+                f.text(Area(191,419,220,24),"聊天与动效",-13,FAINT);
+                f.fill(Area(190,444,452,88),12,TILE);
+                f.text(Area(204,444,240,44),"显示聊天头像",14,WHITE);
+                notifications::segments(&mut f,Area(190,444,452,44),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));
+                f.fill(Area(204,488,424,1),0,mix(TILE,FAINT,0.12));
+                f.text(Area(204,488,182,44),"高级动画",14,WHITE);
+                notifications::segments(&mut f,Area(190,488,452,44),&["关闭","开启"],self.prefs.values[7] as usize,|j|Cmd::Preference("appearance-local",35+j));
             }
         }
         if !self.error.is_empty() {

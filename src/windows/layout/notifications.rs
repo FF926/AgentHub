@@ -164,11 +164,17 @@ impl App {
             f.button(Area(x+18+89*i as i32,top+5,85,29),*label,WHITE,BTN,Cmd::Preference("palette",i));
         }
         top += 36;
-        if let Some(index)=self.prefs.color_editor.filter(|_| x==174) {
+        let settings = f.width == preferences::WIDTH;
+        if let Some(index)=self.prefs.color_editor.filter(|_| settings) {
             self.color_sliders(f,x,top+10,index);
             return;
         }
         for (i, (name, key, labels)) in fields.into_iter().enumerate() {
+            // The independent settings window has a separate popup page.
+            // Its compact HUD fallback still needs the three timing controls.
+            let strip = if settings && (4..7).contains(&i) {
+                Some(Slider::STRIP[i - 4])
+            } else { None };
             if matches!(i, 0 | 4 | 7) {
                 top += 10;
                 let group = match i { 0 => 4, 4 => 3, _ => 2 };
@@ -177,13 +183,17 @@ impl App {
                 f.fill(Area(x + 30, top, W - 60, 1), 0, mix(TILE, FAINT, 0.16));
             }
             let row = Area(x + 16, top, W - 32, height);
-            f.text(Area(row.0 + INSET, top, 98, height), name, 14, WHITE);
-            match key {
-                "breath_size"=>Slider::Halo.paint(self,f,row),
-                "enter"=>Slider::Enter.paint(self,f,row),
-                "leave"=>Slider::Leave.paint(self,f,row),
-                "dismiss"=>Slider::Dismiss.paint(self,f,row),
-                _=>segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j)),
+            f.text(Area(row.0 + INSET, top, 110, height), strip.map_or(name, |s| s.1), 14, WHITE);
+            if let Some((control, _)) = strip {
+                control.paint(self, f, row);
+            } else {
+                match key {
+                    "breath_size" => Slider::Halo.paint(self, f, row),
+                    "enter" => Slider::Enter.paint(self, f, row),
+                    "leave" => Slider::Leave.paint(self, f, row),
+                    "dismiss" => Slider::Dismiss.paint(self, f, row),
+                    _ => segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j)),
+                }
             }
             top += height;
         }

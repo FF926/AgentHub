@@ -27,13 +27,15 @@ pub(super) enum Slider {
 }
 
 impl Slider {
-    pub(super) const PANELS: [(Self, &'static str); 9] = [
+    pub(super) const STRIP: [(Self, &'static str); 3] = [
         (Self::Strip, "悬浮条不透明度"),
-        (Self::Panel, "弹窗不透明度"),
-        (Self::Scale, "弹窗大小"),
-        (Self::Glass, "黑曜毛玻璃"),
         (Self::Intensity, "呼吸强度"),
         (Self::Cycle, "呼吸周期"),
+    ];
+    pub(super) const POPUP: [(Self, &'static str); 6] = [
+        (Self::Scale, "弹窗大小"),
+        (Self::Panel, "弹窗不透明度"),
+        (Self::Glass, "毛玻璃强度"),
         (Self::Enter, "悬停展开"),
         (Self::Leave, "移出收起"),
         (Self::Dismiss, "完成后收起"),
@@ -158,7 +160,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<[u8; 12]> {
         };
         return (values[6] <= 1
             && values[7] <= 1
-            && Slider::PANELS.iter().all(|(s, _)| valid(*s))
+            && Slider::STRIP.iter().chain(Slider::POPUP.iter()).all(|(s, _)| valid(*s))
             && valid(Slider::Halo))
         .then_some(values);
     }
@@ -235,6 +237,30 @@ impl App {
         );
     }
 
+    pub(super) unsafe fn reset_sliders(&mut self) {
+        // Reset just the visible group. Do not restore the legacy preset
+        // sentinel, since that may refer to a non-default choice.
+        let slots: &[(usize, u8)] = match self.prefs.tab {
+            1 => &[(0, 100), (2, 100), (3, 28), (11, 8)],
+            2 => &[(1, 100), (4, 100), (5, 50), (8, 7), (9, 15), (10, 0)],
+            _ => return,
+        };
+        for &(slot, value) in slots {
+            if slot != 5 || draw::theme() == 3 { self.prefs.values[slot] = value; }
+        }
+        if self.prefs.tab == 2 { self.dismiss_at = None; }
+        self.apply_sliders(true);
+    }
+
+    unsafe fn apply_sliders(&mut self, glass: bool) {
+        if let Err(e) = self.prefs.save_values() {
+            self.error = format!("无法保存外观 · {e}");
+        }
+        if glass { VIEW.with(|v| v.borrow_mut().cache_transition(false)); }
+        self.refresh();
+        if glass { invalidate(self.hwnd); }
+    }
+
     unsafe fn commit_slider(&mut self, s: Slider, value: u8) {
         if value == s.value(self) {
             self.paint_settings();
@@ -247,16 +273,8 @@ impl App {
             self.save_palette(colors);
         } else {
             self.prefs.values[s.slot()] = value;
-            if let Err(e) = self.prefs.save_values() {
-                self.error = format!("无法保存外观 · {e}");
-            }
-            if s == Slider::Glass {
-                VIEW.with(|v| v.borrow_mut().cache_transition(false));
-            }
-            self.refresh();
-            if s == Slider::Glass {
-                invalidate(self.hwnd);
-            }
+            if s == Slider::Dismiss { self.dismiss_at = None; }
+            self.apply_sliders(s == Slider::Glass);
         }
     }
     pub(super) unsafe fn slider_message(&mut self, m: &MSG, settings: bool) -> bool {
