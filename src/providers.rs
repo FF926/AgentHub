@@ -213,7 +213,7 @@ impl Inventory {
                     _=>"ZCode ACP · 支持新建和追问"
                 }
             }else {match agent {
-                "Codex"=>"需安装并登录 Codex CLI 才能续聊",
+                "Codex"=>"未找到运行程序，请先检查或更新桌面版",
                 "Claude Code"=>"请安装并登录 Claude Code CLI",
                 "ZCode"=>"本机记录 · 新建需 zcode-acp server",
                 _=>"本机记录 · 新建需安装并登录 agy"

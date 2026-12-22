@@ -19,7 +19,7 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(18);
-const CODEX_FAILURE: &str = "Codex 未返回套餐额度，请确认已通过 ChatGPT 登录 Codex CLI";
+const CODEX_FAILURE: &str = "Codex 未返回套餐额度，请检查本机 Codex 登录状态";
 const CLAUDE_FAILURE: &str = "Claude Code 未返回套餐额度，请检查登录和 CLI 版本";
 pub(crate) const WINDOWS: [(&str, &str, &str); 2] = [
     ("quota", "quotaAt", "resetAt"),

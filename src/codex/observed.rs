@@ -107,7 +107,7 @@ impl Probe {
         server.call(1, "initialize", json!({
             "clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true}
-        }))?.ok_or("Codex 初始化失败，请检查 CLI 版本和登录状态。")?;
+        }))?.ok_or("Codex 初始化失败，请检查本机版本和登录状态。")?;
         server.io.send(json!({"method":"initialized"}))?;
         Ok(server)
     }
@@ -184,7 +184,7 @@ impl Probe {
                     "threadId":session,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"
                 }),
             )?
-            .ok_or("无法核对最新一轮，请升级 Codex CLI 后重试。")?;
+            .ok_or("无法核对最新一轮，请更新本机 Codex 后重试。")?;
         let [last] = page["data"].as_array().ok_or(NOT_READY)?.as_slice() else {
             return Err(NOT_READY);
         };
@@ -236,7 +236,7 @@ pub fn enqueue_observed(
         return Err(TURN_CHANGED.into());
     }
     if !verified.native_queue {
-        return Err("当前 Codex 无法访问原会话队列，未发送。请更新 CLI 或使用本机续聊。".into());
+        return Err("当前 Codex 无法访问原会话队列，未发送。请更新 Codex 或使用本机续聊。".into());
     }
     if !verified.writer_open {
         return Err("原客户端已释放会话，未发送。请重新核对后选择续聊。".into());

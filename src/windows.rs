@@ -1148,7 +1148,7 @@ impl App {
                         s(t, "sessionId")
                     };
                     let prompt=format!(
-                        "{} · {}\r\n{}\r\n\r\n{timing}\r\n\r\n本机 CLI 发送消息可能消耗账户额度。请确认项目和会话无误。继续吗？",
+                        "{} · {}\r\n{}\r\n\r\n{timing}\r\n\r\n发送消息可能消耗账户额度。请确认项目和会话无误。继续吗？",
                         s(t,"agent"), if session.is_empty(){s(t,"id")}else{session}, s(t,"cwd")
                     );
                     if !confirm(self.hwnd, &prompt) {
@@ -1579,7 +1579,9 @@ impl App {
             Cmd::Connections => self.page(Page::Connections),
             Cmd::CopyCodexConfig => {
                 let config = s(&self.snapshot["desktop"], "codexHookConfig").to_owned();
-                if self.page == Page::Connections && !self.demo() && !config.is_empty() {
+                if (self.page == Page::Connections || (self.in_preferences() && self.prefs.tab == 5))
+                    && !self.demo() && !config.is_empty()
+                {
                     self.copy_source(&config, Feedback::CodexConfig);
                 }
             }

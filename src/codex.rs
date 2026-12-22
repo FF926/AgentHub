@@ -261,7 +261,7 @@ impl<'a> Driver<'a> {
         self.target = target;
         self.lease = lease;
         self.pending_text = text;
-        bridge::update(self.id, json!({"summary":"正在连接 Codex CLI…"}));
+        bridge::update(self.id, json!({"summary":"正在连接本机 Codex…"}));
         self.call(Rpc::Init,json!({
             "clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,
@@ -365,11 +365,11 @@ impl<'a> Driver<'a> {
             }
             // A provider error can contain submitted data or account details.
             return Err(match rpc {
-                Rpc::Init => "Codex CLI 初始化失败，请检查版本与登录状态。",
+                Rpc::Init => "Codex 初始化失败，请检查版本与登录状态。",
                 Rpc::Start => "创建 Codex 线程失败，请检查项目目录、沙箱及权限配置。",
                 Rpc::Turn => "Codex 拒绝了启动回合的请求，请检查登录、模型和额度。",
-                Rpc::Latest | Rpc::Verify => "无法核对原会话的最新回合，请更新 Codex CLI 后重试。",
-                _ => "Codex 无法恢复原会话，请检查本机账号、工作目录和 CLI 版本。未发送消息。",
+                Rpc::Latest | Rpc::Verify => "无法核对原会话的最新回合，请更新本机 Codex 后重试。",
+                _ => "Codex 无法恢复原会话，请检查本机账号、工作目录和 Codex 版本。未发送消息。",
             });
         }
         let r = &msg["result"];

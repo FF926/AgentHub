@@ -252,6 +252,13 @@ fn handle(h: &mut Hub, event: &Value) -> Option<Value> {
         }
         let ticket = format!("{PREFIX}{}", random_id()?);
         let id = id.unwrap_or_else(|| h.token());
+        // A past handoff must not label a fresh prompt as already delivered.
+        // Keep ambiguous or rejected receipts visible for reconciliation.
+        if h.desktop.receipts.get(&id).is_some_and(|r| {
+            r.request.starts_with(PREFIX) && r.status == "handedOff"
+        }) {
+            h.desktop.receipts.remove(&id);
+        }
         let project = Path::new(cwd)
             .file_name()
             .and_then(|v| v.to_str())

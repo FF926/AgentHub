@@ -70,7 +70,7 @@ fn provider_hint(v: &Value, watch: bool) -> &str {
     } else if v["canStart"] == true {
         "可新建会话并在这里接收回复。"
     } else {
-        "尚未检测到可启动的客户端。请检查本机 CLI 与接入配置。"
+        "尚未检测到可启动的客户端。请检查桌面端或命令行接入。"
     }
 }
 fn age(t: &Value) -> String {
@@ -1356,7 +1356,7 @@ impl App {
                 if context {
                     "只会发送编辑框中的内容，使用所选账号额度。"
                 } else {
-                    "使用已登录的 CLI，发送可能消耗额度。"
+                    "使用本机已登录的账号，发送可能消耗额度。"
                 },
                 12,
                 FAINT,

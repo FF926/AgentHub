@@ -120,6 +120,9 @@ def check(bin_path, root, offline):
             assert card()['delivery'] == 'handedOff'
             assert checkpoint('Stop', 'turn_43') == {}
             assert checkpoint('Stop', 'turn_43', stopHookActive=True, stop_hook_active=True) == {}
+            assert checkpoint('UserPromptSubmit', 'turn_44') == {}
+            assert card()['relay'] == 'zHook' and not card().get('delivery')
+            assert checkpoint('Stop', 'turn_44') == {}
             for index, extra in enumerate([dict(isSecret=True), dict(sensitive=True), dict(nested=[dict(token='abc')])]):
                 assert response(event('Bash', 100 + index, dict(command='echo demo', **extra))) == {}
                 wait()

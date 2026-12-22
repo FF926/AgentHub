@@ -252,7 +252,7 @@ struct Session: Decodable, Identifiable {
             if editable { return "将继续已核对的 Antigravity CLI 会话。" }
             return "可复制草稿到原窗口，或另建独立会话。"
         }
-        if relay == "queued" { return "已排队，当前任务结束后将通过本机命令行继续会话。" }
+        if relay == "queued" { return "已排队，当前任务结束后将在本机继续会话。" }
         if relay == "queue" { return "等原任务结束后，再通过本机命令行继续会话，可能消耗额度。" }
         if relay == "resume" { return "使用本机命令行继续此会话，可能消耗额度。" }
         if relay == "steer" { return "发送给正在运行的任务。" }

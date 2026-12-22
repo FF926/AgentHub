@@ -706,8 +706,8 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "" if row["identityHint"].as_str().is_some_and(|v| !v.is_empty()) => {
             row["identityHint"].as_str().unwrap()
         }
-        "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
-        "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
+        "queue" => "本轮正常结束后在本机续聊。可在发送前取消。",
+        "resume" => "在本机继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "在设置中启用免插件接入，或在官方远控中继续原任务。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
@@ -803,6 +803,9 @@ impl Hub {
                 && !self.inventory.ready.contains(agent)
                 && r["relay"] != "agyResume"
             {
+                if agent == "Codex" {
+                    return Err("未找到本机 Codex 运行程序。请检查桌面版并刷新用量。消息未发送。".into());
+                }
                 return Err(format!(
                     "未找到 {agent} CLI。请安装并登录后刷新用量，再重试。消息未发送。"
                 ));

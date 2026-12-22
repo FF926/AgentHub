@@ -944,9 +944,9 @@ private struct Detail: View {
                 "发到 \(row.agent) 桌面的当前会话。沿用原会话的上下文和权限，可能消耗额度。"
         }
         else if row.relay == "agyResume" { note = "将使用 agy CLI 继续已核对的原会话，可能消耗额度。" }
-        else if row.relay == "queue" { note = "当前任务正常结束后，由本机 CLI 继续原会话。" }
+        else if row.relay == "queue" { note = "当前任务正常结束后，在本机继续原会话。" }
         else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
-        else { note = "本机 CLI 将立即继续此会话，可能消耗额度。" }
+        else { note = "将在本机继续此会话，可能消耗额度。" }
         return VStack(alignment: .leading, spacing: 8) {
             Text("\(row.agent)  ·  #\(row.threadTag)")
                 .font(.headline)
