@@ -10,6 +10,7 @@ int hub_listen(void);
 void hub_pet(unsigned char pose, unsigned char frame, unsigned char *rgba);
 void hub_pet_clip(unsigned char row, unsigned char tick, unsigned char *rgba);
 char *hub_pet_list(void);
+char *hub_pet_transfer(const char *path, unsigned char importing);
 char *hub_pet_save(const char *name, const char *target, const unsigned char *bytes, size_t count);
 size_t hub_pet_atlas(unsigned char *out, size_t capacity);
 #ifdef __cplusplus

@@ -486,15 +486,28 @@ private func signalChange() { changes.add(data: 1) }
         let sheet = try CompanionSheet.decode(CompanionSheet.exportData())
         try SkinGallery.check(panel: panel, sheet: sheet)
         guard sheet.width == 1536, sheet.height == 1872,
-              PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4, 0, 4],
-              PetMood.allCases.map(\.rawValue) == Array(0...6),
+              PetMood.allCases.map(\.defaultClip) == [0, 7, 6, 3, 4, 0, 4, 8, 8, 7, 7, 6, 5, 0, 0],
+              PetMood.allCases.map(\.rawValue) == Array(0...14),
+              PetMood.sequence.count == 15, Set(PetMood.sequence) == Set(PetMood.allCases),
+              Set(PetMood.allCases.map(\.title)).count == 15,
+              Set(PetMood.allCases.map(\.symbol)).count == 15,
               Set(CompanionSheet.sheetNames).count == 9,
               CompanionSheet.selectedRow(.sleep) == nil, !CompanionSheet.animatedSleep,
               PetMood.current(3) == .working, PetMood.current(4) == .waiting,
-              PetMood.current(7) == .waiting, PetMood.current(5) == .done,
+              PetMood.current(7) == .approval, PetMood.current(5) == .done,
               PetMood.current(5, celebrating: true) == .celebrate,
               PetMood.current(6) == .sleep, PetMood.current(0, celebrating: true) == .idle
         else { throw fail }
+        var migrated = CompanionSheet.migrated(["1": 2, "2": 8, "7": 3, "12": 9])
+        guard migrated["7"] == 3, migrated["8"] == 2, migrated["9"] == 2,
+              migrated["10"] == 2, migrated["11"] == 8, migrated["12"] == nil else { throw fail }
+        migrated["8"] = nil
+        guard CompanionSheet.migrated(migrated) == migrated else { throw fail }
+        CompanionSheet.bind(.thinking, to: 1)
+        CompanionSheet.bind(.reading, to: 1)
+        CompanionSheet.bind(.reading, to: nil)
+        guard CompanionSheet.row(.thinking) == 1, CompanionSheet.row(.reading) == 8 else { throw fail }
+        CompanionSheet.bind(.thinking, to: nil)
         for row in CompanionSheet.counts.indices {
             guard let last = CompanionSheet.tile(sheet, row, CompanionSheet.counts[row] - 1),
                   let native = CompanionSheet.nativeClip(row, tick: CompanionSheet.counts[row] - 1),
@@ -538,10 +551,33 @@ private func signalChange() { changes.add(data: 1) }
         else { throw fail }
         let player = PetPlayer()
         defer { player.stop() }
-        func sample(_ pose: UInt8, _ cue: String = "") -> PetStatus {
+        func sample(_ pose: UInt8, _ cue: String = "", _ mood: PetMood? = nil) -> PetStatus {
             PetStatus(pose: pose, cue: cue, count: cue.isEmpty ? 0 : status.count,
                       running: Int(pose), theme: status.theme, mode: status.mode,
-                      name: status.name, revision: status.revision, hasCustom: status.hasCustom)
+                      name: status.name, revision: status.revision, hasCustom: status.hasCustom, mood: mood?.rawValue)
+        }
+        for stage in [PetMood.thinking, .reading, .writing, .executing] {
+            let before = player.rendered
+            player.update(sample(1, "same-task", stage), policy: .normal, muted: false)
+            guard player.rendered == before + 1, player.mood == stage,
+                  player.image?.isValid == true, player.scheduled else { throw fail }
+        }
+        player.update(sample(5, "round", .done), policy: .normal, muted: false)
+        guard !player.celebrating, player.mood == .done else { throw fail }
+        player.update(sample(5, "all-done", .celebrate), policy: .normal, muted: false)
+        guard player.celebrating, player.mood == .celebrate else { throw fail }
+        for stage in [PetMood.failed, .paused, .cancelled] {
+            player.update(sample(5, "stopped", stage), policy: .normal, muted: false)
+            guard player.mood == stage, !player.celebrating, CompanionSheet.assignment(stage) == stage.defaultClip,
+                  player.image?.isValid == true else { throw fail }
+            player.update(sample(5, "stopped", stage), policy: .still, muted: true)
+            guard player.mood == stage, !player.scheduled else { throw fail }
+        }
+        for (state, stage) in [("error", PetMood.failed), ("paused", PetMood.paused), ("cancelled", PetMood.cancelled)] {
+            var legacy = sample(5, state + ":task")
+            legacy.state = state
+            player.update(legacy, policy: .normal, muted: false)
+            guard player.mood == stage, !player.celebrating else { throw fail }
         }
         player.update(sample(5, "fresh-completion"), policy: .normal, muted: false)
         guard player.celebrating else { throw fail }
@@ -579,14 +615,14 @@ private func signalChange() { changes.add(data: 1) }
         }
         player.update(sample(0), policy: .normal, muted: false)
         player.rest()
-        guard player.sleeping, !player.scheduled else { throw fail }
+        guard player.sleeping, player.mood == .sleep, !player.scheduled else { throw fail }
         for row in CompanionSheet.counts.indices {
             CompanionSheet.bind(.sleep, to: row)
             player.update(sample(0), policy: .normal, muted: false)
             guard player.sleeping, player.scheduled, CompanionSheet.selectedRow(.sleep) == row else { throw fail }
         }
         player.wake()
-        guard !player.sleeping else { throw fail }
+        guard !player.sleeping, player.mood == .idle else { throw fail }
         player.update(sample(0), policy: .economical, muted: false)
         player.rest()
         guard player.sleeping, !player.scheduled else { throw fail }
@@ -621,7 +657,7 @@ private func signalChange() { changes.add(data: 1) }
         let pet = NSHostingView(rootView: Companion(hub: hub, player: player))
         pet.sizingOptions = []
         panel.contentView = pet
-        panel.setContentSize(NSSize(width: 102, height: 102))
+        panel.setContentSize(Companion.size)
         pet.layoutSubtreeIfNeeded()
         guard pet.bounds.width > 0, pet.bounds.height > 0 else { throw fail }
         let motion = PanelMotion()

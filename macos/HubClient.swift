@@ -459,6 +459,7 @@ struct PetStatus: Decodable, Equatable {
     let revision: UInt64
     let hasCustom: Bool
     var state, id, request: String?
+    var mood: Int? = nil
 }
 
 /// The shared core selects one activity, including the short-lived completion.

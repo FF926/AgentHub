@@ -155,6 +155,20 @@ pub(super) fn activity(rows: &Value, mut pet: Value) -> Value {
         );
     }
     pet["state"] = Value::from(state);
+    // Stable per-state keys shared with both clients. Pose is the legacy
+    // animation clock. Several moods may intentionally share one sprite row.
+    pet["mood"] = Value::from(match state {
+        "approval" => 11,
+        "question" => 2,
+        "running" => match target.and_then(|row| row["petActivity"].as_str()) {
+            Some("thinking") => 7,
+            Some("reading") => 8,
+            Some("writing") => 9,
+            Some("executing") => 10,
+            _ => 1,
+        },
+        _ => 0,
+    });
     pet["pose"] = Value::from(match state {
         "approval" => 7,
         "question" => 4,

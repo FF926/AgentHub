@@ -234,6 +234,8 @@ struct PanelReveal: Shape {
             window.minSize = NSSize(width: 700, height: 460)
             window.center()
             preferences = window
+        } else {
+            NotificationCenter.default.post(name: PetPreferences.refresh, object: nil)
         }
         NSApp.activate(ignoringOtherApps: true)
         preferences?.makeKeyAndOrderFront(nil)
@@ -551,7 +553,7 @@ struct PanelReveal: Shape {
         guard let screen = chosen ?? preferredScreen ?? NSScreen.main else { return }
         let area = screen.visibleFrame
         let anchor = petPosition ?? NSPoint(x: area.maxX - 150, y: area.minY + 42)
-        let rect = confined(NSRect(origin: anchor, size: NSSize(width: 102, height: 102)), to: area)
+        let rect = confined(NSRect(origin: anchor, size: Companion.size), to: area)
         pet.present(rect, on: screen)
     }
 }

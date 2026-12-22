@@ -21,6 +21,7 @@ use std::{
 };
 
 type Failure = &'static str;
+const INTERRUPTED: Failure = "Codex 本轮已中断。";
 const BAD_REPLY: Failure = "Codex 返回了无法确认的会话或请求信息，已停止发送。";
 const DEADLINE: Failure = "Codex 等待超时，未自动重试。请核实原会话。";
 const HANDSHAKE: Duration = Duration::from_secs(60);
@@ -97,6 +98,13 @@ fn launch(
                 driver.run(target, lease, text)
             });
             match result {
+                Err(INTERRUPTED) => {
+                    bridge::update(
+                        &key,
+                        json!({"status":"cancelled","summary":INTERRUPTED,"readonly":true}),
+                    );
+                    bridge::closed(&key);
+                }
                 Err(e) => bridge::report(&key, e),
                 Ok(()) => bridge::closed(&key),
             }
@@ -460,7 +468,7 @@ impl<'a> Driver<'a> {
         self.deadline = Instant::now() + INACTIVE;
         let token = bridge::update(
             self.id,
-            json!({"status":"running","canReply":true,"summary":label}),
+            json!({"status":"running","canReply":true,"summary":label,"petActivity":"thinking"}),
         );
         if token.is_empty() {
             return Err(BAD_REPLY);
@@ -598,6 +606,8 @@ impl<'a> Driver<'a> {
                 if let Some(mut patch) = plan(&p["plan"]) {
                     if !self.prompts.is_empty() {
                         patch = json!({"step":patch["step"],"total":patch["total"]});
+                    } else {
+                        patch["petActivity"] = json!("thinking");
                     }
                     bridge::update(self.id, patch);
                 }
@@ -614,7 +624,17 @@ impl<'a> Driver<'a> {
     }
     fn item(&mut self, item: &Value, done: bool) -> Result<(), Failure> {
         let show = self.prompts.is_empty();
-        let summary = match item["type"].as_str().unwrap_or_default() {
+        let kind = item["type"].as_str().unwrap_or_default();
+        let phase = match kind {
+            "reasoning" | "plan" => "thinking",
+            "webSearch" | "imageView" => "reading",
+            "agentMessage" | "fileChange" | "imageGeneration" => "writing",
+            "commandExecution" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+                "executing"
+            }
+            _ => "",
+        };
+        let summary = match kind {
             "agentMessage" if done => {
                 let Some(text) = displayed_answer(item) else {
                     return Ok(());
@@ -641,12 +661,17 @@ impl<'a> Driver<'a> {
                 }
                 "正在准备文件修改…"
             }
-            _ => return Ok(()),
+            _ => {
+                if show && !done && !phase.is_empty() {
+                    bridge::update(self.id, json!({"petActivity":phase}));
+                }
+                return Ok(());
+            }
         };
         if show && !summary.is_empty() {
             bridge::update(
                 self.id,
-                json!({"summary":summary.chars().take(140).collect::<String>()}),
+                json!({"summary":summary.chars().take(140).collect::<String>(),"petActivity":phase}),
             );
         }
         Ok(())
@@ -658,7 +683,7 @@ impl<'a> Driver<'a> {
         self.changes.clear();
         match turn["status"].as_str() {
             Some("completed") => {}
-            Some("interrupted") => return Err("Codex 本轮已中断。"),
+            Some("interrupted" | "cancelled" | "canceled") => return Err(INTERRUPTED),
             _ => return Err("Codex 本轮未完成，请检查原客户端的模型、登录状态与错误提示。"),
         }
         if unconfirmed {

@@ -10,10 +10,11 @@ struct InstalledPet: Codable, Hashable {
 enum PetPacks {
     private struct Receipt: Decodable {
         let pack: InstalledPet?
+        let count: Int?
         let error: String?
     }
 
-    private static func read<T: Decodable>(_ result: UnsafeMutablePointer<CChar>?, as: T.Type) throws -> T {
+    nonisolated private static func read<T: Decodable>(_ result: UnsafeMutablePointer<CChar>?, as: T.Type) throws -> T {
         guard let result else { throw CocoaError(.fileReadUnknown) }
         defer { hub_free(result) }
         return try JSONDecoder().decode(T.self, from: Data(String(cString: result).utf8))
@@ -21,6 +22,17 @@ enum PetPacks {
 
     static func discover() -> [InstalledPet] {
         (try? read(hub_pet_list(), as: [InstalledPet].self)) ?? []
+    }
+
+    nonisolated static func transfer(_ url: URL, importing: Bool) throws -> Int {
+        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let result = url.withUnsafeFileSystemRepresentation { hub_pet_transfer($0, importing ? 1 : 0) }
+        let response = try read(result, as: Receipt.self)
+        guard let count = response.count else {
+            throw NSError(domain: "AgentHub.Pets", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: response.error ?? "无法传输角色包"])
+        }
+        return count
     }
 
     static func create(name: String, data: Data, target: String = "agenthub") throws -> InstalledPet {

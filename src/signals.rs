@@ -117,6 +117,7 @@ impl<'a> Signal<'a> {
         };
         json!({
             "sourceId":format!("{provider}:{}",self.id),"liveHook":true,
+            "petActivity":if self.wire["terminationReason"] == "USER_CANCELED" {"cancelled"} else {""},
             "status":self.status,"summary":self.summary,
             "detail":format!("{} · Stop · #{suffix}{bg}\n只读通知，请回原窗口操作。",self.agent),
             "readonly":true,"canText":false,"canReply":false,"options":[]

@@ -370,8 +370,21 @@ impl Session {
                     bridge::chat(&self.conn.id, "user", text);
                     bridge::update(
                         &self.conn.id,
-                        json!({"status":"running","summary":"Claude Code 正在处理…","detail":"对话模式 · 不执行文件操作或命令"}),
+                        json!({"status":"running","summary":"Claude Code 正在处理…","detail":"对话模式 · 不执行文件操作或命令","petActivity":"thinking"}),
                     );
+                }
+                "assistant" if initialized && event["session_id"] == self.sid => {
+                    if let Some(block) = event["message"]["content"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                    {
+                        let phase = match block["type"].as_str() {
+                            Some("thinking" | "redacted_thinking") => "thinking",
+                            Some("text") => "writing",
+                            _ => continue,
+                        };
+                        bridge::update(&self.conn.id, json!({"petActivity":phase}));
+                    }
                 }
                 "control_request" if initialized => {
                     let id = event["request_id"]

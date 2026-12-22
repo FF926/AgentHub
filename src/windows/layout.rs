@@ -1136,26 +1136,36 @@ impl App {
             .ok()
             .filter(|&p| p < agenthub::pet::POSE_COUNT)
             .unwrap_or(0);
-        let label = match pose {
-            1 => "工作中",
-            2 => "两项任务并行",
-            3 => "多项任务并行",
-            4 => "待回复",
-            5 => "已完成",
-            6 => "休眠中",
-            7 => "待审批",
-            _ => "待机",
+        let requested = playback::requested(pet);
+        let state = match (pose, requested, self.pet_frame.map(|f| f.mood)) {
+            (0, Some(0) | None, Some(5)) => 5,
+            (5, Some(4) | None, Some(4)) => 4,
+            _ => playback::mood(pose, requested, false, 0),
+        };
+        let label = playback::MOODS[state];
+        let name = if draw::has_sheet() {
+            let name = playback::selection().0;
+            if name.is_empty() { "自定义".to_owned() } else { name.chars().take(10).collect() }
+        } else {
+            s(pet, "name").to_owned()
         };
         f.fill(Area(x + 20, y + 64, W - 40, 118), 18, TILE);
-        f.sprite(Area(x + 36, y + 75, 96, 96), pose, 0);
+        let area = Area(x + 36, y + 75, 96, 96);
+        let sample_pose = if state == 5 { 6 } else { pose };
+        if let Some(row) = playback::sample((sample_pose, 0, None), 0, false, state).0 {
+            f.clip(area, row, 0);
+        } else {
+            f.sprite(area, sample_pose, 0);
+        }
         f.text(
             Area(x + 150, y + 77, 297, 26),
-            format!("{}  ·  {}", if draw::has_sheet() {"AgentPet"}else{s(pet, "name")}, label),
+            format!("{name}  ·  {label}"),
             -16,
             WHITE,
         );
+        playback::badge(f, x + 150, y + 107, state);
         f.text(
-            Area(x + 150, y + 104, 297, 23),
+            Area(x + 174, y + 104, 273, 23),
             "桌面宠物",
             13,
             FAINT,

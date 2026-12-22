@@ -11,7 +11,7 @@ use windows_sys::Win32::System::{
     SystemServices::GUID_POWER_SAVING_STATUS,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
@@ -23,6 +23,8 @@ pub(super) struct Motion {
     power_notify: HPOWERNOTIFY,
     smoke: bool,
     pet: PetClock,
+    requested: Option<usize>,
+    mood: usize,
     sprite: (u8, u8),
     clip: Option<usize>,
 }
@@ -51,6 +53,8 @@ impl Motion {
             ),
             smoke,
             pet: PetClock::default(),
+            requested: None,
+            mood: 0,
             sprite: (0, 0),
             clip: None,
         };
@@ -227,13 +231,21 @@ impl App {
         } else {
             self.mode()
         };
+        let requested = playback::requested(pet);
+        // Several distinct activities use exactly the same legacy pose
+        // and clip. Restart their clock once, even with a stable cue.
+        if requested != self.motion.requested {
+            self.motion.requested = requested;
+            self.motion.pet = PetClock::default();
+        }
         let changed = self.motion.pet.observe(now, pose, s(pet, "cue"), mode);
         if tick || changed || self.pet_frame.is_none() {
             KillTimer(self.hwnd, PET_ANIM);
             let (sample, frame, delay) = self.motion.pet.sample(now);
             let elapsed = self.motion.pet.elapsed_ms(now);
+            self.motion.mood = playback::mood(sample, requested, frame != 0, elapsed);
             let (clip, frame, delay) = playback::sample(
-                (sample, frame, delay), elapsed, mode == Mode::Auto,
+                (sample, frame, delay), elapsed, mode == Mode::Auto, self.motion.mood,
             );
             self.motion.clip = clip;
             self.motion.sprite = (sample, frame);
@@ -251,15 +263,17 @@ impl App {
             return false;
         }
         let d = GetDpiForWindow(self.pet).clamp(72, 480) as i32;
-        let count = n(pet, "count");
-        let badge_tint = if pose == 4 { SKY } else { AMBER };
+        let pending = n(pet, "count");
+        let running = n(pet, "running");
+        let count = if pending == 0 && running > 1 { running } else { pending };
         let r = work(self.pet_pos);
-        let (w, h) = (px(d, 108), px(d, 112));
+        let (w, h) = (px(d, 116), px(d, 130));
         let key = PetFrame {
             dpi: d,
             x: clamp(self.pet_pos.x, r.left, r.right - w),
             y: clamp(self.pet_pos.y, r.top, r.bottom - h),
             count,
+            mood: self.motion.mood,
             numbered: show_badge(&self.snapshot),
             sprite: self.motion.sprite,
             clip: self.motion.clip,
@@ -268,25 +282,13 @@ impl App {
         if self.pet_frame == Some(key) {
             return false;
         }
-        let mut frame = Frame::with_size(d, 108, 112, Area(0, 0, 108, 112), None);
+        let mut frame = Frame::with_size(d, 116, 130, Area(0, 0, 116, 130), None);
         if let Some(row) = key.clip {
-            frame.clip(Area(6, 8, 96, 96), row, key.sprite.1);
+            frame.clip(Area(10, 6, 96, 96), row, key.sprite.1);
         } else {
-            frame.sprite(Area(6, 8, 96, 96), key.sprite.0, key.sprite.1);
+            frame.sprite(Area(10, 6, 96, 96), key.sprite.0, key.sprite.1);
         }
-        if count != 0 && !key.numbered {
-            frame.fill(Area(8, 7, 10, 10), 5, badge_tint);
-        } else if count != 0 {
-            let label = if count > 99 {
-                "99+".to_owned()
-            } else {
-                count.to_string()
-            };
-            // The animated exclamation mark lives in the upper-right.
-            let area = Area(2, 1, if count < 10 { 23 } else { 30 }, 23);
-            frame.fill(area, 11, badge_tint);
-            frame.center(area, label, -13, BASE);
-        }
+        playback::status(&mut frame, key.mood, count, key.numbered);
         PET_VIEW.with(|view| view.replace(frame));
         let placed = self
             .pet_frame
@@ -314,6 +316,61 @@ impl App {
 
     pub(super) unsafe fn import_skin(&mut self) {
         self.pick_pet_sheet(false);
+    }
+
+    pub(super) unsafe fn pick_pet_pack(&mut self, importing: bool) {
+        use std::os::windows::ffi::OsStringExt;
+        if studio::transferring() {
+            return;
+        }
+        let title = wide(if importing { "导入角色包" } else { "打包 Codex 角色" });
+        let filter = wide("AgentHub 角色包\0*.agenthubpets\0");
+        let extension = wide("agenthubpets");
+        let mut file = vec![0u16; 32768];
+        if !importing {
+            let name = wide("AgentHub-Codex.agenthubpets");
+            file[..name.len()].copy_from_slice(&name);
+        }
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.prefs.hwnd,
+            lpstrTitle: title.as_ptr(),
+            lpstrFilter: filter.as_ptr(),
+            lpstrDefExt: extension.as_ptr(),
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as u32,
+            Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST
+                | if importing { OFN_FILEMUSTEXIST } else { 0 },
+            ..Default::default()
+        };
+        let ok = if importing {
+            GetOpenFileNameW(&mut dialog)
+        } else {
+            GetSaveFileNameW(&mut dialog)
+        };
+        if ok == 0 {
+            if CommDlgExtendedError() != 0 {
+                self.error = "无法打开角色包选择窗口。".into();
+            }
+            return;
+        }
+        let Some(end) = file.iter().position(|&c| c == 0) else {
+            self.error = "无法读取角色包文件名。".into();
+            return;
+        };
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&file[..end]));
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("agenthubpets")) {
+            self.error = "请选择 .agenthubpets 角色包。".into();
+            return;
+        }
+        // The writer also uses create_new to prevent a race after selection.
+        if !importing && path.exists() {
+            self.error = "文件已存在，请换一个角色包文件名。".into();
+            return;
+        }
+        if let Err(reason) = studio::transfer(path, importing) {
+            self.error = reason.into();
+        }
     }
 
     pub(super) unsafe fn pick_pet_sheet(&mut self, creating: bool) {
@@ -384,6 +441,20 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
+        // Identical low-power frames still need a repaint for a changed
+        // badge, including transitions that reuse both pose and clip.
+        for (pose, mood, row) in [(1,7,8), (1,8,8), (5,12,5), (5,13,0), (5,14,0)] {
+            self.snapshot["pet"]["pose"] = json!(pose);
+            self.snapshot["pet"]["mood"] = json!(mood);
+            if !self.draw_pet(false)
+                || self.pet_frame.is_none_or(|f| f.mood != mood || f.clip != Some(row))
+                || self.draw_pet(false)
+            {
+                return crate::windows::smoke_failure();
+            }
+        }
+        self.snapshot["pet"]["mood"] = Value::Null;
+        self.snapshot["pet"]["pose"] = json!(4);
         self.snapshot["pet"]["count"] = json!(2);
         if !self.draw_pet(false) || self.draw_pet(false) {
             return crate::windows::smoke_failure();

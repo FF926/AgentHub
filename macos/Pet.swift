@@ -1,19 +1,49 @@
 import AppKit
+import Combine
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
 enum PetMood: Int, CaseIterable {
-    // The first five raw values are persisted in existing per-pet preferences.
+    // Persisted per pet and shared with the core. Never reorder these indices.
     case idle, working, waiting, done, celebrate, sleep, upgrade
-    var title: String { ["空闲", "进行中", "等待中", "完成", "庆祝", "睡眠", "升级"][rawValue] }
-    var defaultClip: Int { [0, 7, 6, 3, 4, 0, 4][rawValue] }
+    case thinking, reading, writing, executing, approval, failed, paused, cancelled
 
-    static func current(_ pose: UInt8, celebrating: Bool = false) -> PetMood {
+    var title: String {
+        ["空闲", "工作中", "等待回复", "本轮完成", "全部完成", "睡眠", "升级",
+         "思考规划", "阅读分析", "编写生成", "执行工具", "等待审批", "执行失败", "已暂停", "已取消"][rawValue]
+    }
+    var symbol: String {
+        ["sun.max.fill", "gearshape.fill", "bubble.left.fill", "checkmark.circle.fill", "sparkles",
+         "moon.fill", "arrow.up.circle.fill", "lightbulb.fill", "book.fill", "pencil", "terminal.fill",
+         "shield.fill", "exclamationmark.triangle.fill", "pause.circle.fill", "xmark.circle.fill"][rawValue]
+    }
+    var ink: Color {
+        switch self {
+        case .approval, .paused, .upgrade: return .honey
+        case .failed: return .coral
+        case .done, .celebrate: return .running
+        case .idle, .sleep, .cancelled: return .dim
+        default: return .sky
+        }
+    }
+    var defaultClip: Int { [0, 7, 6, 3, 4, 0, 4, 8, 8, 7, 7, 6, 5, 0, 0][rawValue] }
+    static let sequence: [PetMood] = [
+        .idle, .working, .thinking, .reading, .writing,
+        .executing, .waiting, .approval, .done, .celebrate,
+        .failed, .paused, .cancelled, .sleep, .upgrade
+    ]
+
+    static func current(_ pose: UInt8, reported: PetMood? = nil, celebrating: Bool = false) -> PetMood {
+        if let reported, [PetMood.failed, .paused, .cancelled].contains(reported) { return reported }
         switch pose {
-        case 1...3: return .working
-        case 4, 7: return .waiting
-        case 5: return celebrating ? .celebrate : .done
+        case 1...3:
+            if let reported, [PetMood.thinking, .reading, .writing, .executing].contains(reported) { return reported }
+            return .working
+        case 4: return .waiting
+        case 7: return .approval
+        case 5:
+            return celebrating && (reported == nil || reported == .celebrate) ? .celebrate : .done
         case 6: return .sleep
         default: return .idle
         }
@@ -36,10 +66,27 @@ enum PetMood: Int, CaseIterable {
     }
     private static var bindings = loadBindings()
 
+    // Copy explicit legacy choices once. Clearing one of the new bindings
+    // later must restore its own default, even if working is still customized.
+    static func migrated(_ values: [String: Int]) -> [String: Int] {
+        var result = values.filter { Int($0.key).flatMap(PetMood.init(rawValue:)) != nil && counts.indices.contains($0.value) }
+        if values["version"] == nil {
+            for state in [PetMood.thinking, .reading, .writing, .executing, .approval] {
+                let key = String(state.rawValue)
+                let parent: PetMood = state == .approval ? .waiting : .working
+                if result[key] == nil { result[key] = result[String(parent.rawValue)] }
+            }
+        }
+        result["version"] = 2
+        return result
+    }
+
     private static func loadBindings() -> [String: Int] {
         guard !CommandLine.arguments.contains("--smoke-test") else { return [:] }
-        return (UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:])
-            .filter { counts.indices.contains($0.value) }
+        let previous = UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:]
+        let updated = migrated(previous)
+        if !previous.isEmpty && previous != updated { UserDefaults.standard.set(updated, forKey: preferenceKey) }
+        return updated
     }
 
     static func syncCharacter(_ value: Int) {
@@ -134,8 +181,10 @@ enum PetMood: Int, CaseIterable {
     }
 
     static func assignment(_ mood: PetMood) -> Int? {
-        if image != nil || [PetMood.celebrate, .done, .sleep, .upgrade].contains(mood) { return selectedRow(mood) }
-        return bindings[String(mood.rawValue)]
+        if image == nil && [PetMood.idle, .working, .waiting, .approval].contains(mood) {
+            return bindings[String(mood.rawValue)]
+        }
+        return selectedRow(mood)
     }
     static func tile(_ image:CGImage,_ row:Int,_ tick:Int)->NSImage? {
         SheetFrames(image).tile(image, row, tick)
@@ -210,6 +259,7 @@ enum MotionPolicy: Equatable {
 /// pending request with the same badge count does, even in the same session.
 struct PetPlayback: Equatable {
     let pose: UInt8
+    let reported: PetMood?
     let cue: String
     let revision: UInt64
     let policy: MotionPolicy
@@ -217,6 +267,14 @@ struct PetPlayback: Equatable {
 
     init(_ pet: PetStatus, policy: MotionPolicy, muted: Bool) {
         pose = pet.pose
+        // Never infer success from the shared terminal pose alone if a
+        // previous-version snapshot has an explicit non-success outcome.
+        switch pet.state {
+        case "error": reported = .failed
+        case "paused": reported = .paused
+        case "cancelled": reported = .cancelled
+        default: reported = pet.mood.flatMap(PetMood.init(rawValue:))
+        }
         cue = pet.cue
         revision = pet.revision
         self.policy = policy
@@ -224,9 +282,8 @@ struct PetPlayback: Equatable {
     }
 
     func clip(after old: Self?, resuming: Bool = false) -> (pose: UInt8, frames: [UInt8]) {
-        // Only a confirmed completion from the core can trigger pose 5.
-        // Losing a connection or dismissing a running row must stay quiet.
-        let changed = pose != old?.pose || cue != old?.cue
+        // A task can change stages without changing its pose or request ID.
+        let changed = pose != old?.pose || reported != old?.reported || cue != old?.cue
         let alert = [4, 5, 7].contains(pose)
         let animate = (1...3).contains(pose) || (alert && !muted && !cue.isEmpty)
         // Resume an active loop after sleep, a theme/power change or showing
@@ -249,9 +306,8 @@ enum PetArtwork {
         return data
     }
 
-    static func image(_ pose: UInt8, _ frame: UInt8, celebrating: Bool = false) -> NSImage? {
-        let mood = PetMood.current(pose, celebrating: celebrating)
-        if let row = CompanionSheet.assignment(mood) {
+    static func image(_ pose: UInt8, _ frame: UInt8, mood: PetMood? = nil) -> NSImage? {
+        if let row = CompanionSheet.assignment(mood ?? PetMood.current(pose)) {
             return CompanionSheet.clip(row, tick: max(0, Int(frame) - 1))
         }
         return native(pose, frame)
@@ -285,6 +341,7 @@ enum PetArtwork {
 /// All frames are local to this small window; no hub reads or main HUD redraws.
 @MainActor final class PetPlayer: ObservableObject {
     @Published private(set) var image: NSImage?
+    @Published private(set) var mood = PetMood.idle
     @Published private(set) var badge = Snapshot.Badge(count: 0, waiting: false)
     @Published private(set) var policy: MotionPolicy = .normal
     private var sheetRevision = -1
@@ -320,7 +377,7 @@ enum PetArtwork {
     private func paint(_ pose: UInt8, _ frame: UInt8 = 0) {
         // Cache at most one 12-frame action, invalidated on any pose, skin
         // or policy change. Never re-rasterize a repeating cycle.
-        let next = frames[frame] ?? PetArtwork.image(pose, frame, celebrating: celebrating)
+        let next = frames[frame] ?? PetArtwork.image(pose, frame, mood: mood)
         if policy == .normal && frame != 0 { frames[frame] = next }
         image = next
         rendered &+= 1
@@ -336,7 +393,7 @@ enum PetArtwork {
         let clip = next.clip(after: playback, resuming: !active || changedSheet)
         let now = DispatchTime.now().uptimeNanoseconds
         // Consuming muted cues keeps old celebrations from replaying on settings changes.
-        let confirmed = next.pose == 5 && !next.cue.isEmpty
+        let confirmed = next.pose == 5 && (next.reported == nil || next.reported == .celebrate) && !next.cue.isEmpty
         let fresh = confirmed && next.cue != lastCompletion
         if confirmed { lastCompletion = next.cue }
         if !confirmed || policy != .normal || muted {
@@ -365,7 +422,7 @@ enum PetArtwork {
     }
 
     private func begin(_ next: PetPlayback, fallback: [UInt8]) {
-        let mood = PetMood.current(next.pose, celebrating: celebrating)
+        mood = PetMood.current(next.pose, reported: next.reported, celebrating: celebrating)
         let activeCue = (1...3).contains(next.pose) || next.pose == 0 || (!next.muted && !next.cue.isEmpty)
         if let row = CompanionSheet.assignment(mood), policy == .normal, activeCue {
             let count = CompanionSheet.frameCount(row)
@@ -413,6 +470,7 @@ enum PetArtwork {
         sleep?.cancel()
         sleep = nil
         sleeping = true
+        mood = .sleep
         let row = CompanionSheet.row(.sleep)
         if policy == .normal && CompanionSheet.animatedSleep && CompanionSheet.frameCount(row) > 1 {
             play(6, frames: Array(1...UInt8(CompanionSheet.frameCount(row))))
@@ -430,8 +488,36 @@ enum PetArtwork {
     }
 }
 
+private struct MoodTag: View {
+    let mood: PetMood
+    var pending = 0
+    var showCounts = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: mood.symbol).foregroundColor(mood.ink)
+            Text(mood.title).foregroundColor(.white)
+            if pending > 0 {
+                if showCounts {
+                    Text(pending > 99 ? "99+" : String(pending))
+                        .font(.system(size: 10, weight: .bold)).monospacedDigit()
+                        .foregroundColor(.onAccent).padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15)
+                        .background(mood.ink, in: Capsule())
+                } else {
+                    Circle().fill(mood.ink).frame(width: 6, height: 6)
+                }
+            }
+        }
+        .font(.system(size: 11, weight: .semibold)).lineLimit(1)
+        .padding(.horizontal, 8).frame(height: 21)
+        .background(Color.shell.opacity(0.92), in: Capsule())
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 @MainActor
 struct Companion: View {
+    static let size = NSSize(width: 120, height: 124)
     @ObservedObject var hub: HubState
     @ObservedObject var player: PetPlayer
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -446,33 +532,24 @@ struct Companion: View {
         let activity = IslandActivity(hub.snapshot)
         let badge = player.badge
         let animate = !reducedMotion && player.policy == .normal
-        let tint: Color = hub.snapshot.pet?.pose == 4 ? .sky : .honey
         let hint = activity.map { "查看 \($0.agent) · \($0.phase.label)" } ?? "查看会话"
-        // Leave the upper-right signal visible while the count changes.
-        return ZStack(alignment: .topLeading) {
+        let pending = badge.count > 0 && hub.snapshot.options.showCounts ? "，\(badge.count) 项待处理" : ""
+        return VStack(spacing: 2) {
             Image(nsImage: player.image ?? hub.icon).resizable().interpolation(.none).scaledToFit()
                 .frame(width: 96, height: 96)
                 .offset(y: lifted && animate ? -4 : 0)
                 .animation(animate ? .easeOut(duration: 0.15) : nil, value: lifted)
-            if badge.count > 0 && !hub.snapshot.options.showCounts {
-                Circle().fill(tint).frame(width: 10, height: 10)
-                    .overlay(Circle().strokeBorder(Color.onAccent, lineWidth: 1))
-            } else if badge.count > 0 {
-                Text(badge.count > 99 ? "99+" : String(badge.count))
-                    .font(.system(size: 12, weight: .bold)).monospacedDigit()
-                    .foregroundColor(.onAccent).padding(.horizontal, 6).frame(minWidth: 22, minHeight: 22)
-                    .background(tint, in: Capsule())
-            }
+            MoodTag(mood: player.mood, pending: badge.count, showCounts: hub.snapshot.options.showCounts)
         }
-        .frame(width: 102, height: 102)
+        .frame(width: Self.size.width, height: Self.size.height, alignment: .bottom)
         .overlay(DragSurface(click: { open(activity) }, moved: { player.wake(); hub.moveHUD(true) }))
         .onHover { inside in
             lifted = inside
             if inside { player.wake() }
         }
-        .help("点击\(hint)，拖动可移动桌宠")
+        .help("\(player.mood.title)\(pending) · 点击\(hint)，拖动可移动桌宠")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(hint))
+        .accessibilityLabel(Text("\(player.mood.title)\(pending)，\(hint)"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open(activity) }
     }
@@ -481,6 +558,7 @@ struct Companion: View {
 @MainActor
 private struct PetChoice<Artwork: View>: View {
     let title: String
+    var source: String? = nil
     let selected: Bool
     let action: () -> Void
     let artwork: (Bool) -> Artwork
@@ -493,8 +571,11 @@ private struct PetChoice<Artwork: View>: View {
                 artwork(hovering).frame(width: 53, height: 53)
                 Text(title).font(.caption.weight(.medium)).lineLimit(1)
                     .foregroundColor(selected ? .primary : .dim)
+                if let source {
+                    Text(source).font(.caption2).lineLimit(1).foregroundColor(.dim)
+                }
             }
-            .padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 81)
+            .padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: source == nil ? 81 : 96)
             .contentShape(outline)
             .background(selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(hovering ? 0.08 : 0.015), in: outline)
             .overlay(outline.strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: selected ? 2 : 0.75))
@@ -551,11 +632,37 @@ private struct ClipPreview: View {
 }
 
 @MainActor
+private struct MoodPicker: View {
+    @Binding var selection: PetMood
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 5), spacing: 5) {
+            ForEach(PetMood.sequence, id: \.self) { item in
+                let selected = selection == item
+                let rounded = RoundedRectangle(cornerRadius: 7, style: .continuous)
+                Button { selection = item } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: item.symbol).frame(width: 14).foregroundColor(item.ink)
+                        Text(item.title).lineLimit(1).minimumScaleFactor(0.9)
+                    }
+                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .frame(maxWidth: .infinity, minHeight: 27)
+                    .background(selected ? Color.accentColor.opacity(0.15) : Color.card, in: rounded)
+                    .overlay(rounded.strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                    .contentShape(rounded)
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityLabel(Text(item.title))
+            }
+        }
+    }
+}
+
+@MainActor
 private struct LivePetPreview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mood: PetMood
     @State private var cycle = true
-    private let sequence: [PetMood] = [.idle, .working, .waiting, .celebrate, .done, .sleep, .upgrade]
 
     init(initial: PetMood) {
         _mood = State(initialValue: initial)
@@ -572,15 +679,14 @@ private struct LivePetPreview: View {
                 if let row = CompanionSheet.selectedRow(mood) {
                     ClipPreview(index: row, playing: mood != .sleep || CompanionSheet.animatedSleep, sleeping: mood == .sleep)
                         .frame(width: 138, height: 138)
-                    Text(CompanionSheet.sheetNames[row]).font(.callout).foregroundColor(.dim)
                 } else if let still = PetArtwork.native(6, 0) {
                     Image(nsImage: still).resizable().interpolation(.none).scaledToFit().frame(width: 138, height: 138)
-                    Text("睡眠").font(.callout).foregroundColor(.dim)
                 }
+                MoodTag(mood: mood)
+                Text(CompanionSheet.selectedRow(mood).map { CompanionSheet.sheetNames[$0] } ?? "静态睡眠")
+                    .font(.callout).foregroundColor(.dim)
             }
-            Picker("模拟状态", selection: Binding(get: { mood }, set: { mood = $0; cycle = false })) {
-                ForEach(PetMood.allCases, id: \.self) { item in Text(item.title).tag(item) }
-            }.pickerStyle(.segmented).labelsHidden()
+            MoodPicker(selection: Binding(get: { mood }, set: { mood = $0; cycle = false }))
             HStack {
                 Toggle("自动演示", isOn: $cycle).toggleStyle(.switch)
                 Spacer()
@@ -589,6 +695,7 @@ private struct LivePetPreview: View {
         }.padding(20).frame(width: 506)
         .task(id: cycle) {
             guard cycle else { return }
+            let sequence = PetMood.sequence
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
                 mood = sequence[((sequence.firstIndex(of: mood) ?? 0) + 1) % sequence.count]
@@ -657,6 +764,7 @@ private struct CreatePet: View {
 
 @MainActor
 struct PetPreferences: View {
+    static let refresh = Notification.Name("AgentHub.refreshInstalledPets")
     @ObservedObject var hub: HubState
     private enum Modal: Int, Identifiable {
         case gallery, create, preview
@@ -719,6 +827,47 @@ struct PetPreferences: View {
         }
     }
 
+    private func transfer(importing: Bool) {
+        guard !exporting else { return }
+        let panel: NSSavePanel
+        if importing {
+            let open = NSOpenPanel()
+            open.title = "导入角色包"
+            open.allowsMultipleSelection = false
+            open.canChooseDirectories = false
+            open.resolvesAliases = false
+            panel = open
+        } else {
+            panel = NSSavePanel()
+            panel.title = "打包 Codex 角色"
+            panel.nameFieldStringValue = "AgentHub-Codex.agenthubpets"
+            panel.message = "将本机 Codex 角色保存为新文件，供其他设备导入。"
+        }
+        if let type = UTType(filenameExtension: "agenthubpets") { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK, let url = panel.url, url.isFileURL else { return }
+        notice = ""
+        errorText = ""
+        guard importing || !FileManager.default.fileExists(atPath: url.path) else {
+            errorText = "文件已存在，请换一个文件名。"
+            return
+        }
+        exporting = true
+        Task {
+            defer { exporting = false }
+            do {
+                let count = try await Task.detached(priority: .userInitiated) {
+                    try PetPacks.transfer(url, importing: importing)
+                }.value
+                if importing {
+                    notice = "已导入 \(count) 个角色，当前宠物保持不变。"
+                    update += 1
+                } else {
+                    notice = "已将 \(count) 个 Codex 角色保存到「\(url.lastPathComponent)」。"
+                }
+            } catch { errorText = error.localizedDescription }
+        }
+    }
+
     private func importSkin() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
@@ -735,24 +884,27 @@ struct PetPreferences: View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: true) {
                 LazyHStack(spacing: 10) {
-                    PetChoice(title: character, selected: selection == nil, action: { select(nil) }) { _ in
+                    PetChoice(title: character, source: "AgentHub", selected: selection == nil, action: { select(nil) }) { _ in
                         Image(nsImage: PetArtwork.native(0,0) ?? hub.icon)
                             .resizable().interpolation(.none).scaledToFit()
                     }.frame(width: 92).help("AgentHub 内置宠物")
                     ForEach(choices, id: \.path) { item in
-                        PetChoice(title: item.name, selected: selection == item.path, action: { select(item) }) { _ in
+                        PetChoice(title: item.name, source: item.source, selected: selection == item.path, action: { select(item) }) { _ in
                             PetThumbnail(path: item.path)
                         }.frame(width: 92).help(item.name + " · " + item.source)
                     }
                 }.padding(.bottom, 4)
-            }.frame(height: 89)
+            }.frame(height: 108)
             HStack(spacing: 8) {
                 Button { modal = .gallery } label: { Label("浏览宠物…", systemImage: "square.grid.2x2") }
                 Button { modal = .create } label: { Label("创建宠物…", systemImage: "square.and.pencil") }
                 Spacer(minLength: 0)
-                Menu("添加到…") {
-                    Button("AgentPet") { export("agentpet") }
-                    Button("Codex") { export("codex") }
+                Menu("导入与导出") {
+                    Button("打包 Codex 角色…") { transfer(importing: false) }
+                    Button("导入角色包…") { transfer(importing: true) }
+                    Divider()
+                    Button("添加到 AgentPet") { export("agentpet") }
+                    Button("添加到 Codex") { export("codex") }
                 }.fixedSize().disabled(exporting)
                 Button { update += 1 } label: { Image(systemName: "arrow.clockwise") }
                     .help("重新扫描本机的 AgentPet、Codex 和 AgentHub 宠物")
@@ -762,6 +914,7 @@ struct PetPreferences: View {
             if !errorText.isEmpty { Text(errorText).font(.callout).foregroundColor(.honey) }
         }
         .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+        .onReceive(NotificationCenter.default.publisher(for: Self.refresh)) { _ in update += 1 }
         .task(id: update) {
             guard !CommandLine.arguments.contains("--smoke-test") else { return }
             let pets = await Task.detached(priority: .utility) { PetPacks.discover() }.value
@@ -774,11 +927,9 @@ struct PetPreferences: View {
 
     private var animations: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("状态", selection: $mood) {
-                ForEach(PetMood.allCases, id: \.self) { item in Text(item.title).tag(item) }
-            }.pickerStyle(.segmented).labelsHidden()
+            MoodPicker(selection: $mood)
             HStack {
-                Text("悬停预览，点击为「\(mood.title)」指定动作。")
+                Text("悬停预览，点击为「\(mood.title)」单独指定动作。")
                     .font(.caption).foregroundColor(.dim)
                 Spacer()
                 Button("恢复此项") { CompanionSheet.bind(mood, to: nil); redraw() }

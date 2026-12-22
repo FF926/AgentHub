@@ -336,6 +336,8 @@ impl App {
                 self.error.clear();
                 if i == studio::CHOOSE_FILE {
                     self.pick_pet_sheet(true);
+                } else if matches!(i, studio::IMPORT_PACK | studio::EXPORT_CODEX) {
+                    self.pick_pet_pack(i == studio::IMPORT_PACK);
                 } else {
                     match studio::command(i) {
                         Ok(true)=>{self.pet_frame=None;self.refresh();}

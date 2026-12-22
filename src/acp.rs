@@ -306,6 +306,7 @@ fn permit(c: &Connection, p: &Value) -> Value {
 }
 fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> ResultA<Value> {
     let mut buffer = String::new();
+    let mut planning = false;
     let mut remaining_chars = 16384usize;
     let mut deadline = Instant::now() + Duration::from_secs(1200);
     let mut draw = Instant::now()
@@ -354,6 +355,7 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
                     continue;
                 }
             };
+            planning = false;
             bridge::update(
                 &c.id,
                 json!({"status":"running","summary":"已返回处理结果，等待客户端…","detail":buffer}),
@@ -367,7 +369,12 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
         deadline = Instant::now() + Duration::from_secs(1200);
         let u = &p["update"];
         match u["sessionUpdate"].as_str() {
+            Some("agent_thought_chunk" | "plan") if !planning => {
+                planning = true;
+                bridge::update(&c.id, json!({"petActivity":"thinking"}));
+            }
             Some("agent_message_chunk") if u["content"]["type"] == "text" => {
+                planning = false;
                 if let Some(t) = u["content"]["text"].as_str() {
                     if remaining_chars > 0 {
                         for ch in t.chars().take(remaining_chars) {
@@ -376,15 +383,25 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
                         }
                     }
                     if draw.elapsed() >= Duration::from_millis(140) {
-                        bridge::update(&c.id, json!({"summary":"正在回复…","detail":buffer}));
+                        bridge::update(
+                            &c.id,
+                            json!({"summary":"正在回复…","detail":buffer,"petActivity":"writing"}),
+                        );
                         draw = Instant::now();
                     }
                 }
             }
             Some("tool_call") => {
+                planning = false;
+                let phase = match u["kind"].as_str() {
+                    Some("read" | "search" | "fetch") => "reading",
+                    Some("edit" | "delete" | "move") => "writing",
+                    Some("think") => "thinking",
+                    _ => "executing",
+                };
                 bridge::update(
                     &c.id,
-                    json!({"summary":text(&u["title"],240).unwrap_or("正在调用工具")}),
+                    json!({"summary":text(&u["title"],240).unwrap_or("正在调用工具"), "petActivity":phase}),
                 );
             }
             Some("usage_update") if u["cost"]["currency"] == "USD" => {
@@ -436,11 +453,18 @@ fn run(
         id += 1;
         bridge::update(
             &c.id,
-            json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()),"status":"running","summary":"已连接，正在等待回复…","detail":""}),
+            json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()),"status":"running","summary":"已连接，正在等待回复…","detail":"","petActivity":"thinking"}),
         );
         w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
         bridge::chat(&c.id, "user", &message);
         let end = received(&w, c, &sid, id, agent)?;
+        if matches!(end["stopReason"].as_str(), Some("cancelled" | "canceled")) {
+            bridge::update(
+                &c.id,
+                json!({"status":"cancelled","summary":"本轮任务已取消","readonly":true}),
+            );
+            return Ok(());
+        }
         if end["stopReason"] != "end_turn" {
             return Err("本轮未正常完成，请在对应客户端核对。");
         }

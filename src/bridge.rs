@@ -177,7 +177,11 @@ fn invalidate(row: &mut Value) {
 fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     let change = delta.get("status").is_some() || delta.get("request").is_some();
     if change {
-        invalidate(row)
+        invalidate(row);
+        // Don't inherit a tool, cancellation or pause from the previous turn.
+        if let Some(map) = row.as_object_mut() {
+            map.remove("petActivity");
+        }
     }
     for (k, n) in [
         ("agent", 64),
@@ -191,6 +195,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("skipHint", 240),
         ("detail", 4096),
         ("status", 16),
+        ("petActivity", 16),
         ("sourceId", 256),
         ("sessionId", 128),
         ("identityHint", 240),
@@ -202,6 +207,17 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         if let Some(v) = delta[k].as_str() {
             row[k] = json!(short(v, n))
         }
+    }
+    match status(row) {
+        "paused" | "canceled" | "cancelled" | "aborted" | "interrupted" => {
+            row["petActivity"] = json!(if status(row) == "paused" {
+                "paused"
+            } else {
+                "cancelled"
+            });
+            row["status"] = json!("stale");
+        }
+        _ => {}
     }
     if !matches!(
         status(row),
@@ -1098,11 +1114,15 @@ pub fn execute(j: Value) -> Result<Value, String> {
         }
         let mut view = h.snapshot();
         let epoch = h.epoch;
-        h.alerts.decorate(&mut view, epoch);
-        h.completion.decorate(&mut view);
+        let outcome = h.alerts.decorate(&mut view, epoch);
+        h.completion.decorate(&mut view, outcome);
         navigation::decorate(&mut view);
         let action = view["pet"]["display"]["action"].as_u64().unwrap_or(0);
-        if (1..=3).contains(&action) && view["pet"]["pose"].as_u64().is_some_and(|v| v <= 3) {
+        if (1..=3).contains(&action)
+            && view["pet"]["pose"]
+                .as_u64()
+                .is_some_and(|v| (1..=3).contains(&v))
+        {
             view["pet"]["pose"] = json!(action);
         }
         view["notifications"] = crate::pet::skin::notifications();

@@ -20,6 +20,24 @@ pub extern "C" fn hub_pet_list() -> *mut c_char {
 }
 
 /// # Safety
+/// path must be a valid live C string or null. Release the result once with hub_free.
+#[no_mangle]
+pub unsafe extern "C" fn hub_pet_transfer(path: *const c_char, importing: u8) -> *mut c_char {
+    result(|| {
+        if path.is_null() || importing > 1 {
+            return json!({"error":"无效的角色包请求。"});
+        }
+        let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+            return json!({"error":"无效的角色包路径。"});
+        };
+        match super::transfer(std::path::Path::new(path), importing == 1) {
+            Ok(count) => json!({"count":count}),
+            Err(msg) => json!({"error":msg}),
+        }
+    })
+}
+
+/// # Safety
 /// Both text arguments are live C strings. The bytes are readable for count bytes
 /// until return. The caller frees the returned string once with hub_free.
 #[no_mangle]

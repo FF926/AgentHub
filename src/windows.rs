@@ -190,6 +190,7 @@ struct PetFrame {
     x: i32,
     y: i32,
     count: u64,
+    mood: usize,
     numbered: bool,
     sprite: (u8, u8),
     clip: Option<usize>,

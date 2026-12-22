@@ -115,7 +115,7 @@ impl Track {
     }
 }
 impl Stream {
-    pub(super) fn decorate(&mut self, view: &mut Value, epoch: u64) {
+    pub(super) fn decorate(&mut self, view: &mut Value, epoch: u64) -> Option<String> {
         let current = (view["demo"] == true, epoch);
         let resetting = self.epoch.is_some() && self.epoch != Some(current);
         if self.epoch != Some(current) {
@@ -125,9 +125,8 @@ impl Stream {
         let now = super::deadline_ms(std::time::Duration::ZERO);
         let mut prior = std::mem::take(&mut self.tracks);
         let mut out = Vec::new();
-        let Some(rows) = view["sessions"].as_array() else {
-            return;
-        };
+        let rows = view["sessions"].as_array()?;
+        let mut outcome = None;
         self.tracks.reserve(rows.len());
         for row in rows {
             let id = field(row, "id");
@@ -147,6 +146,19 @@ impl Stream {
                 }
             });
             let mut current = Track::sample(row, now);
+            // Reuse the same identity and epoch guards for silent pet cues.
+            // Never put a failure, pause or cancellation in the alert stream.
+            if !resetting
+                && outcome.is_none()
+                && super::activity::stop(row).is_some()
+                && prev.as_ref().is_some_and(|p| {
+                    matches!(p.stage, Stage::Working | Stage::Waiting)
+                        && current.stamp >= p.stamp
+                        && (p.turn.is_empty() || current.turn.is_empty() || p.turn == current.turn)
+                })
+            {
+                outcome = Some(id.to_owned());
+            }
             current.last_offer = prev.as_ref().and_then(|t| t.last_offer);
             if current.new_event(prev.as_ref()) && !(resetting && current.stage == Stage::Done) {
                 self.seq += 1;
@@ -169,6 +181,7 @@ impl Stream {
         }
         view["alertSeq"] = json!(self.seq);
         view["alerts"] = Value::Array(out);
+        outcome
     }
 }
 

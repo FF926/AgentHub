@@ -9,7 +9,10 @@ use std::{
 
 const PER_PAGE: usize = 4;
 pub(crate) const CHOOSE_FILE: usize = 41;
-const PREVIEW_ORDER: [usize; MOODS.len()] = [0, 1, 2, 4, 3, 5, 6];
+pub(crate) const EXPORT_CODEX: usize = 44;
+pub(crate) const IMPORT_PACK: usize = 45;
+const SELECT_MOOD: usize = 60;
+const PREVIEW_ORDER: [usize; MOODS.len()] = [0, 1, 7, 8, 9, 10, 2, 11, 3, 4, 12, 13, 14, 5, 6];
 const PREVIEW_STEP_MS: u128 = 2_000;
 
 fn preview_mood(elapsed: u128) -> Option<usize> {
@@ -26,6 +29,7 @@ struct Creator {
 #[derive(Default)]
 struct Studio {
     pets: Vec<packs::Pack>,
+    listing: Option<Receiver<Vec<packs::Pack>>>,
     page: usize,
     images: [Option<Vec<u8>>; PER_PAGE],
     pending: Option<Receiver<(usize, Vec<u8>)>>,
@@ -35,11 +39,108 @@ struct Studio {
     single: bool,
     creator: Option<Creator>,
     more: bool,
-    note: &'static str,
+    note: String,
+    failed: bool,
 }
-thread_local! {static LOCAL: RefCell<Studio> = RefCell::new(Studio::default());}
+struct Transfer {
+    importing: bool,
+    result: Receiver<Result<usize, &'static str>>,
+}
+thread_local! {
+    static LOCAL: RefCell<Studio> = RefCell::new(Studio::default());
+    // A transfer outlives the settings tab. Its result is collected when
+    // the user next visits, even if the window was closed mid-operation.
+    static TRANSFER: RefCell<Option<Transfer>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn transferring() -> bool {
+    TRANSFER.with(|job| job.borrow().is_some())
+}
+pub(crate) fn transfer(path: std::path::PathBuf, importing: bool) -> Result<(), &'static str> {
+    if transferring() {
+        return Err("角色包正在处理，请稍候。");
+    }
+    let (tx, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pet-transfer".into())
+        .spawn(move || {
+            let _ = tx.send(packs::transfer(&path, importing));
+        })
+        .map_err(|_| "无法启动角色包任务。")?;
+    TRANSFER.with(|job| *job.borrow_mut() = Some(Transfer { importing, result }));
+    LOCAL.with(|s| s.borrow_mut().note.clear());
+    Ok(())
+}
+fn poll_transfer() {
+    let Some((importing, result)) = TRANSFER.with(|job| {
+        let mut job = job.borrow_mut();
+        let pending = job.as_ref()?;
+        let result = match pending.result.try_recv() {
+            Ok(value) => value,
+            Err(mpsc::TryRecvError::Disconnected) => Err("角色包处理意外中止。"),
+            Err(mpsc::TryRecvError::Empty) => return None,
+        };
+        Some((job.take()?.importing, result))
+    }) else {
+        return;
+    };
+    // Rediscover only. Never replace the active sheet or its assignments,
+    // and do not discard a draft in case the user left the tools page.
+    LOCAL.with(|s| {
+        let mut state = s.borrow_mut();
+        state.failed = result.is_err();
+        state.note = match result {
+            Ok(n) if importing => format!("已导入 {n} 个角色，当前宠物保持不变。"),
+            Ok(n) => format!("已打包 {n} 个 Codex 角色。"),
+            Err(reason) => reason.to_owned(),
+        };
+        if importing && result.is_ok() {
+            state.rescan();
+        }
+    });
+}
+
+fn page_for_selection(pets: &[packs::Pack]) -> usize {
+    let selected = playback::selection().1;
+    pets.iter()
+        .position(|p| Some(&p.path) == selected.as_ref())
+        .map_or(0, |i| (i + 1) / PER_PAGE)
+}
 
 impl Studio {
+    // Discovery hashes whole atlases for deduplication, so keep it off the
+    // UI thread as well as decoding, importing and exporting.
+    fn rescan(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("pet-scan".into())
+            .spawn(move || {
+                let _ = tx.send(packs::discover());
+            })
+            .is_ok()
+        {
+            self.listing = Some(rx);
+        } else {
+            self.failed = true;
+            self.note = "无法读取宠物列表，请刷新。".into();
+        }
+    }
+    fn poll_list(&mut self) {
+        let Some(rx) = &self.listing else { return };
+        match rx.try_recv() {
+            Ok(pets) => {
+                self.pets = pets;
+                self.page = page_for_selection(&self.pets);
+                self.thumbnails();
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.failed = true;
+                self.note = "无法读取宠物列表，请刷新。".into();
+            }
+        }
+        self.listing = None;
+    }
     fn pages(&self) -> usize {
         (1 + self.pets.len()).div_ceil(PER_PAGE)
     }
@@ -84,18 +185,9 @@ pub(crate) fn open() {
             }
         }
     }
-    let pets = packs::discover();
-    let selected = playback::selection().1;
-    let page = pets
-        .iter()
-        .position(|p| Some(&p.path) == selected.as_ref())
-        .map_or(0, |i| (i + 1) / PER_PAGE);
-    let mut next = Studio {
-        pets,
-        page,
-        ..Default::default()
-    };
+    let mut next = Studio::default();
     next.thumbnails();
+    next.rescan();
     LOCAL.with(|s| *s.borrow_mut() = next);
 }
 
@@ -108,12 +200,18 @@ pub(crate) fn more() -> bool {
 pub(crate) fn needs_timer() -> bool {
     LOCAL.with(|s| {
         let state = s.borrow();
-        state.pending.is_some() || state.hover.is_some() || state.preview.is_some()
+        state.pending.is_some()
+            || state.listing.is_some()
+            || state.hover.is_some()
+            || state.preview.is_some()
+            || transferring()
     })
 }
 pub(crate) fn tick() {
+    poll_transfer();
     LOCAL.with(|s| {
         let mut state = s.borrow_mut();
+        state.poll_list();
         while let Some(rx) = &state.pending {
             match rx.try_recv() {
                 Ok((i, image)) => state.images[i] = Some(image),
@@ -215,17 +313,28 @@ fn export(target: &str) -> Result<&'static str, &'static str> {
 // Returns true only for changes affecting the current desktop artwork.
 pub(crate) fn command(index: usize) -> Result<bool, &'static str> {
     if index == 32 {
-        open();
+        LOCAL.with(|s| {
+            let mut state = s.borrow_mut();
+            if state.listing.is_none() {
+                state.note.clear();
+                state.rescan();
+            }
+        });
         return Ok(false);
     }
     if matches!(index, 34 | 35) {
         let note = export(if index == 34 { "agentpet" } else { "codex" })?;
-        LOCAL.with(|s| s.borrow_mut().note = note);
+        LOCAL.with(|s| {
+            let mut state = s.borrow_mut();
+            state.failed = false;
+            state.note = note.into();
+        });
         return Ok(false);
     }
     let changed = LOCAL.with(|s| {
         let mut state = s.borrow_mut();
-        state.note = "";
+        state.note.clear();
+        state.failed = false;
         state.hover = None;
         if !matches!(index, 30 | 37) {
             state.preview = None;
@@ -243,7 +352,9 @@ pub(crate) fn command(index: usize) -> Result<bool, &'static str> {
                 }
                 return Ok(true);
             }
-            10..=16 => state.mood = index - 10,
+            i if (SELECT_MOOD..SELECT_MOOD + MOODS.len()).contains(&i) => {
+                state.mood = i - SELECT_MOOD
+            }
             20..=29 => {
                 playback::assign(state.mood, (index != 29).then_some(index - 20))?;
                 return Ok(true);
@@ -384,7 +495,9 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             format!("{} · AgentHub", playback::builtin_name())
         };
         f.text(Area(275, 54, 159, 30), selected_name, 12, FAINT);
-        if state.pages() > 1 {
+        if state.listing.is_some() {
+            f.center(Area(436, 54, 118, 30), "正在读取…", 12, FAINT);
+        } else if state.pages() > 1 {
             if state.page > 0 {
                 f.button(Area(436, 55, 28, 26), "‹", WHITE, TILE, cmd(31));
             }
@@ -412,10 +525,14 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         f.fill(Area(190, 89, 452, 126), 13, TILE);
         for slot in 0..PER_PAGE {
             let i = state.page * PER_PAGE + slot;
-            let (title, selected) = if i == 0 {
-                (playback::builtin_name(), !has_sheet())
+            let (title, selected, source) = if i == 0 {
+                (playback::builtin_name(), !has_sheet(), "AgentHub")
             } else if let Some(p) = state.pets.get(i - 1) {
-                (p.name.as_str(), path.as_ref() == Some(&p.path))
+                (
+                    p.name.as_str(),
+                    path.as_ref() == Some(&p.path),
+                    p.source.as_str(),
+                )
             } else {
                 break;
             };
@@ -424,16 +541,22 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             card(f, a, selected);
             match &state.images[slot] {
                 Some(px) if !px.is_empty() => {
-                    f.ops.push(Op::Sprite(Area(x + 27, 99, 50, 50), px.clone()))
+                    f.ops.push(Op::Sprite(Area(x + 31, 98, 42, 42), px.clone()))
                 }
-                Some(_) => f.center(Area(x, 99, 104, 50), "图集无效", 12, RED),
-                None => f.center(Area(x, 99, 104, 50), "…", 14, FAINT),
+                Some(_) => f.center(Area(x, 98, 104, 40), "图集无效", 12, RED),
+                None => f.center(Area(x, 98, 104, 40), "…", 14, FAINT),
             }
             f.center(
-                Area(x + 4, 147, 96, 23),
+                Area(x + 4, 138, 96, 18),
                 label(title),
                 12,
                 if selected { WHITE } else { FAINT },
+            );
+            f.center(
+                Area(x + 4, 155, 96, 15),
+                source,
+                11,
+                if source == "Codex" { SKY } else { FAINT },
             );
             f.hit(a, cmd(slot));
         }
@@ -453,34 +576,39 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             BTN,
             cmd(36),
         );
-        f.text(Area(190, 224, 100, 26), "动画", -15, WHITE);
+        f.text(Area(190, 216, 100, 26), "状态动作", -15, WHITE);
         f.text(
-            Area(286, 224, 356, 26),
-            "悬停预览，单击为当前状态指定动作。",
+            Area(286, 216, 356, 26),
+            "先选择状态，再点击动作。悬停可预览。",
             12,
             FAINT,
         );
-        f.fill(Area(190, 254, 452, 205), 13, TILE);
-        f.fill(Area(199, 262, 434, 30), 8, BTN);
-        for (i, title) in MOODS.iter().enumerate() {
-            let a = Area(199 + i as i32 * 62, 264, 62, 26);
+        f.fill(Area(190, 243, 452, 221), 13, TILE);
+        f.fill(Area(199, 248, 434, 75), 8, BTN);
+        for (slot, i) in PREVIEW_ORDER.into_iter().enumerate() {
+            let a = Area(
+                201 + (slot % 5) as i32 * 86,
+                250 + (slot / 5) as i32 * 24,
+                86,
+                23,
+            );
             let selected = state.mood == i;
             if selected {
                 f.fill(a, 7, PRIMARY);
             }
             f.center(
                 a,
-                *title,
+                MOODS[i],
                 if selected { -13 } else { 13 },
                 if selected { ON_PRIMARY } else { FAINT },
             );
-            f.hit(a, cmd(i + 10));
+            f.hit(a, cmd(i + SELECT_MOOD));
         }
         for (slot, row) in (0..9).filter(|&r| playback::frame_count(r) > 0).enumerate() {
             let x = 199 + (slot % 5) as i32 * 88;
-            let y = 300 + (slot / 5) as i32 * 78;
+            let y = 329 + (slot / 5) as i32 * 66;
             let selected = !playback::native_sleep(state.mood) && playback::clip(state.mood) == row;
-            let a = Area(x, y, 82, 72);
+            let a = Area(x, y, 82, 61);
             card(f, a, selected);
             let hover_period = if state.mood == 5 { 500 } else { 125 };
             let frame = state
@@ -491,16 +619,16 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
                         as u8
                         + 1
                 });
-            f.clip(Area(x + 18, y + 3, 46, 46), row, frame);
+            f.clip(Area(x + 21, y + 1, 40, 40), row, frame);
             f.center(
-                Area(x, y + 48, 82, 20),
+                Area(x, y + 40, 82, 19),
                 playback::SHEET_ACTIONS[row],
                 12,
                 if selected { WHITE } else { FAINT },
             );
             f.hit(a, cmd(20 + row));
         }
-        f.button(Area(551, 396, 82, 32), "还原动作", SKY, BTN, cmd(29));
+        f.button(Area(551, 409, 82, 32), "还原动作", SKY, BTN, cmd(29));
         f.button(
             Area(190, 481, 100, 34),
             if state.preview.is_some() && !state.single {
@@ -532,14 +660,27 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             f.clip(preview_area, row, frame);
             playback::SHEET_ACTIONS[row]
         };
-        let message = if elapsed.is_some() {
-            format!("{}  ·  {}    本地预览", MOODS[mood], action)
-        } else if !state.note.is_empty() {
-            state.note.into()
+        if !state.note.is_empty() && elapsed.is_none() {
+            f.text(
+                Area(375, 470, 267, 24),
+                state.note.clone(),
+                12,
+                if state.failed { RED } else { FAINT },
+            );
         } else {
-            "依次预览七种状态，不发送通知。".into()
-        };
-        f.text(Area(375, 470, 267, 24), message, 12, FAINT);
+            playback::badge(f, 375, 473, mood);
+            let suffix = if elapsed.is_some() {
+                "  ·  本地预览"
+            } else {
+                ""
+            };
+            f.text(
+                Area(400, 470, 242, 24),
+                format!("{}  ·  {}{}", MOODS[mood], action, suffix),
+                13,
+                WHITE,
+            );
+        }
         let direct = if state.single && state.preview.is_some() {
             "停止播放".to_string()
         } else {
@@ -551,6 +692,24 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
 
 pub(crate) fn tools(f: &mut Frame) {
     f.button(Area(194, 55, 120, 28), "‹ 返回宠物", SKY, TILE, cmd(36));
+    if transferring() {
+        f.center(Area(323, 55, 315, 28), "正在处理角色包…", 13, FAINT);
+    } else {
+        f.button(
+            Area(323, 55, 160, 28),
+            "打包 Codex 角色",
+            WHITE,
+            TILE,
+            cmd(EXPORT_CODEX),
+        );
+        f.button(
+            Area(492, 55, 146, 28),
+            "导入角色包",
+            WHITE,
+            TILE,
+            cmd(IMPORT_PACK),
+        );
+    }
     f.button(
         Area(194, 462, 214, 32),
         "导出 AgentPet",
@@ -559,12 +718,52 @@ pub(crate) fn tools(f: &mut Frame) {
         cmd(34),
     );
     f.button(Area(420, 462, 218, 32), "导出 Codex", WHITE, TILE, cmd(35));
-    LOCAL.with(|s| f.text(Area(194, 500, 442, 26), s.borrow().note, 13, MINT));
+    LOCAL.with(|s| {
+        let state = s.borrow();
+        f.text(
+            Area(194, 500, 442, 26),
+            state.note.clone(),
+            13,
+            if state.failed { RED } else { MINT },
+        );
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transfer_keeps_selection_and_disables_duplicate_commands() {
+        close();
+        let (tx, result) = mpsc::channel();
+        TRANSFER.with(|t| {
+            *t.borrow_mut() = Some(Transfer {
+                importing: false,
+                result,
+            })
+        });
+        assert!(needs_timer());
+        let mut f = Frame::with_size(96, 664, 562, Area(0, 0, 1, 1), None);
+        tools(&mut f);
+        for i in [EXPORT_CODEX, IMPORT_PACK] {
+            assert!(!f.hits.iter().any(|(_, c)| *c == cmd(i)));
+        }
+        let before = playback::selection();
+        assert_eq!(command(SELECT_MOOD + 11), Ok(false));
+        tx.send(Ok(10)).unwrap();
+        tick();
+        assert!(!needs_timer());
+        assert_eq!(playback::selection(), before);
+        LOCAL.with(|s| {
+            assert_eq!(s.borrow().mood, 11);
+            assert!(s.borrow().note.contains("10"));
+        });
+        tools(&mut f);
+        for i in [EXPORT_CODEX, IMPORT_PACK] {
+            assert!(f.hits.iter().any(|(_, c)| *c == cmd(i)));
+        }
+        close();
+    }
     #[test]
     fn clip_grid_and_tabs_remain_individually_clickable() {
         close();
@@ -572,7 +771,10 @@ mod tests {
         for dpi in [72, 96, 144, 192] {
             let mut f = Frame::with_size(dpi, 664, 562, Area(0, 0, 1, 1), None);
             paint(&mut f, true, true);
-            for action in (10..17).chain(20..31).chain([0, 32, 36, 37, 40]) {
+            for action in (SELECT_MOOD..SELECT_MOOD + MOODS.len())
+                .chain(20..31)
+                .chain([0, 32, 36, 37, 40])
+            {
                 let (a, _) = f.hits.iter().find(|(_, c)| *c == cmd(action)).unwrap();
                 let hit = f
                     .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
@@ -583,22 +785,22 @@ mod tests {
         close();
     }
     #[test]
-    fn preview_visits_all_seven_states_and_new_tabs_select_independently() {
+    fn preview_visits_all_states_and_new_tabs_select_independently() {
         let mut visited = std::collections::HashSet::new();
-        for slot in 0..7 {
+        for slot in 0..MOODS.len() as u128 {
             let mood = preview_mood(slot * PREVIEW_STEP_MS).unwrap();
             assert!(visited.insert(mood));
-            assert_eq!(command(10 + mood), Ok(false));
+            assert_eq!(command(SELECT_MOOD + mood), Ok(false));
             assert_eq!(LOCAL.with(|s| s.borrow().mood), mood);
         }
-        assert_eq!(preview_mood(13_999), Some(6));
-        assert_eq!(preview_mood(14_000), None);
+        assert_eq!(preview_mood(29_999), Some(6));
+        assert_eq!(preview_mood(30_000), None);
         close();
     }
     #[test]
     fn selected_mood_plays_locally_without_starting_the_full_sequence() {
         close();
-        assert_eq!(command(16), Ok(false));
+        assert_eq!(command(SELECT_MOOD + 6), Ok(false));
         assert_eq!(command(37), Ok(false));
         LOCAL.with(|s| {
             let state = s.borrow();

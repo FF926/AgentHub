@@ -29,6 +29,7 @@ pub(super) struct Record {
     cwd: String,
     status: &'static str,
     summary: &'static str,
+    pet_activity: &'static str,
     plan: (usize, usize),
     updated: u64,
     tokens: u64,
@@ -204,6 +205,21 @@ impl Record {
             }
         };
         if let Some((status, summary)) = activity {
+            // Only these fixed provider labels reach this point, before the
+            // timeline replaces the preview with any user or assistant text.
+            self.pet_activity = match summary {
+                "已开始新一轮任务"
+                | "已收到新消息"
+                | "正在更新计划"
+                | "正在规划"
+                | "已收到工具结果" => "thinking",
+                "正在查阅项目文件" | "正在检索资料" => "reading",
+                "已请求修改文件" | "已收到助手消息" => "writing",
+                "已请求运行命令" | "正在调用工具" => "executing",
+                "本轮任务已中止" => "cancelled",
+                "本轮任务已暂停" => "paused",
+                _ => "",
+            };
             self.status = status;
             self.summary = summary;
             self.updated = at;
@@ -322,14 +338,27 @@ impl Record {
                     Some(("error", "本轮执行失败，排队消息未发送"))
                 } else if matches!(
                     p["status"].as_str(),
-                    Some("interrupted" | "cancelled" | "aborted")
+                    Some("interrupted" | "cancelled" | "canceled" | "aborted")
                 ) {
                     Some(("stale", "本轮任务已中止"))
+                } else if p["status"] == "paused" {
+                    Some(("stale", "本轮任务已暂停"))
                 } else {
                     Some(("done", "本轮任务已完成"))
                 }
             }
-            ("event_msg", "turn_aborted" | "task_cancelled") => Some(("stale", "本轮任务已中止")),
+            (
+                "event_msg",
+                "turn_aborted" | "task_cancelled" | "turn_cancelled" | "task_canceled"
+                | "turn_canceled",
+            ) => Some(("stale", "本轮任务已中止")),
+            ("event_msg", "turn_paused" | "task_paused") => Some(("stale", "本轮任务已暂停")),
+            ("event_msg", "turn_resumed" | "task_resumed") => Some(("running", "正在规划")),
+            ("response_item", "reasoning") | ("event_msg", "agent_reasoning")
+                if self.status == "running" && !self.maintenance =>
+            {
+                Some(("running", "正在规划"))
+            }
             ("event_msg", "error" | "task_failed") => {
                 Some(("error", "任务出现错误，详情请查看原窗口"))
             }
@@ -365,7 +394,10 @@ impl Record {
                         "正在更新计划"
                     }
                     Some("exec_command" | "shell" | "shell_command") => "已请求运行命令",
-                    Some("apply_patch") => "已请求修改文件",
+                    Some("apply_patch" | "write_file" | "edit_file") => "已请求修改文件",
+                    Some("read_file" | "list_dir" | "grep_files" | "view_image" | "web_search") => {
+                        "正在查阅项目文件"
+                    }
                     Some("request_user_input") => {
                         return Some(("stale", "发现提问记录，请在原窗口确认"))
                     }
@@ -434,11 +466,19 @@ impl Record {
                             return Some(("stale", "发现提问记录，请在原窗口确认"))
                         }
                         Some("Bash") => "已请求运行命令",
-                        Some("Read" | "Grep" | "Glob") => "正在查阅项目文件",
-                        Some("Edit" | "Write") => "已请求修改文件",
+                        Some("Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch") => {
+                            "正在查阅项目文件"
+                        }
+                        Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit") => "已请求修改文件",
                         _ => "正在调用工具",
                     };
                     return Some(("running", line));
+                }
+                if parts
+                    .last()
+                    .is_some_and(|p| p["type"] == "thinking" || p["type"] == "redacted_thinking")
+                {
+                    return Some(("running", "正在规划"));
                 }
                 Some(("running", "已收到助手消息"))
             }
@@ -531,6 +571,9 @@ impl Record {
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
         row["title"] = json!(self.title.text());
         row["turnId"] = json!(self.turn_id);
+        if !self.pet_activity.is_empty() && !self.maintenance && status == self.status {
+            row["petActivity"] = json!(self.pet_activity);
+        }
         row["lastUser"] = json!(self.preview.user);
         row["lastAssistant"] = json!(self.preview.assistant);
         if source == Source::Codex {
@@ -562,6 +605,67 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pet_activity_uses_typed_events_and_never_keeps_reasoning_or_arguments() {
+        let mut record = Record::default();
+        record.line(
+            Source::Codex,
+            br#"{"type":"session_meta","payload":{"id":"thread"}}"#,
+            1,
+            false,
+        );
+        for (ty, payload, phase) in [
+            ("event_msg", json!({"type":"task_started"}), "thinking"),
+            (
+                "response_item",
+                json!({"type":"function_call","name":"read_file","arguments":"private"}),
+                "reading",
+            ),
+            (
+                "response_item",
+                json!({"type":"custom_tool_call","name":"apply_patch"}),
+                "writing",
+            ),
+            (
+                "response_item",
+                json!({"type":"function_call","name":"exec_command"}),
+                "executing",
+            ),
+            (
+                "response_item",
+                json!({"type":"reasoning","text":"private"}),
+                "thinking",
+            ),
+            ("event_msg", json!({"type":"turn_paused"}), "paused"),
+            ("event_msg", json!({"type":"turn_resumed"}), "thinking"),
+            ("event_msg", json!({"type":"turn_aborted"}), "cancelled"),
+        ] {
+            record.line(
+                Source::Codex,
+                json!({"type":ty,"payload":payload}).to_string().as_bytes(),
+                10,
+                false,
+            );
+            let row = record.snapshot(Source::Codex, 10).unwrap().1;
+            assert_eq!(row["petActivity"], phase);
+            assert!(!row.to_string().contains("private"));
+        }
+        let mut record = Record::default();
+        for (name, phase) in [
+            ("Read", "reading"),
+            ("Edit", "writing"),
+            ("Bash", "executing"),
+            ("TodoWrite", "thinking"),
+        ] {
+            let line = json!({"sessionId":"test","type":"assistant","message":{"content":[{"type":"tool_use","name":name}]}});
+            record.line(Source::Claude, line.to_string().as_bytes(), 10, false);
+            assert_eq!(
+                record.snapshot(Source::Claude, 10).unwrap().1["petActivity"],
+                phase
+            );
+        }
+    }
 
     #[test]
     fn claude_session_cost_is_never_added_twice() {

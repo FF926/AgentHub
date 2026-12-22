@@ -288,6 +288,7 @@ struct Session {
     tokens: u64,
     cost: Option<f64>,
     status: &'static str,
+    pet_activity: &'static str,
 }
 impl Session {
     fn prompt(&mut self, body: &str) {
@@ -367,6 +368,9 @@ impl Session {
         let mut v = json!({"agent":agent,"sourceId":key,"project":project,"title":self.title,"lastUser":self.last_user,"cwd":cwd,"status":status,"summary":summary,
             "tokens":self.tokens,"updated":self.time,"readonly":true,
             "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
+        if !self.pet_activity.is_empty() && status == self.status {
+            v["petActivity"] = json!(self.pet_activity);
+        }
         if let Some(cost) = self.cost {
             v["costUsd"] = json!(cost);
         }
@@ -525,7 +529,18 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
             }
             if found.insert(id.to_owned()) {
                 row.time = row.time.max(sec(s.n(2))).max(sec(s.n(4)));
-                row.status = if !s.text(5).is_empty() {
+                row.pet_activity = match s.text(3) {
+                    "tool-calls" | "tool_calls" | "tool_use" => "executing",
+                    "thinking" | "reasoning" => "thinking",
+                    "streaming" => "writing",
+                    "cancelled" | "canceled" | "aborted" | "interrupted" => "cancelled",
+                    "paused" => "paused",
+                    _ if role == "user" => "thinking",
+                    _ => "",
+                };
+                row.status = if matches!(row.pet_activity, "paused" | "cancelled") {
+                    "stale"
+                } else if !s.text(5).is_empty() {
                     "error"
                 } else if role == "user"
                     || matches!(
@@ -659,14 +674,32 @@ fn transcript_row(
         }
         row.antigravity_card(&v);
         match v["type"].as_str() {
-            Some("USER_INPUT") if v["source"] != "SYSTEM" => row.status = "running",
-            Some("TOOL_RESPONSE" | "GENERIC") => row.status = "running",
+            Some("USER_INPUT") if v["source"] != "SYSTEM" => {
+                row.status = "running";
+                row.pet_activity = "thinking";
+            }
+            Some("TOOL_RESPONSE" | "GENERIC") => {
+                row.status = "running";
+                row.pet_activity = if v["type"] == "TOOL_RESPONSE" {
+                    "thinking"
+                } else {
+                    ""
+                };
+            }
             Some("PLANNER_RESPONSE") => {
                 let tools = v["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+                row.pet_activity = match v["status"].as_str() {
+                    Some("CANCELED" | "CANCELLED") => "cancelled",
+                    Some("PAUSED") => "paused",
+                    _ if tools => "executing",
+                    Some("STREAMING") => "writing",
+                    Some("IN_PROGRESS" | "THINKING") => "thinking",
+                    _ => "",
+                };
                 row.status = match v["status"].as_str() {
                     Some("DONE") if !tools => "done",
                     Some("ERROR") => "error",
-                    Some("CANCELED") => "stale",
+                    Some("CANCELED" | "CANCELLED" | "PAUSED") => "stale",
                     _ => "running",
                 };
                 let count = [
