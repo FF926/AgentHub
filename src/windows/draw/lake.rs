@@ -194,39 +194,38 @@ pub(super) fn paint(surf: &mut Surface<'_>, r: RECT, _dpi: i32) {
     if custom(0) {
         STORE.with(|s| {
             if let Some(data) = &s.borrow().images[COVER.slot] {
-                draw(surf, r, Some(data), COVER, r.bottom);
+                draw(surf, r, data, COVER, r.bottom);
             }
         });
     } else if let Some(data) = PHOTO.get_or_init(|| decode(LAKE, COVER)) {
-        draw(surf, r, Some(data), COVER, r.bottom);
+        draw(surf, r, data, COVER, r.bottom);
     }
 }
 
 pub(super) fn glass(surf: &mut Surface<'_>, r: RECT, end: i32) {
     let strength = crate::windows::preferences::glass_strength();
     STORE.with(|s| {
-        draw(surf, r, s.borrow_mut().photo(strength), GLASS, end);
+        // With no custom image the neutral fill already covers this area.
+        // The compositor supplies all the colour from behind the window.
+        if let Some(pixels) = s.borrow_mut().photo(strength) {
+            draw(surf, r, pixels, GLASS, end);
+        }
     });
 }
 
-fn draw(surf: &mut Surface<'_>, r: RECT, data: Option<&[u32]>, f: Format, end: i32) {
+fn draw(surf: &mut Surface<'_>, r: RECT, pixels: &[u32], f: Format, end: i32) {
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
     let scale = (f.width as f32 / w as f32).min(f.height as f32 / h as f32);
     let crop_x = (f.width as f32 - w as f32 * scale) / 2.;
     let crop_y = (f.height as f32 - h as f32 * scale) / 2.;
     let base = themed(BASE);
-    let navy = f.slot == GLASS.slot && super::CUSTOM.get()[0].is_none();
     let smooth = |x: f32| { let t = x.clamp(0., 1.); t * t * (3. - 2. * t) };
     for y in r.top.max(0)..r.bottom.min(surf.h).min(end) {
         let v = (y - r.top) as f32 / (h - 1).max(1) as f32;
         let fade = if end < r.bottom {
             1. - smooth((y - r.top) as f32 / (end - r.top - 1).max(1) as f32)
         } else { 1. };
-        let tint = if navy {
-            let top = blend(0x132031, base, smooth(v / 0.48));
-            blend(base, blend(top, 0x0a0b0e, smooth((v - 0.48) / 0.52)), fade)
-        } else { base };
         let sy = ((y - r.top) as f32 * scale + crop_y) as usize;
         // A white picture must not wash out the title, buttons or glyphs.
         let opacity = if f.slot == GLASS.slot {
@@ -237,11 +236,9 @@ fn draw(surf: &mut Surface<'_>, r: RECT, data: Option<&[u32]>, f: Format, end: i
         for x in r.left.max(0)..r.right.min(surf.w) {
             let dst = &mut surf.data[(y * surf.w + x) as usize];
             if *dst != base { continue; }
-            *dst = if let Some(pixels) = data {
-                let sx = ((x - r.left) as f32 * scale + crop_x) as usize;
-                let photo = pixels[sy.min(f.height - 1) * f.width + sx.min(f.width - 1)] & 0xffffff;
-                blend(tint, photo, opacity)
-            } else { tint };
+            let sx = ((x - r.left) as f32 * scale + crop_x) as usize;
+            let photo = pixels[sy.min(f.height - 1) * f.width + sx.min(f.width - 1)] & 0xffffff;
+            *dst = blend(base, photo, opacity);
         }
     }
 }

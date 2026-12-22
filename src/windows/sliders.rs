@@ -136,7 +136,7 @@ impl Slider {
             Self::Channel(_, 16) => 0xed6868,
             Self::Channel(_, 8) => 0x35bc84,
             Self::Channel(_, 0) => 0x4c99ff,
-            _ => SKY,
+            _ => draw::control_accent(),
         };
         f.fill(Area(start, cy - 2, length, 4), 2, mix(TILE, FAINT, 0.28));
         if amount > 0 {

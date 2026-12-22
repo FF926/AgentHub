@@ -146,20 +146,25 @@ impl Panel {
         let Some((start, origin)) = self.transition else {
             return end;
         };
-        let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.;
-        let t = f64::from(ms) / if self.open { 208. } else { 158. };
+        // A short reversal should take a fraction of a full journey. Scaling
+        // by sqrt(distance) keeps acceleration bounded even near an endpoint.
+        let travel = f64::from(end - origin);
+        let duration = if self.open { 0.220 } else { 0.160 };
+        let t = now.saturating_duration_since(start).as_secs_f64()
+            / (duration * travel.abs().sqrt());
         if t >= 1. {
             self.transition = None;
             self.presented = end;
             return end;
         }
-        // Zero velocity at both ends. Opening peaks slightly earlier than closing.
+        // Enter quickly, then settle with zero velocity and acceleration.
+        // A symmetric exit keeps the content legible as it starts to fold.
         let eased = if self.open {
-            1. - (1. - t).powi(3) * (1. + 3. * t)
+            1. - (1. - t).powi(4) * (1. + 4. * t)
         } else {
             t * t * (3. - 2. * t)
         };
-        self.presented = (f64::from(origin) + f64::from(end - origin) * eased) as f32;
+        self.presented = (f64::from(origin) + travel * eased) as f32;
         self.presented
     }
 }
@@ -302,6 +307,27 @@ mod tests {
         panel.target(at(288), false, true);
         assert_eq!(panel.position(at(288)), next);
         assert_eq!(panel.position(at(599)), 0.);
+        assert!(!panel.moving());
+    }
+
+    #[test]
+    fn panel_settles_early_and_shortens_partial_reversals() {
+        let mut panel = Panel::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        panel.target(start, false, false);
+        panel.target(start, true, true);
+        assert!((0.80..0.83).contains(&panel.position(at(110))));
+        assert_eq!(panel.position(at(220)), 1.);
+        assert!(!panel.moving());
+        panel.target(at(220), false, true);
+        let last = panel.position(at(260));
+        panel.target(at(262), true, true);
+        assert_eq!(panel.position(at(262)), last);
+        assert_eq!(panel.position(at(350)), 1.);
+        assert!(!panel.moving());
+        panel.target(at(350), false, true);
+        assert_eq!(panel.position(at(510)), 0.);
         assert!(!panel.moving());
     }
 

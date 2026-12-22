@@ -29,7 +29,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x101f26)
         case .porcelain: return Color(rgb: 0xf6f9fe)
         case .dusk: return Color(rgb: 0x22212d)
-        case .obsidian: return Color(rgb: 0x111620)
+        case .obsidian: return Color(rgb: 0x0d0d0e)
         }
     }
     var base: Color {
@@ -38,7 +38,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x0c171e)
         case .porcelain: return Color(rgb: 0xffffff)
         case .dusk: return Color(rgb: 0x191920)
-        case .obsidian: return Color(rgb: 0x0a0b0e)
+        case .obsidian: return Color(rgb: 0x0d0d0e)
         }
     }
     var send: Color {
@@ -66,8 +66,15 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     }
     var ink: Color {
         if let c = Palette.read(self,"ink") { return Color(nsColor:c) }
-        if self == .obsidian && customBase == nil { return Color(rgb: 0xf4f6fc) }
+        if self == .obsidian && customBase == nil { return Color(rgb: 0xf5f5f6) }
         return scheme == .light ? .black : .white
+    }
+    var controlTint: Color {
+        if let c = Palette.read(self, "button") { return Color(nsColor: c) }
+        return self == .obsidian ? Color.primary.opacity(0.74) : .accentColor
+    }
+    var settingsFill: Color {
+        self == .obsidian ? Color.primary.opacity(0.042) : .card
     }
 
     /// This is bundled decorative artwork. Never fetch session attachments
@@ -86,12 +93,13 @@ private struct GlassMaterial: NSViewRepresentable {
     let light: Bool
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView(frame: .zero)
-        view.material = .popover
         view.blendingMode = .behindWindow
         view.state = .active
         return view
     }
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        let material: NSVisualEffectView.Material = light ? .popover : .hudWindow
+        if view.material != material { view.material = material }
         let name: NSAppearance.Name = light ? .aqua : .darkAqua
         if view.appearance?.name != name { view.appearance = NSAppearance(named: name) }
     }
@@ -116,27 +124,26 @@ private struct BlackGlass: View {
     @AppStorage("glassStrength") private var strength = 1.0
     @Environment(\.materialAlpha) private var alpha
     let compact: Bool
+    let swatch: Bool
 
-    init(compact: Bool = false) { self.compact = compact }
+    init(compact: Bool = false, swatch: Bool = false) {
+        self.compact = compact
+        self.swatch = swatch
+    }
 
-    // The OS controls the live blur kernel. Blend the material with a navy
-    // veil instead of making the whole NSPanel (and its text) translucent.
+    // Leave the live blur at full coverage. Fading the NSVisualEffectView
+    // itself makes sharp text behind the window bleed through the blur.
     var body: some View {
         let amount = opaque ? 0 : min(2, max(0, strength))
         let theme = HubTheme.obsidian
         let custom = theme.customBase
-        let top = custom ?? Color(rgb: 0x101927)
-        let middle = custom ?? theme.backdrop
-        let bottom = custom ?? theme.base
-        let tint = 1 - amount * (compact ? 0.135 : 0.16)
-        let imageAlpha = opaque ? 0.08 : 0.22
+        let live = !swatch && amount > 0
+        let tint = live ? (custom ?? Color.black) : theme.backdrop
+        let transmission = live ? amount * (compact ? 0.25 : 0.30) : 0
+        let density = opaque || swatch ? 1 : alpha * (1 - transmission)
         ZStack {
-            if amount > 0 { GlassMaterial(light: theme.scheme == .light) }
-            LinearGradient(stops: [
-                .init(color: top.opacity(tint), location: 0),
-                .init(color: middle.opacity(tint), location: 0.48),
-                .init(color: bottom.opacity(min(1, tint + 0.06 * amount)), location: 1)
-            ], startPoint: .top, endPoint: .bottom)
+            if live { GlassMaterial(light: theme.scheme == .light) }
+            tint.opacity(density)
             if let image = pictures.pictures[.obsidian] {
                 GeometryReader { geo in
                     let radius: CGFloat = (compact ? 9 : 20) * CGFloat(amount)
@@ -144,15 +151,10 @@ private struct BlackGlass: View {
                         .frame(width: geo.size.width + radius * 4, height: geo.size.height + radius * 4)
                         .clipped().blur(radius: radius)
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped().opacity(imageAlpha)
+                        .clipped().opacity(opaque ? 0.08 : 0.22)
                 }
             }
-            if custom == nil {
-                LinearGradient(colors: [Color(rgb: 0x509ac7).opacity(0.035), .clear, .black.opacity(0.15)],
-                               startPoint: .top, endPoint: .bottom)
-            }
         }
-        .opacity(opaque ? 1 : alpha)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -238,8 +240,11 @@ struct ThemeChoices: View {
         let chosen = hub.theme == theme
         let tile = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button { hub.chooseTheme(theme) } label: {
-            HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0)
-                .frame(maxWidth: .infinity).frame(height: 78)
+            Group {
+                if theme == .obsidian { BlackGlass(swatch: true) }
+                else { HubSurface(theme: theme, coverHeight: theme == .lake ? 78 : 0) }
+            }
+                .frame(maxWidth: .infinity).frame(height: hub.theme == .obsidian ? 48 : 78)
                 .overlay(alignment: .bottomLeading) {
                     HStack(spacing: 4) {
                         Text(theme.name).font(.system(size: 14, weight: .semibold))
@@ -248,8 +253,8 @@ struct ThemeChoices: View {
                     }.foregroundColor(theme.ink).padding(10)
                 }
                 .clipShape(tile)
-                .overlay(tile.strokeBorder(chosen ? Color.blue : Color.primary.opacity(0.12),
-                                           lineWidth: chosen ? 2 : 1))
+                .overlay(tile.strokeBorder(chosen ? hub.theme.controlTint : Color.primary.opacity(0.13),
+                                           lineWidth: chosen ? 1.5 : 0.75))
                 .contentShape(tile)
         }
         .buttonStyle(.plain)
@@ -351,6 +356,7 @@ enum Palette {
 /// Keep the readout outside the track so dragging never shifts its endpoints.
 /// Only fixed presets have tick marks. Fine controls snap in the binding.
 struct SettingSlider: View {
+    @Environment(\.hubButton) private var accent
     let title: String
     @Binding var value: Double
     let limits: ClosedRange<Double>
@@ -376,7 +382,8 @@ struct SettingSlider: View {
                     Slider(value: position, in: limits)
                 }
             }
-            .tint(tint ?? .accentColor)
+            .tint(tint ?? accent ?? .accentColor)
+            .accentColor(tint ?? accent)
             .accessibilityLabel(Text(title))
             .accessibilityValue(Text(label))
             Text(label).font(.system(size: 12, weight: .medium)).monospacedDigit()
@@ -464,7 +471,7 @@ struct PaletteControls: View {
                 Button("恢复配色") { change(["base", "ink", "button"]) }.buttonStyle(.link)
             }
             if expanded { mixer }
-        }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+        }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 }
 

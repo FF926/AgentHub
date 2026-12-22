@@ -154,51 +154,104 @@ struct PanelReveal: Shape {
         return area
     }
 
-    func path(in rect: CGRect) -> Path { Path(visible(in: rect)) }
+    func path(in rect: CGRect) -> Path {
+        let area = visible(in: rect)
+        guard !area.isEmpty else { return Path() }
+        if progress >= 1 { return Path(rect) }
+        let radius = min(20, min(rect.width, rect.height) * 0.065)
+        return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: area)
+    }
 }
 
-/// Only clip the card, leaving the pill and its drag handle fixed.
-/// Hold the old window while collapsing and commit geometry once at the end.
+/// One monotonic clock for the moving edge, scale and content travel. Sampling
+/// the same curve when interrupted avoids jumping to the old animation's end.
+struct PanelTravel {
+    let from: CGFloat
+    let expanded: Bool
+    var start: TimeInterval? = nil
+    var end: CGFloat { expanded ? 1 : 0 }
+    var moving: Bool { from != end }
+    var duration: TimeInterval {
+        (expanded ? 0.22 : 0.16) * sqrt(Double(abs(end - from)))
+    }
+
+    func position(at now: TimeInterval) -> CGFloat {
+        guard moving, let start else { return from }
+        let t = CGFloat((now - start) / duration)
+        if t <= 0 { return from }
+        if t >= 1 { return end }
+        let tail = 1 - t
+        let ease = expanded ? 1 - tail * tail * tail * (1 + 1.35 * t) : t * t * (3 - 2 * t)
+        return from + (end - from) * ease
+    }
+}
+
+/// Keep the card mounted across reversals. Only its transform and mask tick,
+/// never the status strip, the NSPanel frame, or the session data.
+struct PanelPresentation: ViewModifier {
+    let travel: PanelTravel
+    let placement: Placement
+
+    func body(content: Content) -> some View {
+        let anchor: UnitPoint = placement == .left ? .leading : placement == .right ? .trailing : .top
+        return TimelineView(.animation(paused: !travel.moving)) { _ in
+            let progress = travel.position(at: ProcessInfo.processInfo.systemUptime)
+            let remaining = 1 - progress
+            let shift = 14 * remaining
+            // The rounded edge finishes first. The last few points settle
+            // into place without dimming the text or fading the glass.
+            content
+                .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
+                        y: placement.vertical ? 0 : -shift)
+                .clipShape(PanelReveal(placement: placement, progress: min(1, progress * 1.12)))
+                .scaleEffect(1 - 0.042 * remaining, anchor: anchor)
+        }
+    }
+}
+
 @MainActor final class PanelMotion: ObservableObject {
-    @Published private(set) var moving = false
-    @Published private(set) var revealed = true
-    private var target: Bool?
+    @Published private(set) var travel: PanelTravel
+    private(set) var closingPage: Page?
     private var movement: Task<Void, Never>?
-    var holdingFrame: Bool { moving && target == false }
+    var moving: Bool { travel.moving }
+    var revealed: Bool { travel.expanded }
+    var holdingFrame: Bool { moving && !revealed }
+
+    init(expanded: Bool = false) {
+        travel = PanelTravel(from: expanded ? 1 : 0, expanded: expanded)
+    }
 
     func settle(_ expanded: Bool) {
         movement?.cancel()
         movement = nil
-        target = expanded
-        if moving { moving = false }
-        if revealed != expanded { revealed = expanded }
+        closingPage = nil
+        if moving || revealed != expanded {
+            travel = PanelTravel(from: expanded ? 1 : 0, expanded: expanded)
+        }
     }
 
-    func update(expanded: Bool, animated: Bool, onSettled: @escaping () -> Void) {
-        guard animated, target != nil else { settle(expanded); return }
-        guard expanded != target else { return }
-        // A reversal before the first expanded frame has no visible surface
-        // to close. Do not leave a transparent hit target on the desktop.
-        if !expanded && !revealed { settle(false); return }
-        let reversing = moving
+    func update(expanded: Bool, animated: Bool, page: Page = .list, onSettled: @escaping () -> Void) {
+        guard animated else { settle(expanded); return }
+        guard expanded != revealed else { return }
+        let current = travel.position(at: ProcessInfo.processInfo.systemUptime)
+        let next = PanelTravel(from: current, expanded: expanded)
+        // A reversal before the first frame has nothing left to animate.
+        guard next.moving else { settle(expanded); return }
         movement?.cancel()
-        target = expanded
-        moving = true
+        // Submission resets hub.page immediately. Keep the outgoing route
+        // until the panel is hidden; never delay the actual state change.
+        closingPage = expanded ? nil : page
+        travel = next
         movement = Task { @MainActor [weak self] in
-            // Let the hosting view mount the hidden card in the new frame.
-            if expanded && !reversing {
-                do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
-            }
+            // The synchronous layout in present() has mounted the card at
+            // its initial position. Start on the next main-actor turn.
             guard !Task.isCancelled else { return }
-            // Lead gently into the reveal and decelerate into the final surface.
-            let curve: Animation = expanded
-                ? .timingCurve(0.18, 0.04, 0.18, 1, duration: 0.224)
-                : .timingCurve(0.38, 0, 0.44, 1, duration: 0.165)
-            withAnimation(curve) { self?.revealed = expanded }
-            do { try await Task.sleep(nanoseconds: expanded ? 230_000_000 : 172_000_000) }
+            self?.travel.start = ProcessInfo.processInfo.systemUptime
+            do { try await Task.sleep(nanoseconds: UInt64(next.duration * 1e9)) }
             catch { return }
             guard !Task.isCancelled, let self else { return }
-            self.moving = false
+            self.closingPage = nil
+            self.travel = PanelTravel(from: next.end, expanded: expanded)
             self.movement = nil
             onSettled()
         }
@@ -414,7 +467,8 @@ struct PanelReveal: Shape {
         let policy = MotionPolicy.current(hub.snapshot.pet)
         if hub.rimMotionAllowed != (policy == .normal) { hub.rimMotionAllowed = policy == .normal }
         if policy != .normal { hub.stopPulse() }
-        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal && SessionWheel.advanced) {
+        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal && SessionWheel.advanced,
+                      page: hub.page) {
             [weak self] in self?.place()
         }
         hub.closingHUD = motion.holdingFrame

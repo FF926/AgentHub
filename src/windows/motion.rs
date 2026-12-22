@@ -135,7 +135,9 @@ impl App {
         let panel = &mut self.motion.panel;
         let moving = panel.moving();
         panel.target(now, open, animate);
-        if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 16, None) == 0 {
+        // 16 ms can round up to two 15.6 ms system ticks. Request the
+        // default Win32 minimum without changing global timer resolution.
+        if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 10, None) == 0 {
             panel.target(now, open, false);
         }
         // Only the timer presents closing frames. Snapshot refreshes must
@@ -168,8 +170,10 @@ impl App {
         // Geometry and children are already final. Only newly uncovered
         // portions of the frame need painting, not the strip or the editor
         // on every animation tick. The owner has no non-client borders.
-        let prev = CreateRectRgn(0, 0, 0, 0);
-        let next = CreateRectRgn(0, 0, 0, 0);
+        // Folding only removes pixels. No client invalidation or region
+        // subtraction is necessary until the final compact layout arrives.
+        let prev = if panel.open { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
+        let next = if panel.open { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
         let known =
             !prev.is_null() && !next.is_null() && GetWindowRgn(self.hwnd, prev) != RGN_ERROR;
         let pos = bounds(self.hwnd);
@@ -180,6 +184,9 @@ impl App {
         });
         self.motion.fringe.show();
         self.backdrop.follow(self.hwnd);
+        if !panel.open {
+            return;
+        }
         if known
             && GetWindowRgn(self.hwnd, next) != RGN_ERROR
             && CombineRgn(next, next, prev, RGN_DIFF) != RGN_ERROR

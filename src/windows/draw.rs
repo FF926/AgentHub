@@ -22,6 +22,7 @@ pub(super) const SELECTED: u32 = 0x545458;
 pub(super) const INPUT: u32 = 0x29292c;
 pub(super) const ON_COLOR: u32 = 0xffffff;
 pub(super) const ON_PRIMARY: u32 = 0x101421;
+pub(super) const OBSIDIAN: u32 = 0x0d0d0e;
 const PANEL_RADIUS: i32 = 25;
 
 // Native controls and the window procedure both paint on the UI thread.
@@ -79,22 +80,22 @@ pub(super) fn themed(token: u32) -> u32 {
     }
     let colors = match token {
         //                       Lake       Porcelain  Twilight   Obsidian
-        BASE                => [0x101c24, 0xf9fbff, 0x21212b, 0x111620],
-        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x20252f],
-        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x1d232e],
-        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x2a303b],
-        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x373e4b],
+        BASE                => [0x101c24, 0xf9fbff, 0x21212b, OBSIDIAN],
+        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x19191a],
+        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x1c1c1d],
+        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x242425],
+        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x343435],
         PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc, 0xf9f9fa],
         ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923, 0x141519],
-        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf4f6fc],
-        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xb3bac8],
+        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf5f5f6],
+        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xb6b6b9],
         MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9, 0x9ae3bf],
         AMBER               => [0xffc47d, 0x864400, 0xffbb95, 0xffca84],
         RED                 => [0xff8f88, 0xb02c30, 0xff969a, 0xff9898],
-        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff, 0xb5d8ff],
-        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x333a45], // divider
-        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x1c222d], // sidebar
-        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x3a424f], // meter track
+        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff, 0xb3d8ff],
+        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x303031], // divider
+        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x131314], // sidebar
+        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x39393a], // meter track
         0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb, 0xe1e2e4],
         0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5, 0xc5c6ca],
         0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf, 0xcaccd1], // table header
@@ -115,7 +116,28 @@ pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(themed(bg), themed(fg), alpha) | RESOLVED
 }
 fn hairline() -> u32 {
-    [0x39494e, 0xffffff, 0x555464, 0x333c49][theme()]
+    [0x39494e, 0xffffff, 0x555464, 0x414142][theme()]
+}
+pub(super) fn control_accent() -> u32 {
+    if theme() != 3 { return SKY; }
+    if CUSTOM.get()[1].is_some() { PRIMARY } else { mix(BASE, WHITE, 0.74) }
+}
+#[test]
+fn obsidian_chrome_is_neutral_and_keeps_palette_overrides() {
+    let previous = theme();
+    let colors = CUSTOM.replace([None; 3]);
+    set_theme(3);
+    for token in [BASE, TILE, INPUT, BTN, SELECTED, 0x252527, control_accent(), hairline()] {
+        let c = themed(token);
+        let channels = [c >> 16, (c >> 8) & 255, c & 255];
+        assert!(channels.iter().max().unwrap() - channels.iter().min().unwrap() <= 1);
+    }
+    CUSTOM.set([Some(0xfafafa), Some(0x0d48b3), None]);
+    assert_eq!(themed(BASE), 0xfafafa);
+    assert_eq!(themed(control_accent()), 0x0d48b3);
+    assert_eq!(themed(WHITE), 0);
+    CUSTOM.set(colors);
+    set_theme(previous);
 }
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
@@ -140,6 +162,33 @@ impl Area {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reveal {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Reveal {
+    fn from_strip(strip: Area, panel: Area) -> Self {
+        // A single-icon side strip can be wider than it is tall.
+        if strip.0 >= panel.0 + panel.2 {
+            Self::Left
+        } else if strip.0 + strip.2 <= panel.0 {
+            Self::Right
+        } else if strip.1 >= panel.1 + panel.3 {
+            Self::Up
+        } else {
+            Self::Down
+        }
+    }
+
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 // A native EDIT/RichEdit needs a normal GDI parent. An owned, disabled and
 // click-through surface carries just the subpixel edge samples GDI regions
 // cannot express. Its content is reused across hover, typing and countdowns.
@@ -150,6 +199,7 @@ struct Mask {
     islands: [(Area, i32); 1],
     notch: bool,
     panel: Option<Area>,
+    feather: Option<(Reveal, u8)>,
     caps: [u32; 2],
     hairline: u32,
 }
@@ -158,6 +208,7 @@ pub(super) struct Fringe {
     window: HWND,
     mask: Option<Mask>,
     origin: Option<(i32, i32)>,
+    scratch: Option<Dib>,
 }
 impl Fringe {
     pub unsafe fn new(owner: HWND) -> Self {
@@ -181,6 +232,7 @@ impl Fringe {
             window,
             mask: None,
             origin: None,
+            scratch: None,
         }
     }
     pub unsafe fn hide(&mut self) {
@@ -188,6 +240,7 @@ impl Fringe {
             ShowWindow(self.window, SW_HIDE);
         }
         self.origin = None;
+        self.scratch = None;
     }
     pub unsafe fn align(&mut self, x: i32, y: i32) {
         if self.mask.is_some()
@@ -211,7 +264,7 @@ impl Fringe {
             self.align(x, y);
             return;
         }
-        if !self.window.is_null() && mask.publish(self.window, hwnd, x, y) {
+        if !self.window.is_null() && mask.publish(self, hwnd, x, y) {
             self.mask = Some(mask);
             self.origin = Some((x, y));
         } else {
@@ -266,12 +319,19 @@ impl Mask {
         } else {
             [neutral; 2]
         };
+        let panel = frame.visible_panel(amount);
+        let feather = panel.filter(|_| amount < 1.).map(|area| {
+            let edge = Reveal::from_strip(frame.strip, area);
+            let alpha = (225. * ((1. - amount) * 5.).min(1.)).round() as u8;
+            (edge, alpha)
+        });
         Self {
             dpi: frame.dpi,
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
             islands,
             notch: frame.notch,
-            panel: frame.visible_panel(amount),
+            panel,
+            feather,
             caps,
             hairline: hairline(),
         }
@@ -365,19 +425,72 @@ impl Mask {
         }
         Some(mat)
     }
-    unsafe fn publish(&self, window: HWND, owner: HWND, x: i32, y: i32) -> bool {
+    // Soften the moving edge on the existing click-through plane. Native
+    // text, IME and selection remain at their final coordinates throughout.
+    fn soften_edge(&self, surf: &mut Surface<'_>) {
+        let (Some(area), Some((edge, alpha))) = (self.panel, self.feather) else {
+            return;
+        };
+        let r = area.scaled(self.dpi);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (span, length) = if edge.horizontal() { (h, w) } else { (w, h) };
+        let depth = px(self.dpi, 28).min(length);
+        if depth <= 0 || span <= 0 || alpha == 0
+            || r.left < 0 || r.top < 0 || r.right > surf.w || r.bottom > surf.h
+        {
+            return;
+        }
+        // Use the exact same coverage rules as the GDI region so that
+        // even the first tiny frame has no square corners or halo.
+        let mut insets = vec![span; depth as usize];
+        outline::rounded(span, length, px(self.dpi, PANEL_RADIUS), |inset, top| {
+            let end = (length - top).min(depth);
+            if top < end {
+                insets[top as usize..end as usize].fill(inset);
+            }
+        }, |_, _, _| {});
+        let base = themed(BASE);
+        for (i, inset) in insets.into_iter().enumerate() {
+            if inset * 2 >= span { continue; }
+            let t = 1. - i as f32 / depth as f32;
+            let ink = outline::premultiply(base, (f32::from(alpha) * t * t * (3. - 2. * t)).round() as u8);
+            let offset = match edge {
+                Reveal::Up | Reveal::Left => i as i32,
+                Reveal::Down | Reveal::Right => length - 1 - i as i32,
+            };
+            if edge.horizontal() {
+                for y in r.top + inset..r.bottom - inset {
+                    surf.data[(y * surf.w + r.left + offset) as usize] = ink;
+                }
+            } else {
+                let row = (r.top + offset) * surf.w + r.left;
+                surf.data[(row + inset) as usize..(row + span - inset) as usize].fill(ink);
+            }
+        }
+    }
+
+    unsafe fn publish(&self, fringe: &mut Fringe, owner: HWND, x: i32, y: i32) -> bool {
         let (cx, cy) = self.size;
-        let Some(mut dst) = Dib::new(cx, cy, 0) else {
-            return false;
+        // Avoid creating a full-size bitmap and DC at every animation tick.
+        // Reallocate on DPI/layout changes and release on the resting frame.
+        let mut dst = match fringe.scratch.take() {
+            Some(mut dib) if (dib.width, dib.height) == self.size => {
+                dib.surface().data.fill(0);
+                dib
+            }
+            _ => match Dib::new(cx, cy, 0) {
+                Some(dib) => dib,
+                None => return false,
+            },
         };
         let region = self.raster(&mut dst.surface());
         if region.is_null() {
             return false;
         }
-        // The desktop compositor copies the bitmap. No full-size copy is
-        // retained by the app between frames.
+        self.soften_edge(&mut dst.surface());
+        // UpdateLayeredWindow copies the pixels before returning.
         if UpdateLayeredWindow(
-            window,
+            fringe.window,
             null_mut(),
             &POINT { x, y },
             &SIZE { cx, cy },
@@ -391,6 +504,9 @@ impl Mask {
         {
             DeleteObject(region);
             return false;
+        }
+        if self.feather.is_some() {
+            fringe.scratch = Some(dst);
         }
         true
     }
@@ -674,28 +790,33 @@ impl Frame {
         )]
     }
     fn visible_panel(&self, amount: f32) -> Option<Area> {
-        let Area(x, y, w, h) = self.panel?;
+        let panel @ Area(x, y, w, h) = self.panel?;
         if amount <= 0. {
             return None;
         }
-        if self.strip.3 > self.strip.2 {
-            let width = (w as f32 * amount).round() as i32;
-            Some(Area(
-                if self.strip.0 > x { x + w - width } else { x },
-                y,
-                width,
-                h,
-            ))
-        } else {
-            let inset = (w as f32 * 0.08 * (1. - amount)).round() as i32;
-            let height = (h as f32 * amount).round() as i32;
-            Some(Area(
-                x + inset,
-                if self.strip.1 > y { y + h - height } else { y },
-                w - 2 * inset,
-                height,
-            ))
+        if amount >= 1. {
+            return Some(panel);
         }
+        let edge = Reveal::from_strip(self.strip, panel);
+        // Grow out of the actual anchor, including off-centre free strips.
+        // The cross-axis settles first so lines stop being clipped sideways.
+        let spread = |origin: i32, size: i32, center: i32| {
+            let pivot = (center - origin).clamp(0, size);
+            let inset = 0.32 * (1. - amount).powi(3);
+            let left = (pivot as f32 * inset).round() as i32;
+            let right = ((size - pivot) as f32 * inset).round() as i32;
+            (origin + left, size - left - right)
+        };
+        let area = if edge.horizontal() {
+            let width = (w as f32 * amount).round() as i32;
+            let (y, height) = spread(y, h, self.strip.1 + self.strip.3 / 2);
+            Area(if edge == Reveal::Left { x + w - width } else { x }, y, width, height)
+        } else {
+            let (x, width) = spread(x, w, self.strip.0 + self.strip.2 / 2);
+            let height = (h as f32 * amount).round() as i32;
+            Area(x, if edge == Reveal::Up { y + h - height } else { y }, width, height)
+        };
+        (area.2 > 0 && area.3 > 0).then_some(area)
     }
 
     unsafe fn build_region(&self, amount: f32) -> HRGN {
@@ -900,15 +1021,16 @@ impl Frame {
         let Some(Area(x, y, w, h)) = self.panel else {
             return false;
         };
-        let (front, back) = if self.strip.3 <= self.strip.2 {
+        let edge = Reveal::from_strip(self.strip, Area(x, y, w, h));
+        let (front, back) = if !edge.horizontal() {
             let a = (x + w / 2, y + h / 4);
             let b = (x + w / 2, y + 3 * h / 4);
-            if self.strip.1 > y {
+            if edge == Reveal::Up {
                 (b, a)
             } else {
                 (a, b)
             }
-        } else if self.strip.0 > x {
+        } else if edge == Reveal::Left {
             ((x + 3 * w / 4, y + h / 2), (x + w / 4, y + h / 2))
         } else {
             ((x + w / 4, y + h / 2), (x + 3 * w / 4, y + h / 2))
@@ -926,7 +1048,7 @@ impl Frame {
                 });
                 let fallback = self.build_region(amount);
                 let Area(sx, sy, sw, sh) = mask.islands[0].0;
-                let gap = if sh > sw {
+                let gap = if edge.horizontal() {
                     (sx + sw / 2, sy + sh + 4)
                 } else {
                     (sx + sw + 4, sy + sh / 2)
@@ -1724,6 +1846,48 @@ impl Surface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_reveal_tracks_the_anchor_and_feathers_only_inside_the_mask() {
+        let panel = Area(64, 64, 160, 120);
+        for (strip, edge) in [
+            (Area(64, 12, 54, 44), Reveal::Down),
+            (Area(170, 192, 54, 44), Reveal::Up),
+            (Area(0, 97, 56, 54), Reveal::Right),
+            (Area(232, 97, 56, 54), Reveal::Left),
+        ] {
+            let frame = Frame::with_size(120, 288, 236, strip, Some(panel));
+            assert!(frame.visible_panel(0.).is_none());
+            assert!(frame.visible_panel(1.) == Some(panel));
+            assert!(Mask::new(&frame, 1.).feather.is_none());
+            let mut previous: Option<Area> = None;
+            for step in 1..=100 {
+                let area = frame.visible_panel(step as f32 / 100.).unwrap();
+                assert!(Reveal::from_strip(strip, area) == edge);
+                if let Some(Area(x, y, w, h)) = previous {
+                    assert!(area.contains(x, y) && area.contains(x + w - 1, y + h - 1));
+                }
+                previous = Some(area);
+            }
+            assert!(unsafe { frame.smoke_reveal() });
+            for amount in [0.01, 0.07, 0.5, 0.93] {
+                let mask = Mask::new(&frame, amount);
+                let (w, h) = mask.size;
+                let mut data = vec![0; (w * h) as usize];
+                let mut surf = Surface { data: &mut data, w, h };
+                let region = unsafe { mask.raster(&mut surf) };
+                let before = surf.data.to_vec();
+                mask.soften_edge(&mut surf);
+                assert!(before != surf.data);
+                for (i, pixel) in surf.data.iter().enumerate() {
+                    if *pixel != before[i] {
+                        assert_ne!(unsafe { PtInRegion(region, i as i32 % w, i as i32 / w) }, 0);
+                    }
+                }
+                unsafe { DeleteObject(region); }
+            }
+        }
+    }
 
     #[test]
     fn native_theme_surfaces_are_legible_and_blended_once() {

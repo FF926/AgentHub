@@ -121,12 +121,12 @@ impl App {
             let left = x + 30 + 106 * i as i32;
             let area = Area(left, top + 8, 106, 36);
             let active = selected == i;
-            if active { f.fill(area, 9, mix(TILE, SKY, 0.17)); }
+            if active { f.fill(area, 9, mix(TILE, draw::control_accent(), 0.17)); }
             let (ink, check) = [
                 (0x31776d, 0xf3fff9),
                 (0xfafcff, 0x1c3553),
                 (0x78639d, 0xfdf9ff),
-                (0x111620, 0xfcfcfe),
+                (draw::OBSIDIAN, 0xfcfcfe),
             ][i];
             f.fill(Area(left + 21, top + 15, 22, 22), 11, mix(TILE, FAINT, 0.54));
             f.fill(Area(left + 22, top + 16, 20, 20), 10, ink);

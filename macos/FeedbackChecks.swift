@@ -31,6 +31,7 @@ enum FeedbackChecks {
 
     static func run() throws {
         try scrollChecks()
+        try panelChecks()
         let motionError = HubClient.Failure(message: "消息动效时间或降级策略异常。")
         guard let jump = NoticePulse(seq: 1, effect: "bounce", policy: .normal, start: 1),
               let breathe = NoticePulse(seq: 2, effect: "breathe", policy: .normal, start: 1),
@@ -100,6 +101,32 @@ enum FeedbackChecks {
                   center.alphaComponent > 0.99 else { throw surfaceError }
         }
         print("AgentHub macOS pulse timing, low quota thresholds and opaque collapse clips passed")
+    }
+
+    private static func panelChecks() throws {
+        let fail = HubClient.Failure(message: "弹窗反向、取消或收起时页面保持异常。")
+        for opening in [true, false] {
+            let path = PanelTravel(from: opening ? 0 : 1, expanded: opening, start: 0)
+            var previous = path.from
+            for frame in 0...32 {
+                let position = path.position(at: path.duration * Double(frame) / 32)
+                guard (0...1).contains(position), (opening ? position >= previous : position <= previous)
+                else { throw fail }
+                previous = position
+                let reverse = PanelTravel(from: position, expanded: !opening, start: 0)
+                guard reverse.position(at: 0) == position, reverse.position(at: 1) == path.from
+                else { throw fail }
+            }
+            guard previous == path.end else { throw fail }
+        }
+        let panel = PanelMotion(expanded: true)
+        panel.update(expanded: false, animated: true, page: .start) {}
+        panel.update(expanded: false, animated: true, page: .list) {}
+        guard panel.holdingFrame, panel.closingPage == .start else { throw fail }
+        panel.update(expanded: true, animated: true) {}
+        guard !panel.moving, panel.revealed, panel.closingPage == nil else { throw fail }
+        panel.update(expanded: false, animated: false) {}
+        guard !panel.moving, !panel.revealed else { throw fail }
     }
 
     private static func scrollChecks() throws {

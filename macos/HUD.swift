@@ -1515,33 +1515,55 @@ private struct DesktopSetup: View {
 struct SettingsPane: View {
     @ObservedObject var hub: HubState
     @State private var section = 0
+    @AppStorage("cardAlpha") private var cardAlpha = 1.0
     private let names = ["外观", "通知", "桌面宠物", "会话与接入"]
     private let icons = ["circle.lefthalf.filled","bell.fill","pawprint.fill","bubble.left.and.bubble.right.fill"]
+
+    private func tab(_ i: Int) -> some View {
+        let selected = section == i
+        let glass = hub.theme == .obsidian
+        let custom = Palette.read(hub.theme, "button") != nil
+        let fill = custom ? hub.theme.send : (glass ? Color.primary.opacity(0.11) : Color.blue)
+        let ink = custom ? hub.theme.buttonInk : (glass ? Color.primary : Color.white)
+        return Button { section = i } label: {
+            HStack(spacing: 9) {
+                if glass {
+                    Image(systemName: icons[i]).font(.system(size: 15))
+                        .frame(width: 25, height: 25).opacity(selected ? 1 : 0.70)
+                } else {
+                    Image(systemName: icons[i]).foregroundColor(.white).frame(width: 25, height: 25)
+                        .background([Color.indigo,.red,.orange,.blue][i], in: RoundedRectangle(cornerRadius: 6))
+                }
+                Text(names[i]).fontWeight(selected ? .semibold : .regular)
+                Spacer()
+            }
+            .foregroundColor(selected ? ink : hub.theme.ink)
+            .padding(7).contentShape(Rectangle())
+            .background(selected ? fill : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     var body: some View {
+        let glass = hub.theme == .obsidian
         HStack(spacing: 0) {
             VStack(spacing: 5) {
-                ForEach(names.indices, id: \.self) { i in
-                    Button { section = i } label: {
-                        HStack {
-                            Image(systemName: icons[i]).foregroundColor(.white).frame(width: 25,height: 25)
-                                .background([Color.indigo,.red,.orange,.blue][i], in: RoundedRectangle(cornerRadius: 6))
-                            Text(names[i]).foregroundColor(section == i ? (Palette.read(hub.theme,"button") == nil ? Color.white : hub.theme.buttonInk) : hub.theme.ink)
-                            Spacer()
-                        }.padding(7).contentShape(Rectangle())
-                            .background(section == i ? (Palette.read(hub.theme,"button") == nil ? Color.blue : hub.theme.send) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain).accessibilityAddTraits(section == i ? .isSelected : [])
-                }
+                ForEach(names.indices, id: \.self) { i in tab(i) }
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 22).frame(width: 172)
-            .background(Color.primary.opacity(0.035).ignoresSafeArea())
+            .background(Color.primary.opacity(glass ? 0.016 : 0.035).ignoresSafeArea())
             Divider().ignoresSafeArea()
             VStack(alignment: .leading,spacing: 14) {
                 Text(names[section]).font(.title2.bold())
+                if glass { Divider() }
                 Preferences(section: section, hub: hub).id(section)
                 if !hub.message.isEmpty { Text(hub.message).foregroundColor(.orange) }
             }.padding(20).frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .topLeading)
-        }.frame(minWidth: 680,minHeight: 420).background(HubSurface(theme: hub.theme).ignoresSafeArea())
+        }.frame(minWidth: 680,minHeight: 420)
+        .background(HubSurface(theme: hub.theme)
+            .environment(\.materialAlpha, glass ? cardAlpha : 1).ignoresSafeArea())
+        .environment(\.hubButton, glass ? hub.theme.controlTint : nil)
+        .tint(glass ? hub.theme.controlTint : Color.accentColor)
         .foregroundColor(hub.theme.ink).environment(\.colorScheme, hub.theme.scheme)
     }
 }
@@ -1584,7 +1606,7 @@ private struct Preferences: View {
             Toggle("在 Dock 显示 AgentHub", isOn: Binding(
                 get: { hub.showInDock }, set: { hub.setDockVisible($0) }
             )).help("关闭后仍可点击菜单栏中的水獭图标。")
-        }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+        }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
     var body: some View {
@@ -1600,7 +1622,7 @@ private struct Preferences: View {
                         Toggle("显示头像（智能体图标和我的桌宠）", isOn: $avatars)
                         Toggle("高级动画", isOn: $advancedMotion)
                             .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
-                    }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+                    }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     stripControls
                 }
                 if section < 0 || section == 1 { DisplayChoices(hub: hub, section: 1) }
@@ -1785,10 +1807,11 @@ private struct SessionFilters: View {
 @MainActor
 private struct Cards: View {
     @ObservedObject var hub: HubState
+    let page: Page
 
     private var header: some View {
         HStack(spacing: 2) {
-            if hub.page == .list {
+            if page == .list {
                 SessionFilters(hub: hub).layoutPriority(1)
                 if let agent = hub.scope {
                     Button { hub.openList(nil) } label: {
@@ -1808,10 +1831,10 @@ private struct Cards: View {
                 }
             } else {
                 Tool(system: "chevron.left", text: "返回会话") { hub.open(.list) }
-                Text(hub.page.title).font(.headline)
+                Text(page.title).font(.headline)
             }
             Spacer(minLength: 3)
-            if !hub.snapshot.demo && hub.page == .list {
+            if !hub.snapshot.demo && page == .list {
                 Tool(system: "plus", text: "新建会话") { hub.open(.start) }
             }
             Menu {
@@ -1828,7 +1851,7 @@ private struct Cards: View {
     }
 
     @ViewBuilder private var bodyPage: some View {
-        switch hub.page {
+        switch page {
         case .list: SessionList(hub: hub).id("\(hub.scope ?? "*")-\(hub.filter)")
         case .interaction:
             VStack(spacing: 16) {
@@ -1860,29 +1883,29 @@ private struct Cards: View {
                 if hub.page == .list { hub.usageAnchor = hub.scope }
                 hub.open(hub.page == .usage ? .list : .usage)
             } label: {
-                Label(hub.page == .usage ? "返回会话" : "用量",
-                      systemImage: hub.page == .usage ? "list.bullet" : "chart.bar")
+                Label(page == .usage ? "返回会话" : "用量",
+                      systemImage: page == .usage ? "list.bullet" : "chart.bar")
                     .frame(height: 29).contentShape(Rectangle())
-            }.help(hub.page == .usage ? "返回会话" : "用量与接入")
+            }.help(page == .usage ? "返回会话" : "用量与接入")
         }
         .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundColor(.dim)
         .padding(.horizontal, 12).padding(.bottom, 5).frame(height: 42)
     }
 
     private var displayFooter: Bool {
-        if case .detail = hub.page { return false }
+        if case .detail = page { return false }
         return true
     }
     private var message: String {
         if !hub.message.isEmpty { return hub.message }
         if hub.snapshot.demo { return "" }
-        if case .detail(let key) = hub.page, let row = hub.snapshot.find(key),
+        if case .detail(let key) = page, let row = hub.snapshot.find(key),
            row.relay == "delivered" || row.guidance == hub.snapshot.notice { return "" }
         return hub.snapshot.notice
     }
     var body: some View {
         let notice = message
-        let surface = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let surface = RoundedRectangle(cornerRadius: hub.theme == .obsidian ? 28 : 24, style: .continuous)
         return VStack(spacing: 0) {
             if displayFooter {
                 header.overlay(alignment: .bottom) {
@@ -1912,12 +1935,21 @@ private struct Cards: View {
             HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent, coverHeight: 54)
         }
         .clipShape(surface, style: FillStyle(antialiased: true))
-        .overlay(surface.strokeBorder(Color.primary.opacity(0.115), lineWidth: 1))
+        .overlay {
+            if hub.theme == .obsidian {
+                surface.strokeBorder(LinearGradient(colors: [Color.primary.opacity(0.29),
+                    Color.primary.opacity(0.13), Color.primary.opacity(0.20)],
+                    startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+            } else {
+                surface.strokeBorder(Color.primary.opacity(0.115), lineWidth: 1)
+            }
+        }
     }
 }
 
 @MainActor
 struct HUD: View {
+    @AppStorage("advancedMotion") private var advancedMotion = true
     @AppStorage("stripAlpha") private var stripAlpha = 1.0
     @AppStorage("cardAlpha") private var cardAlpha = 1.0
     @ObservedObject var hub: HubState
@@ -1926,22 +1958,21 @@ struct HUD: View {
 
     init(hub: HubState, motion: PanelMotion? = nil) {
         self.hub = hub
-        self.motion = motion ?? PanelMotion()
+        self.motion = motion ?? PanelMotion(expanded: hub.expanded)
     }
 
     @ViewBuilder private var attached: some View {
         if hub.expanded || motion.moving {
+            let page = motion.closingPage ?? hub.page
             Group {
-                if case .interaction(let key) = hub.page, let row = hub.snapshot.find(key), row.interactive {
+                if case .interaction(let key) = page, let row = hub.snapshot.find(key), row.interactive {
                     InteractionCard(hub: hub, row: row).id(key)
                 } else {
-                    Cards(hub: hub)
+                    Cards(hub: hub, page: page)
                 }
             }
             .environment(\.materialAlpha, cardAlpha)
-            .scaleEffect(motion.revealed ? 1 : 0.976, anchor:
-                hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
-            .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
+            .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement))
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)
@@ -1972,7 +2003,9 @@ struct HUD: View {
         .environment(\.colorScheme, hub.theme.scheme)
         .contentShape(Rectangle())
         .onHover { if hub.expanded { hub.hover($0) } }
+        .onChange(of: advancedMotion) { _ in hub.layout() }
         .onExitCommand {
+            guard hub.expanded else { return }
             switch hub.page {
             case .list, .interaction: hub.collapse()
             default: hub.open(.list)

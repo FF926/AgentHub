@@ -817,8 +817,38 @@ private func signalChange() { changes.add(data: 1) }
             if let bytes = rep.representation(using: .png, properties: [:]) {
                 try? bytes.write(to: path, options: .atomic)
             }
+            if theme == .obsidian, ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+                try checkGlassSettings(in: panel, directory: path.deletingLastPathComponent())
+            }
         }
         print("AgentHub macOS four themes, custom pictures, bundled cover, active thread and draft continuity passed")
+    }
+
+    /// Render the actual controls against a neutral backing in CI. AppKit's
+    /// live window-server blur isn't captured by cacheDisplay.
+    private func checkGlassSettings(in panel: FloatingPanel, directory: URL) throws {
+        let fail = HubClient.Failure(message: "黑曜设置预览未能生成。")
+        let suite = "AgentHub.preview.\(UUID().uuidString)"
+        guard let prefs = UserDefaults(suiteName: suite) else { throw fail }
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set(0.88, forKey: "cardAlpha")
+        prefs.set(1.26, forKey: "glassStrength")
+        prefs.set(1.05, forKey: "popupScale")
+        let original = panel.contentView
+        defer { panel.contentView = original }
+        let settings = SettingsPane(hub: hub).defaultAppStorage(prefs).background(Color(rgb: 0x202020))
+        let host = NSHostingView(rootView: settings)
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.setContentSize(NSSize(width: 790, height: 610))
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.10))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { throw fail }
+        try png.write(to: directory.appendingPathComponent("agenthub-mac-theme-settings.png"), options: .atomic)
+        print("AgentHub macOS Obsidian settings preview 105% / 88% / 63% passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.

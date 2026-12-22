@@ -1877,6 +1877,7 @@ impl App {
         let mut f = Frame::with_size(d, WIDTH, HEIGHT, Area(0, 0, 1, 1), None);
         f.settings_surface();
         let sidebar = mix(BASE, 0x252527, 0.75);
+        let accent = draw::control_accent();
         f.fill(Area(0, 0, 168, HEIGHT), 0, sidebar);
         f.fill(Area(167, 0, 1, HEIGHT), 0, mix(sidebar, FAINT, 0.13));
         f.text(Area(21, 12, 135, 36), "AgentHub", -17, WHITE);
@@ -1893,8 +1894,8 @@ impl App {
             let y = 62 + i as i32 * 42;
             let a = Area(10, y, 148, 38);
             let active = i == tab;
-            if active { f.fill(a, 10, mix(sidebar, SKY, 0.16)); }
-            f.glyph(Area(21, y + 9, 20, 20), icon, if active { SKY } else { FAINT });
+            if active { f.fill(a, 10, mix(sidebar, accent, 0.16)); }
+            f.glyph(Area(21, y + 9, 20, 20), icon, if active { accent } else { FAINT });
             f.text(Area(51, y, 101, 38), label, if active { -14 } else { 14 }, WHITE);
             f.hit(a, Cmd::Preference("section", i));
         }
@@ -1902,7 +1903,7 @@ impl App {
         f.text(Area(191, 12, 358, 36), pages[tab].0, -19, WHITE);
         if matches!(tab, 1 | 2) && self.prefs.color_editor.is_none() {
             let reset = preferences::RESET_SLIDERS;
-            f.center(reset, "重置滑块", 13, SKY);
+            f.center(reset, "重置滑块", 13, accent);
             f.hit(reset, Cmd::Preference("reset-sliders", tab));
         }
         f.fill(Area(MINIMIZE.0 + 13, MINIMIZE.1 + 18, 12, 1), 0, WHITE);
