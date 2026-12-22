@@ -400,11 +400,6 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_KEYDOWN|WM_SIZE|WM_DESTROY|WM_KILLFOCUS){
         stop_glide(hwnd);
     }
-    // Decorations recolor the underlying native background. A partial repaint
-    // after scrolling must not reuse an older bubble or hover label as input.
-    if msg == WM_PAINT && w == 0 {
-        invalidate(hwnd);
-    }
     if msg==WM_PAINT && w==0 && GLIDE.with(|v|{
         let Ok(g)=v.try_borrow() else{return false};
         let Some(glide)=g.as_ref() else{return false};
@@ -414,6 +409,16 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
         EndPaint(hwnd,&ps);
         true
     }) {return 0}
+    // RichEdit validates the update region while painting. Capture it first
+    // so the bubble pass touches only the pixels RichEdit just refreshed.
+    // Invalidating a child inside WM_PAINT also dirties its composited parent.
+    let dirty = if msg == WM_PAINT && w == 0 {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if !region.is_null() && GetUpdateRgn(hwnd, region, 0) == RGN_ERROR {
+            DeleteObject(region);
+            null_mut()
+        } else { region }
+    } else { null_mut() };
     // A supplied DC is an off-screen repaint. RichEdit may ignore WM_PAINT's
     // wParam and leave the previous viewport in that bitmap.
     let result = if msg == WM_PAINT && w != 0 {
@@ -433,9 +438,11 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     ScreenToClient(hwnd,&mut mouse);
     let dc=if w==0 {GetDC(hwnd)} else {w as HDC};
     if !dc.is_null(){
+        if !dirty.is_null() { SelectClipRgn(dc, dirty); }
         decorate(hwnd,dc,mouse);
         if w==0 {ReleaseDC(hwnd,dc);}
     }
+    if !dirty.is_null() { DeleteObject(dirty); }
     result
 }
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
@@ -665,6 +672,9 @@ impl Chat {
     pub(super) unsafe fn scroll(&mut self, lines: i32) {
         stop_glide(self.hwnd);
         SendMessageW(self.hwnd, EM_LINESCROLL, 0, lines as isize);
+        // The pointer stays still as the text moves. Re-evaluate the hover
+        // footer for this viewport even when smooth scrolling is disabled.
+        invalidate(self.hwnd);
     }
     pub(super) unsafe fn bottom(&mut self) {
         stop_glide(self.hwnd);
@@ -674,6 +684,7 @@ impl Chat {
         SendMessageW(self.hwnd, EM_SCROLLCARET, 0, 0);
         SendMessageW(self.hwnd, WM_VSCROLL, SB_BOTTOM as usize, 0);
         self.last_top = self.first();
+        invalidate(self.hwnd);
     }
     pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
         stop_glide(self.hwnd);
