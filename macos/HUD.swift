@@ -232,6 +232,12 @@ private struct Peek: View {
 struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
+    var closingPage: Page? = nil
+    private var focused: Session? {
+        // Retain the measured label and slots through the final close frame.
+        if let closingPage, case .detail(let key) = closingPage { return hub.snapshot.find(key) }
+        return hub.focusedConversation
+    }
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
         if let activity = metrics.activity {
@@ -294,8 +300,8 @@ struct Bar: View {
         let metrics = hub.strip
         return Group {
             if let band = hub.topBand, hub.placement == .top {
-                NotchStrip(hub: hub, band: band)
-            } else if !vertical, let item = hub.focusedConversation {
+                NotchStrip(hub: hub, band: band, focused: focused)
+            } else if !vertical, let item = focused {
                 focusedStrip(item).frame(height: 52)
             } else if vertical {
                 VStack(spacing: 9) { strip(metrics) }
@@ -1947,6 +1953,17 @@ private struct Cards: View {
     }
 }
 
+private struct HUDHitRegion: Shape {
+    let layout: HUDLayout?
+    let expanded: Bool
+    func path(in rect: CGRect) -> Path {
+        guard let layout else { return Path(rect) }
+        var path = Path(layout.local(layout.bar))
+        if expanded, let card = layout.card { path.addRect(layout.local(card)) }
+        return path
+    }
+}
+
 @MainActor
 struct HUD: View {
     @AppStorage("advancedMotion") private var advancedMotion = true
@@ -1979,29 +1996,48 @@ struct HUD: View {
         } else if let item = hub.preview { Peek(item: item, theme: hub.theme).frame(width: 276) }
     }
 
-    var body: some View {
-        Group {
-            if hub.placement.vertical {
-                HStack(spacing: 6) {
-                    if hub.placement == .right { attached }
-                    Bar(hub: hub, vertical: true).environment(\.materialAlpha, stripAlpha)
-                        .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
-                    if hub.placement == .left { attached }
-                }
-            } else {
-                VStack(spacing: 4) {
-                    Bar(hub: hub, vertical: false).environment(\.materialAlpha, hub.topBand != nil ? 1 : stripAlpha)
-                        .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
-                    attached
+    private var bar: some View {
+        Bar(hub: hub, vertical: hub.placement.vertical, closingPage: motion.closingPage)
+            .environment(\.materialAlpha, hub.topBand != nil ? 1 : stripAlpha)
+            .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
+    }
+
+    @ViewBuilder private var surface: some View {
+        if let layout = motion.layout {
+            let strip = layout.local(layout.bar)
+            // Pin each child to an already aligned screen origin. Centering
+            // inside an odd-width parent would introduce a second rounding.
+            ZStack(alignment: .topLeading) {
+                bar.frame(width: strip.width, height: strip.height)
+                    .offset(x: strip.minX, y: strip.minY)
+                if let popup = layout.card {
+                    let card = layout.local(popup)
+                    attached.frame(width: card.width, height: card.height)
+                        .offset(x: card.minX, y: card.minY)
                 }
             }
+            .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)
+        } else if hub.placement.vertical {
+            HStack(spacing: 6) {
+                if hub.placement == .right { attached }
+                bar
+                if hub.placement == .left { attached }
+            }
+        } else {
+            VStack(spacing: 4) {
+                bar
+                attached
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment:
-               hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
+    }
+
+    var body: some View {
+        surface
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: motion.layout != nil ? .topLeading : .top)
         .environment(\.hubButton, Palette.read(hub.theme,"button").map { Color(nsColor:$0) })
         .font(.system(size: 13)).foregroundColor(hub.theme.ink)
         .environment(\.colorScheme, hub.theme.scheme)
-        .contentShape(Rectangle())
+        .contentShape(HUDHitRegion(layout: motion.layout, expanded: hub.expanded))
         .onHover { if hub.expanded { hub.hover($0) } }
         .onChange(of: advancedMotion) { _ in hub.layout() }
         .onExitCommand {

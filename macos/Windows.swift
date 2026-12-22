@@ -211,6 +211,7 @@ struct PanelPresentation: ViewModifier {
 
 @MainActor final class PanelMotion: ObservableObject {
     @Published private(set) var travel: PanelTravel
+    @Published var layout: HUDLayout?
     private(set) var closingPage: Page?
     private var movement: Task<Void, Never>?
     var moving: Bool { travel.moving }
@@ -299,18 +300,10 @@ struct PanelPresentation: ViewModifier {
     private func hitsHUD(_ point:NSPoint) -> Bool {
         let frame = panel.frame
         guard frame.contains(point) else { return false }
-        guard hub.expanded else { return true }
-        if hub.placement.vertical {
-            let rail = hub.strip
-            let left = hub.placement == .left
-            let inBar = left ? point.x < frame.minX + rail.railWidth : point.x > frame.maxX - rail.railWidth
-            if inBar { return abs(point.y - frame.midY) <= rail.railHeight / 2 }
-            let inCard = left ? point.x >= frame.maxX - hub.panelWidth : point.x <= frame.minX + hub.panelWidth
-            return inCard && abs(point.y - frame.midY) <= hub.cardHeight / 2
-        }
-        if point.y < frame.minY + hub.cardHeight { return abs(point.x - frame.midX) <= hub.panelWidth / 2 }
-        let stripWidth = hub.topBand?.width ?? hub.strip.width
-        return point.y >= frame.maxY - (hub.topBand?.height ?? 52) && abs(point.x - frame.midX) <= stripWidth / 2
+        guard let layout = motion.layout else { return true }
+        let anchored = CGPoint(x: point.x + layout.frame.minX - frame.minX,
+                               y: point.y + layout.frame.maxY - frame.maxY)
+        return layout.contains(anchored, expanded: hub.expanded)
     }
     private func checkOutsidePress() {
         let buttons = NSEvent.pressedMouseButtons
@@ -363,7 +356,8 @@ struct PanelPresentation: ViewModifier {
         guard let screen else { return }
         preferredScreen = screen
         motion.settle(hub.expanded)
-        freeTopCenter = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
+        let x = motion.layout.map { panel.frame.minX + $0.local($0.bar).midX } ?? panel.frame.midX
+        freeTopCenter = NSPoint(x: x, y: panel.frame.maxY)
         hub.setPlacement(EdgeDock.snap(cursor: mouse, in: screen.visibleFrame))
     }
 
@@ -518,37 +512,38 @@ struct PanelPresentation: ViewModifier {
         width = min(available,max(420,width * scale))
         desired *= scale
         let height = min(max(240, visible.height - 88), desired)
-        if hub.panelWidth != width { hub.panelWidth = width }
-        if hub.cardHeight != height { hub.cardHeight = height }
+        let backing = max(1, screen.backingScaleFactor)
+        let size = aligned(CGRect(x: 0, y: 0, width: width, height: height), scale: backing).size
+        if hub.panelWidth != size.width { hub.panelWidth = size.width }
+        if hub.cardHeight != size.height { hub.cardHeight = size.height }
 
         // Keep the pill centered and stationary when a tooltip appears. The
         // transparent window is otherwise no larger than its interactive views.
-        let peeking = hub.preview != nil
+        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 276, height: 30) : nil)
         let strip = hub.strip
-        var target: NSRect
+        let layout: HUDLayout
         if vertical {
-            let extra: CGFloat = hub.expanded ? width + 6 : (peeking ? 282 : 0)
-            let w = strip.railWidth + extra
-            let h = hub.expanded ? max(strip.railHeight, height) : strip.railHeight
-            target = EdgeDock.rail(in: visible, right: hub.placement == .right, width: w, height: h)
+            layout = HUDLayout.vertical(in: visible, right: hub.placement == .right,
+                                        size: CGSize(width: strip.railWidth, height: strip.railHeight),
+                                        card: card, scale: backing)
         } else if let band {
-            target = band.frame(in: screen.frame, cardWidth: hub.expanded ? width : (peeking ? 282 : 0),
-                                extraHeight: hub.expanded ? height + 4 : (peeking ? 34 : 0))
+            layout = band.layout(in: screen.frame, card: card, scale: backing)
         } else {
-            let w = hub.expanded ? width : max(strip.width, peeking ? 282 : 0)
-            let h: CGFloat = 52 + (hub.expanded ? height + 4 : (peeking ? 35 : 0))
             let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 4
             let topCenter = NSPoint(x: visible.midX, y: safeTop)
             let anchor = top ? topCenter : (freeTopCenter ?? NSPoint(x: visible.midX, y: safeTop - 48))
-            let rect = NSRect(x: anchor.x - w / 2, y: anchor.y - h, width: w, height: h)
-            target = confined(rect, to: visible.insetBy(dx: 4, dy: 4))
+            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
+            layout = HUDLayout.horizontal(in: visible.insetBy(dx: 4, dy: 4), anchor: anchor,
+                                          size: CGSize(width: barWidth, height: 52),
+                                          card: card, scale: backing)
         }
         // Above the menu bar only for the attached strip. Floating windows
         // and side rails respect menu items and the Dock's visible work area.
         let level: NSWindow.Level = band == nil ? .floating :
             NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         if panel.level != level { panel.level = level }
-        panel.present(target, on: screen)
+        if motion.layout != layout { motion.layout = layout }
+        panel.present(layout.frame, on: screen)
         placePet()
         placeNotice(on: screen)
     }

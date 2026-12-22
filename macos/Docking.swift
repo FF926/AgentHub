@@ -4,6 +4,7 @@ import SwiftUI
 /// The two auxiliary screen rectangles live in the top band beside the
 /// camera. Use their *widths*, not global coordinates from another display.
 struct TopBand: Equatable {
+    let lens: CGFloat
     let center: CGFloat
     let gap: CGFloat
     let height: CGFloat
@@ -61,6 +62,7 @@ struct TopBand: Equatable {
         }
         // The empty gap, not the bounding box, is centered on the lens.
         // An odd number of meters never needs a matching empty slot.
+        lens = cameraCenter
         center = hardware ? cameraCenter + (rightWing - leftWing) / 2 : frame.midX
     }
 
@@ -78,11 +80,64 @@ struct TopBand: Equatable {
                   active: strip.activity != nil, focus: focus)
     }
 
-    func frame(in screen: CGRect, cardWidth: CGFloat, extraHeight: CGFloat) -> CGRect {
-        let w = max(width, cardWidth)
-        let h = height + extraHeight
-        return CGRect(x: max(screen.minX, min(center - w / 2, screen.maxX - w)),
-                      y: screen.maxY - h, width: w, height: h)
+    func layout(in screen: CGRect, card: CGSize?, scale: CGFloat) -> HUDLayout {
+        // The body can be much wider on either side of the camera. Changes
+        // to the meter row must not move the popup away from the lens.
+        return HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
+                                    size: CGSize(width: width, height: height),
+                                    card: card, scale: scale, cardCenter: lens)
+    }
+}
+
+/// AppKit screen coordinates. Snap the strip and popup independently before
+/// computing their union. Rounding a shared frame and then centering its
+/// children again in SwiftUI can shift the camera gap by one physical pixel.
+struct HUDLayout: Equatable {
+    let bar: CGRect
+    let card: CGRect?
+    var frame: CGRect { card.map { bar.union($0) } ?? bar }
+
+    func local(_ rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX - frame.minX, y: frame.maxY - rect.maxY,
+               width: rect.width, height: rect.height)
+    }
+
+    func contains(_ point: CGPoint, expanded: Bool = true) -> Bool {
+        bar.contains(point) || (expanded && card?.contains(point) == true)
+    }
+
+    private static func snap(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
+        // Tie toward +infinity on both sides of a display's global origin.
+        floor(value * scale + 0.5) / scale
+    }
+
+    static func horizontal(in area: CGRect, anchor: CGPoint, size: CGSize,
+                           card: CGSize?, scale: CGFloat, cardCenter: CGFloat? = nil) -> Self {
+        func origin(_ center: CGFloat, _ width: CGFloat) -> CGFloat {
+            max(area.minX, min(snap(center - width / 2, scale), area.maxX - width))
+        }
+        let width = snap(size.width, scale), height = snap(size.height, scale)
+        let x = origin(anchor.x, width)
+        let top = max(area.minY + height, min(area.maxY, snap(anchor.y, scale)))
+        var bar = CGRect(x: x, y: top - height, width: width, height: height)
+        guard let card else { return Self(bar: bar, card: nil) }
+        let w = snap(card.width, scale), h = snap(card.height, scale)
+        let extra = h + 4
+        bar.origin.y = max(bar.minY, area.minY + extra)
+        let popup = CGRect(x: origin(cardCenter ?? anchor.x, w),
+                           y: bar.minY - extra, width: w, height: h)
+        return Self(bar: bar, card: popup)
+    }
+
+    static func vertical(in area: CGRect, right: Bool, size: CGSize,
+                         card: CGSize?, scale: CGFloat) -> Self {
+        let bar = aligned(EdgeDock.rail(in: area, right: right, width: size.width, height: size.height),
+                          scale: scale)
+        guard let card else { return Self(bar: bar, card: nil) }
+        let w = snap(card.width, scale), h = snap(card.height, scale)
+        let popup = CGRect(x: right ? bar.minX - 6 - w : bar.maxX + 6,
+                           y: snap(area.midY - h / 2, scale), width: w, height: h)
+        return Self(bar: bar, card: popup)
     }
 }
 
@@ -124,14 +179,7 @@ struct TopSilhouette: Shape {
 struct NotchStrip: View {
     @ObservedObject var hub: HubState
     let band: TopBand
-
-
-    private var focused: Session? {
-        // Keep the detail label in its measured slot until the closing
-        // panel has released its frame and can fit the meter row again.
-        if hub.closingHUD, case .detail(let key) = hub.page { return hub.snapshot.find(key) }
-        return hub.focusedConversation
-    }
+    let focused: Session?
 
     private var status: some View {
         let state = hub.strip.activity
@@ -220,13 +268,40 @@ struct NotchStrip: View {
 
 @MainActor
 enum DockChecks {
+    private static func checkPixels(_ band: TopBand, in screen: CGRect, lens: CGFloat?) throws {
+        let fail = HubClient.Failure(message: "刘海或卡片在显示、收起时脱离像素锚点。")
+        let cards = [CGSize(width: 276, height: 30), CGSize(width: 560, height: 510),
+                     CGSize(width: 561, height: 469), CGSize(width: 478 * 1.05, height: 510 * 1.05)]
+        for scale: CGFloat in [1, 2] {
+            let resting = band.layout(in: screen, card: nil, scale: scale)
+            guard resting.frame == resting.bar, resting.bar.maxY == screen.maxY,
+                  abs(resting.bar.midX - band.center) <= 0.5 / scale else { throw fail }
+            for size in cards {
+                let layout = band.layout(in: screen, card: size, scale: scale)
+                guard let popup = layout.card, screen.contains(layout.frame),
+                      layout.bar == resting.bar, layout.bar.minY - popup.maxY == 4,
+                      aligned(layout.frame, scale: scale) == layout.frame,
+                      abs(popup.midX - (lens ?? screen.midX)) <= 0.5 / scale,
+                      !layout.contains(CGPoint(x: popup.midX, y: popup.maxY + 2)),
+                      !layout.contains(CGPoint(x: popup.midX, y: popup.midY), expanded: false),
+                      layout.contains(CGPoint(x: popup.midX, y: popup.midY)) else { throw fail }
+                let local = layout.local(layout.bar)
+                let leading = layout.frame.minX + local.minX + band.leftWing
+                guard local.minY == 0, leading == resting.bar.minX + band.leftWing else { throw fail }
+                if let lens, abs(leading + band.gap / 2 - lens) > 0.5 / scale { throw fail }
+            }
+        }
+    }
+
     static func run(_ hub: HubState, panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "顶部灵动岛或侧边吸附位置不正确。")
         for screen in [CGRect(x: 0,y: 0,width: 1512,height: 982),
-                       CGRect(x: -1728,y: 90,width: 1728,height: 1117)] {
-            for gap: CGFloat in [0, 180, 226] {
+                       CGRect(x: -1728,y: 90,width: 1728,height: 1117),
+                       CGRect(x: -683,y: -143,width: 1365,height: 901)] {
+            for gap: CGFloat in [0, 180, 193, 226] {
                 let left = (screen.width - gap) / 2 - 3
                 let right = screen.width - left - gap
+                let lens: CGFloat? = gap > 0 ? screen.minX + left + gap / 2 : nil
                 let samples: [[CGFloat]] = [[], [30], [30,30], [30,30,30], [30,30,30,30], [73,30,88,30]]
                 var last: CGFloat = 0
                 for meters in samples {
@@ -237,20 +312,36 @@ enum DockChecks {
                           band.width == band.gap + meters.reduce(CGFloat(96), { $0 + $1 + 4 })
                     else { throw fail }
                     last = band.width
-                    for extra: CGFloat in [0, 34, 514] {
-                        let rect = band.frame(in: screen, cardWidth: extra > 0 ? 560 : 0, extraHeight: extra)
-                        guard rect.maxY == screen.maxY, rect.midX == band.center,
-                              screen.contains(rect), band.height == (gap > 0 ? 36 : 38)
-                        else { throw fail }
-                        if gap > 0 {
-                            let leading = rect.midX - band.width / 2 + band.leftWing
-                            guard leading <= screen.minX + left,
-                                  leading + band.gap >= screen.maxX - right else { throw fail }
-                        }
-                    }
+                    guard band.height == (gap > 0 ? 36 : 38) else { throw fail }
+                    try checkPixels(band, in: screen, lens: lens)
+                }
+                if gap > 0 {
+                    let active = TopBand(frame: screen, safeTop: 36, leftWidth: left, rightWidth: right,
+                                         meters: [73, 30, 88], active: true)
+                    try checkPixels(active, in: screen, lens: lens)
+                    let focused = TopBand(frame: screen, safeTop: 36, leftWidth: left, rightWidth: right,
+                                          meters: [], active: true, focus: (109, 84))
+                    try checkPixels(focused, in: screen, lens: lens)
                 }
             }
             let safe = screen.insetBy(dx: 0, dy: 30)
+            for scale: CGFloat in [1, 2] {
+                let size = CGSize(width: 151, height: 52)
+                let popup = CGSize(width: 503.25, height: 460.7)
+                for x in [safe.minX + 20, safe.midX, safe.maxX - 20] {
+                    let anchor = CGPoint(x: x, y: safe.maxY)
+                    let closed = HUDLayout.horizontal(in: safe, anchor: anchor, size: size, card: nil, scale: scale)
+                    let open = HUDLayout.horizontal(in: safe, anchor: anchor, size: size, card: popup, scale: scale)
+                    guard closed.bar == open.bar, safe.contains(open.frame),
+                          open.frame.width == open.card?.width else { throw fail }
+                }
+                for right in [false, true] {
+                    let rail = CGSize(width: 52, height: 183)
+                    let closed = HUDLayout.vertical(in: safe, right: right, size: rail, card: nil, scale: scale)
+                    let open = HUDLayout.vertical(in: safe, right: right, size: rail, card: popup, scale: scale)
+                    guard closed.bar == open.bar, safe.contains(open.frame) else { throw fail }
+                }
+            }
             for w: CGFloat in [112, 596] {
                 let left = EdgeDock.rail(in: safe,right: false,width: w,height: 330)
                 let right = EdgeDock.rail(in: safe,right: true,width: w,height: 330)

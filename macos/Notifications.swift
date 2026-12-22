@@ -218,6 +218,7 @@ struct NoticePreferences: View {
 @MainActor
 struct NoticeView: View {
     @ObservedObject var hub: HubState
+    @AppStorage("cardAlpha") private var cardAlpha = 1.0
     let event: HubAlert
     @State private var hovering = false
     @State private var openError = ""
@@ -256,7 +257,9 @@ struct NoticeView: View {
                 }
                 .padding(.leading, 14).padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(surface)
+                .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))
+                    .environment(\.materialAlpha, hub.theme == .obsidian ? cardAlpha : 1))
+                .clipShape(surface)
                 .overlay(surface.strokeBorder(color.opacity(0.34), lineWidth: 1))
                 .environment(\.colorScheme, hub.theme.scheme)
                 .onHover { hovering = $0 }

@@ -86,22 +86,79 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     }()
 }
 
-/// AppKit owns the live blur. No desktop captures or screen-reading
-/// permissions are involved, and the foreground always stays sharp.
+/// Preserve the 0...2 preference. The small-radius end needs finer steps
+/// than the end where even large shapes are already out of focus.
+struct GlassTuning: Equatable {
+    let fraction: Double
+    let radius: Double
+    init(strength: Double, compact: Bool = false) {
+        let x = min(1, max(0, strength / 2))
+        fraction = x
+        radius = (compact ? 22 : 48) * x * (0.38 + 0.62 * x)
+    }
+    // Bring in the system tint smoothly at the low end. Once it is fully
+    // present, the darkness stays fixed as the Gaussian radius increases.
+    var material: Double {
+        let t = min(1, fraction / 0.32)
+        return t * t * (3 - 2 * t)
+    }
+    func tintAlpha(_ opacity: Double) -> Double { opacity * (1 - 0.36 * material) }
+}
+
+/// AppKit can rebuild its backdrop during layout, display and appearance
+/// changes. Reapply only to this empty view, never to its text or controls.
+@MainActor
+final class AdjustableGlass: NSVisualEffectView {
+    private(set) var appliedRadius: Double?
+    private var tuning = GlassTuning(strength: 0)
+
+    func configure(_ next: GlassTuning, light: Bool) {
+        let style: NSVisualEffectView.Material = light ? .popover : .hudWindow
+        let name: NSAppearance.Name = light ? .aqua : .darkAqua
+        tuning = next
+        if material != style { material = style }
+        if appearance?.name != name { appearance = NSAppearance(named: name) }
+        refreshRadius()
+    }
+    override func layout() {
+        super.layout()
+        refreshRadius()
+    }
+    override func updateLayer() {
+        super.updateLayer()
+        refreshRadius()
+    }
+    private func refreshRadius() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let value = layer.map { hub_material_radius($0, tuning.radius) } ?? -1
+        appliedRadius = value < 0 ? nil : value
+        // Future system materials may not expose a Gaussian filter. Blend
+        // the actual visual effect progressively, keeping the tint separate.
+        let weight = CGFloat(value < 0 ? tuning.fraction : tuning.material)
+        if abs(alphaValue - weight) > 0.00001 { alphaValue = weight }
+    }
+}
+
 @MainActor
 private struct GlassMaterial: NSViewRepresentable {
     let light: Bool
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView(frame: .zero)
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
+    let tuning: GlassTuning
+    func makeCoordinator() -> AdjustableGlass { AdjustableGlass(frame: .zero) }
+    func makeNSView(context: Context) -> NSView {
+        // Keep SwiftUI's opacity and the backdrop's opacity independent.
+        let host = NSView(frame: .zero)
+        let effect = context.coordinator
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.autoresizingMask = [.width, .height]
+        host.addSubview(effect)
+        return host
     }
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {
-        let material: NSVisualEffectView.Material = light ? .popover : .hudWindow
-        if view.material != material { view.material = material }
-        let name: NSAppearance.Name = light ? .aqua : .darkAqua
-        if view.appearance?.name != name { view.appearance = NSAppearance(named: name) }
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.configure(tuning, light: light)
     }
 }
 
@@ -131,28 +188,32 @@ private struct BlackGlass: View {
         self.swatch = swatch
     }
 
-    // Leave the live blur at full coverage. Fading the NSVisualEffectView
-    // itself makes sharp text behind the window bleed through the blur.
     var body: some View {
-        let amount = opaque ? 0 : min(2, max(0, strength))
+        let tuning = GlassTuning(strength: opaque ? 0 : strength, compact: compact)
         let theme = HubTheme.obsidian
-        let custom = theme.customBase
-        let live = !swatch && amount > 0
-        let tint = live ? (custom ?? Color.black) : theme.backdrop
-        let transmission = live ? amount * (compact ? 0.25 : 0.30) : 0
-        let density = opaque || swatch ? 1 : alpha * (1 - transmission)
         ZStack {
-            if live { GlassMaterial(light: theme.scheme == .light) }
-            tint.opacity(density)
+            if !swatch && tuning.fraction > 0 {
+                GlassMaterial(light: theme.scheme == .light, tuning: tuning)
+            }
+            theme.backdrop.opacity(opaque || swatch ? 1 : tuning.tintAlpha(alpha))
             if let image = pictures.pictures[.obsidian] {
                 GeometryReader { geo in
-                    let radius: CGFloat = (compact ? 9 : 20) * CGFloat(amount)
+                    // A fixed crop avoids zooming the picture during a drag.
+                    let radius = CGFloat(tuning.radius) * (swatch ? 0.16 : 1)
                     Image(nsImage: image).resizable().scaledToFill()
-                        .frame(width: geo.size.width + radius * 4, height: geo.size.height + radius * 4)
-                        .clipped().blur(radius: radius)
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped().blur(radius: radius)
                         .clipped().opacity(opaque ? 0.08 : 0.22)
                 }
+            } else if swatch && !opaque {
+                // A little detail makes the slider legible even on a solid desktop.
+                HStack(spacing: 3) {
+                    ForEach(0..<4, id: \.self) { index in
+                        Capsule().fill(theme.ink.opacity(0.17 + Double(index) * 0.08))
+                            .frame(width: 4, height: CGFloat([10, 20, 26, 16][index]))
+                    }
+                }.blur(radius: CGFloat(tuning.radius) * 0.18)
+                    .offset(x: 9).accessibilityHidden(true)
             }
         }
         .allowsHitTesting(false).accessibilityHidden(true)
@@ -516,8 +577,8 @@ struct HubPrimary: ViewModifier {
             if hub.theme == .obsidian {
                 // Keep the original 0...2 preference and show the same scale as Windows.
                 SettingSlider(title: "毛玻璃强度", value: $glass, limits: 0...2, step: 0.02,
-                              readout: String(format: "%.0f%%", glass * 50))
-                    .help("桌面模糊由 macOS 控制。滑块调节玻璃材质的混合强度和背景图片的模糊程度。")
+                              readout: glass <= 0 ? "关闭" : String(format: "%.0f%%", glass * 50))
+                    .help("拖动可调节背景模糊程度。关闭后仍保留设定的不透明度。系统限制模糊时使用渐变混合。")
             }
         }.onChange(of: size) { _ in hub.layout() }
     }

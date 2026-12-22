@@ -71,9 +71,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
+xcrun --sdk macosx clang -O2 -fobjc-arc -fobjc-exceptions \
+  -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
+  -c macos/MaterialBlur.m -o "$stage/MaterialBlur.o"
 xcrun --sdk macosx swiftc -swift-version 5 -O \
   -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
-  -import-objc-header macos/Hub.h macos/*.swift "$built/libagenthub.a" \
+  -import-objc-header macos/Hub.h macos/*.swift "$stage/MaterialBlur.o" "$built/libagenthub.a" \
+  -framework QuartzCore \
   -framework AppKit -framework SwiftUI -framework CoreFoundation \
   -framework CoreServices -framework Security -framework SystemConfiguration \
   -lresolv -lsqlite3 -liconv -lc++ -o "$mac/AgentHub"

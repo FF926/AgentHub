@@ -824,6 +824,43 @@ private func signalChange() { changes.add(data: 1) }
         print("AgentHub macOS four themes, custom pictures, bundled cover, active thread and draft continuity passed")
     }
 
+    /// Exercise the native material on an empty test panel. Query the filter
+    /// after layout so the test can distinguish a real radius from a fallback.
+    private func checkGlass() throws {
+        let fail = HubClient.Failure(message: "毛玻璃半径、透明度或混合强度异常。")
+        let curve = (0...100).map { GlassTuning(strength: Double($0) / 50) }
+        guard curve[0].tintAlpha(0.88) == 0.88, curve[0].radius == 0,
+              abs(curve[1].tintAlpha(0.88) - 0.88) < 0.002,
+              curve[50].tintAlpha(0.88) == curve[99].tintAlpha(0.88),
+              (1...100).allSatisfy({ curve[$0].radius > curve[$0 - 1].radius }),
+              hub_material_radius(CALayer(), 10) < 0 else { throw fail }
+        guard FeedbackChecks.useSnapshot else { return }
+        let window = FloatingPanel(name: "AgentHub Glass Check")
+        let view = AdjustableGlass(frame: NSRect(x: 0, y: 0, width: 260, height: 100))
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.wantsLayer = true
+        window.contentView = view
+        defer { window.close() }
+        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+            window.orderFrontRegardless()
+        }
+        for percent in [0, 1, 50, 99, 1, 0] {
+            let settings = curve[percent]
+            view.configure(settings, light: false)
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+            if let actual = view.appliedRadius {
+                guard abs(actual - settings.radius) < 0.001 else { throw fail }
+                print("AgentHub glass \(percent)% native radius \(actual)")
+            } else {
+                guard abs(Double(view.alphaValue) - settings.fraction) < 0.001 else { throw fail }
+                print("AgentHub glass \(percent)% material blend \(view.alphaValue)")
+            }
+        }
+    }
+
     /// Render the actual controls against a neutral backing in CI. AppKit's
     /// live window-server blur isn't captured by cacheDisplay.
     private func checkGlassSettings(in panel: FloatingPanel, directory: URL) throws {
@@ -896,6 +933,7 @@ private func signalChange() { changes.add(data: 1) }
         defer { panel.close() }
         try checkPet(panel: panel)
         try FeedbackChecks.run()
+        try checkGlass()
         try DockChecks.run(hub, panel: panel)
         try IslandChecks.run(hub.snapshot)
         let (sampleHub, event) = try NoticeChecks.run()
