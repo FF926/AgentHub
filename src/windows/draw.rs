@@ -54,7 +54,7 @@ fn automatic_contrast() {
 }
 // Only semantic colours from the display list and native text controls
 // pass through this table. Logo pixels, sprites and raw DIB samples never do.
-const RESOLVED: u32 = 1 << 24;
+pub(super) const RESOLVED: u32 = 1 << 24;
 pub(super) fn themed(token: u32) -> u32 {
     if token & RESOLVED != 0 {
         return token & 0xffffff;
@@ -79,22 +79,22 @@ pub(super) fn themed(token: u32) -> u32 {
     }
     let colors = match token {
         //                       Lake       Porcelain  Twilight   Obsidian
-        BASE                => [0x101c24, 0xf9fbff, 0x21212b, 0x101113],
-        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x212226],
-        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x242529],
-        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x333438],
-        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x414247],
+        BASE                => [0x101c24, 0xf9fbff, 0x21212b, 0x111620],
+        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x20252f],
+        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x1d232e],
+        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x2a303b],
+        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x373e4b],
         PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc, 0xf9f9fa],
         ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923, 0x141519],
-        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf5f5f7],
-        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xc0c1c6],
+        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf4f6fc],
+        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xb3bac8],
         MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9, 0x9ae3bf],
         AMBER               => [0xffc47d, 0x864400, 0xffbb95, 0xffca84],
         RED                 => [0xff8f88, 0xb02c30, 0xff969a, 0xff9898],
         SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff, 0xb5d8ff],
-        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x323338], // divider
-        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x1a1b1e], // sidebar
-        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x38393d], // meter track
+        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x333a45], // divider
+        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x1c222d], // sidebar
+        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x3a424f], // meter track
         0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb, 0xe1e2e4],
         0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5, 0xc5c6ca],
         0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf, 0xcaccd1], // table header
@@ -115,7 +115,7 @@ pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(themed(bg), themed(fg), alpha) | RESOLVED
 }
 fn hairline() -> u32 {
-    [0x39494e, 0xffffff, 0x555464, 0x494a4d][theme()]
+    [0x39494e, 0xffffff, 0x555464, 0x333c49][theme()]
 }
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
@@ -398,6 +398,7 @@ impl Mask {
 
 #[derive(PartialEq)]
 enum Op {
+    SettingsSurface(Area),
     Fill(Area, i32, u32),
     Text(Area, String, i32, u32, bool),
     Badge(Area, i32, u32),
@@ -409,7 +410,8 @@ enum Op {
 impl Op {
     fn area(&self) -> Area {
         match self {
-            Self::Fill(a, ..)
+            Self::SettingsSurface(a)
+            | Self::Fill(a, ..)
             | Self::Text(a, ..)
             | Self::Badge(a, ..)
             | Self::Glyph(a, ..)
@@ -596,6 +598,9 @@ impl Frame {
             }
         }
     }
+    pub fn settings_surface(&mut self) {
+        self.ops.push(Op::SettingsSurface(Area(0, 0, self.width, self.height)));
+    }
     pub fn fill(&mut self, r: Area, radius: i32, col: u32) {
         self.ops.push(Op::Fill(r, radius, col))
     }
@@ -750,7 +755,13 @@ impl Frame {
                 surf.round(r, px(d, PANEL_RADIUS), hairline());
                 InflateRect(&mut r, -1, -1);
                 surf.round(r, px(d, PANEL_RADIUS) - 1, themed(BASE));
-                if CUSTOM.get()[0].is_some() { /* solid background */ } else if let Some(cover) = self.cover.filter(|_| theme() == 0) {
+                if theme() == 3 {
+                    // Blend back into the native editor or scroll sheet without
+                    // changing the cached text pixels or scrolling the lighting.
+                    let chat = self.chat.map_or(r.bottom, |a| a.scaled(d).top);
+                    let end = self.rows.as_ref().map_or(chat, |rows| rows.top(d).min(chat));
+                    lake::glass(&mut surf, r, end);
+                } else if CUSTOM.get()[0].is_some() { /* solid background */ } else if let Some(cover) = self.cover.filter(|_| theme() == 0) {
                     lake::paint(&mut surf, cover.scaled(d), d);
                 } else {
                     // Both the scroll sheet and native RichEdit own opaque
@@ -758,13 +769,9 @@ impl Frame {
                     // surface starts, including fractional-DPI pixel rounding.
                     let chat = self.chat.map_or(r.bottom, |a| a.scaled(d).top);
                     let end = self.rows.as_ref().map_or(chat, |rows| rows.top(d).min(chat));
-                    if theme() != 3 || !lake::glass(&mut surf, r, end) {
-                        let hue = self.card_tint.or(self.lead_tint);
-                        // On the list, keep the selected tab brighter than
-                        // its neighbours even with a very bright agent hue.
-                        let weight = if self.rows.is_some() || self.chat.is_some() { 0.48 } else { 1. };
-                        surf.ambient(r, end.min(r.top + px(d, 220)), hue, weight);
-                    }
+                    let hue = self.card_tint.or(self.lead_tint);
+                    let weight = if self.rows.is_some() || self.chat.is_some() { 0.48 } else { 1. };
+                    surf.ambient(r, end.min(r.top + px(d, 220)), hue, weight);
                 }
             }
         }
@@ -793,6 +800,12 @@ impl Frame {
         SetBkMode(dc, TRANSPARENT as i32);
         for op in ops {
             match op {
+                Op::SettingsSurface(a) => {
+                    let r = a.scaled(d);
+                    let mut surf = dst.surface();
+                    surf.round(r, 0, themed(BASE));
+                    if theme() == 3 { lake::glass(&mut surf, r, r.bottom); }
+                }
                 Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), themed(*c)),
                 Op::Text(a, s, n, c, center) => {
                     let latin = s.is_ascii();
@@ -1217,12 +1230,9 @@ impl Surface<'_> {
         let (top, tint, strength) = match variant {
             0 => (0x172b33, 0x47debe, 0.13),
             1 => (0xffffff, 0x7eaff5, 0.12),
-            3 => (0x1b1c1e, 0xe5e7eb, 0.085),
             _ => (0x29293a, 0xb295f3, 0.34),
         };
-        // Obsidian stays neutral as sessions change. Agent colours remain
-        // visible on the logo, attention rim and progress marks.
-        let accent = if variant == 3 { tint } else { blend(tint, hue.unwrap_or(tint), 0.58) };
+        let accent = blend(tint, hue.unwrap_or(tint), 0.58);
         let from = r.left.max(0);
         let to = r.right.min(self.w);
         if from >= to { return; }

@@ -3,6 +3,23 @@
 // directly behind it. No desktop readback, screenshots or polling.
 use super::*;
 
+// DWM chooses the blur kernel. The foreground remains legible at the
+// highest setting, with the old midpoint still close to 85% coverage.
+fn coverage(opacity: u8, strength: u8) -> u8 {
+    let transmission = (u32::from(strength.min(100)) * 80 + 50) / 100;
+    ((u32::from(opacity) * (255 - transmission) + 127) / 255) as u8
+}
+
+#[test]
+fn glass_coverage_is_bounded_and_monotone() {
+    for opacity in [0, 102, 180, 255] {
+        assert_eq!(coverage(opacity, 0), opacity);
+        assert_eq!(coverage(opacity, 255), coverage(opacity, 100));
+        assert!((1..=100).all(|i| coverage(opacity, i) <= coverage(opacity, i - 1)));
+    }
+    assert_eq!(coverage(255, 50), 215);
+}
+
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const i32, size: u32) -> i32;
@@ -70,7 +87,7 @@ impl Backdrop {
         }
         // The system adds the remaining material. If unavailable, leave
         // the dark fallback and the user's opacity untouched.
-        if self.surface.is_null() { opacity } else { ((opacity as u16 * [255u16,236,216,194,174][strength as usize] + 127) / 255) as u8 }
+        if self.surface.is_null() { opacity } else { coverage(opacity, strength) }
     }
 
     pub(super) unsafe fn hide(&self) {

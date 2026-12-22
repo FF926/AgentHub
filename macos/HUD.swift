@@ -1550,56 +1550,59 @@ struct SettingsPane: View {
 private struct Preferences: View {
     var section: Int = -1
     @AppStorage("stripAlpha") private var strip = 1.0
-    @AppStorage("cardAlpha") private var card = 1.0
     @AppStorage("chatAvatars") private var avatars = true
     @AppStorage("advancedMotion") private var advancedMotion = true
     @AppStorage("rimPower") private var power = 1.0
     @AppStorage("rimPeriod") private var period = 2.8
-    private func adjust(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, seconds: Bool = false) -> some View {
-        HStack {
-            Text(name).frame(width: 108, alignment: .leading)
-            Slider(value: value, in: range, step: seconds ? 0.1 : 0.05).accessibilityLabel(name)
-            Text(seconds ? String(format: "%.1f 秒", value.wrappedValue) : value.wrappedValue.formatted(.percent.precision(.fractionLength(0))))
-                .monospacedDigit().frame(width: 58, alignment: .trailing)
-        }
-    }
     @ObservedObject var hub: HubState
+    private var stripControls: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("悬浮条与呼吸").font(.headline)
+                Spacer()
+                Button("重置滑块") {
+                    strip = 1
+                    power = 1
+                    period = 2.8
+                    hub.setAdjustments([.radius: 8])
+                }.buttonStyle(.link)
+            }
+            SettingSlider(title: "悬浮条不透明度", value: $strip, limits: 0.3...1)
+            SettingSlider(title: "外圈呼吸强度", value: $power, limits: 0...1.5)
+            SettingSlider(title: "呼吸周期", value: $period, limits: 1...6, step: 0.1,
+                          readout: String(format: "%.1f 秒", period))
+            DisplayChoices(hub: hub, section: 0)
+            Divider()
+            Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
+                if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
+            })) {
+                ForEach(Placement.allCases, id: \.self) { place in
+                    Text(place == .top && hub.option("notch") == 1 ? "顶部灵动岛" : place.rawValue).tag(place)
+                }
+            }.pickerStyle(.segmented)
+                .help("拖动图标到屏幕边缘可自动吸附。顶部灵动岛为摄像头预留空间。")
+            Toggle("在 Dock 显示 AgentHub", isOn: Binding(
+                get: { hub.showInDock }, set: { hub.setDockVisible($0) }
+            )).help("关闭后仍可点击菜单栏中的水獭图标。")
+        }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 if section <= 0 {
-                ThemeChoices(hub: hub)
-                PaletteControls(hub: hub)
-                VStack(alignment:.leading,spacing:12) {
-                    Text("弹窗与聊天").font(.headline)
-                    Toggle("显示头像（智能体图标和我的桌宠）",isOn:$avatars)
-                    Toggle("高级动画",isOn:$advancedMotion)
-                        .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
-                    PopupControls(hub: hub)
-                    adjust("弹窗不透明度", $card, 0.3...1)
-                    DisplayChoices(hub:hub,section:4)
-                }.padding().background(Color.card,in:RoundedRectangle(cornerRadius:13))
-                Picker("悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
-                    if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
-                })) {
-                    ForEach(Placement.allCases, id: \.self) { place in
-                        Text(place == .top && hub.option("notch") == 1 ? "顶部灵动岛" : place.rawValue).tag(place)
-                    }
-                }.pickerStyle(.segmented)
-                    .help("拖动图标到屏幕边缘可自动吸附。顶部灵动岛为摄像头预留空间。")
-                Toggle("在 Dock 显示 AgentHub", isOn: Binding(
-                    get: { hub.showInDock }, set: { hub.setDockVisible($0) }
-                )).help("关闭后仍可点击菜单栏中的水獭图标。")
+                    ThemeChoices(hub: hub)
+                    PaletteControls(hub: hub)
+                    VStack(alignment: .leading, spacing: 11) {
+                        PopupControls(hub: hub)
+                        DisplayChoices(hub: hub, section: 4)
+                        Divider()
+                        Toggle("显示头像（智能体图标和我的桌宠）", isOn: $avatars)
+                        Toggle("高级动画", isOn: $advancedMotion)
+                            .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
+                    }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+                    stripControls
                 }
-                if section == 0 {
-                    VStack(spacing: 10) {
-                        adjust("悬浮条不透明度", $strip, 0.3...1)
-                        adjust("外圈呼吸强度", $power, 0...1.5)
-                        adjust("呼吸周期", $period, 1...6, seconds: true)
-                        Button("恢复默认") { strip = 1; card = 1; power = 1; period = 2.8; advancedMotion = true }
-                    }.padding().background(Color.card, in: RoundedRectangle(cornerRadius: 13))
-                }
-                if section <= 0 { DisplayChoices(hub: hub, section: 0) }
                 if section < 0 || section == 1 { DisplayChoices(hub: hub, section: 1) }
                 if section < 0 || section == 1 { NoticePreferences(hub: hub) }
                 if section < 0 || section == 2 {
@@ -1743,17 +1746,19 @@ private struct SessionFilters: View {
                 Text(String(count)).monospacedDigit().font(.system(size: 12))
             }
             .lineLimit(1).minimumScaleFactor(0.83)
-            .padding(.horizontal, 9).frame(height: 29)
+            .padding(.horizontal, 9).frame(height: 27)
             .foregroundColor(selected || hovered == value ? hub.theme.ink : .dim)
             .background {
                 if selected {
-                    Capsule().fill(Color.primary.opacity(hub.theme == .porcelain ? 0.08 : 0.12))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(hub.theme == .porcelain ? 0.08 : 0.14))
                         .matchedGeometryEffect(id: "selectedFilter", in: selection)
-                } else if hovered == value {
-                    Capsule().fill(Color.primary.opacity(0.05))
+                } else if hovered == value || hub.theme == .obsidian {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(hovered == value ? 0.10 : 0.062))
                 }
             }
-            .contentShape(Capsule())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -1765,7 +1770,7 @@ private struct SessionFilters: View {
 
     var body: some View {
         let rows = hub.scopedRows
-        return HStack(spacing: 2) {
+        return HStack(spacing: hub.theme == .obsidian ? 5 : 2) {
             tab("待处理", value: 1, count: rows.filter { $0.pending }.count)
             tab("运行中", value: 2, count: rows.filter { $0.status == "running" }.count)
             tab("全部", value: 0, count: rows.count)
@@ -1879,7 +1884,11 @@ private struct Cards: View {
         let notice = message
         let surface = RoundedRectangle(cornerRadius: 24, style: .continuous)
         return VStack(spacing: 0) {
-            if displayFooter { header }
+            if displayFooter {
+                header.overlay(alignment: .bottom) {
+                    if hub.theme == .obsidian { Rectangle().fill(Color.primary.opacity(0.13)).frame(height: 0.5) }
+                }
+            }
             if !notice.isEmpty {
                 HStack {
                     Text(notice).font(.system(size: 12)).foregroundColor(.honey)
@@ -1891,7 +1900,11 @@ private struct Cards: View {
                 }.padding(.horizontal, 9).padding(.vertical, 6)
             }
             bodyPage.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if displayFooter { footer }
+            if displayFooter {
+                footer.overlay(alignment: .top) {
+                    if hub.theme == .obsidian { Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 0.5) }
+                }
+            }
         }
         .padding(.horizontal, displayFooter ? 12 : 15)
         .frame(width: hub.panelWidth, height: hub.cardHeight)
@@ -1925,7 +1938,7 @@ struct HUD: View {
                     Cards(hub: hub)
                 }
             }
-            .opacity(cardAlpha)
+            .environment(\.materialAlpha, cardAlpha)
             .scaleEffect(motion.revealed ? 1 : 0.976, anchor:
                 hub.placement == .left ? .leading : hub.placement == .right ? .trailing : .top)
             .clipShape(PanelReveal(placement: hub.placement, progress: motion.revealed ? 1 : 0))
@@ -1940,13 +1953,13 @@ struct HUD: View {
             if hub.placement.vertical {
                 HStack(spacing: 6) {
                     if hub.placement == .right { attached }
-                    Bar(hub: hub, vertical: true).opacity(stripAlpha)
+                    Bar(hub: hub, vertical: true).environment(\.materialAlpha, stripAlpha)
                         .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
                     if hub.placement == .left { attached }
                 }
             } else {
                 VStack(spacing: 4) {
-                    Bar(hub: hub, vertical: false).opacity(hub.topBand != nil ? 1 : stripAlpha)
+                    Bar(hub: hub, vertical: false).environment(\.materialAlpha, hub.topBand != nil ? 1 : stripAlpha)
                         .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
                     attached
                 }

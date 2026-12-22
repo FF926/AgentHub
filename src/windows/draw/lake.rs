@@ -54,28 +54,28 @@ fn decode(bytes: &[u8], f: Format) -> Option<Vec<u32>> {
 #[cfg(not(all(target_env = "msvc", target_arch = "x86_64")))]
 fn decode(_: &[u8], _: Format) -> Option<Vec<u32>> { None }
 
-// Three separable box passes approximate a Gaussian. Blur the small backdrop
-// once on import so paints, scrolls and theme switches only sample it.
-fn frost(data: &mut [u32]) {
-    fn pass(src: &[u32], dst: &mut [u32], len: usize, stride: usize, lines: usize, step: usize) {
-        const R: usize = 10;
+// Only the cropped 320 × 128 photo is filtered. Reuse it across paints
+// until the slider changes radius or the user replaces the picture.
+fn frost(data: &mut [u32], radius: usize) {
+    if radius == 0 { return; }
+    fn pass(src: &[u32], dst: &mut [u32], len: usize, stride: usize, lines: usize, step: usize, radius: usize) {
         for line in 0..lines {
             let base = line * step;
             let pixel = |i: usize| src[base + i.min(len - 1) * stride];
             let mut sum = [0u32; 3];
-            for i in 0..=2 * R {
-                let p = pixel(i.saturating_sub(R));
+            for i in 0..=2 * radius {
+                let p = pixel(i.saturating_sub(radius));
                 for (channel, v) in sum.iter_mut().enumerate() {
                     *v += (p >> (channel * 8)) & 255;
                 }
             }
             for i in 0..len {
                 let mut color = 0;
-                let add = pixel(i + R + 1);
-                let sub = pixel(i.saturating_sub(R));
+                let add = pixel(i + radius + 1);
+                let sub = pixel(i.saturating_sub(radius));
                 for (channel, v) in sum.iter_mut().enumerate() {
                     let shift = channel * 8;
-                    color |= ((*v + R as u32) / (2 * R + 1) as u32) << shift;
+                    color |= ((*v + radius as u32) / (2 * radius + 1) as u32) << shift;
                     *v += (add >> shift) & 255;
                     *v -= (sub >> shift) & 255;
                 }
@@ -86,8 +86,8 @@ fn frost(data: &mut [u32]) {
     let (w, h) = (GLASS.width, GLASS.height);
     let mut scratch = vec![0; w * h];
     for _ in 0..3 {
-        pass(data, &mut scratch, w, 1, h, w);
-        pass(&scratch, data, h, w, w, 1);
+        pass(data, &mut scratch, w, 1, h, w, radius);
+        pass(&scratch, data, h, w, w, 1, radius);
     }
 }
 
@@ -130,12 +130,23 @@ fn save(path: &Path, pixels: &[u32]) -> std::io::Result<()> {
 struct Store {
     root: Option<PathBuf>,
     images: [Option<Vec<u32>>; 2],
+    frosted: Option<(usize, Vec<u32>)>,
 }
 
 impl Store {
     fn open(root: Option<PathBuf>) -> Self {
         let images = [COVER, GLASS].map(|f| root.as_deref().and_then(|p| load(p, f)));
-        Self { root, images }
+        Self { root, images, frosted: None }
+    }
+    fn photo(&mut self, strength: u8) -> Option<&[u32]> {
+        let pixels = self.images[GLASS.slot].as_ref()?;
+        let radius = (strength.min(100) as usize + 2) / 5;
+        if self.frosted.as_ref().map(|v| v.0) != Some(radius) {
+            let mut data = pixels.clone();
+            frost(&mut data, radius);
+            self.frosted = Some((radius, data));
+        }
+        self.frosted.as_ref().map(|v| v.1.as_slice())
     }
     fn update(&mut self, f: Format, pixels: Option<Vec<u32>>) -> Result<(), &'static str> {
         let root = self.root.as_ref().ok_or(STORAGE)?;
@@ -146,6 +157,7 @@ impl Store {
             if e.kind() != std::io::ErrorKind::NotFound { return Err(STORAGE); }
         }
         self.images[f.slot] = pixels;
+        if f.slot == GLASS.slot { self.frosted = None; }
         Ok(())
     }
 }
@@ -168,8 +180,7 @@ pub(crate) fn custom(index: usize) -> bool {
 pub(crate) fn replace(index: usize, path: &Path) -> Result<(), &'static str> {
     let f = format(index).ok_or(INVALID)?;
     let bytes = read_limited(path, LIMIT).ok_or(INVALID)?;
-    let mut data = decode(&bytes, f).ok_or(INVALID)?;
-    if index == 3 { frost(&mut data); }
+    let data = decode(&bytes, f).ok_or(INVALID)?;
     STORE.with(|s| s.borrow_mut().update(f, Some(data)))
 }
 
@@ -183,49 +194,69 @@ pub(super) fn paint(surf: &mut Surface<'_>, r: RECT, _dpi: i32) {
     if custom(0) {
         STORE.with(|s| {
             if let Some(data) = &s.borrow().images[COVER.slot] {
-                draw(surf, r, data, COVER);
+                draw(surf, r, Some(data), COVER, r.bottom);
             }
         });
     } else if let Some(data) = PHOTO.get_or_init(|| decode(LAKE, COVER)) {
-        draw(surf, r, data, COVER);
+        draw(surf, r, Some(data), COVER, r.bottom);
     }
 }
 
-pub(super) fn glass(surf: &mut Surface<'_>, mut r: RECT, end: i32) -> bool {
-    r.bottom = r.bottom.min(end);
+pub(super) fn glass(surf: &mut Surface<'_>, r: RECT, end: i32) {
+    let strength = crate::windows::preferences::glass_strength();
     STORE.with(|s| {
-        if let Some(data) = &s.borrow().images[GLASS.slot] {
-            draw(surf, r, data, GLASS);
-            true
-        } else { false }
-    })
+        draw(surf, r, s.borrow_mut().photo(strength), GLASS, end);
+    });
 }
 
-fn draw(surf: &mut Surface<'_>, r: RECT, data: &[u32], f: Format) {
+fn draw(surf: &mut Surface<'_>, r: RECT, data: Option<&[u32]>, f: Format, end: i32) {
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
     let scale = (f.width as f32 / w as f32).min(f.height as f32 / h as f32);
     let crop_x = (f.width as f32 - w as f32 * scale) / 2.;
     let crop_y = (f.height as f32 - h as f32 * scale) / 2.;
     let base = themed(BASE);
+    let navy = f.slot == GLASS.slot && super::CUSTOM.get()[0].is_none();
     let smooth = |x: f32| { let t = x.clamp(0., 1.); t * t * (3. - 2. * t) };
-    for y in r.top.max(0)..r.bottom.min(surf.h) {
+    for y in r.top.max(0)..r.bottom.min(surf.h).min(end) {
         let v = (y - r.top) as f32 / (h - 1).max(1) as f32;
+        let fade = if end < r.bottom {
+            1. - smooth((y - r.top) as f32 / (end - r.top - 1).max(1) as f32)
+        } else { 1. };
+        let tint = if navy {
+            let top = blend(0x132031, base, smooth(v / 0.48));
+            blend(base, blend(top, 0x0a0b0e, smooth((v - 0.48) / 0.52)), fade)
+        } else { base };
         let sy = ((y - r.top) as f32 * scale + crop_y) as usize;
         // A white picture must not wash out the title, buttons or glyphs.
         let opacity = if f.slot == GLASS.slot {
-            0.23 * (1. - smooth((v - 0.12) / 0.86))
+            0.22 * fade * (1. - 0.48 * smooth(v))
         } else {
             (0.34 + 0.58 * smooth((v - 0.28) / 0.12)) * (1. - smooth((v - 0.40) / 0.57))
         };
         for x in r.left.max(0)..r.right.min(surf.w) {
             let dst = &mut surf.data[(y * surf.w + x) as usize];
             if *dst != base { continue; }
-            let sx = ((x - r.left) as f32 * scale + crop_x) as usize;
-            let photo = data[sy.min(f.height - 1) * f.width + sx.min(f.width - 1)] & 0xffffff;
-            *dst = blend(base, photo, opacity);
+            *dst = if let Some(pixels) = data {
+                let sx = ((x - r.left) as f32 * scale + crop_x) as usize;
+                let photo = pixels[sy.min(f.height - 1) * f.width + sx.min(f.width - 1)] & 0xffffff;
+                blend(tint, photo, opacity)
+            } else { tint };
         }
     }
+}
+
+#[test]
+fn changing_strength_does_not_accumulate_blur() {
+    let mut store = Store::default();
+    let mut pixels = vec![0u32; GLASS.width * GLASS.height];
+    pixels[..GLASS.width * GLASS.height / 2].fill(0xffffff);
+    store.images[GLASS.slot] = Some(pixels.clone());
+    let soft = store.photo(25).unwrap().to_vec();
+    assert_ne!(soft, pixels);
+    assert_ne!(store.photo(100).unwrap(), soft);
+    assert_eq!(store.photo(25).unwrap(), soft);
+    assert_eq!(store.photo(0).unwrap(), pixels);
 }
 
 // Run in the native smoke test after COM initialization. Never touch the

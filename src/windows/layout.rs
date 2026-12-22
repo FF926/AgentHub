@@ -554,13 +554,18 @@ impl App {
     fn header(&self, f: &mut Frame, x: i32, y: i32, counts: [usize; 3]) {
         let top = y + 9;
         if self.page == Page::Tasks {
-            // Keep the status tabs fixed when switching scope. A single
-            // selection tint leaves the surrounding material uninterrupted.
+            // Keep the tab hit targets fixed when switching scope or material.
+            if draw::theme() == 3 {
+                f.fill(Area(x + 14, top + 38, W - 28, 1), 0, draw::mix(BASE, WHITE, 0.13));
+            }
             let mut left = x + 14;
             for (i, label, width) in [(1, "待处理", 82), (2, "运行中", 82), (0, "全部", 70)] {
                 let a = Area(left, top, width, 32);
                 let selected = self.tab == i as u8;
-                if selected {
+                if draw::theme() == 3 {
+                    let tint = if selected { 0.15 } else { 0.065 };
+                    f.fill(Area(left + 2, top + 2, width - 4, 28), 10, draw::mix(BASE, WHITE, tint));
+                } else if selected {
                     f.fill(Area(left + 1, top + 1, width - 2, 30), 12, draw::mix(BASE, WHITE, 0.13));
                 }
                 let color = if selected { WHITE } else if i == 1 && counts[i] > 0 { AMBER } else { FAINT };
@@ -1870,7 +1875,7 @@ impl App {
     pub(super) fn preferences_frame(&self, d: i32) -> Frame {
         use preferences::{CLOSE, HEIGHT, MINIMIZE, WIDTH};
         let mut f = Frame::with_size(d, WIDTH, HEIGHT, Area(0, 0, 1, 1), None);
-        f.fill(Area(0, 0, WIDTH, HEIGHT), 0, BASE);
+        f.settings_surface();
         let sidebar = mix(BASE, 0x252527, 0.75);
         f.fill(Area(0, 0, 168, HEIGHT), 0, sidebar);
         f.fill(Area(167, 0, 1, HEIGHT), 0, mix(sidebar, FAINT, 0.13));
@@ -1911,34 +1916,19 @@ impl App {
             4 => studio::paint(&mut f, self.pet_on, self.mode() == kinetics::Mode::Auto),
             5 => self.connections(&mut f, 174, 4),
             _ => {
-                for (i,label) in ["悬浮条不透明度","弹窗不透明度","呼吸强度","呼吸周期","弹窗大小","黑曜毛玻璃"].iter().enumerate() {
-                    let y = 58 + i as i32 * 49;
-                    f.fill(Area(190, y, 452, 48), 12, TILE);
-                    f.text(Area(200, y, 114, 48), *label, -14, WHITE);
-                    f.fill(Area(315, y + 7, 318, 34), 9, BASE);
-                    for j in 0..5 {
-                        let title = match i {
-                            2 => ["关闭","25%","50%","75%","100%"][j],
-                            4 => ["85%","95%","100%","115%","130%"][j],
-                            5 => ["关闭","轻微","标准","较强","强"][j],
-                            3 => ["1.6 秒","2.8 秒","3.6 秒","4.8 秒","6 秒"][j],
-                            _ => ["40%","55%","70%","85%","100%"][j]
-                        };
-                        let a = Area(316 + j as i32 * 63, y + 9, 63, 30);
-                        let active = self.prefs.values[i] == j as u8;
-                        if active { f.fill(a, 7, SELECTED); }
-                        f.center(a, title, 13, if active { WHITE } else { FAINT });
-                        f.hit(a, Cmd::Preference("appearance-local", 5 * i + j));
+                for (i,(control,label)) in Slider::PANELS.into_iter().enumerate() {
+                    let y = 60 + i as i32 * 43 + if i>=6 { 14 } else if i>=4 { 7 } else { 0 };
+                    if let Some(rows)=match i {0=>Some(4),4=>Some(2),6=>Some(3),_=>None} {
+                        f.fill(Area(190,y,452,43*rows),12,TILE);
+                    }else{
+                        f.fill(Area(204,y,424,1),0,mix(TILE,FAINT,0.12));
                     }
-                }
-                for (i,(label,key,values)) in [
-                    ("悬停展开","enter",["70 ms","220 ms","450 ms","800 ms"]),
-                    ("移出收起","leave",["150 ms","380 ms","800 ms","1.5 秒"]),
-                    ("完成后收起","dismiss",["手动","3 秒","6 秒","10 秒"])
-                ].into_iter().enumerate(){
-                    let y=352+i as i32*37;
-                    f.text(Area(200,y,104,42),label,14,WHITE);
-                    notifications::segments(&mut f,Area(190,y,452,42),&values,self.option(key),|j|Cmd::Preference(key,j));
+                    f.text(Area(204,y,110,43),label,14,WHITE);
+                    if control==Slider::Glass && draw::theme()!=3 {
+                        f.text(Area(320,y,300,43),"仅黑曜 · 在「外观与交互」中切换主题",13,FAINT);
+                    } else {
+                        control.paint(self,&mut f,Area(190,y,452,43));
+                    }
                 }
                 f.text(Area(200,467,240,34),"聊天头像 · 智能体 / 桌宠",14,WHITE);
                 notifications::segments(&mut f,Area(190,463,452,42),&["隐藏","显示"],self.prefs.values[6] as usize,|j|Cmd::Preference("appearance-local",30+j));

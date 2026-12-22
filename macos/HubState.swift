@@ -20,6 +20,33 @@ enum Page: Equatable {
     }
 }
 
+/// Until each slider is edited, follow its original shared preset exactly.
+/// Fine values are local to the Mac and never sent to the index-only bridge.
+enum HUDAdjustment: String {
+    case enter, leave, dismiss
+    case radius = "breath_size"
+
+    static let storageKey = "hud.fineAdjustments.v1"
+    var presets: [Int] {
+        switch self {
+        case .enter: return [70, 220, 450, 800]
+        case .leave: return [150, 380, 800, 1500]
+        case .dismiss: return [0, 3, 6, 10]
+        case .radius: return [4, 8, 13]
+        }
+    }
+    var limits: ClosedRange<Double> {
+        let values = presets
+        return Double(values[0])...Double(values[values.count - 1])
+    }
+    var step: Double { self == .enter || self == .leave ? 10 : 1 }
+    func normalized(_ raw: Int) -> Int {
+        let range = limits
+        let clamped = min(range.upperBound, max(range.lowerBound, Double(raw)))
+        return Int(((clamped - range.lowerBound) / step).rounded() * step + range.lowerBound)
+    }
+}
+
 @MainActor final class HubState: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
     @Published private(set) var theme = HubTheme.saved()
@@ -48,8 +75,22 @@ enum Page: Equatable {
         let fallback = ["notch","dots","breath_size","breath_when"].contains(key) ? 1 : 0
         return min(4, max(0, snapshot.pet?.display?[key] ?? fallback))
     }
-    var enterDelay: Double { [0.07,0.22,0.45,0.8][min(3,option("enter"))] }
-    var leaveDelay: Double { [0.15,0.38,0.8,1.5][min(3,option("leave"))] }
+    @Published private var fineValues = (UserDefaults.standard.dictionary(forKey: HUDAdjustment.storageKey) as? [String: Int]) ?? [:]
+    func adjustment(_ field: HUDAdjustment) -> Int {
+        if let value = fineValues[field.rawValue] { return field.normalized(value) }
+        let presets = field.presets
+        return presets[min(presets.count - 1, option(field.rawValue))]
+    }
+    func setAdjustments(_ changes: [HUDAdjustment: Int]) {
+        var next = fineValues
+        for (field, value) in changes { next[field.rawValue] = field.normalized(value) }
+        guard next != fineValues else { return }
+        if let delay = changes[.dismiss], delay != adjustment(.dismiss) { resultWork?.cancel() }
+        UserDefaults.standard.set(next, forKey: HUDAdjustment.storageKey)
+        fineValues = next
+    }
+    var enterDelay: Double { Double(adjustment(.enter)) / 1000 }
+    var leaveDelay: Double { Double(adjustment(.leave)) / 1000 }
     var scopedRows: [Session] { snapshot.sorted.filter { scope == nil || $0.agent == scope } }
     var listRows: [Session] { scopedRows.filter { filter == 1 ? $0.pending : filter == 2 ? $0.status == "running" : true } }
     func preferList(_ name: String?) {
@@ -91,7 +132,8 @@ enum Page: Equatable {
         return pulse
     }
     private func scheduleResultClose(_ key: RequestKey) {
-        let delay = [0,3,6,10][min(3,option("dismiss"))]
+        resultWork?.cancel()
+        let delay = adjustment(.dismiss)
         guard delay > 0 else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.expanded, !self.hovering, self.pinned, self.page == .detail(key),

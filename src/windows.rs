@@ -24,6 +24,8 @@ const LOST_FOCUS:u32=WM_APP+118;
 const DRAFT_REFLOW:u32=WM_APP+119;
 const THEME_ITEM:usize=0x3400;
 mod scroll;
+mod sliders;
+use sliders::Slider;
 mod tray;
 mod taskbar;
 use draw::*;
@@ -152,6 +154,7 @@ enum Cmd {
     Notifications,
     Display,
     Preference(&'static str, usize),
+    Slider(Slider),
     AllAgents,
     Notification(&'static str),
     Effect(&'static str),
@@ -322,6 +325,7 @@ fn is_pet(hwnd: HWND) -> bool {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let pet = is_pet(hwnd);
     match msg {
+        WM_CAPTURECHANGED if !pet => { PostMessageW(hwnd, sliders::LOST_CAPTURE, 0, 0); 0 }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let view = if pet { &PET_VIEW } else { &VIEW };
@@ -684,7 +688,7 @@ impl App {
         }
         if event.popup && popup_allowed {
             self.navigate(Page::Detail(event.key.clone()), false);
-            let ms = [0, 3000, 6000, 10000][self.option("dismiss").min(3)];
+            let ms = self.timing_ms(Slider::Dismiss);
             if !event.waiting && ms > 0 {
                 self.dismiss_at = Some((
                     event.key.clone(),
@@ -847,7 +851,7 @@ impl App {
         let Some((amount, animate)) = self.panel_position() else {
             return;
         };
-        let alpha=[102,140,179,217,255][self.prefs.values[self.expanded as usize] as usize];
+        let alpha=((self.prefs.values[self.expanded as usize] as u16 * 255 + 50) / 100) as u8;
         let alpha = self.backdrop.configure(draw::theme() == 3 && !self.prefs.smoke && !self.hidden && self.prefs.values[5]>0, alpha,self.prefs.values[5]);
         if alpha!=self.alpha {
             let style=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
@@ -856,7 +860,7 @@ impl App {
             self.alpha=alpha;
         }
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
-        let scale=if self.expanded {[85,95,100,115,130][self.prefs.values[4] as usize]}else{100};
+        let scale=if self.expanded {i32::from(self.prefs.values[4])}else{100};
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
             .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
@@ -1493,6 +1497,7 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Display => self.page(Page::Display),
+            Cmd::Slider(_) => return, // Handled before ordinary press/click dispatch.
             Cmd::Preference("palette", index) => {
                 self.edit_palette(index);
                 return;
@@ -1841,7 +1846,8 @@ impl App {
                 .iter()
                 .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
             let original = choices.clone().filter(|(_,c)| !matches!(c,Cmd::Preference("palette",_))).count();
-            if original != 36 + usize::from(matches!(style, 0 | 3))
+            if original != 21 + usize::from(matches!(style, 0 | 3))
+                || frame.hits.iter().filter(|(_,c)| matches!(c,Cmd::Slider(_))).count()!=4
                 || choices.clone().count() != original + 5
                 || (0..5).any(|index| !choices.clone().any(|(_,c)| *c == Cmd::Preference("palette",index)))
                 || choices.into_iter().any(|(a, c)| {
@@ -2887,7 +2893,7 @@ impl App {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE | TME_HOVER,
             hwndTrack: self.hwnd,
-            dwHoverTime: [70, 220, 450, 800][self.option("enter").min(3)],
+            dwHoverTime: self.timing_ms(Slider::Enter),
         };
         TrackMouseEvent(&mut tm);
     }
@@ -2913,7 +2919,7 @@ impl App {
         }
         ScreenToClient(self.hwnd, &mut pt);
         let crossing = VIEW.with(|v| v.borrow().crossing(pt));
-        let ms = [150, 380, 800, 1500][self.option("leave").min(3)];
+        let ms = self.timing_ms(Slider::Leave);
         let delay = self.hover_exit.arm_for(
             std::time::Instant::now(),
             if crossing { ms.max(680) } else { ms },
@@ -3291,6 +3297,8 @@ impl App {
         if self.band.child!=0 && m.hwnd as usize==self.band.child {return self.band_input(m)}
         if gallery::search::owns(m.hwnd) {return self.gallery_edit_message(m)}
         if !m.hwnd.is_null() && m.hwnd==self.prefs.hwnd {return self.preferences_message(m)}
+        if m.hwnd==self.hwnd && (self.page==Page::Display || self.prefs.drag.is_some())
+            && self.slider_message(m,false) {return true}
         if m.message==LOST_FOCUS {
             self.outside_click(GetForegroundWindow());
             return true;

@@ -1,0 +1,394 @@
+//! One native input path for both the independent settings window and the HUD.
+//! The thumb and its numeric preview follow the pointer. Commit once on release
+//! so dragging never writes a file or dispatches a bridge request per pixel.
+use super::*;
+
+pub(super) const LOST_CAPTURE: u32 = WM_APP + 120;
+const INHERIT: u8 = u8::MAX;
+pub(super) const DEFAULTS: [u8; 12] = [
+    100, 100, 100, 28, 100, 50, 1, 1, INHERIT, INHERIT, INHERIT, INHERIT,
+];
+
+// Values are integer percentages, tenths of a second for the breathing cycle,
+// 10 ms ticks for pointer delays, seconds for auto-close and DIPs for the halo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Slider {
+    Strip,
+    Panel,
+    Intensity,
+    Cycle,
+    Scale,
+    Glass,
+    Enter,
+    Leave,
+    Dismiss,
+    Halo,
+    Channel(usize, u32),
+}
+
+impl Slider {
+    pub(super) const PANELS: [(Self, &'static str); 9] = [
+        (Self::Strip, "悬浮条不透明度"),
+        (Self::Panel, "弹窗不透明度"),
+        (Self::Scale, "弹窗大小"),
+        (Self::Glass, "黑曜毛玻璃"),
+        (Self::Intensity, "呼吸强度"),
+        (Self::Cycle, "呼吸周期"),
+        (Self::Enter, "悬停展开"),
+        (Self::Leave, "移出收起"),
+        (Self::Dismiss, "完成后收起"),
+    ];
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Strip => 0,
+            Self::Panel => 1,
+            Self::Intensity => 2,
+            Self::Cycle => 3,
+            Self::Scale => 4,
+            Self::Glass => 5,
+            Self::Enter => 8,
+            Self::Leave => 9,
+            Self::Dismiss => 10,
+            Self::Halo => 11,
+            Self::Channel(..) => unreachable!(),
+        }
+    }
+
+    fn range(self) -> (u8, u8) {
+        match self {
+            Self::Strip | Self::Panel => (40, 100),
+            Self::Intensity | Self::Glass => (0, 100),
+            Self::Cycle => (16, 60),
+            Self::Scale => (85, 130),
+            Self::Enter => (7, 80),
+            Self::Leave => (15, 150),
+            Self::Dismiss => (0, 10),
+            Self::Halo => (4, 13),
+            Self::Channel(..) => (0, 255),
+        }
+    }
+    fn label(self, value: u8) -> String {
+        match self {
+            Self::Cycle => format!("{}.{:01} 秒", value / 10, value % 10),
+            Self::Enter | Self::Leave => format!("{} ms", u32::from(value) * 10),
+            Self::Dismiss if value == 0 => "手动".into(),
+            Self::Dismiss => format!("{value} 秒"),
+            Self::Halo => format!("{value} px"),
+            Self::Channel(..) => value.to_string(),
+            Self::Glass | Self::Intensity if value == 0 => "关闭".into(),
+            _ => format!("{value}%"),
+        }
+    }
+    fn value(self, app: &App) -> u8 {
+        if let Self::Channel(index, shift) = self {
+            return (themed([BASE, PRIMARY, WHITE][index]) >> shift) as u8;
+        }
+        let value = app.prefs.values[self.slot()];
+        if value == INHERIT {
+            // Continue tracking pre-slider bridge options until the user
+            // adjusts that specific control. Other settings stay untouched.
+            match self {
+                Self::Enter => [7, 22, 45, 80][app.option("enter").min(3)],
+                Self::Leave => [15, 38, 80, 150][app.option("leave").min(3)],
+                Self::Dismiss => [0, 3, 6, 10][app.option("dismiss").min(3)],
+                Self::Halo => [4, 8, 13][app.option("breath_size").min(2)],
+                _ => unreachable!(),
+            }
+        } else {
+            value
+        }
+    }
+    fn preview(self, app: &App) -> u8 {
+        app.prefs
+            .drag
+            .filter(|d| d.control == self)
+            .map_or_else(|| self.value(app), |d| d.value)
+    }
+    fn at(self, track: Area, dpi: i32, x: i32) -> u8 {
+        let (lo, hi) = self.range();
+        let first = px(dpi, track.0 + 9);
+        let width = (px(dpi, track.0 + track.2 - 9) - first).max(1);
+        lo + (((x - first).clamp(0, width) * i32::from(hi - lo) + width / 2) / width) as u8
+    }
+    fn key(self, value: u8, key: u16) -> Option<u8> {
+        let (lo, hi) = self.range();
+        Some(match key {
+            VK_HOME => lo,
+            VK_END => hi,
+            VK_LEFT | VK_DOWN => value.saturating_sub(1).max(lo),
+            VK_RIGHT | VK_UP => value.saturating_add(1).min(hi),
+            _ => return None,
+        })
+    }
+    pub(super) fn paint(self, app: &App, f: &mut Frame, Area(x, y, w, h): Area) {
+        let track = Area(x + 124, y + (h - 32) / 2, w - 216, 32);
+        let (lo, hi) = self.range();
+        let length = track.2 - 18;
+        let start = track.0 + 9;
+        let value = self.preview(app);
+        let span = i32::from(hi - lo);
+        let amount = (length * i32::from(value - lo) + span / 2) / span;
+        let cy = y + h / 2;
+        let ink = match self {
+            Self::Channel(_, 16) => 0xed6868,
+            Self::Channel(_, 8) => 0x35bc84,
+            Self::Channel(_, 0) => 0x4c99ff,
+            _ => SKY,
+        };
+        f.fill(Area(start, cy - 2, length, 4), 2, mix(TILE, FAINT, 0.28));
+        if amount > 0 {
+            f.fill(Area(start, cy - 2, amount, 4), 2, ink);
+        }
+        let thumb = start + amount;
+        f.fill(Area(thumb - 9, cy - 8, 18, 18), 9, mix(BASE, FAINT, 0.36));
+        f.fill(Area(thumb - 8, cy - 8, 16, 16), 8, ON_COLOR);
+        f.fill(Area(thumb - 3, cy - 3, 6, 6), 3, ink);
+        f.center(Area(x + w - 88, y, 82, h), self.label(value), -13, WHITE);
+        f.hit(track, Cmd::Slider(self));
+    }
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Option<[u8; 12]> {
+    if let Ok(values) = <[u8; 12]>::try_from(bytes) {
+        let valid = |s: Slider| {
+            let (lo, hi) = s.range();
+            let value = values[s.slot()];
+            (lo..=hi).contains(&value) || (s.slot() >= 8 && value == INHERIT)
+        };
+        return (values[6] <= 1
+            && values[7] <= 1
+            && Slider::PANELS.iter().all(|(s, _)| valid(*s))
+            && valid(Slider::Halo))
+        .then_some(values);
+    }
+    if !matches!(bytes.len(), 4 | 6 | 7 | 8) || bytes.iter().any(|n| *n > 4) {
+        return None;
+    }
+    let mut values = DEFAULTS;
+    for (i, &v) in bytes.iter().enumerate() {
+        values[i] = match i {
+            0 | 1 => 40 + 15 * v,
+            2 | 5 => 25 * v,
+            3 => [16, 28, 36, 48, 60][v as usize],
+            4 => [85, 95, 100, 115, 130][v as usize],
+            _ => v.min(1),
+        };
+    }
+    Some(values)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Drag {
+    hwnd: HWND,
+    control: Slider,
+    track: Area,
+    dpi: i32,
+    value: u8,
+}
+
+impl App {
+    pub(super) fn timing_ms(&self, control: Slider) -> u32 {
+        u32::from(control.value(self)) * if control == Slider::Dismiss { 1000 } else { 10 }
+    }
+    pub(super) fn color_sliders(&self, f: &mut Frame, x: i32, y: i32, index: usize) {
+        let color = [16, 8, 0].into_iter().fold(0, |bits, shift| {
+            bits | u32::from(Slider::Channel(index, shift).preview(self)) << shift
+        });
+        let label = ["背景颜色", "按钮颜色", "文字颜色"][index];
+        f.fill(Area(x + 16, y, 452, 246), 12, TILE);
+        f.fill(Area(x + 32, y + 16, 36, 36), 10, color | draw::RESOLVED);
+        f.text(Area(x + 80, y + 14, 115, 40), label, -15, WHITE);
+        f.text(
+            Area(x + 196, y + 14, 113, 40),
+            format!("#{color:06X}"),
+            14,
+            FAINT,
+        );
+        f.button(
+            Area(x + 342, y + 17, 110, 32),
+            "更多颜色…",
+            SKY,
+            BTN,
+            Cmd::Preference("picker", index),
+        );
+        for (i, (channel, shift)) in [("红色", 16), ("绿色", 8), ("蓝色", 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let row = Area(x + 16, y + 68 + i as i32 * 54, 452, 52);
+            f.text(Area(row.0 + 18, row.1, 88, row.3), channel, 14, WHITE);
+            Slider::Channel(index, shift).paint(self, f, row);
+        }
+        f.text(
+            Area(x + 18, y + 254, 312, 32),
+            "调整后自动保存，方向键可逐级微调",
+            13,
+            FAINT,
+        );
+        f.button(
+            Area(x + 365, y + 254, 103, 32),
+            "完成",
+            WHITE,
+            PRIMARY,
+            Cmd::Preference("color-done", 0),
+        );
+    }
+
+    unsafe fn commit_slider(&mut self, s: Slider, value: u8) {
+        if value == s.value(self) {
+            self.paint_settings();
+            return;
+        }
+        if let Slider::Channel(index, shift) = s {
+            let mut colors = draw::CUSTOM.get();
+            let base = themed([BASE, PRIMARY, WHITE][index]);
+            colors[index] = Some((base & !(255 << shift)) | (u32::from(value) << shift));
+            self.save_palette(colors);
+        } else {
+            self.prefs.values[s.slot()] = value;
+            if let Err(e) = self.prefs.save_values() {
+                self.error = format!("无法保存外观 · {e}");
+            }
+            if s == Slider::Glass {
+                VIEW.with(|v| v.borrow_mut().cache_transition(false));
+            }
+            self.refresh();
+            if s == Slider::Glass {
+                invalidate(self.hwnd);
+            }
+        }
+    }
+    pub(super) unsafe fn slider_message(&mut self, m: &MSG, settings: bool) -> bool {
+        let x = m.lParam as i16 as i32;
+        let y = (m.lParam >> 16) as i16 as i32;
+        if let Some(mut d) = self.prefs.drag.filter(|d| d.hwnd == m.hwnd) {
+            if GetCapture() != m.hwnd || (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE as usize)
+            {
+                self.prefs.drag = None;
+                if GetCapture() == m.hwnd {
+                    ReleaseCapture();
+                }
+                if settings {
+                    self.paint_settings()
+                } else {
+                    self.refresh()
+                }
+                return matches!(m.message, LOST_CAPTURE | WM_LBUTTONUP | WM_KEYDOWN);
+            }
+            if matches!(m.message, WM_MOUSEMOVE | WM_LBUTTONUP) {
+                let value = d.control.at(d.track, d.dpi, x);
+                if m.message == WM_LBUTTONUP {
+                    self.prefs.drag = None;
+                    ReleaseCapture();
+                    self.commit_slider(d.control, value);
+                } else if d.value != value {
+                    d.value = value;
+                    self.prefs.drag = Some(d);
+                    if settings {
+                        self.paint_settings()
+                    } else {
+                        self.refresh()
+                    }
+                }
+                return true;
+            }
+            return m.message == WM_KEYDOWN;
+        }
+        if !matches!(m.message, WM_LBUTTONDOWN | WM_KEYDOWN) {
+            return false;
+        }
+        let view = if settings {
+            &preferences::CONTENT
+        } else {
+            &VIEW
+        };
+        let hit = view.with(|v| {
+            let mut f = v.borrow_mut();
+            let i = if m.message == WM_LBUTTONDOWN {
+                f.at(x, y)
+            } else if settings {
+                f.focus
+            } else {
+                self.focused
+            }?;
+            let (a, Cmd::Slider(control)) = *f.hits.get(i)? else {
+                return None;
+            };
+            f.focus = Some(i);
+            Some((i, a, control, f.dpi))
+        });
+        let Some((i, track, control, dpi)) = hit else {
+            return false;
+        };
+        if m.message == WM_KEYDOWN {
+            let Some(value) = control.key(control.value(self), m.wParam as u16) else {
+                return false;
+            };
+            self.commit_slider(control, value);
+        } else {
+            if !settings {
+                self.focused = Some(i);
+            }
+            SetCapture(m.hwnd);
+            if GetCapture() != m.hwnd {
+                return true;
+            }
+            let value = control.at(track, dpi, x);
+            self.prefs.drag = Some(Drag {
+                hwnd: m.hwnd,
+                control,
+                track,
+                dpi,
+                value,
+            });
+            if settings {
+                self.paint_settings()
+            } else {
+                self.refresh()
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrate_and_validate() {
+        assert_eq!(decode(&[4, 4, 4, 1, 2, 2, 1, 1]), Some(DEFAULTS));
+        assert_eq!(
+            decode(&[0, 1, 3, 4, 1, 3, 0, 0]),
+            Some([40, 55, 75, 60, 95, 75, 0, 0, 255, 255, 255, 255])
+        );
+        assert_eq!(decode(&[1, 0, 2, 1]).unwrap()[4], 100);
+        assert_eq!(decode(&DEFAULTS), Some(DEFAULTS));
+        let mut invalid = DEFAULTS;
+        invalid[3] = 0;
+        assert_eq!(decode(&invalid), None);
+        assert_eq!(decode(&[5, 4, 0, 1]), None);
+    }
+    #[test]
+    fn drag_uses_scaled_endpoints() {
+        for dpi in [48, 72, 96, 120, 144, 192, 240] {
+            let r = Area(314, 62, 236, 32);
+            for s in [
+                Slider::Panel,
+                Slider::Cycle,
+                Slider::Glass,
+                Slider::Leave,
+                Slider::Channel(0, 16),
+            ] {
+                let (lo, hi) = s.range();
+                assert_eq!(s.at(r, dpi, -500), lo);
+                assert_eq!(s.at(r, dpi, 3000), hi);
+                assert_eq!(s.key(lo, VK_LEFT), Some(lo));
+                assert_eq!(s.key(hi, VK_RIGHT), Some(hi));
+                assert_eq!(s.key(lo, VK_END), Some(hi));
+                assert_eq!(s.key(hi, VK_HOME), Some(lo));
+            }
+            assert_eq!(Slider::Glass.at(r, dpi, px(dpi, 432)), 50);
+        }
+    }
+}

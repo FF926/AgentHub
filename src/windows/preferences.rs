@@ -6,12 +6,16 @@ extern "system" {
 }
 thread_local! {
     static SCALE: Cell<i32> = const { Cell::new(96) };
-    static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
+    pub(super) static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
+    static GLASS: Cell<u8> = const { Cell::new(50) };
 }
+pub(super) fn glass_strength() -> u8 { GLASS.get() }
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
-    pub values: [u8;8],
+    pub values: [u8;12],
+    pub drag: Option<sliders::Drag>,
+    pub color_editor: Option<usize>,
     pub smoke: bool,
     pressed: Option<Cmd>,
 }
@@ -73,7 +77,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND,msg:u32,w:WPARAM,l:LPARAM)->L
             0
         }
         WM_CTLCOLOREDIT if gallery::search::owns(l as HWND)=>gallery::search::brush(w as HDC),
-        WM_CAPTURECHANGED => {gallery::pointer(msg,0,0);0}
+        WM_CAPTURECHANGED => {gallery::pointer(msg,0,0);PostMessageW(hwnd,sliders::LOST_CAPTURE,0,0);0}
         WM_DESTROY=>{close_pets(hwnd);0}
         // The caption and its two controls live in the same client surface
         // as the sidebar. Windows still owns the drag loop and Alt+F4.
@@ -107,19 +111,27 @@ impl Preferences {
     pub fn new(smoke:bool)->Self {
         draw::lake::init(smoke);
         if !smoke {draw::restore_sheet();}
-        let mut values=[4,4,4,1,2,2,1,1];
-        if !smoke {
-            if let Some(v)=path().and_then(|p| std::fs::read(p).ok()).filter(|v|matches!(v.len(),4|6|7|8) && v.iter().all(|n|*n<=4)) {
-                values[..v.len()].copy_from_slice(&v);
-            }
-        }
-        // Keep the previous four opacity/motion choices unchanged on upgrade.
+        let values=if smoke {sliders::DEFAULTS} else {
+            path().and_then(|p| {
+                std::fs::read(p.with_file_name("appearance-v2")).ok()
+                    .and_then(|bytes| sliders::decode(&bytes))
+                    .or_else(||std::fs::read(p).ok().and_then(|bytes| sliders::decode(&bytes)))
+            }).unwrap_or(sliders::DEFAULTS)
+        };
+        GLASS.set(values[5]);
         let saved = if smoke { None } else {
             theme_path().and_then(|p| std::fs::read_to_string(p).ok())
         };
         draw::set_theme(selected(saved.as_deref()));
         load_palette(smoke);
-        Self{hwnd:null_mut(),tab:0,values,smoke,pressed:None}
+        Self{hwnd:null_mut(),tab:0,values,smoke,pressed:None,drag:None,color_editor:None}
+    }
+    pub(super) fn save_values(&self) -> std::io::Result<()> {
+        GLASS.set(self.values[5]);
+        if self.smoke {return Ok(())}
+        let p=path().ok_or_else(||std::io::Error::other("无本地配置目录"))?.with_file_name("appearance-v2");
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(p,self.values)
     }
 }
 impl App {
@@ -222,6 +234,7 @@ impl App {
         false
     }
     pub(super) unsafe fn preferences_message(&mut self,m:&MSG)->bool {
+        if (matches!(self.prefs.tab,1|2) || self.prefs.drag.is_some()) && self.slider_message(m,true) {return true}
         if m.message==WM_TIMER && m.wParam==gallery::TIMER {
             if self.prefs.tab!=4 || IsWindowVisible(m.hwnd)==0 || IsIconic(m.hwnd)!=0 {
                 KillTimer(m.hwnd,gallery::TIMER);
@@ -263,7 +276,10 @@ impl App {
         if self.prefs.tab==4 && !gallery::active() && m.message==WM_CHAR && studio::input(m.wParam as u32) {
             self.paint_settings();return true
         }
-        if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {close_pets(m.hwnd);ShowWindow(m.hwnd,SW_HIDE);return true}
+        if m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE as usize {
+            if self.prefs.color_editor.take().is_some() { self.paint_settings(); return true; }
+            close_pets(m.hwnd);ShowWindow(m.hwnd,SW_HIDE);return true
+        }
         let mut changed_preview = false;
         let hit=CONTENT.with(|v|{
             let mut f=v.borrow_mut();
@@ -325,6 +341,7 @@ impl App {
             Cmd::Preference("section",i)=>{
                 close_pets(m.hwnd);
                 self.prefs.tab=i;
+                self.prefs.color_editor=None;
                 if i==4 && !self.prefs.smoke {studio::open();}
             }
             Cmd::Preference("gallery",i)=>{
@@ -346,15 +363,12 @@ impl App {
                     }
                 }
             }
+            Cmd::Preference("palette",i @ 0..=2)=>self.prefs.color_editor=Some(i),
+            Cmd::Preference("picker",i)=>self.edit_palette(i),
+            Cmd::Preference("color-done",_)=>self.prefs.color_editor=None,
             Cmd::Preference("appearance-local",i)=>{
                 self.prefs.values[i/5]=(i%5) as u8;
-                if !self.prefs.smoke {
-                    if let Some(p)=path(){
-                        if let Err(e)=std::fs::create_dir_all(p.parent().unwrap()).and_then(|_|std::fs::write(p,self.prefs.values)){
-                            self.error=e.to_string();
-                        }
-                    }
-                }
+                if let Err(e)=self.prefs.save_values(){self.error=e.to_string();}
                 self.refresh();
             }
             Cmd::Appearance=>{ self.prefs.tab=4; if !self.prefs.smoke {studio::open();} },
@@ -434,6 +448,9 @@ impl App {
             4=>colors=[None;3],
             _=>return,
         }
+        self.save_palette(colors)
+    }
+    pub(super) unsafe fn save_palette(&mut self,colors:[Option<u32>;3]) {
         if !self.prefs.smoke {
             if let Some(p)=palette_path() {
                 if let Err(e)=std::fs::create_dir_all(p.parent().unwrap()).and_then(|_|std::fs::write(p,serde_json::json!(colors).to_string())){

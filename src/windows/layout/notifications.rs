@@ -126,7 +126,7 @@ impl App {
                 (0x31776d, 0xf3fff9),
                 (0xfafcff, 0x1c3553),
                 (0x78639d, 0xfdf9ff),
-                (0x111216, 0xfcfcfe),
+                (0x111620, 0xfcfcfe),
             ][i];
             f.fill(Area(left + 21, top + 15, 22, 22), 11, mix(TILE, FAINT, 0.54));
             f.fill(Area(left + 22, top + 16, 20, 20), 10, ink);
@@ -150,11 +150,11 @@ impl App {
         let fields: [(&str, &'static str, &[&str]); 9] = [
             ("顶部样式", "notch", &["胶囊", "刘海"]),
             ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
-            ("光晕大小", "breath_size", &["小", "中", "大"]),
+            ("光晕大小", "breath_size", &[]),
             ("额度提醒点", "dots", &["隐藏", "显示"]),
-            ("悬停展开", "enter", &["70 ms", "220 ms", "450 ms", "800 ms"]),
-            ("移出收起", "leave", &["150 ms", "380 ms", "800 ms", "1.5 秒"]),
-            ("完成后收起", "dismiss", &["手动", "3 秒", "6 秒", "10 秒"]),
+            ("悬停展开", "enter", &[]),
+            ("移出收起", "leave", &[]),
+            ("完成后收起", "dismiss", &[]),
             ("桌宠角色", "character", &["水獭", "大肥鱼", "小码", "橘团", "双星"]),
             ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
         ];
@@ -164,6 +164,10 @@ impl App {
             f.button(Area(x+18+89*i as i32,top+5,85,29),*label,WHITE,BTN,Cmd::Preference("palette",i));
         }
         top += 36;
+        if let Some(index)=self.prefs.color_editor.filter(|_| x==174) {
+            self.color_sliders(f,x,top+10,index);
+            return;
+        }
         for (i, (name, key, labels)) in fields.into_iter().enumerate() {
             if matches!(i, 0 | 4 | 7) {
                 top += 10;
@@ -174,7 +178,13 @@ impl App {
             }
             let row = Area(x + 16, top, W - 32, height);
             f.text(Area(row.0 + INSET, top, 98, height), name, 14, WHITE);
-            segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j));
+            match key {
+                "breath_size"=>Slider::Halo.paint(self,f,row),
+                "enter"=>Slider::Enter.paint(self,f,row),
+                "leave"=>Slider::Leave.paint(self,f,row),
+                "dismiss"=>Slider::Dismiss.paint(self,f,row),
+                _=>segments(f, row, labels, self.option(key), |j| Cmd::Preference(key, j)),
+            }
             top += height;
         }
     }

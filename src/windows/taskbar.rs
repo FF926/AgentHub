@@ -355,7 +355,7 @@ impl App {
             WM_MOUSEMOVE=>{
                 let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags:TME_LEAVE|TME_HOVER,hwndTrack:m.hwnd,
-                    dwHoverTime:[70,220,450,800][self.option("enter").min(3)]};
+                        dwHoverTime:self.timing_ms(Slider::Enter)};
                 TrackMouseEvent(&mut track);
             }
             WM_MOUSELEAVE=>self.band.armed=true,

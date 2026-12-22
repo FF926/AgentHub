@@ -82,19 +82,28 @@ struct DisplayChoices: View {
             }.labelsHidden().pickerStyle(.segmented)
         }
     }
+    private func adjust(_ title: String, _ key: HUDAdjustment, _ unit: String) -> some View {
+        let current = hub.adjustment(key)
+        let selected = Binding<Double>(get: { Double(hub.adjustment(key)) },
+                                       set: { hub.setAdjustments([key: Int($0.rounded())]) })
+        let label = key == .dismiss && current == 0 ? "手动" : "\(current) \(unit)"
+        return SettingSlider(title: title, value: selected, limits: key.limits,
+                             step: key.step, readout: label)
+    }
     var body: some View {
         VStack(alignment: .leading,spacing: 10) {
             if section <= 0 {
-            picker("顶部外形", "notch", ["胶囊", "刘海"])
-            picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
-            picker("光晕大小", "breath_size", ["小", "中", "大"])
-                .disabled(hub.option("breath_when") == 0)
-            picker("额度告警点", "dots", ["隐藏", "显示"])
+                adjust("光晕大小", .radius, "pt")
+                    .disabled(hub.option("breath_when") == 0)
+                Divider()
+                picker("顶部外形", "notch", ["胶囊", "刘海"])
+                picker("刘海呼吸", "breath_when", ["关闭", "待处理", "运行中", "两者"])
+                picker("额度告警点", "dots", ["隐藏", "显示"])
             }
             if section == 4 {
-            picker("悬停展开", "enter", ["70 ms","220 ms","450 ms","800 ms"])
-            picker("移出收起", "leave", ["150 ms","380 ms","800 ms","1.5 秒"])
-            picker("完成后收起", "dismiss", ["手动","3 秒","6 秒","10 秒"])
+                adjust("悬停展开", .enter, "ms")
+                adjust("移出收起", .leave, "ms")
+                adjust("完成后收起", .dismiss, "秒")
             }
             if section < 0 || section == 2 {
             picker("桌宠角色", "character", ["水獭","大肥鱼","小码","橘团","双星"])
@@ -114,7 +123,9 @@ struct DisplayChoices: View {
                 }
             }))
             }
-        }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .padding(section == 0 || section == 4 ? 0 : 12)
+        .background(section == 0 || section == 4 ? Color.clear : Color.card, in: RoundedRectangle(cornerRadius: 14))
     }
 }
 

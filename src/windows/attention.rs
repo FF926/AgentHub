@@ -84,7 +84,7 @@ impl App {
                     &self.snapshot,
                     self.option("breath_when"),
                     self.option("breath_size"),
-                )
+                ).map(|radius| if self.prefs.values[11]==u8::MAX { radius } else { self.prefs.values[11] })
             };
         let prior = self.attention.rim;
         self.attention.rim = radius.map(|r| (prior.map_or_else(Instant::now, |v| v.0), r));
@@ -110,9 +110,9 @@ impl App {
             }
         }
         if let Some((start, radius)) = a.rim {
-            let cycle = [1600u128,2800,3600,4800,6000][self.prefs.values[3] as usize];
+            let cycle = u128::from(self.prefs.values[3]) * 100;
             let level = breath_level(start.elapsed().as_millis()*2800/cycle);
-            cue.rim = (level as u16*self.prefs.values[2] as u16/4) as u8;
+            cue.rim = (level as u16*self.prefs.values[2] as u16/100) as u8;
             cue.radius = radius;
         }
         let interval = if a.start.is_some() && a.effect == "bounce" {

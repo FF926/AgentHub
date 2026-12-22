@@ -29,7 +29,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x101f26)
         case .porcelain: return Color(rgb: 0xf6f9fe)
         case .dusk: return Color(rgb: 0x22212d)
-        case .obsidian: return Color(rgb: 0x17181b)
+        case .obsidian: return Color(rgb: 0x111620)
         }
     }
     var base: Color {
@@ -38,7 +38,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         case .lake: return Color(rgb: 0x0c171e)
         case .porcelain: return Color(rgb: 0xffffff)
         case .dusk: return Color(rgb: 0x191920)
-        case .obsidian: return Color(rgb: 0x0d0e10)
+        case .obsidian: return Color(rgb: 0x0a0b0e)
         }
     }
     var send: Color {
@@ -66,6 +66,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     }
     var ink: Color {
         if let c = Palette.read(self,"ink") { return Color(nsColor:c) }
+        if self == .obsidian && customBase == nil { return Color(rgb: 0xf4f6fc) }
         return scheme == .light ? .black : .white
     }
 
@@ -82,15 +83,30 @@ enum HubTheme: Int, CaseIterable, Identifiable {
 /// permissions are involved, and the foreground always stays sharp.
 @MainActor
 private struct GlassMaterial: NSViewRepresentable {
+    let light: Bool
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView(frame: .zero)
-        view.material = .hudWindow
+        view.material = .popover
         view.blendingMode = .behindWindow
         view.state = .active
-        view.appearance = NSAppearance(named: .darkAqua)
         return view
     }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        let name: NSAppearance.Name = light ? .aqua : .darkAqua
+        if view.appearance?.name != name { view.appearance = NSAppearance(named: name) }
+    }
+}
+
+// The popup and the strip have independent settings. Leave text, badges and
+// input controls at full contrast, including during a live slider drag.
+private struct MaterialAlphaKey: EnvironmentKey {
+    static let defaultValue: Double = 1
+}
+extension EnvironmentValues {
+    var materialAlpha: Double {
+        get { self[MaterialAlphaKey.self] }
+        set { self[MaterialAlphaKey.self] = min(1, max(0.3, newValue)) }
+    }
 }
 
 @MainActor
@@ -98,33 +114,45 @@ private struct BlackGlass: View {
     @ObservedObject private var pictures = ThemePictures.shared
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @AppStorage("glassStrength") private var strength = 1.0
+    @Environment(\.materialAlpha) private var alpha
     let compact: Bool
 
     init(compact: Bool = false) { self.compact = compact }
 
+    // The OS controls the live blur kernel. Blend the material with a navy
+    // veil instead of making the whole NSPanel (and its text) translucent.
     var body: some View {
+        let amount = opaque ? 0 : min(2, max(0, strength))
+        let theme = HubTheme.obsidian
+        let custom = theme.customBase
+        let top = custom ?? Color(rgb: 0x101927)
+        let middle = custom ?? theme.backdrop
+        let bottom = custom ?? theme.base
+        let tint = 1 - amount * (compact ? 0.135 : 0.16)
+        let imageAlpha = opaque ? 0.08 : 0.22
         ZStack {
-            if opaque {
-                HubTheme.obsidian.base
-            } else {
-                if strength > 0 { GlassMaterial() } else { HubTheme.obsidian.base }
-                // Give the material a neutral black tint on bright desktops.
-                Color.black.opacity(max(0.32,(compact ? 0.61 : 0.75) + (1-strength)*0.20))
-            }
+            if amount > 0 { GlassMaterial(light: theme.scheme == .light) }
+            LinearGradient(stops: [
+                .init(color: top.opacity(tint), location: 0),
+                .init(color: middle.opacity(tint), location: 0.48),
+                .init(color: bottom.opacity(min(1, tint + 0.06 * amount)), location: 1)
+            ], startPoint: .top, endPoint: .bottom)
             if let image = pictures.pictures[.obsidian] {
                 GeometryReader { geo in
-                    let radius: CGFloat = (compact ? 9 : 20) * CGFloat(strength)
+                    let radius: CGFloat = (compact ? 9 : 20) * CGFloat(amount)
                     Image(nsImage: image).resizable().scaledToFill()
                         .frame(width: geo.size.width + radius * 4, height: geo.size.height + radius * 4)
                         .clipped().blur(radius: radius)
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped().opacity(opaque ? 0.14 : 0.32)
+                        .clipped().opacity(imageAlpha)
                 }
-                Color.black.opacity(0.25)
             }
-            LinearGradient(colors: [.white.opacity(0.065), .clear, .black.opacity(0.15)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if custom == nil {
+                LinearGradient(colors: [Color(rgb: 0x509ac7).opacity(0.035), .clear, .black.opacity(0.15)],
+                               startPoint: .top, endPoint: .bottom)
+            }
         }
+        .opacity(opaque ? 1 : alpha)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -132,9 +160,12 @@ private struct BlackGlass: View {
 @MainActor
 struct HubBarSurface: View {
     let theme: HubTheme
+    @ObservedObject private var pictures = ThemePictures.shared
+    @Environment(\.materialAlpha) private var alpha
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     var body: some View {
-        if let base = theme.customBase { base } else if theme == .obsidian { BlackGlass(compact: true) }
-        else { theme.backdrop }
+        if theme == .obsidian { BlackGlass(compact: true) }
+        else { theme.backdrop.opacity(opaque ? 1 : alpha) }
     }
 }
 
@@ -143,6 +174,7 @@ struct HubBarSurface: View {
 @MainActor
 struct HubSurface: View {
     let theme: HubTheme
+    @Environment(\.materialAlpha) private var alpha
     @ObservedObject private var pictures = ThemePictures.shared
     var accent: Color? = nil
     var coverHeight: CGFloat = 0
@@ -165,10 +197,10 @@ struct HubSurface: View {
     }
     var body: some View {
         ZStack(alignment: .top) {
-            if let base = theme.customBase { base }
-            else if theme == .obsidian {
+            if theme == .obsidian {
                 BlackGlass()
-            } else {
+            } else if let base = theme.customBase { base }
+            else {
                 LinearGradient(colors: [theme.backdrop, theme.base],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                 if theme == .lake, coverHeight > 0,
@@ -189,6 +221,7 @@ struct HubSurface: View {
                 }
             }
         }
+        .opacity(opaque || theme == .obsidian ? 1 : alpha)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -280,13 +313,9 @@ struct IslandRim<S: Shape>: View {
             let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: period)
             let level = 0.5 - 0.5 * cos(2 * Double.pi * t / period)
             let spread = radius * CGFloat(0.52 + 0.48 * level)
-            ZStack {
-                shape.stroke(tint.opacity(0.22 + 0.53 * level), lineWidth: spread)
-                    .blur(radius: spread * 0.42)
-            }
-            .clipShape(shape)
-
-            .opacity(min(1, power))
+            shape.stroke(tint.opacity(min(1, power * (0.22 + 0.53 * level))), lineWidth: spread)
+                .blur(radius: spread * 0.42)
+                .clipShape(shape)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -295,8 +324,8 @@ struct IslandRim<S: Shape>: View {
     var body: some View {
         if power > 0, !hub.expanded, !hub.muted, !hub.panelAsleep, !reduceMotion, hub.rimMotionAllowed,
            let activity = hub.strip.activity,
-           let radius = activity.phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) {
-            edge(activity.accent, radius)
+           activity.phase.breathRadius(when: hub.option("breath_when"), size: hub.option("breath_size")) != nil {
+            edge(activity.accent, CGFloat(hub.adjustment(.radius)))
         }
     }
 }
@@ -319,9 +348,49 @@ enum Palette {
     }
 }
 
+/// Keep the readout outside the track so dragging never shifts its endpoints.
+/// Only fixed presets have tick marks. Fine controls snap in the binding.
+struct SettingSlider: View {
+    let title: String
+    @Binding var value: Double
+    let limits: ClosedRange<Double>
+    var step: Double = 0.01
+    var readout: String? = nil
+    var tint: Color? = nil
+
+    private var position: Binding<Double> {
+        Binding(get: { min(limits.upperBound, max(limits.lowerBound, value)) }, set: { raw in
+            let increment = ((raw - limits.lowerBound) / step).rounded()
+            let next = min(limits.upperBound, max(limits.lowerBound, limits.lowerBound + increment * step))
+            if abs(next - value) > 0.000001 { value = next }
+        })
+    }
+    var body: some View {
+        let label = readout ?? String(format: "%.0f%%", value * 100)
+        return HStack(spacing: 10) {
+            Text(title).frame(width: 98, alignment: .leading).accessibilityHidden(true)
+            Group {
+                if limits.upperBound - limits.lowerBound <= 6 * step {
+                    Slider(value: position, in: limits, step: step)
+                } else {
+                    Slider(value: position, in: limits)
+                }
+            }
+            .tint(tint ?? .accentColor)
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(label))
+            Text(label).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.88)
+                .frame(width: 66, alignment: .trailing).accessibilityHidden(true)
+        }
+    }
+}
+
 @MainActor
 struct PaletteControls: View {
     @ObservedObject var hub: HubState
+    @State private var field = "base"
+    @State private var expanded = false
     private func change(_ fields:[String], _ color:Color? = nil) {
         let defaults = UserDefaults.standard
         for field in fields {
@@ -330,21 +399,72 @@ struct PaletteControls: View {
                 defaults.set([Double(c.redComponent),Double(c.greenComponent),Double(c.blueComponent)],forKey:key)
             } else { defaults.removeObject(forKey:key) }
         }
+        // The same theme can change tint without changing its ID. Refresh
+        // material views (including swatches) without re-laying out the HUD.
+        if fields.contains("base") { ThemePictures.shared.objectWillChange.send() }
         hub.objectWillChange.send()
-        hub.layout()
     }
     private func picker(_ label:String, _ field:String, _ value:Color) -> some View {
         ColorPicker(label,selection:Binding(get:{ value },set:{ change([field],$0) }),supportsOpacity:false).fixedSize()
     }
-    var body:some View {
-        HStack(spacing:12) {
-            picker("背景","base",hub.theme.backdrop)
-            picker("按钮","button",hub.theme.send)
-            picker("文字","ink",hub.theme.ink)
-            Button("自动黑白") { change(["ink"]) }.disabled(Palette.read(hub.theme,"ink") == nil)
-            Spacer()
-            Button("恢复配色") { change(["base","ink","button"]) }
+    private var components: [Double] {
+        let color: Color
+        switch field {
+        case "button": color = hub.theme.send
+        case "ink": color = hub.theme.ink
+        default: color = hub.theme.backdrop
         }
+        guard let c = NSColor(color).usingColorSpace(.sRGB) else { return [0, 0, 0] }
+        return [c.redComponent, c.greenComponent, c.blueComponent].map { min(255, max(0, Double($0) * 255)) }
+    }
+    private func channel(_ title: String, _ index: Int, _ tint: Color) -> some View {
+        let binding = Binding<Double>(get: { components[index] }, set: { value in
+            var rgb = components
+            rgb[index] = value
+            change([field], Color(.sRGB, red: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255))
+        })
+        return SettingSlider(title: title, value: binding, limits: 0...255, step: 1,
+                             readout: String(Int(components[index].rounded())), tint: tint)
+    }
+    private var mixer: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Picker("调节颜色", selection: $field) {
+                    Text("背景").tag("base")
+                    Text("按钮").tag("button")
+                    Text("文字").tag("ink")
+                }.labelsHidden().pickerStyle(.segmented)
+                Text("#" + components.map { String(format: "%02X", Int($0.rounded())) }.joined())
+                    .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+            }
+            channel("红色", 0, .red)
+            channel("绿色", 1, .green)
+            channel("蓝色", 2, .blue)
+        }.padding(.top, 8)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                picker("背景", "base", hub.theme.backdrop)
+                picker("按钮", "button", hub.theme.send)
+                picker("文字", "ink", hub.theme.ink)
+                Spacer(minLength: 0)
+                Button("自动黑白") { change(["ink"]) }.buttonStyle(.link)
+                    .disabled(Palette.read(hub.theme, "ink") == nil)
+            }
+            HStack {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.caption).frame(width: 10)
+                        Text("RGB 调色")
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已折叠")
+                Spacer()
+                Button("恢复配色") { change(["base", "ink", "button"]) }.buttonStyle(.link)
+            }
+            if expanded { mixer }
+        }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
     }
 }
 
@@ -365,15 +485,31 @@ struct HubPrimary: ViewModifier {
     }
 }
 
-@MainActor struct PopupControls:View {
-    @ObservedObject var hub:HubState
+@MainActor struct PopupControls: View {
+    @ObservedObject var hub: HubState
     @AppStorage("popupScale") private var size = 1.0
+    @AppStorage("cardAlpha") private var opacity = 1.0
     @AppStorage("glassStrength") private var glass = 1.0
-    var body:some View {
-        VStack {
-            HStack { Text("弹窗大小"); Slider(value:$size,in:0.9...1.4,step:0.05); Text(size.formatted(.percent)) }
-            HStack { Text("黑曜毛玻璃"); Slider(value:$glass,in:0...2,step:0.1); Text(glass.formatted(.percent)) }
-            Button("恢复默认大小和毛玻璃") { size = 1; glass = 1 }
-        }.onChange(of:size) { _ in hub.layout() }
+
+    private func reset() {
+        size = 1
+        opacity = 1
+        if hub.theme == .obsidian { glass = 1 }
+        hub.setAdjustments([.enter: 70, .leave: 150, .dismiss: 0])
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("弹窗与聊天").font(.headline)
+                Spacer()
+                Button("重置滑块", action: reset).buttonStyle(.link)
+            }
+            SettingSlider(title: "弹窗大小", value: $size, limits: 0.9...1.4)
+            SettingSlider(title: "弹窗不透明度", value: $opacity, limits: 0.3...1)
+            if hub.theme == .obsidian {
+                SettingSlider(title: "毛玻璃强度", value: $glass, limits: 0...2)
+                    .help("桌面模糊由 macOS 控制。滑块调节玻璃材质的混合强度和背景图片的模糊程度。")
+            }
+        }.onChange(of: size) { _ in hub.layout() }
     }
 }
