@@ -144,17 +144,17 @@ impl Socket {
             };
             // The Codex proxy is a raw stdio relay to the existing local
             // socket. No shell, remote default, or fallback to app-server.
-            let mut proxy = Guard(
-                Command::new(super::super::transport::executable()?)
+            let mut proxy = Guard(super::super::transport::with_runtime(|exe| {
+                Command::new(exe)
                     .args(["app-server", "proxy", "--sock"])
-                    .arg(path)
+                    .arg(&path)
                     .creation_flags(0x0800_0000)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .ok()?,
-            );
+                    .ok()
+            })?);
             let (input, output) = (proxy.0.stdout.take()?, proxy.0.stdin.take()?);
             (proxy, input, output)
         };

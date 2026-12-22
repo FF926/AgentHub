@@ -52,6 +52,12 @@ def check(bin_path, root, offline):
         for _ in range(2):
             request('desktopSetup', action='installZReview')
         assert request('snapshot')['desktop']['zReviewInstalled']
+        assert request('snapshot')['desktop']['zReplyInstalled']
+        events = json.loads(cfg.read_bytes())['hooks']['events']
+        supplement = events['UserPromptSubmit'][0]['hooks'][0]
+        assert supplement['args'] == ['hook', 'zcode-reply']
+        assert supplement['type'] == 'process' and Path(supplement['command']).samefile(bin_path)
+        assert events['Stop'] == original['hooks']['events']['Stop'] + events['UserPromptSubmit']
         assert len(list(cfg.parent.glob('*.bak'))) == 1
         entries = json.loads(cfg.read_bytes())['hooks']['events']['PermissionRequest']
         assert len(entries) == 1
@@ -83,6 +89,37 @@ def check(bin_path, root, offline):
         assert response(event('AskUserQuestion', 0, dict(questions=[q]), isSubagent=True)) == {}
         if not offline:
             request('watch', enabled=True)
+            def checkpoint(kind, turn='turn_42', **extra):
+                p = start([supplement['command'], *supplement['args']])
+                payload = dict(sessionId='sess_live.1', session_id='sess_live.1', cwd=str(root),
+                               turnId=turn, hookEventName=kind, hook_event_name=kind,
+                               prompt='private input', stopHookActive=False, stop_hook_active=False)
+                payload.update(extra)
+                p.stdin.write(json.dumps(payload))
+                p.stdin.close()
+                return response(p)
+
+            def card():
+                rows = request('snapshot')['sessions']
+                return next(r for r in rows if r.get('sourceId') == 'zcode:sess_live.1')
+
+            assert checkpoint('UserPromptSubmit') == {}
+            r = card()
+            assert r['relay'] == 'zHook' and r['canReply'] and 'private input' not in str(r)
+            act(r, 'send', text='请先检查')
+            queued = card()
+            assert queued['relay'] == 'zPending' and not queued['canReply']
+            act(r, 'send', False, text='重复')
+            act(queued, 'cancelQueue')
+            assert checkpoint('Stop') == {}
+            assert checkpoint('UserPromptSubmit', 'turn_43') == {}
+            act(card(), 'send', text='只补充一次')
+            assert checkpoint('Stop', 'turn_41') == {}
+            assert checkpoint('Stop', 'turn_43', session_id='sess_other') == {}
+            assert checkpoint('Stop', 'turn_43') == {'decision':'block', 'reason':'只补充一次'}
+            assert card()['delivery'] == 'handedOff'
+            assert checkpoint('Stop', 'turn_43') == {}
+            assert checkpoint('Stop', 'turn_43', stopHookActive=True, stop_hook_active=True) == {}
             for index, extra in enumerate([dict(isSecret=True), dict(sensitive=True), dict(nested=[dict(token='abc')])]):
                 assert response(event('Bash', 100 + index, dict(command='echo demo', **extra))) == {}
                 wait()

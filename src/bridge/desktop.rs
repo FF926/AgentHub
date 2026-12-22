@@ -12,6 +12,8 @@ mod navigation;
 pub(super) use navigation::open_session;
 mod setup;
 pub(super) mod zconfig;
+pub(super) mod zinline;
+pub(crate) mod zreply;
 pub(crate) mod zreview;
 pub(super) use setup::setup;
 
@@ -64,15 +66,28 @@ pub(super) struct State {
     pub(super) installed: bool,
     pub(super) agy_review: bool,
     pub(super) z_review: bool,
+    pub(super) z_inline: bool,
+    z_reply: bool,
+    z_turns: HashMap<String, zreply::Turn>,
     resolved: VecDeque<String>,
     exported: String,
     timer: bool,
 }
 impl State {
+    pub(super) fn set_zreply(&mut self, enabled: bool) {
+        self.z_reply = enabled;
+        if !enabled {
+            self.z_turns.clear();
+            self.receipts
+                .retain(|_, r| !r.request.starts_with(zreply::PREFIX));
+        }
+    }
     pub(super) fn pending(&self, id: &str) -> bool {
-        self.jobs
-            .iter()
-            .any(|j| j.id == id && j.read.is_none() && j.open.is_none())
+        self.z_turns.get(id).is_some_and(zreply::Turn::pending)
+            || self
+                .jobs
+                .iter()
+                .any(|j| j.id == id && j.read.is_none() && j.open.is_none())
     }
     pub(super) fn sending(&self) -> bool {
         self.jobs
@@ -80,6 +95,7 @@ impl State {
             .any(|j| j.read.is_none() && j.open.is_none())
     }
     pub(super) fn forget(&mut self, id: &str) {
+        self.z_turns.remove(id);
         self.receipts.remove(id);
         self.openings.remove(id);
     }
@@ -157,6 +173,7 @@ impl State {
         delta
     }
     pub(super) fn disconnect(&mut self) {
+        self.z_turns.clear();
         self.peers.clear();
         self.reports.clear();
         self.jobs.clear();
@@ -287,7 +304,10 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     let d = &h.desktop;
     out["desktop"] = json!({"agyInstalled":!h.testing && d.installed,"agyConnected":permitted(h) && d.online(AG).is_some(),
         "zcodeConnected":permitted(h) && d.online(ZC).is_some(),"zcodePath":if h.testing{""}else{d.exported.as_str()}});
-    out["desktop"]["zReviewInstalled"] = json!(d.z_review);
+    out["desktop"]["zReviewInstalled"] = json!(d.z_review && d.z_reply);
+    out["desktop"]["zReviewLegacy"] = json!(d.z_review && !d.z_reply);
+    out["desktop"]["zReplyInstalled"] = json!(d.z_reply);
+    out["desktop"]["zcodeInline"] = json!(d.z_inline);
     out["desktop"]["agyReviewInstalled"] = json!(d.agy_review);
     static CONFIG: OnceLock<String> = OnceLock::new();
     out["desktop"]["codexHookConfig"] = json!(CONFIG
@@ -322,6 +342,9 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
         }
         navigation::decorate(h, &id, r);
         let prompt = interactions::decorate(h, &id, r);
+        if !prompt {
+            zreply::decorate(h, &id, r);
+        }
         if prompt {
             if let Some(order) = d
                 .live_zcode(string(r, "sourceId"))
@@ -380,6 +403,9 @@ fn make_job(
     })
 }
 pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
+    if string(j, "request").starts_with(zreply::PREFIX) {
+        return zreply::submit(h, id, j);
+    }
     let (p, _, _, identity) = target(h, id).ok_or("原客户端已断开或目标发生变化，消息未发送。")?;
     if j["request"] != token(h, id, p, identity) || h.desktop.pending(id) || !h.visible(id) {
         return Err("请求已处理或会话已更新，请核对后再发送。".into());
@@ -489,6 +515,7 @@ fn finish(h: &mut Hub, job: Job, reply: &Value) {
     h.changed();
 }
 fn expire(h: &mut Hub) {
+    zreply::expire(h);
     diagnostics::expire_reports(h);
     let now = Instant::now();
     let count = h.desktop.peers.len();
@@ -518,6 +545,7 @@ fn monitor(h: &mut Hub) -> bool {
             if !mutate(|h| {
                 expire(h);
                 h.desktop.timer = !h.desktop.peers.is_empty()
+                    || !h.desktop.z_turns.is_empty()
                     || !h.desktop.jobs.is_empty()
                     || !h.desktop.reports.is_empty();
                 h.desktop.timer

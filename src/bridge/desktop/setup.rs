@@ -1,5 +1,4 @@
-//! Export a complete local marketplace. Never auto-install a ZCode plugin or
-//! grant an extension access on the user's behalf.
+//! Explicit desktop setup only. ZCode retains control of activation and grants.
 use super::*;
 use std::{fs, io::Write, path::PathBuf};
 macro_rules! asset {
@@ -10,7 +9,7 @@ macro_rules! asset {
         )
     };
 }
-const MARKET: &[(&str, &[u8])] = &[
+pub(super) const MARKET: &[(&str, &[u8])] = &[
     asset!(".claude-plugin/marketplace.json"),
     asset!("plugins/agenthub-zcode/.zcode-plugin/plugin.json"),
     asset!("plugins/agenthub-zcode/extension.mjs"),
@@ -19,7 +18,7 @@ const MARKET: &[(&str, &[u8])] = &[
     asset!("plugins/agenthub-zcode/review.mjs"),
     asset!("plugins/agenthub-zcode/sessions.mjs"),
 ];
-fn export() -> Result<PathBuf, String> {
+pub(super) fn export() -> Result<PathBuf, String> {
     let dir = crate::ipc::location().map_err(|_| "无法访问 AgentHub 私有目录。")?;
     let dest = dir.join(format!("ZCode-{}", env!("CARGO_PKG_VERSION")));
     if dest.is_dir()
@@ -71,6 +70,8 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
         "removeZReview" => zconfig::configure(false)?,
         "installAgy" => crate::sidecar::install()?,
         "removeAgy" => crate::sidecar::uninstall()?,
+        "installZInline" => zinline::configure(true)?,
+        "removeZInline" => zinline::configure(false)?,
         "exportZcode" => {
             path = Some(export()?.to_string_lossy().into_owned());
             "请在 ZCode 插件市场添加此本地目录，安装 AgentHub 扩展，允许会话读写并重新加载扩展。"
@@ -81,6 +82,8 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
     let installed = crate::sidecar::installed();
     let review = crate::sidecar::review_installed();
     let zreview = zconfig::installed();
+    let zreply = zconfig::reply_installed();
+    let inline = zinline::installed();
     mutate(|h| {
         h.desktop.installed = installed;
         h.desktop.agy_review = review;
@@ -89,6 +92,8 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
                 .retain(|_, e| e.row["agent"] != ZC || e.row["interactionId"].is_null());
         }
         h.desktop.z_review = zreview;
+        h.desktop.set_zreply(zreply);
+        h.desktop.z_inline = inline;
         if let Some(s) = &path {
             h.desktop.exported = s.clone()
         }

@@ -748,6 +748,7 @@ private struct Detail: View {
     @ObservedObject var hub: HubState
     let key: RequestKey
     @State private var draftToConfirm: String?
+    @State private var copiedDraft = false
     @State private var showIdentity = false
     @State private var agyDraft: AgyDraft?
     @State private var showEarlierTurns = false
@@ -935,7 +936,9 @@ private struct Detail: View {
 
     private func confirmation(_ row: Session, _ text: String) -> some View {
         let note: String
-        if row.originalDesktop {
+        if row.zSupplement {
+            note = "这条补充只在本轮结束时交给 ZCode，可能消耗额度。交接前可在会话中取消。"
+        } else if row.originalDesktop {
             note = row.delivery == "unknown" ?
                 "上次发送结果未知。请确认原会话未收到消息，再决定是否发送。" :
                 "发到 \(row.agent) 桌面的当前会话。沿用原会话的上下文和权限，可能消耗额度。"
@@ -960,7 +963,7 @@ private struct Detail: View {
             HStack {
                 Button("返回编辑") { draftToConfirm = nil }.buttonStyle(Chip())
                 Spacer()
-                Button(row.relay == "queue" ? "确认排队" : "确认发送") {
+                Button(row.relay == "queue" || row.zSupplement ? "确认排队" : "确认发送") {
                     draftToConfirm = nil
                     hub.submit(key, confirmedText: text)
                 }.modifier(HubPrimary())
@@ -983,6 +986,31 @@ private struct Detail: View {
         }
     }
 
+    private func zcodeDraft(_ row: Session) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !row.guidance.isEmpty {
+                Text(row.guidance).foregroundColor(.dim).font(.system(size: 12)).lineLimit(2).help(row.guidance)
+            }
+            HStack(spacing: 14) {
+                Button("官方远控 ↗") { hub.openZCodeRemote() }
+                    .help("在 ZCode 开启远控并登录同一账号，选择电脑和原任务后粘贴。不会自动发送。")
+                if hub.snapshot.desktop?.zcodeConnected == true {
+                    Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
+                }
+                Button("设置接入") { hub.open(.settings) }
+            }.buttonStyle(.plain).font(.system(size: 12)).foregroundColor(.sky)
+            ReplyEditor(hub: hub, text: draft, label: copiedDraft ? "已复制" : "复制草稿",
+                        valid: !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        placeholder: "写好后复制，到远控选择原任务粘贴…", busy: false) {
+                guard hub.snapshot.find(key)?.localZCode == true else { return }
+                let board = NSPasteboard.general
+                board.clearContents()
+                copiedDraft = board.setString(draft.wrappedValue, forType: .string)
+                if !copiedDraft { hub.message = "未能复制草稿，请手动复制。" }
+            }.onChange(of: draft.wrappedValue) { _ in copiedDraft = false }
+        }
+    }
+
     @ViewBuilder private func controls(_ row: Session) -> some View {
         if row.nativePending == true {
             VStack(alignment: .leading, spacing: 7) {
@@ -996,6 +1024,12 @@ private struct Detail: View {
                     Button("问答接入设置") { hub.open(.settings) }.buttonStyle(Chip())
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
+        } else if row.zQueued {
+            HStack {
+                Label("已暂存，等待本轮结束", systemImage: "clock").foregroundColor(.dim)
+                Spacer()
+                Button("取消排队") { hub.cancelQueue(key) }.buttonStyle(Chip(fg: .coral))
+            }.help(row.guidance)
         } else if row.sendingDesktop {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -1004,6 +1038,8 @@ private struct Detail: View {
             }.frame(minHeight: 38)
         } else if let draftToConfirm {
             confirmation(row, draftToConfirm)
+        } else if row.localZCode && row.readonly && !hub.snapshot.demo {
+            zcodeDraft(row)
         } else if row.externalAgy {
             AgyComposer(hub: hub, row: row, draft: draft, confirm: $draftToConfirm)
         } else if row.relay == "queued" {
@@ -1047,7 +1083,7 @@ private struct Detail: View {
                 Spacer()
             }
         } else {
-            if !row.guidance.isEmpty && row.guidance != hub.message && (!row.editable ||
+            if !row.guidance.isEmpty && row.guidance != hub.message && (!row.editable || row.zSupplement ||
                 row.verifyError?.isEmpty == false || row.delivery != nil || row.verifying) {
                 Text(row.guidance).font(.system(size: 12))
                     .foregroundColor(row.delivery == "accepted" ? .running :
@@ -1135,6 +1171,7 @@ private struct Detail: View {
         .onChange(of: key) { _ in
             draftToConfirm = nil
             copied = false
+            copiedDraft = false
             showEarlierTurns = false
             showIdentity = false
         }
@@ -1389,7 +1426,6 @@ private struct DesktopSetup: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("问答接入").font(.headline)
             reviewRow("反重力问答和命令复核", desktop?.agyReviewInstalled == true, "AgyReview")
-            reviewRow("ZCode 本机问答", desktop?.zReviewInstalled == true, "ZReview")
             if let config = desktop?.codexHookConfig, !config.isEmpty {
                 HStack {
                     Text("Codex 单次审批").fontWeight(.medium)
@@ -1409,15 +1445,40 @@ private struct DesktopSetup: View {
     private var zcode: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                header("ZCode", connected: desktop?.zcodeConnected == true)
-                Button("导出插件…") { requestedAction = "exportZcode" }
+                AgentLogo(agent: "ZCode", side: 17)
+                Text("ZCode").fontWeight(.semibold)
+                Spacer()
+                Button("官方远控 ↗") { hub.openZCodeRemote() }
                     .buttonStyle(Chip(fg: .sky))
+                    .help("在 ZCode 中开启远控，登录同一账号后选择电脑和任务。")
+            }
+            if desktop?.zReviewLegacy == true {
+                HStack {
+                    Text("本机问答已配置").foregroundColor(.dim)
+                    Spacer()
+                    Button("启用本轮补充…") { requestedAction = "installZReview" }.buttonStyle(Chip(fg: .sky))
+                    Button("移除…") { requestedAction = "removeZReview" }.buttonStyle(Chip(fg: .coral))
+                }
+            } else {
+                reviewRow("免插件 · 问答、审批与本轮补充", desktop?.zReviewInstalled == true, "ZReview")
+            }
+            Text("本轮结束时交给 ZCode。已空闲的任务可在官方远控中选择并继续。")
+                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text("即时回复扩展").fontWeight(.medium)
+                Text(desktop?.zcodeConnected == true ? "已连接" : (desktop?.zcodeInline == true ? "待连接" : "可选"))
+                    .font(.system(size: 11)).foregroundColor(desktop?.zcodeConnected == true ? .running : .dim)
+                Spacer()
+                Button("手动导出…") { requestedAction = "exportZcode" }.buttonStyle(Chip())
+                if desktop?.zcodeInline == true {
+                    Button("移除扩展…") { requestedAction = "removeZInline" }.buttonStyle(Chip(fg: .coral))
+                } else if desktop?.zcodeConnected != true {
+                    Button("添加扩展…") { requestedAction = "installZInline" }.buttonStyle(Chip(fg: .sky))
+                }
             }
             if let hint = desktop?.zcodeHint {
                 Text(hint).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
             }
-            Text("在 ZCode 添加导出的本地插件市场，更新插件并允许会话读写。重新加载扩展后打开原任务。")
-                .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
             if folder.hasPrefix("/"), !folder.hasPrefix("//") {
                 HStack(spacing: 7) {
                     Text(folder).lineLimit(1).truncationMode(.middle).help(folder).textSelection(.enabled)
@@ -1449,10 +1510,16 @@ private struct DesktopSetup: View {
             question = "移除反重力 hooks.json 和 mcp_config.json 中的 AgentHub 问答和命令复核配置？重启原客户端后生效。"
             button = "确认移除"
         case "installZReview":
-            question = "启用 ZCode 本机问答？将备份并更新 ~/.zcode/cli/config.json，接收问题及单次审批。重启 ZCode 后生效，无需安装 Node.js。"
+            question = "启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和本轮补充请求。重启 ZCode 后对新一轮生效。"
             button = "确认启用"
         case "removeZReview":
-            question = "移除 ~/.zcode/cli/config.json 中的 AgentHub 问答与审批配置？重启 ZCode 后生效。"
+            question = "移除 ZCode 本机问答、审批和补充消息接入？未交接的补充将取消，重启 ZCode 后生效。"
+            button = "确认移除"
+        case "installZInline":
+            question = "添加即时回复扩展？将备份 ZCode 配置并登记本地扩展目录。重启 ZCode 后，请确认激活并授权会话读写。已从市场安装时请勿重复添加。"
+            button = "确认添加"
+        case "removeZInline":
+            question = "移除 AgentHub 登记的 ZCode 本地扩展目录？免插件接入与已有会话不受影响。重启 ZCode 后生效。"
             button = "确认移除"
         case "installAgy":
             question = "允许 AgentHub 写入本机 Sidecar 配置，并在 Antigravity App 中启用原会话回复？"

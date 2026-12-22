@@ -32,9 +32,20 @@ def main(executable):
             for path in files:
                 assert path.read_bytes()==(dest/path.relative_to(src)).read_bytes(),path
             assert call('desktopSetup',action='exportZcode')==result
+            config=Path(home)/'.zcode'/'cli'/'config.json'
+            for _ in range(2):
+                installed=call('desktopSetup',action='installZInline')
+                assert installed['ok'],installed
+                assert call('snapshot')['desktop']['zcodeInline']
+                assert json.loads(config.read_text(encoding='utf-8')) == {
+                    'plugins':{'dirs':[str(dest/'plugins'/'agenthub-zcode')]}}
+            assert call('desktopSetup',action='removeZInline')['ok']
+            assert not call('snapshot')['desktop']['zcodeInline']
+            assert json.loads(config.read_text(encoding='utf-8')) == {}
             foreign=dest/'plugins'/'agenthub-zcode'/'extension.mjs'
             foreign.write_bytes(b'existing user file')
             assert not call('desktopSetup',action='exportZcode')['ok']
+            assert not call('desktopSetup',action='installZInline')['ok']
             assert foreign.read_bytes()==b'existing user file'
             assert call('demo',enabled=True)['ok']
             assert not call('desktopSetup',action='installAgy')['ok']

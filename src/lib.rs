@@ -15,6 +15,7 @@ pub mod pet;
 mod providers;
 mod signals;
 mod usage;
+pub use bridge::desktop::zreply::reply_hook as zcode_reply_hook;
 pub use bridge::desktop::zreview::zcode_hook;
 pub use bridge::set_waker;
 pub use codex::external::hook_config as codex_hook_config;
@@ -47,6 +48,7 @@ fn dispatch(mut data: Value, connected: impl Fn() -> bool) -> Value {
         Some("codex") => codex::external::hook(event, connected),
         Some("antigravity-review") => sidecar::review(event),
         Some("agenthub-ask") => sidecar::ask(event),
+        Some("zcode-reply") => bridge::desktop::zreply::receive(event, connected),
         Some(p @ ("zcode-review" | "zcode-native")) => {
             bridge::desktop::zreview::receive(event, p == "zcode-native", connected)
         }

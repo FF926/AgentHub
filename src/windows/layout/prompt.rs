@@ -394,9 +394,9 @@ impl App {
         for (i, (agent, title, one, two, installed, activate, remove)) in [
             (
                 "ZCode",
-                "ZCode 本机问答",
-                "接收本机问题和单次审批。重启 ZCode 后生效。",
-                "会话读写需另行配置插件。",
+                "ZCode · 免插件接入",
+                "问答、审批和本轮结束时补充。重启 ZCode 生效。",
+                "空闲时可在远控选择原任务，或添加即时回复扩展。",
                 "zReviewInstalled",
                 "installZReview",
                 "removeZReview",
@@ -424,8 +424,8 @@ impl App {
         .enumerate()
         {
             let inset = if note.is_empty() { 62 } else { 91 };
-            let top = y + inset + i as i32 * 119;
-            f.fill(Area(x + 13, top, W - 26, 109), 14, TILE);
+            let top = y + inset + i as i32 * 119 + if i == 0 { 0 } else { 44 };
+            f.fill(Area(x + 13, top, W - 26, if i == 0 { 153 } else { 109 }), 14, TILE);
             f.logo(Area(x + 27, top + 15, 22, 22), agent, true);
             f.text(Area(x + 60, top + 12, 227, 26), title, -14, WHITE);
             let enabled = !installed.is_empty() && desktop[installed] == true;
@@ -441,6 +441,8 @@ impl App {
                 )
             } else if enabled {
                 ("移除接入…", Cmd::Setup(remove))
+            } else if i == 0 && desktop["zReviewLegacy"] == true {
+                ("升级接入…", Cmd::Setup(activate))
             } else {
                 ("启用接入…", Cmd::Setup(activate))
             };
@@ -460,6 +462,21 @@ impl App {
             }
             f.text(Area(x + 27, top + 49, W - 54, 23), one, 13, WHITE);
             f.text(Area(x + 27, top + 75, W - 54, 22), two, 12, FAINT);
+            if i == 0 && !self.demo() {
+                if desktop["zReviewLegacy"] == true {
+                    f.button(Area(x + 246, top + 9, 78, 32), "移除旧版", RED, BTN, Cmd::Setup(remove));
+                }
+                f.button(Area(x + 26, top + 105, 121, 32), "官方远控 ↗", SKY, BTN, Cmd::ZRemote);
+                let slot = Area(x + 156, top + 105, 152, 32);
+                if desktop["zcodeInline"] == true {
+                    f.button(slot, "移除本地扩展", RED, BTN, Cmd::Setup("removeZInline"));
+                } else if desktop["zcodeConnected"] == true {
+                    f.center(slot, "即时回复已连接", 13, MINT);
+                } else {
+                    f.button(slot, "添加即时回复扩展", WHITE, BTN, Cmd::Setup("installZInline"));
+                }
+                f.button(Area(x + 317, top + 105, 139, 32), "手动导出插件", WHITE, BTN, Cmd::Setup("exportZcode"));
+            }
         }
     }
 }

@@ -67,6 +67,7 @@ fn main() {
                         | "codex"
                         | "antigravity-review"
                         | "zcode-review"
+                        | "zcode-reply"
                 )
             ) =>
         {
@@ -81,7 +82,14 @@ fn main() {
             } else {
                 None
             };
-            if provider == "zcode-review" {
+            if provider == "zcode-reply" {
+                agenthub::zcode_reply_hook(payload.unwrap_or_default(), |out| {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "{out}")
+                        .and_then(|_| stdout.flush())
+                        .is_ok()
+                });
+            } else if provider == "zcode-review" {
                 emit(
                     payload
                         .map(agenthub::zcode_hook)

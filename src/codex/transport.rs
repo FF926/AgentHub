@@ -37,15 +37,120 @@ impl Drop for Transport {
 }
 
 pub(crate) fn executable() -> Option<PathBuf> {
-    // Do not let the selected project shadow the configured CLI via a local
-    // executable, nor pass a command line to cmd.exe or another shell.
-    if let Some(path) = env::var_os("AGENTHUB_CODEX").map(PathBuf::from) {
-        #[cfg(windows)]
-        if !path.extension()?.eq_ignore_ascii_case("exe") {
-            return None;
-        }
-        return (path.is_absolute() && path.is_file()).then_some(path);
+    with_runtime(|path| Some(path.to_owned()))
+}
+
+// Only fall through on discovery or spawn failure. Once a process exists,
+// protocol errors (including a lost acknowledgement) must never replay a send.
+pub(super) fn with_runtime<T>(start: impl FnMut(&Path) -> Option<T>) -> Option<T> {
+    select_runtime(
+        env::var_os("AGENTHUB_CODEX").map(PathBuf::from),
+        desktop_runtimes()
+            .chain(managed_runtimes())
+            .chain(cli_runtimes()),
+        start,
+    )
+}
+
+fn select_runtime<T>(
+    configured: Option<PathBuf>,
+    discovered: impl Iterator<Item = PathBuf>,
+    mut start: impl FnMut(&Path) -> Option<T>,
+) -> Option<T> {
+    // An explicit override pins the executable (including in isolated tests).
+    // Never silently switch to another account/runtime when it is invalid.
+    if let Some(path) = configured {
+        return usable(&path).then_some(path).and_then(|path| start(&path));
     }
+    discovered
+        .filter(|p| usable(p))
+        .find_map(|path| start(&path))
+}
+
+fn usable(path: &Path) -> bool {
+    // Never resolve a relative command against the selected project or invoke
+    // a command interpreter. Store GUI execution aliases can be zero bytes.
+    if !path.is_absolute() || !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: path is NUL-terminated and alive throughout access().
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_bundles(applications: PathBuf) -> impl Iterator<Item = PathBuf> {
+    ["ChatGPT.app", "Codex.app"]
+        .into_iter()
+        .flat_map(move |app| {
+            let resources = applications.join(app).join("Contents/Resources");
+            [
+                resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+                resources.join("codex"),
+            ]
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_runtimes() -> impl Iterator<Item = PathBuf> {
+    std::iter::once(PathBuf::from("/Applications"))
+        .chain(env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications")))
+        .flat_map(mac_bundles)
+}
+
+#[cfg(windows)]
+fn desktop_runtimes() -> impl Iterator<Item = PathBuf> {
+    let local = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    [
+        local.as_ref().map(|p| p.join("Programs")),
+        env::var_os("ProgramFiles").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|base| ["ChatGPT", "Codex"].map(|app| base.join(app).join("resources/codex.exe")))
+    .chain(std::iter::once_with(store_binary).flatten())
+    .chain(local.into_iter().filter_map(|base| cached_binary(&base)))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn desktop_runtimes() -> impl Iterator<Item = PathBuf> {
+    std::iter::empty()
+}
+
+fn managed_runtimes() -> impl Iterator<Item = PathBuf> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os(home).map(|p| PathBuf::from(p).join(".codex")))
+        .into_iter()
+        .flat_map(package_paths)
+}
+
+fn package_paths(root: PathBuf) -> impl Iterator<Item = PathBuf> {
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let packages = root.join("packages");
+    [
+        packages.join("app-server-daemon/current/bin").join(name),
+        packages.join("standalone/current/bin").join(name),
+        packages.join("standalone/current").join(name),
+    ]
+    .into_iter()
+}
+
+fn cli_runtimes() -> impl Iterator<Item = PathBuf> {
     let mut dirs: Vec<_> = env::var_os("PATH")
         .map(|p| env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -60,59 +165,30 @@ pub(crate) fn executable() -> Option<PathBuf> {
         if let Some(home) = env::var_os("HOME") {
             dirs.push(PathBuf::from(home).join(".local/bin"));
         }
-        #[cfg(target_os = "macos")]
-        for app in ["Codex.app", "ChatGPT.app"] {
-            dirs.push(
-                PathBuf::from("/Applications")
-                    .join(app)
-                    .join("Contents/Resources"),
-            );
-            if let Some(home) = env::var_os("HOME") {
-                dirs.push(
-                    PathBuf::from(home)
-                        .join("Applications")
-                        .join(app)
-                        .join("Contents/Resources"),
-                );
-            }
-        }
     }
-    for dir in dirs.into_iter().filter(|d| d.is_absolute()) {
-        let cli = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-        if cli.is_file() {
-            // A Store app execution alias can be a zero-byte redirect to the
-            // desktop GUI. Use its actual CLI resource instead.
+    dirs.into_iter()
+        .filter(|d| d.is_absolute())
+        .flat_map(|dir| {
+            #[cfg(not(windows))]
+            let paths = [dir.join("codex")];
             #[cfg(windows)]
-            if !cli.metadata().is_ok_and(|m| m.len() > 0) {
-                continue;
-            }
-            return Some(cli);
-        }
-        #[cfg(windows)]
-        for arch in ["x86_64", "aarch64"] {
-            let suffix = if arch == "x86_64" { "x64" } else { "arm64" };
-            let vendor = format!("vendor/{arch}-pc-windows-msvc/codex/codex.exe");
-            let base = dir.join("node_modules/@openai");
-            for candidate in [
-                base.join("codex").join(&vendor),
-                base.join(format!("codex-win32-{suffix}")).join(&vendor),
-                base.join(format!("codex/node_modules/@openai/codex-win32-{suffix}"))
-                    .join(&vendor),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
+            let paths = {
+                let mut paths = vec![dir.join("codex.exe")];
+                for arch in ["x86_64", "aarch64"] {
+                    let suffix = if arch == "x86_64" { "x64" } else { "arm64" };
+                    let vendor = format!("vendor/{arch}-pc-windows-msvc/codex/codex.exe");
+                    let base = dir.join("node_modules/@openai");
+                    paths.extend([
+                        base.join("codex").join(&vendor),
+                        base.join(format!("codex-win32-{suffix}")).join(&vendor),
+                        base.join(format!("codex/node_modules/@openai/codex-win32-{suffix}"))
+                            .join(&vendor),
+                    ]);
                 }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        desktop_binary()
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+                paths
+            };
+            paths
+        })
 }
 
 // Resolve package paths through the current user's AppX registration. This
@@ -210,29 +286,6 @@ fn cached_binary(root: &Path) -> Option<PathBuf> {
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
-#[cfg(windows)]
-fn desktop_binary() -> Option<PathBuf> {
-    let local = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    for base in [
-        local.as_ref().map(|p| p.join("Programs")),
-        env::var_os("ProgramFiles").map(PathBuf::from),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| p.is_absolute())
-    {
-        for app in ["Codex", "ChatGPT"] {
-            let exe = base.join(app).join("resources/codex.exe");
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-    }
-    store_binary().or_else(|| local.as_deref().and_then(cached_binary))
-}
-
 fn read_events(input: impl Read, out: SyncSender<Event>) {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
@@ -268,26 +321,31 @@ fn read_events(input: impl Read, out: SyncSender<Event>) {
 
 impl Transport {
     pub(crate) fn open(cwd: &Path, actions: Receiver<Action>) -> Result<Self, Failure> {
-        let exe = executable().ok_or(
-            "未找到 Codex CLI。请安装并登录，或用 AGENTHUB_CODEX 指定可执行文件的绝对路径。",
-        )?;
-        let mut cmd = Command::new(exe);
-        cmd.arg("app-server")
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
+        let mut found = false;
+        let child = with_runtime(|exe| {
+            found = true;
+            let mut cmd = Command::new(exe);
+            cmd.arg("app-server")
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            cmd.spawn().ok()
+        })
+        .ok_or(if found {
+            "Codex 启动失败，请检查程序权限和工作目录。"
+        } else {
+            "未找到可用的 Codex 运行程序，请检查桌面端接入。"
+        })?;
         let (tx, events) = mpsc::sync_channel(12);
         let (writer, rx) = mpsc::sync_channel::<Value>(8);
         let mut io = Self {
-            child: cmd
-                .spawn()
-                .map_err(|_| "启动 Codex CLI 失败，请检查可执行文件、权限和工作目录。")?,
+            child,
             events,
             writer,
         };
@@ -340,6 +398,68 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_prefers_nested_bundle_and_preserves_legacy_layouts() {
+        let root = PathBuf::from("/Applications");
+        let paths: Vec<_> = mac_bundles(root.clone()).collect();
+        for app in ["ChatGPT.app", "Codex.app"] {
+            let dir = root.join(app).join("Contents/Resources");
+            let nested = dir.join("codex-cli/CodexCLI.app/Contents/MacOS/codex");
+            let flat = dir.join("codex");
+            assert!(paths
+                .windows(2)
+                .any(|pair| pair == [nested.clone(), flat.clone()]));
+        }
+    }
+
+    #[test]
+    fn prefer_desktop_fall_back_on_spawn_failure_and_respect_override() {
+        use std::fs;
+        let root = env::temp_dir().join(format!("agenthub-runtimes-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        let desktop = root.join("resources").join(name);
+        let cli = root.join("bin").join(name);
+        let managed = root
+            .join("packages/app-server-daemon/current/bin")
+            .join(name);
+        let empty = root.join(name);
+        fs::write(&empty, b"").unwrap();
+        for file in [&desktop, &cli, &managed] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(!usable(file));
+                fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let candidates = || {
+            [PathBuf::from(name), empty.clone(), desktop.clone()]
+                .into_iter()
+                .chain(package_paths(root.clone()))
+                .chain([cli.clone()])
+        };
+        let select = |pin| select_runtime(pin, candidates(), |path| Some(path.to_owned()));
+        assert_eq!(select(None), Some(desktop.clone()));
+        assert_eq!(select(Some(cli.clone())), Some(cli.clone()));
+        assert_eq!(select(Some(empty.clone())), None);
+        assert_eq!(select(Some(PathBuf::from(name))), None);
+        let mut attempts = Vec::new();
+        let result = select_runtime(None, candidates(), |path| {
+            attempts.push(path.to_owned());
+            (path == managed.as_path()).then_some(())
+        });
+        assert_eq!(result, Some(()));
+        assert_eq!(attempts, [desktop.clone(), managed.clone()]);
+        fs::remove_file(&desktop).unwrap();
+        fs::remove_file(&managed).unwrap();
+        assert_eq!(select(None), Some(cli.clone()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn ignore_incomplete_or_staging_desktop_installs() {
         let root =

@@ -9,8 +9,8 @@ use std::{
 };
 const BAD: &str = "无法安全更新 ZCode 的 config.json，请检查文件格式、权限和路径。";
 const BLOCKED: &str = "ZCode 已关闭其他钩子，未擅自重新启用。请先在 ZCode 中检查钩子设置。";
-static LOCK: Mutex<()> = Mutex::new(());
-fn paths(create: bool) -> Result<(PathBuf, PathBuf), String> {
+pub(super) static LOCK: Mutex<()> = Mutex::new(());
+pub(super) fn paths(create: bool) -> Result<(PathBuf, PathBuf), String> {
     let root =
         PathBuf::from(env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or(BAD)?)
             .join(".zcode");
@@ -20,10 +20,13 @@ fn paths(create: bool) -> Result<(PathBuf, PathBuf), String> {
     }
     Ok((dir.join("config.json"), program().map_err(|_| BAD)?))
 }
-fn group(exe: &Path) -> Value {
+fn group(exe: &Path, event: &str) -> Value {
+    if event != "PermissionRequest" {
+        return json!({"hooks":[{"type":"process","command":exe,"args":["hook","zcode-reply"],"timeoutMs":8000}]});
+    }
     json!({"hooks":[{"type":"process","command":exe,"args":["hook","zcode-review"],"timeoutMs":320000}]})
 }
-fn owned(item: &Value) -> bool {
+fn owned(item: &Value, event: &str) -> bool {
     let exe = Path::new(string(&item["hooks"][0], "command"));
     exe.is_absolute()
         && exe.file_name().and_then(|v| v.to_str()).is_some_and(|v| {
@@ -32,9 +35,15 @@ fn owned(item: &Value) -> bool {
                 "agenthub.exe" | "agenthub" | "agenthub-cli"
             )
         })
-        && item == &group(exe)
+        && item == &group(exe, event)
 }
 pub(crate) fn installed() -> bool {
+    registered(&["PermissionRequest"])
+}
+pub(crate) fn reply_installed() -> bool {
+    registered(&["UserPromptSubmit", "Stop"])
+}
+fn registered(events: &[&str]) -> bool {
     let Ok((file, exe)) = paths(false) else {
         return false;
     };
@@ -45,9 +54,11 @@ pub(crate) fn installed() -> bool {
         return false;
     };
     v["hooks"]["enabled"] == true
-        && v["hooks"]["events"]["PermissionRequest"]
-            .as_array()
-            .is_some_and(|rows| rows.contains(&group(&exe)))
+        && events.iter().all(|&event| {
+            v["hooks"]["events"][event]
+                .as_array()
+                .is_some_and(|rows| rows.contains(&group(&exe, event)))
+        })
 }
 fn change(doc: &mut Value, exe: &Path, on: bool) -> Result<bool, String> {
     let old = doc.clone();
@@ -70,29 +81,43 @@ fn change(doc: &mut Value, exe: &Path, on: bool) -> Result<bool, String> {
     if on
         && off
         && events
-            .values()
-            .any(|v| v.as_array().is_none_or(|a| a.iter().any(|r| !owned(r))))
+            .iter()
+            .any(|(k, v)| v.as_array().is_none_or(|a| a.iter().any(|r| !owned(r, k))))
     {
         return Err(BLOCKED.into());
     }
-    let rows = events
-        .entry("PermissionRequest")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or(BAD)?;
-    let target = group(exe);
-    if on && rows.contains(&target) && !off && old["hooks"]["enabled"] == true {
-        return Ok(false);
+    for event in ["PermissionRequest", "UserPromptSubmit", "Stop"] {
+        if !on && !events.contains_key(event) {
+            continue;
+        }
+        let rows = events
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or(BAD)?;
+        let target = group(exe, event);
+        let count = rows.len();
+        if on
+            && rows.contains(&target)
+            && rows
+                .iter()
+                .filter(|r| *r == &target || owned(r, event))
+                .count()
+                == 1
+        {
+            continue;
+        }
+        rows.retain(|r| r != &target && !owned(r, event));
+        if on {
+            rows.push(target);
+        } else if count > 0 && rows.is_empty() {
+            events.remove(event);
+        }
     }
-    if !on && !rows.iter().any(|g| g == &target || owned(g)) {
-        return Ok(false);
-    }
-    rows.retain(|r| r != &target && !owned(r));
     if on {
-        rows.push(target);
         hooks.insert("enabled".into(), json!(true));
-    } else if rows.is_empty() {
-        events.remove("PermissionRequest");
+    } else if old["hooks"]["events"].is_null() {
+        return Ok(false);
     }
     Ok(*doc != old)
 }
@@ -112,7 +137,7 @@ pub(super) fn configure(on: bool) -> Result<String, String> {
         replace(&file, raw.as_deref(), Some(&bytes)).map_err(|_| BAD)?;
     }
     Ok(if on {
-        "ZCode 本机问答已配置。请开启本机观察，完全退出并重启 ZCode，再触发新问题。"
+        "ZCode 问答和运行中补充已配置。请开启本机观察，重启 ZCode。新回合可在本轮结束时接收一条补充。"
     } else {
         "已移除 AgentHub 的 ZCode 本机钩子。请重启 ZCode。已安装的插件可在 ZCode 内单独停用。"
     }

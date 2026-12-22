@@ -118,6 +118,7 @@ enum Cmd {
     Latest(Target),
     HistoryView(Target),
     CopyDraft(Target),
+    ZRemote,
     DetailMenu(Target),
     Markdown(Target, bool),
     Export(Target, bool),
@@ -521,10 +522,11 @@ impl App {
                 .awaiting
                 .get(s(new, "id"))
                 .is_some_and(|id| id == s(new, "sourceId"))
-                && matches!(s(new, "delivery"), "accepted" | "rejected" | "unknown")
+                && (matches!(s(new, "delivery"), "accepted" | "rejected" | "unknown" | "handedOff")
+                    || (old["relay"] == "zPending" && new["relay"] != "zPending"))
             {
                 self.awaiting.remove(s(new, "id"));
-                new["delivery"] == "accepted"
+                matches!(s(new, "delivery"), "accepted" | "handedOff")
             } else {
                 false
             };
@@ -1107,8 +1109,10 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
-                if t["relay"] == "desktop" {
-                    let info = if t["delivery"] == "unknown" {
+                if matches!(s(t, "relay"), "desktop" | "zHook") {
+                    let info = if t["relay"] == "zHook" {
+                        "仅在当前轮结束时交给 ZCode，交接前可取消。本轮开始 30 分钟后失效。"
+                    } else if t["delivery"] == "unknown" {
                         "上条消息未收到回执，可能已经送达。请先检查原窗口，避免重复发送。"
                     } else if t["agent"] == "ZCode" {
                         "通过本机 ZCode 扩展发送。正在处理其他消息时会由 ZCode 排队。"
@@ -1159,7 +1163,7 @@ impl App {
         if self.operation(cmd) {
             if let Page::Detail(key) = &p {
                 if let Some(t) =
-                    resolve(&self.snapshot, key).filter(|row| row["relay"] == "desktop")
+                    resolve(&self.snapshot, key).filter(|row| matches!(s(row, "relay"), "desktop" | "zHook" | "zPending"))
                 {
                     self.awaiting
                         .insert(key.id.clone(), s(t, "sourceId").into());
@@ -1213,10 +1217,12 @@ impl App {
         let prompt=match action {
             "installAgyReview"=>"启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。",
             "removeAgyReview"=>"移除反重力问答和命令复核？将移除 AgentHub 在用户 hooks.json 和 mcp_config.json 中添加的问答接入。请重启原客户端。",
-            "installZReview"=>"启用 ZCode 本机问答？将备份并更新 ~/.zcode/cli/config.json，接收问题及单次审批。重启 ZCode 后生效，无需安装 Node.js。",
-            "removeZReview"=>"移除 ZCode 本机问答？将移除 AgentHub 在 ~/.zcode/cli/config.json 中添加的问答和审批接入。重启 ZCode 后生效。",
+            "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和本轮补充请求。重启 ZCode 后对新一轮生效。",
+            "removeZReview"=>"移除 ZCode 本机问答、审批和补充消息接入？未交接的补充将取消，重启 ZCode 后生效。",
             "installAgy"=>"将向 Antigravity 的本机配置添加 AgentHub 扩展，允许你向已有 App 对话发送消息。请保留当前程序路径，启用后重新启动 Antigravity App。继续吗？",
             "removeAgy"=>"将从 Antigravity 本机配置中移除 AgentHub 扩展。重启 Antigravity App 后生效。继续吗？",
+            "installZInline"=>"添加即时回复扩展？将备份 ZCode 配置并登记本地扩展目录。重启 ZCode 后，请确认激活并授权会话读写。已从市场安装时请勿重复添加。",
+            "removeZInline"=>"移除 AgentHub 登记的 ZCode 本地扩展目录？免插件接入与已有会话不受影响。重启 ZCode 后生效。",
             "exportZcode"=>"将 AgentHub 扩展导出为 ZCode 本地插件市场。完成后需在 ZCode 中添加此目录，安装扩展并确认会话读写权限。继续吗？",
             _=>return,
         };
@@ -1417,6 +1423,16 @@ impl App {
                 }
             }
             Cmd::Setup(action) => self.setup(action),
+            Cmd::ZRemote => {
+                // ZCode pairs by account and device. No user text or IDs in the URL.
+                if !self.demo() {
+                    let url = wide("https://zcode.z.ai/remote/v4");
+                    if ShellExecuteW(self.hwnd, wide("open").as_ptr(), url.as_ptr(),
+                        null(), null(), SW_SHOWNORMAL) as isize <= 32 {
+                        self.error = "无法打开官方远控，请检查默认浏览器。".into();
+                    }
+                }
+            }
             Cmd::CopyDraft(key) => {
                 if self.page == Page::Detail(key.clone())
                     && self.bound.as_ref() == Some(&self.page)

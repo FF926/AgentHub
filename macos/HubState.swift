@@ -524,7 +524,7 @@ enum HUDAdjustment: String {
             guard let old = previous.sessions.first(where: { $0.id == row.id }),
                   row.follows(old) else { continue }
             let pending = waitingReceipt[row.id]
-            if row.relay == "delivered" || row.delivery == "accepted", let pending {
+            if row.relay == "delivered" || row.delivery == "accepted" || row.delivery == "handedOff", let pending {
                 drafts.removeValue(forKey: pending)
                 drafts.removeValue(forKey: old.key)
                 waitingReceipt.removeValue(forKey: row.id)
@@ -577,10 +577,17 @@ enum HUDAdjustment: String {
         _ = perform("verifyThread", ["id": key.id, "request": key.request])
     }
 
+    // Only the official landing page. Never forward a draft, pairing token or
+    // workspace in a URL; the user selects a device and task in ZCode.
+    func openZCodeRemote() {
+        guard !snapshot.demo, let url = URL(string: "https://zcode.z.ai/remote/v4") else { return }
+        if !NSWorkspace.shared.open(url) { message = "无法打开 ZCode 官方远控，请检查默认浏览器。" }
+    }
+
     func configureDesktop(_ action: String) {
         guard !configuringDesktop, !snapshot.demo,
               ["installAgy", "removeAgy", "exportZcode", "installAgyReview", "removeAgyReview",
-               "installZReview", "removeZReview"].contains(action) else { return }
+               "installZReview", "removeZReview", "installZInline", "removeZInline"].contains(action) else { return }
         configuringDesktop = true
         setupNotice = ""
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1009,14 +1016,14 @@ enum HUDAdjustment: String {
             op = "send"
             fields["text"] = answer
         }
-        if item.originalDesktop {
+        if item.originalDesktop || item.zSupplement {
             guard page == .detail(key), !snapshot.demo, item.editable, op == "send",
                   waitingReceipt[key.id] == nil else {
                 message = "请返回原会话核对接入状态。"
                 return
             }
         }
-        if item.relay == "enqueue" || item.originalDesktop {
+        if item.relay == "enqueue" || item.originalDesktop || item.zSupplement {
             waitingReceipt[key.id] = key
             if perform(op, fields) {
                 // Keep the draft until an exact asynchronous receipt arrives.
@@ -1052,7 +1059,7 @@ enum HUDAdjustment: String {
     }
 
     func cancelQueue(_ key: RequestKey) {
-        guard let row = snapshot.find(key), row.relay == "queued", !key.request.isEmpty else {
+        guard let row = snapshot.find(key), row.relay == "queued" || row.zQueued, !key.request.isEmpty else {
             message = "排队状态已更新，请返回列表核对。"
             return
         }

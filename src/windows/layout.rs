@@ -626,7 +626,7 @@ impl App {
                 Page::Appearance => "桌宠与动效",
                 Page::Display => "外观与交互",
                 Page::Notifications => "通知与声音",
-                Page::Connections => "问答接入",
+                Page::Connections => "会话与接入",
                 Page::Project(_, _, _, true) => "带上下文新建 · 预览",
                 Page::Project(..) => "独立新会话",
                 Page::Start(_) => "新建会话",
@@ -1082,8 +1082,8 @@ impl App {
             (
                 "ZCode",
                 desk["zcodeConnected"] == true,
-                "exportZcode",
-                "导出插件",
+                "installZReview",
+                "接入设置",
             ),
         ]
         .into_iter()
@@ -1110,6 +1110,8 @@ impl App {
                     },
                 ),
                 _ if connected => ("已连接", MINT),
+                _ if i == 1 && desk["zReplyInstalled"] == true => ("已配回调", SKY),
+                _ if i == 1 && desk["zcodeInline"] == true => ("等待授权", AMBER),
                 _ if i == 0 && installed => ("等待连接", AMBER),
                 _ => ("未连接", FAINT),
             };
@@ -1124,7 +1126,7 @@ impl App {
                     button,
                     if installed && i == 0 { RED } else { SKY },
                     BTN,
-                    Cmd::Setup(action),
+                    if i == 1 { Cmd::Connections } else { Cmd::Setup(action) },
                 );
             }
         }
@@ -1136,6 +1138,11 @@ impl App {
                 TILE,
                 Cmd::Setup("installAgy"),
             );
+        }
+        if !self.demo() && s(desk, "zcodePath").is_empty() {
+            let area = Area(x + 270, y + 366, 83, 31);
+            f.center(area, "官方远控", 12, SKY);
+            f.hit(area, Cmd::ZRemote);
         }
         if !self.demo() && !s(desk, "zcodePath").is_empty() {
             f.center(
@@ -1471,7 +1478,7 @@ impl App {
     fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
         let verified = can_edit(t);
         let zcode = t["agent"] == "ZCode";
-        let error = if matches!(s(t, "delivery"), "rejected" | "unknown") {
+        let error = if matches!(s(t, "delivery"), "rejected" | "unknown" | "handedOff") {
             s(t, "deliveryHint")
         } else {
             s(t, "verifyError")
@@ -1481,7 +1488,7 @@ impl App {
         } else if (zcode || t["agyOrigin"] == "app") && !s(t, "replyHint").is_empty() {
             s(t, "replyHint")
         } else if zcode {
-            "尚未收到 ZCode 原会话连接，请查看连接诊断。"
+            "打开官方远控后，选择原任务并粘贴草稿。"
         } else if t["agyOrigin"] == "app" && !self.demo() {
             "暂未连接 Antigravity App。打开设置，启用扩展后重启 App。"
         } else if matches!(s(t, "agyOrigin"), "app" | "ide")
@@ -1544,9 +1551,12 @@ impl App {
         if zcode || (t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported") {
             if !self.demo() {
                 let desk = &self.snapshot["desktop"];
+                if zcode {
+                    f.button(Area(x + 125, row, 97, 31), "官方远控 ↗", SKY, BTN, Cmd::ZRemote);
+                }
                 if zcode && desk["zcodeConnected"] == true {
                     f.button(
-                        Area(x + 140, row, 133, 32),
+                        Area(x + 230, row, 96, 31),
                         if self.feedback == Some(Feedback::Checking) {
                             "核对中…"
                         } else {
@@ -1558,7 +1568,7 @@ impl App {
                     );
                 } else {
                     f.button(
-                        Area(x + 140, row, 133, 32),
+                        Area(x + 230, row, 96, 31),
                         "连接诊断",
                         SKY,
                         BTN,
@@ -1566,7 +1576,7 @@ impl App {
                     );
                 }
                 f.button(
-                    Area(x + 326, row, 128, 32),
+                    Area(x + 334, row, 120, 31),
                     "设置接入",
                     BASE,
                     MINT,
@@ -1748,7 +1758,7 @@ impl App {
             f.fill(Area(x + 17, top, W - 34, body_h + 18), 14, TILE);
             f.detail = Some((Area(x + 30, top + 10, W - 60, body_h), body));
         }
-        if t["delivery"] == "pending" {
+        if t["delivery"] == "pending" && relay != "zPending" {
             f.text(
                 Area(x + 20, form + 8, W - 40, 34),
                 if !s(t, "deliveryHint").is_empty() {
@@ -1797,7 +1807,8 @@ impl App {
         if cancel_queue(t).is_some() {
             f.text(
                 Area(x + 20, form + 8, 296, 34),
-                "本轮结束后发送，排队 30 分钟后过期。",
+                if relay == "zPending" { "已暂存，等待本轮结束时交给 ZCode。" }
+                else { "本轮结束后发送，排队 30 分钟后过期。" },
                 12,
                 AMBER,
             );
@@ -1881,7 +1892,8 @@ fn shows_history(app: &App, t: &Value) -> bool {
 fn composer_note_height(t: &Value) -> i32 {
     if matches!(s(t, "delivery"), "unknown" | "rejected")
         || !s(t, "verifyError").is_empty()
-        || matches!(s(t, "relay"), "resume" | "queue")
+        || matches!(s(t, "relay"), "resume" | "queue" | "zHook")
+        || t["delivery"] == "handedOff"
     { 28 } else { 0 }
 }
 
@@ -1918,7 +1930,7 @@ impl App {
             ("弹窗与聊天", "pulse"),
             ("通知与声音", "bell"),
             ("桌面宠物", "pet"),
-            ("问答与审批", "bubble"),
+            ("会话与接入", "bubble"),
         ];
         let tab = self.prefs.tab.min(pages.len() - 1);
         for (i, (label, icon)) in pages.into_iter().enumerate() {

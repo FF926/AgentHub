@@ -709,7 +709,7 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queue" => "本轮正常结束后用本机 CLI 续聊。可在发送前取消。",
         "resume" => "通过本机 CLI 继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
-        _ if row["agent"] == "ZCode" => "请在设置中接入 ZCode 桌面扩展，打开原任务后即可回复。",
+        _ if row["agent"] == "ZCode" => "在设置中启用免插件接入，或在官方远控中继续原任务。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
@@ -1154,11 +1154,15 @@ pub fn execute(j: Value) -> Result<Value, String> {
             let installed = crate::sidecar::installed();
             let review = crate::sidecar::review_installed();
             let zreview = desktop::zconfig::installed();
+            let zreply = desktop::zconfig::reply_installed();
+            let inline = desktop::zinline::installed();
             mutate(|h| {
                 h.initialized = true;
                 h.desktop.installed = installed;
                 h.desktop.agy_review = review;
                 h.desktop.z_review = zreview;
+                h.desktop.set_zreply(zreply);
+                h.desktop.z_inline = inline;
                 h.monitor(on)
             })?;
             if on {

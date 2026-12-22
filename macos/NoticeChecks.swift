@@ -42,6 +42,29 @@ enum NoticeChecks {
         values["liveHook"] = false
         values["verified"] = false
         let working = try sample()
+        let initialRow = values
+        values["sessionId"] = "session-for-notice-test"
+        values["cwd"] = "/tmp/zcode"
+        values["relay"] = "zHook"
+        values["verified"] = true
+        values["readonly"] = false
+        values["canReply"] = true
+        values["canText"] = true
+        let supplement = try sample()
+        values["sessionId"] = "other-session"
+        guard supplement.editable, supplement.needsConfirmation,
+              try !sample().editable else { throw fail }
+        values["sessionId"] = "session-for-notice-test"
+        values["request"] = "queued-token"
+        values["relay"] = "zPending"
+        values["delivery"] = "pending"
+        values["readonly"] = true
+        let queuedSupplement = try sample()
+        guard queuedSupplement.zQueued, !queuedSupplement.editable,
+              queuedSupplement.follows(supplement) else { throw fail }
+        values["sourceId"] = "zcode:other-session"
+        guard try !sample().follows(queuedSupplement) else { throw fail }
+        values = initialRow
         values["status"] = "question"
         values["request"] = ""
         values["readonly"] = true

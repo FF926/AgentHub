@@ -102,6 +102,11 @@ struct Session: Decodable, Identifiable {
     var originalDesktop: Bool {
         relay == "desktop" && (agent == "ZCode" || (agent == "Antigravity" && agyOrigin == "app"))
     }
+    var localZCode: Bool {
+        agent == "ZCode" && sourceId?.hasPrefix("zcode:") == true && !pending
+    }
+    var zSupplement: Bool { localZCode && relay == "zHook" }
+    var zQueued: Bool { localZCode && relay == "zPending" }
     var sendingDesktop: Bool { delivery == "pending" }
     var conversationTitle: String {
         if let name = title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, name != promptPreview, name != project { return name }
@@ -149,6 +154,11 @@ struct Session: Decodable, Identifiable {
     }
     var editable: Bool {
         guard !readonly, !request.isEmpty, relay != "queued", !sendingDesktop else { return false }
+        if relay == "zPending" { return false }
+        if relay == "zHook" {
+            guard zSupplement, let sid = sessionId, !sid.isEmpty, sourceId == "zcode:" + sid else { return false }
+            return status == "running" && verified == true && canText && canReply && !cwd.isEmpty
+        }
         if relay == "desktop" {
             return originalDesktop && sourceId?.isEmpty == false && canText && canReply && !pending
         }
@@ -165,7 +175,7 @@ struct Session: Decodable, Identifiable {
         (relay == "verify" || relay == "queue" || relay == "resume")
     }
     var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" || sendingDesktop }
-    var needsConfirmation: Bool { originalDesktop || relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
+    var needsConfirmation: Bool { zSupplement || originalDesktop || relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
     var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
     var threadTag: String {
         String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
@@ -176,7 +186,7 @@ struct Session: Decodable, Identifiable {
     // Only the observer's own verified channel transitions may rotate a draft's
     // request key. A question, approval or new client request is never eligible.
     func follows(_ old: Session) -> Bool {
-        if originalDesktop || old.originalDesktop || sendingDesktop || old.sendingDesktop {
+        if localZCode || old.localZCode || originalDesktop || old.originalDesktop || sendingDesktop || old.sendingDesktop {
             return id == old.id && agent == old.agent && sourceId?.isEmpty == false &&
                 sourceId == old.sourceId && agyOrigin == old.agyOrigin && !pending && !old.pending &&
                 (cwd == old.cwd || cwd.isEmpty || old.cwd.isEmpty)
@@ -196,6 +206,8 @@ struct Session: Decodable, Identifiable {
     }
     var replyTitle: String {
         if nativePending == true { return "查看待办" }
+        if zQueued { return "等待补充" }
+        if zSupplement && editable { return "本轮结束时补充" }
         if sendingDesktop { return "发送中…" }
         if originalDesktop && editable { return "发到原会话" }
         if relay == "verify" || canCheckAgy { return "连接原会话" }
@@ -248,6 +260,8 @@ struct Session: Decodable, Identifiable {
     }
     var statusTitle: String {
         if nativePending == true { return "原端待答" }
+        if zQueued { return "等待补充" }
+        if delivery == "handedOff" { return "已交给回调" }
         if sendingDesktop { return "发送中" }
         if delivery == "rejected" { return "未接收" }
         if delivery == "unknown" { return "未确认送达" }
@@ -540,6 +554,7 @@ struct Snapshot: Decodable {
         let zcodePath, version, agyHint, zcodeHint, diagnosis: String?
         let zcodeWritable: Int?
         let agyReviewInstalled, zReviewInstalled: Bool?
+        let zcodeInline, zReplyInstalled, zReviewLegacy: Bool?
         let codexHookConfig: String?
     }
     let sessions: [Session]
@@ -628,12 +643,12 @@ struct Snapshot: Decodable {
         if demo || row.pending || row.sendingDesktop { return true }
         if row.status == "stale" { return false }
         if row.originalDesktop && row.verified == true { return true }
-        if row.liveHook == true { return true }
+        if row.liveHook == true || row.zSupplement || row.delivery == "handedOff" { return true }
         // A desktop database may outlive the signed-in app. A managed CLI
         // task and an observed Codex/Claude log do not require that bridge.
         if (row.agent == "ZCode" && row.sourceId?.hasPrefix("zcode:") == true) ||
             (row.agent == "Antigravity" && row.agyOrigin == "app") {
-            return online(row.agent)
+            return online(row.agent) || (row.localZCode && watching && desktop?.zReplyInstalled == true)
         }
         return true
     }

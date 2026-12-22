@@ -165,12 +165,20 @@ pub fn local_composer(t: &Value) -> bool {
         || (desktop_source(t)
             && t["agent"] == "ZCode"
             && t["readonly"] == true
-            && t["relay"] != "desktop")
+            && !matches!(s(t, "relay"), "desktop" | "zPending"))
 }
 
 pub fn can_edit(t: &Value) -> bool {
     if t["delivery"] == "pending" {
         return false;
+    }
+    if t["relay"] == "zPending" { return false; }
+    if t["relay"] == "zHook" {
+        let sid = s(t, "sessionId");
+        return t["agent"] == "ZCode" && t["status"] == "running"
+            && can_write(t) && t["verified"] == true && t["canReply"] == true && t["canText"] == true
+            && !s(t, "cwd").is_empty() && !sid.is_empty()
+            && s(t, "sourceId").strip_prefix("zcode:") == Some(sid);
     }
     if t["relay"] == "desktop" {
         return desktop_target(t)
@@ -319,7 +327,8 @@ pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
     if row["status"] == "stale" {
         return false;
     }
-    if row["liveHook"] == true || (row["relay"] == "desktop" && row["verified"] == true) {
+    if row["liveHook"] == true || row["delivery"] == "handedOff"
+        || (matches!(s(row, "relay"), "desktop" | "zHook") && row["verified"] == true) {
         return true;
     }
     // Desktop-only records require a connected host. Managed sessions and
@@ -328,7 +337,9 @@ pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
     if (name == "ZCode" && s(row, "sourceId").starts_with("zcode:"))
         || (name == "Antigravity" && row["agyOrigin"] == "app")
     {
-        return desktop_online(snapshot, name);
+        return desktop_online(snapshot, name)
+            || (name == "ZCode" && snapshot["watching"] == true
+                && snapshot["desktop"]["zReplyInstalled"] == true);
     }
     true
 }
@@ -419,7 +430,7 @@ pub fn headline(t: &Value) -> &str {
 
 pub fn task_summary(t: &Value) -> &str {
     if !s(t, "deliveryHint").is_empty()
-        && matches!(s(t, "delivery"), "rejected" | "unknown" | "pending")
+        && matches!(s(t, "delivery"), "rejected" | "unknown" | "pending" | "handedOff")
     {
         return s(t, "deliveryHint");
     }
@@ -700,6 +711,8 @@ pub fn cost(v: &Value) -> Option<String> {
 }
 
 pub fn card_action(v: &Value) -> &'static str {
+    if v["relay"] == "zPending" { return "等待补充"; }
+    if v["relay"] == "zHook" && can_edit(v) { return "补充指令"; }
     if v["delivery"] == "pending" {
         return "发送中";
     }
@@ -732,7 +745,7 @@ pub fn card_action(v: &Value) -> &'static str {
 }
 
 pub fn cancel_queue(v: &Value) -> Option<Value> {
-    if s(v, "relay") == "queued" && !s(v, "request").is_empty() && !s(v, "id").is_empty() {
+    if matches!(s(v, "relay"), "queued" | "zPending") && !s(v, "request").is_empty() && !s(v, "id").is_empty() {
         Some(json!({"op":"cancelQueue","id":v["id"],"request":v["request"]}))
     } else {
         None
@@ -1311,4 +1324,29 @@ fn completion_requires_idle_thread() {
     assert!(stable_done(&snap,&key));
     snap["sessions"][0]["status"]=json!("running");
     assert!(!stable_done(&snap,&key));
+}
+
+#[test]
+fn zcode_supplements_follow_one_verified_turn() {
+    let mut row = json!({"id":"row-1","request":"desk-zHook-ticket","agent":"ZCode",
+        "status":"running","readonly":false,"verified":true,"canReply":true,"canText":true,
+        "relay":"zHook","cwd":"C:/work","sourceId":"zcode:original","sessionId":"original"});
+    assert!(can_edit(&row));
+    assert_eq!(submitted(&row, "continue").unwrap()["request"], row["request"]);
+    assert!(cancel_queue(&row).is_none());
+    row["sessionId"] = json!("other");
+    assert!(submitted(&row, "continue").is_none());
+    row["sessionId"] = json!("original");
+    row["relay"] = json!("zPending");
+    row["delivery"] = json!("pending");
+    row["request"] = json!("desk-zHook-queued");
+    assert!(!can_edit(&row));
+    assert!(submitted(&row, "again").is_none());
+    assert_eq!(cancel_queue(&row).unwrap()["request"], row["request"]);
+    let snap = json!({"watching":true,"desktop":{"zReplyInstalled":true}});
+    assert!(!desktop_online(&snap, "ZCode"));
+    assert!(visible_session(&snap, &row));
+    row["delivery"] = json!("");
+    row["status"] = json!("stale");
+    assert!(!visible_session(&snap, &row));
 }

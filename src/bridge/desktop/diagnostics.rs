@@ -200,8 +200,13 @@ fn state(h: &Hub, agent: &str) -> (&'static str, String) {
             "launcherUnsupported" => "反重力扩展已启动，但无法识别官方启动器。请检查 App 安装。",
             _ if agent == ZC => return (
                 "offline",
-                "未收到 ZCode 插件连接。请在启动页「扩展」确认启用和会话读写授权，再重新加载扩展。"
-                    .into(),
+                if h.desktop.z_inline {
+                    "请重启 ZCode，在「扩展」确认激活并授权会话读写。"
+                } else if h.desktop.z_reply {
+                    "可在新任务运行时补充消息。空闲会话可从官方远控继续。"
+                } else {
+                    "启用免插件接入即可答题、审批和在运行中补充消息。"
+                }.into(),
             ),
             _ if h.desktop.installed => {
                 return (

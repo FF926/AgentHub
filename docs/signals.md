@@ -43,8 +43,12 @@
 
 ### ZCode 桌面
 
-1. 在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
-2. 安装或更新 `agenthub-zcode` 到 0.11.0。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
+仅需审批、答题或运行中补充时，可在「会话与接入」启用 [ZCode 免插件接入](zcode-interactions.md)，重启 ZCode 后对新一轮生效。旧版仅配置问答的用户需手动启用本轮补充。空闲任务可通过「官方远控」选择原任务并手动发送。
+
+如需在 AgentHub 内直接继续空闲任务，可按以下步骤添加即时回复扩展。
+
+1. 在「会话与接入」确认添加扩展。AgentHub 会备份现有的 `~/.zcode/cli/config.json`，在 `plugins.dirs` 登记本地插件目录。重启 ZCode 并确认授权。移除时只撤销 AgentHub 登记的目录，保留其他插件和设置。也可沿用市场方式，二选一即可。在 AgentHub 设置中导出 ZCode 本地市场，复制导出目录路径。打开 ZCode 插件市场，选择「添加 → 添加插件市场」，选择整个导出目录。Mac 可用 ⌘⇧G 粘贴路径。此目录仅含插件代码和声明文件。
+2. 如使用市场方式，请安装或更新 `agenthub-zcode`。在 ZCode 启动页「扩展」处理「需要确认」和「需要授权」，也可在插件详情「权限」中检查并批准 `sessions.write`，在 ZCode 命令面板执行「重新加载扩展」。插件需要 ZCode 扩展 API 1.3 或兼容的后续 1.x 版本，版本号与应用版本不同。见[官方扩展声明](https://github.com/zai-org/ZCode/blob/main/packages/shared/src/extension-host/manifest.ts)与[会话发送接口](https://github.com/zai-org/ZCode/blob/main/packages/services/src/app-control/execution.ts)。
 3. 保持两端运行。在 ZCode 中打开要继续的任务。如果会话没有加载、已经归档、列表未包含它或授权被撤销，先到 ZCode 中核实。插件每批报告最多 32 条可写任务，优先核对当前打开的完整会话编号。若近期列表未收录它，插件会向宿主查询该编号的摘要。点击「重新核对」只会刷新身份和权限，草稿不会自动发送。相同项目下的多条对话分别按会话编号和工作区核对。只有当前宿主声明可写的任务才会开放发送。
 4. 通过插件发送普通消息后，排队不意味着已经执行。原生交互要求 ZCode 支持实时问题协议且项目在授权范围内。普通项目优先开启[ZCode 本机问答](zcode-interactions.md)。停用时请在 ZCode 的插件管理关闭或卸载此扩展。
 
@@ -58,13 +62,15 @@
 
 ## Codex
 
-**Windows 上看得到项目路径却发不出消息时**，先打开「全部」中的目标卡片，核对最近的消息。AgentHub 会通过 Codex CLI 在后台读取原会话的完整编号、工作目录、最新回合及队列能力。核对期间可以写草稿，完成后需手动发送。
+Windows 和 macOS 默认优先使用 ChatGPT 或 Codex 桌面端附带的本地运行程序。找到可用的内置程序后，无需额外安装 CLI。若已手动设置 `AGENTHUB_CODEX`，则只使用指定的绝对路径。未指定时，只有找不到程序或进程启动失败才会尝试其他本地运行程序和独立 CLI，已启动后不会因协议错误或回执丢失而自动重复发送。
+
+**看得到项目路径却发不出消息时**，先打开「全部」中的目标卡片，核对最近的消息。AgentHub 会通过本机 Codex 运行程序在后台读取原会话的完整编号、工作目录、最新回合及队列能力。核对期间可以写草稿，完成后需手动发送。
 
 默认日志目录为 `%USERPROFILE%\.codex\sessions`。若设置了 `CODEX_HOME`，请确认 Codex 和 AgentHub 使用相同的目录。
 
 | 现象 | 如何处理 |
 | --- | --- |
-| 找不到 CLI | 登录 Codex，确认 AgentHub 能找到原生 `codex.exe`。必要时为 AgentHub 进程设置 `AGENTHUB_CODEX`，指向可信的 `.exe` 绝对路径。重启 AgentHub，刷新用量后重新打开会话 |
+| 找不到运行程序 | 先安装或更新桌面端并登录 Codex。必要时为 AgentHub 进程设置 `AGENTHUB_CODEX`，指向可信的 `codex.exe`（Windows）或 `codex`（Mac）绝对路径。重启 AgentHub，刷新用量后重新打开会话 |
 | 旧版能看到项目名，却提示无法核对会话 | 编辑或重试可能生成带分段编号的日志。0.4.0 会从 `rollout-时间-线程UUID_分段UUID.jsonl` 识别原线程，再核对日志记录。无需改名或合并文件 |
 | 仍无法核对 | 在 Codex 打开同一会话，确认本地项目目录仍可访问。点「连接原会话」。编号冲突、目录缺失、网络共享和映射网络盘都不能通过本机续聊校验 |
 | 打开了子智能体会话 | 返回原任务的主会话发送消息。即使项目目录相同，也不能把子任务当成主会话 |
