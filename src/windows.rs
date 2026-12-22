@@ -1823,6 +1823,29 @@ impl App {
         self.present_alert(before, false, event);
     }
 
+    fn check_display_controls(&self, dpi: i32, style: usize) -> bool {
+        let frame = self.layout(dpi);
+        let choices = frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Preference(..)));
+        let expected = [
+            ("theme", preferences::THEMES.len()),
+            ("photo", usize::from(matches!(style, 0 | 3))),
+            ("palette", 5), ("notch", 2), ("breath_when", 4),
+            ("character", 5), ("action", 4),
+        ];
+        let dots = Cmd::Preference("dots", usize::from(self.option("dots") != 1));
+        let Some((row, _)) = choices.clone().find(|(_, c)| *c == dots) else { return false };
+        // Both the label and thumb of the single switch must toggle the saved value.
+        let hit = |x, y, cmd: &Cmd| frame.at(px(dpi, x), px(dpi, y))
+            .is_some_and(|i| &frame.hits[i].1 == cmd);
+        hit(row.0 + 28, row.1 + row.3 / 2, &dots)
+            && hit(row.0 + row.2 - 28, row.1 + row.3 / 2, &dots)
+            && frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == 4
+            && choices.clone().count() == 1 + expected.iter().map(|(_, n)| n).sum::<usize>()
+            && expected.into_iter().all(|(key, count)| (0..count).all(|i|
+                choices.clone().any(|(_, c)| *c == Cmd::Preference(key, i))))
+            && choices.into_iter().all(|(a, c)| hit(a.0 + a.2 / 2, a.1 + a.3 / 2, c))
+    }
+
     unsafe fn smoke_notifications(&mut self) -> bool {
         self.act(Cmd::Appearance);
         if !self.layout(96).hits.iter().any(|(_, c)| *c == Cmd::Display) {
@@ -1833,27 +1856,19 @@ impl App {
         for style in 0..preferences::THEMES.len() {
           draw::set_theme(style);
           for dpi in [96, 120, 144, 192] {
-            let frame = self.layout(dpi);
-            let choices = frame
-                .hits
-                .iter()
-                .filter(|(_, c)| matches!(c, Cmd::Preference(..)));
-            let original = choices.clone().filter(|(_,c)| !matches!(c,Cmd::Preference("palette",_))).count();
-            if original != 21 + usize::from(matches!(style, 0 | 3))
-                || frame.hits.iter().filter(|(_,c)| matches!(c,Cmd::Slider(_))).count()!=4
-                || choices.clone().count() != original + 5
-                || (0..5).any(|index| !choices.clone().any(|(_,c)| *c == Cmd::Preference("palette",index)))
-                || choices.into_iter().any(|(a, c)| {
-                    frame
-                        .at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
-                        .is_none_or(|i| &frame.hits[i].1 != c)
-                })
-            {
+            if !self.check_display_controls(dpi, style) {
                 return smoke_failure();
             }
           }
         }
         draw::set_theme(initial);
+        let dots = self.option("dots");
+        for next in [usize::from(dots != 1), dots] {
+            self.act(Cmd::Preference("dots", next));
+            if self.option("dots") != next || !self.check_display_controls(96, initial) {
+                return smoke_failure();
+            }
+        }
         for style in [0, 1] {
             self.act(Cmd::Preference("notch", style));
             if self.option("notch") != style {
