@@ -205,11 +205,26 @@ impl App {
         self.scope = None;
         self.task_query = Some("组件库".to_owned());
         let matched = self.layout(144);
+        // The strip still links to the running Codex task. Only the list
+        // inside the panel should be narrowed to the search result.
+        let panel_opens = |session: &Value| {
+            let open = Cmd::Open(target(session));
+            matched.hits.iter().any(|(area, cmd)| {
+                *cmd == open && matched.panel.is_some_and(|panel| {
+                    panel.contains(area.0 + area.2 / 2, area.1 + area.3 / 2)
+                })
+            })
+        };
         passed &= matched.input.is_some()
             && self.task_rows() == vec![&second]
             && matched.hits.iter().any(|(_, c)| *c == Cmd::ClearTaskSearch)
             && matched.hits.iter().any(|(_, c)| *c == Cmd::EndTaskSearch)
-            && !matched.hits.iter().any(|(_, c)| *c == Cmd::Open(target(&row)));
+            && panel_opens(&second)
+            && !panel_opens(&row)
+            && matched.hits.iter().any(|(area, cmd)| {
+                *cmd == Cmd::Open(target(&row))
+                    && matched.strip.contains(area.0 + area.2 / 2, area.1 + area.3 / 2)
+            });
         self.task_query = None;
         self.dock = Dock::Free;
         for (material, name) in [(0, "agenthub-scoped.bmp"), (3, "agenthub-scoped-glass.bmp"),
