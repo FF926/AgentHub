@@ -60,9 +60,14 @@ def mock_rpc(listener):
         yield file, emit, reply
 
 
-def check_steering(listener, call, root):
-    sid = "019ba000-0000-7000-8888-afaafbfcfdd3"
-    turn = "019ba000-0000-7000-8888-afaafbfcfdd4"
+LIVE_SID = "019ba000-0000-7000-8888-afaafbfcfdd3"
+LIVE_TURN = "019ba000-0000-7000-8888-afaafbfcfdd4"
+
+
+def seed_steering(root):
+    # Seed before the observer's initial scan. A later FSEvents notification
+    # under /tmp can arrive with the canonical /private/tmp prefix on macOS.
+    sid, turn = LIVE_SID, LIVE_TURN
     logs = root / "sessions" / time.strftime("%Y/%m/%d")
     logs.mkdir(parents=True, exist_ok=True)
     path = logs / f"rollout-2026-12-22T12-00-00-{sid}.jsonl"
@@ -73,6 +78,10 @@ def check_steering(listener, call, root):
              item=dict(type="UserMessage", content=[dict(type="text", text="本轮问题")]))),
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in events))
+
+
+def check_steering(listener, call, root):
+    sid, turn = LIVE_SID, LIVE_TURN
 
     def observed(phase):
         until = time.monotonic() + 9
@@ -118,7 +127,7 @@ def check_steering(listener, call, root):
             assert not row.get("replyHint")
         else:
             assert observed("verify")["verifyError"]
-    print("PASS Codex consecutive live turns, duplicate suppression and mismatched receipt rejection.")
+    print("PASS Codex consecutive inputs on the same active turn, duplicate suppression and mismatched receipt rejection.")
 
 
 def mock_control(listener, call, wait, root):
@@ -187,7 +196,7 @@ def check(hub, root):
     env["AGENTHUB_CODEX"] = str(root / "missing.exe")
     listener = None
     if os.name == "posix":
-        (root / "sessions" / time.strftime("%Y/%m/%d")).mkdir(parents=True)
+        seed_steering(root)
         directory = root / "app-server-control"
         directory.mkdir(mode=0o700)
         path = directory / "app-server-control.sock"
