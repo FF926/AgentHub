@@ -122,6 +122,9 @@ struct AgentLogo: View {
     }
     private static let initials = [
         "OpenCode": "OC",
+        "MiMo Code": "Mi",
+        "Gajae Code": "Gj",
+        "CodeWhale": "CW",
         "Gemini CLI": "G",
         "Qwen Code": "Q",
         "Cursor": "Cu",

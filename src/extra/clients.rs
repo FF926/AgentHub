@@ -15,6 +15,7 @@ use std::{
     time::SystemTime,
 };
 
+mod codewhale;
 mod google;
 mod hermes;
 mod ide;
@@ -205,16 +206,53 @@ impl Log {
         let raw = std::str::from_utf8(&bytes)
             .ok()?
             .trim_start_matches('\u{feff}');
+        if self.agent == "Gajae Code" {
+            // Verify the filename-derived identity before exposing a transcript.
+            let head: Value = serde_json::from_str(raw.lines().next()?).ok()?;
+            if head["type"] != "session" || head["id"] != gajae_id(&self.path)? {
+                return None;
+            }
+        }
         let mut c = match self.agent {
             "Gemini CLI" | "Qwen Code" | "Copilot CLI" | "CodeBuddy" | "WorkBuddy"
             | "WorkBuddy AI" | "Cursor" => google::parse(self.agent, raw, clipped)?,
             "Amp" | "Mistral Vibe" | "Cline" | "Roo Code" | "DeepSeek Harness" => {
                 ide::parse(self.agent, raw, clipped)?
             }
+            "CodeWhale" => codewhale::parse(raw, clipped)?,
             _ => pi::parse(self.agent, raw, clipped)?,
         };
         c.clipped |= clipped;
         Some(c)
+    }
+}
+
+// Gajae's copy-retain migration leaves the legacy transcript on disk.
+// Prefer the managed v2 copy even if the legacy mtime is newer. Keep a
+// stable card ID across migration and deduplicate before applying limits.
+fn gajae_id(path: &Path) -> Option<&str> {
+    let (timestamp, id) = path.file_stem()?.to_str()?.split_once('_')?;
+    (!timestamp.is_empty() && !id.is_empty()).then_some(id)
+}
+
+fn index_gajae(sessions: &mut HashMap<String, Log>, mut log: Log) {
+    let Some(id) = gajae_id(&log.path) else {
+        return;
+    };
+    let rank = |l: &Log| {
+        let v2 = l
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|s| s.to_string_lossy().starts_with("v2-"));
+        (v2, l.stamp.1)
+    };
+    log.key = format!("local:{:016x}", fingerprint(&(log.agent, id)));
+    if sessions
+        .get(&log.key)
+        .is_none_or(|old| rank(old) < rank(&log))
+    {
+        sessions.insert(log.key.clone(), log);
     }
 }
 
@@ -304,6 +342,7 @@ fn latest_session(p: &Path) -> bool {
 }
 fn discover(home: &Path, now: u64) -> Vec<Log> {
     let mut logs = Vec::new();
+    let mut gajae = HashMap::new();
     let mut add = |agent: &'static str, root: &Path, pattern: &str| {
         if !directory(root) {
             return;
@@ -334,13 +373,32 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
             {
                 return;
             }
+            if agent == "CodeWhale" {
+                let Some(name) = p.file_name().and_then(|v| v.to_str()) else { return };
+                if matches!(name, "latest.json" | "offline_queue.json") || name.ends_with(".offline_queue.json") {
+                    return;
+                }
+                // A migration can leave an older copy under ~/.deepseek.
+                if pattern.starts_with(".deepseek/") && child(home, &[".codewhale", "sessions"])
+                    .is_some_and(|dir| plain(&dir.join(name)).is_some())
+                {
+                    return;
+                }
+            }
             if agent == "DeepSeek Harness" && !latest_session(&p) {
                 return;
             }
-            logs.push(Log::new(agent, p, stamp));
+            let log = Log::new(agent, p, stamp);
+            if agent == "Gajae Code" {
+                index_gajae(&mut gajae, log);
+            } else {
+                logs.push(log);
+            }
         });
     };
     for (agent, pattern) in [
+        ("CodeWhale", ".codewhale/sessions/*.json"),
+        ("CodeWhale", ".deepseek/sessions/*.json"),
         ("Amp", ".local/share/amp/threads/T-*.json"),
         ("Mistral Vibe", ".vibe/logs/session/*/messages.jsonl"),
         ("Cline", ".cline/data/tasks/*/api_conversation_history.json"),
@@ -356,6 +414,8 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("WorkBuddy", ".workbuddy/projects/*/*.jsonl"),
         ("WorkBuddy AI", ".workbuddy-ai/projects/*/*.jsonl"),
         ("Pi", ".pi/agent/sessions/*/*.jsonl"),
+        ("Gajae Code", ".gjc/agent/sessions/v2-*/*.jsonl"),
+        ("Gajae Code", ".gjc/agent/sessions/-*/*.jsonl"),
         ("Oh My Pi", ".omp/agent/sessions/*/*.jsonl"),
         ("OpenClaw", ".openclaw/agents/*/sessions/*.jsonl"),
         ("Droid", ".factory/sessions/*.jsonl"),
@@ -399,6 +459,7 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         add("Cindy", &dir, "Cindy/pi-agent-home/sessions/*.jsonl");
         add("Cindy", &dir, "CindyGlobal/pi-agent-home/sessions/*.jsonl");
     }
+    logs.extend(gajae.into_values());
     logs.sort_unstable_by(|a, b| b.stamp.1.cmp(&a.stamp.1).then_with(|| a.key.cmp(&b.key)));
     let mut counts = HashMap::new();
     logs.retain(|l| {
@@ -464,4 +525,32 @@ pub(super) fn history(key: &str, limit: usize) -> Option<Page> {
         return None;
     }
     Some(log.read()?.page(limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gajae_retained_legacy_copy_keeps_one_stable_managed_card() {
+        let mut index = HashMap::new();
+        let make = |path: &str, seconds| {
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            Log::new("Gajae Code", path.into(), (16, at))
+        };
+        let legacy = make("--work--/2026-01-02T00-00-00-000Z_x_y.jsonl", 10);
+        let managed = make("v2-abc/2026-01-01T00-00-00-000Z_x_y.jsonl", 5);
+        index_gajae(&mut index, legacy.clone());
+        let id = index.keys().next().unwrap().clone();
+        index_gajae(&mut index, managed.clone());
+        index_gajae(&mut index, legacy);
+        index_gajae(&mut index, make("v2-abc/malformed.jsonl", 20));
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[&id].path, managed.path);
+        index_gajae(
+            &mut index,
+            make("v2-abc/2026-01-01T00-00-00-000Z_z_y.jsonl", 1),
+        );
+        assert_eq!(index.len(), 2);
+    }
 }

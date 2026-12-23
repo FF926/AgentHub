@@ -1,10 +1,10 @@
 //! ACP 1 sessions created by this client, plus explicitly selected, idle
-//! Antigravity CLI sessions that the same provider confirms it can restore.
+//! Antigravity or OpenCode sessions the original provider confirms it can restore.
 //! We neither join an IDE process nor emulate its keyboard.
 mod form;
 mod restore;
 use crate::bridge::{self, Action, Connection};
-pub use restore::{resolve_agy, resume_agy};
+pub use restore::{resolve_agy, resume_agy, resume_opencode};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -125,6 +125,19 @@ fn js(path: &Path) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("js") || s.eq_ignore_ascii_case("mjs"))
 }
+pub(crate) fn opencode_path() -> Option<PathBuf> {
+    if let Some(name) = env::var_os("AGENTHUB_OPENCODE") {
+        let p = PathBuf::from(name);
+        return valid(&p).then_some(p);
+    }
+    find("opencode").or_else(|| {
+        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+        let candidate = PathBuf::from(home).join(".opencode/bin")
+            .join(format!("opencode{}", env::consts::EXE_SUFFIX));
+        valid(&candidate).then_some(candidate)
+    })
+}
+
 pub fn executable(agent: &str) -> Option<PathBuf> {
     let path = match agent {
         "Antigravity" => return find_agy(),
@@ -166,6 +179,8 @@ impl Wire {
         };
         if agent == "Antigravity" {
             cmd.arg("acp").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        } else if agent == "OpenCode" {
+            cmd.arg("acp");
         } else {
             cmd.arg("server");
         }
@@ -425,7 +440,7 @@ fn run(
     target: Option<(String, restore::Lease)>,
 ) -> ResultA<()> {
     let (w, sid, mut id, _owner) = if let Some((sid, guard)) = target {
-        let (w, id) = restore::reopen(&sid, path, cwd)?;
+        let (w, id) = restore::reopen(agent, &sid, path, cwd, guard.turn.as_deref())?;
         (w, sid, id, Some(guard))
     } else {
         let w = Wire::spawn(agent, path, Path::new(cwd))?;
@@ -490,7 +505,7 @@ fn launch(
     target: Option<(String, restore::Lease)>,
 ) -> Result<(), String> {
     let initial = target.as_ref().map_or(Value::Null, |(sid, _)| {
-        json!({"sourceId":format!("antigravity:{sid}"), "status":"running","summary":"正在重新核对 Antigravity 原会话…"})
+        json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()), "status":"running","summary":format!("正在重新核对 {agent} 原会话…")})
     });
     let (c, _) = bridge::connect(
         agent,

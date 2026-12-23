@@ -667,6 +667,11 @@ fn route(row: &Value) -> &'static str {
     let sid = row["sessionId"].as_str().unwrap_or_default();
     match row["agent"].as_str() {
         Some("Antigravity") => return antigravity::channel(row),
+        Some("OpenCode") if status(row) == "done" && sid.starts_with("ses_")
+            && row["sourceId"] == format!("opencode:{sid}")
+            && row["turnId"].as_str().is_some_and(|v| !v.is_empty())
+            && std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute()
+            => return "resume",
         Some("Codex") if original::target(row).is_some() => {
             if !is_uuid(sid) || status(row) == "stale" {
                 return "verify";
@@ -716,10 +721,12 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
             row["identityHint"].as_str().unwrap()
         }
         "queue" => "本轮正常结束后在本机续聊。可在发送前取消。",
+        "resume" if row["agent"] == "OpenCode" => "发送时通过本机 OpenCode 核对原会话和工作目录。",
         "resume" => "在本机继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
-        _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
+        _ if row["agent"] == "OpenCode" => "仅可在已完成且支持恢复的本机 OpenCode 会话中回复。",
+        _ if row["agent"] == "MiMo Code" => "本机只读会话，请在 MiMo Code 中回复。",
         _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:")) =>
             "本机只读会话，请在原客户端回复。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
@@ -735,6 +742,7 @@ fn launch(c: Continuation) -> Result<(), String> {
         "Codex" => crate::codex::resume(c.cwd, c.session, c.text),
         "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
         "Antigravity" => crate::acp::resume_agy(c.cwd, c.session, c.text),
+        "OpenCode" => crate::acp::resume_opencode(c.cwd, c.session, c.text, c.turn),
         _ => Err("客户端不支持续聊".into()),
     };
     if let Err(ref msg) = res {
@@ -813,6 +821,7 @@ impl Hub {
             if self.inventory.scanned
                 && !self.inventory.ready.contains(agent)
                 && r["relay"] != "agyResume"
+                && !(agent == "OpenCode" && r["relay"] == "resume")
             {
                 if agent == "Codex" {
                     return Err("未找到本机 Codex 运行程序。请检查桌面版并刷新用量。消息未发送。".into());
@@ -917,6 +926,7 @@ pub fn observed(key: &str, delta: Value) {
             || (delta["zPartsChanged"] == true && delta["sessionId"].is_null())
             || ((key.starts_with("antigravity:")
                 || key.starts_with("zcode:")
+                || key.starts_with("mimocode:")
                 || key.starts_with("opencode:"))
                 && delta["updated"] != before["updated"])
         {
@@ -946,7 +956,7 @@ pub fn observed(key: &str, delta: Value) {
         if row["agent"] == "Antigravity" {
             antigravity::refresh(row, &before, token);
             if *row != before {
-                h.prune(true, 132);
+                h.prune(true, 148);
                 h.changed()
             }
             return None;
@@ -1007,7 +1017,7 @@ pub fn observed(key: &str, delta: Value) {
             set_route(row, relay, request);
         }
         if *row != before {
-            h.prune(true, 132);
+            h.prune(true, 148);
             h.changed()
         }
         next

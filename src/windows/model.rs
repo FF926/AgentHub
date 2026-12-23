@@ -936,6 +936,9 @@ pub fn pill_value(v: &Value, now: u64) -> String {
 // a provider received via IPC into the list of launchable executables.
 pub const OBSERVED: &[(&str, &str)] = &[
     ("OpenCode", "OC"),
+    ("MiMo Code", "Mi"),
+    ("Gajae Code", "Gj"),
+    ("CodeWhale", "CW"),
     ("Gemini CLI", "G"),
     ("Qwen Code", "Q"),
     ("Cursor", "Cu"),

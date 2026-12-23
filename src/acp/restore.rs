@@ -1,4 +1,4 @@
-//! Antigravity CLI only. A visible transcript is never a capability by itself.
+//! A visible transcript is never a capability by itself.
 //! The CLI has to list the exact conversation, with a single local directory,
 //! in each process. No fork, "most recent session" or implicit session/new.
 use super::*;
@@ -8,11 +8,11 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-const MISSING: &str = "Antigravity CLI 找不到此会话。App 和独立 IDE 中的对话请在原窗口继续。";
-const UNSUPPORTED: &str = "此版本的 agy 未提供会话列表或恢复能力，请更新官方 CLI。";
+const MISSING: &str = "CLI 找不到此会话，请在原窗口继续。";
+const UNSUPPORTED: &str = "当前版本未提供会话列表或恢复能力，请更新官方 CLI。";
 const CONFLICT: &str = "原会话编号、目录或状态已改变，未发送。请重新核对。";
 const BUSY: &str = "原会话正在使用或日志状态未确认，请在原窗口确认本轮已结束。";
-const INVALID_DIR: &str = "Antigravity 返回的工作目录不可用，请检查本机项目路径。";
+const INVALID_DIR: &str = "CLI 返回的工作目录不可用，请检查本机项目路径。";
 const NO_CLIENT: &str = "未找到 Antigravity CLI，请安装并登录 agy 后重试。";
 const TIMEOUT: &str = "连接 ACP 会话超时。请检查原客户端，稍后重试。";
 const INTERRUPTED: &str = "会话连接期间收到交互请求，已中止。请在原客户端确认。";
@@ -20,7 +20,10 @@ const PAGE_LIMIT: u64 = 12;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-pub(super) struct Lease(String);
+pub(super) struct Lease {
+    key: String,
+    pub(super) turn: Option<String>,
+}
 
 impl Lease {
     pub(super) fn claim(sid: &str) -> ResultA<Self> {
@@ -32,7 +35,7 @@ impl Lease {
         {
             return Err(BUSY);
         }
-        Ok(Self(key))
+        Ok(Self { key, turn: None })
     }
 }
 
@@ -41,7 +44,7 @@ impl Drop for Lease {
         ACTIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+            .remove(&self.key);
     }
 }
 
@@ -178,6 +181,9 @@ fn directory(page: &Value, session: &str) -> ResultA<Option<String>> {
         return Ok(None);
     };
     if matching.next().is_some()
+        || !item["_meta"]["opencode/child-session"].is_null()
+        || !item["parentId"].is_null() || !item["parentID"].is_null()
+        || item["archived"] == true
         || item["locked"] == true
         || item["busy"] == true
         || matches!(
@@ -199,11 +205,15 @@ struct Listed {
     id: u64,
 }
 
-fn listed(session: &str, path: &Path) -> ResultA<Listed> {
-    check_log(session)?;
+fn listed(agent: &str, session: &str, path: &Path) -> ResultA<Listed> {
+    if agent == "Antigravity" {
+        check_log(session)?;
+    } else if agent != "OpenCode" {
+        return Err(UNSUPPORTED);
+    }
     let home =
         env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map_err(|_| INVALID_DIR)?;
-    let w = Wire::spawn("Antigravity", path, local_dir(&home)?)?;
+    let w = Wire::spawn(agent, path, local_dir(&home)?)?;
     let deadline = Instant::now() + Duration::from_secs(18);
     let method = restore_method(&initialize(&w, deadline)?)?;
     let mut params = json!({});
@@ -211,6 +221,14 @@ fn listed(session: &str, path: &Path) -> ResultA<Listed> {
     for id in 2..2 + PAGE_LIMIT {
         let page = setup(&w, id, "session/list", params, deadline)?;
         if let Some(dir) = directory(&page, session)? {
+            // A resume can replace scopes. Leave multi-root workspaces intact.
+            if agent == "OpenCode" && page["sessions"].as_array().is_some_and(|entries|
+                entries.iter().any(|v| v["sessionId"] == session
+                    && !v["additionalDirectories"].is_null()
+                    && v["additionalDirectories"].as_array().is_none_or(|dirs| !dirs.is_empty())))
+            {
+                return Err(CONFLICT);
+            }
             return Ok(Listed {
                 wire: w,
                 dir,
@@ -233,7 +251,7 @@ fn listed(session: &str, path: &Path) -> ResultA<Listed> {
 /// Read-only probe. Runs on the caller's worker thread, never loads a session.
 pub fn resolve_agy(session: &str) -> Result<String, String> {
     let path = executable("Antigravity").ok_or(NO_CLIENT)?;
-    Ok(listed(session, &path)?.dir)
+    Ok(listed("Antigravity", session, &path)?.dir)
 }
 
 fn validate(result: &Value, session: &str, cwd: &str) -> ResultA<()> {
@@ -247,25 +265,39 @@ fn validate(result: &Value, session: &str, cwd: &str) -> ResultA<()> {
     Ok(())
 }
 
-pub(super) fn reopen(session: &str, path: &Path, cwd: &str) -> ResultA<(Wire, u64)> {
+pub(super) fn reopen(agent: &str, session: &str, path: &Path, cwd: &str, turn: Option<&str>) -> ResultA<(Wire, u64)> {
+    let unchanged = || -> ResultA<()> {
+        if agent == "OpenCode" {
+            local_dir(cwd)?;
+            if !crate::extra::opencode::unchanged(session, cwd, turn.ok_or(CONFLICT)?) {
+                return Err(CONFLICT);
+            }
+        }
+        Ok(())
+    };
+    unchanged()?;
     let Listed {
         wire,
         dir,
         method,
         id,
-    } = listed(session, path)?;
-    if dir != cwd {
+    } = listed(agent, session, path)?;
+    if dir != cwd && (agent != "OpenCode" || Path::new(&dir) != Path::new(cwd)) {
         return Err(CONFLICT);
     }
-    check_log(session)?;
+    if agent == "Antigravity" {
+        check_log(session)?;
+    }
+    unchanged()?;
     let result = setup(
         &wire,
         id,
         method,
-        json!({"sessionId":session,"cwd":cwd,"mcpServers":[]}),
+        json!({"sessionId":session,"cwd":dir,"mcpServers":[]}),
         Instant::now() + Duration::from_secs(45),
     )?;
-    validate(&result, session, cwd)?;
+    validate(&result, session, &dir)?;
+    unchanged()?;
     Ok((wire, id))
 }
 
@@ -277,6 +309,13 @@ pub fn resume_agy(cwd: String, session: String, text: String) -> Result<(), Stri
     let path = executable("Antigravity").ok_or(NO_CLIENT)?;
     let lease = Lease::claim(&session)?;
     launch("Antigravity", path, cwd, text, Some((session, lease)))
+}
+
+pub fn resume_opencode(cwd: String, session: String, text: String, turn: Option<String>) -> Result<(), String> {
+    let path = opencode_path().ok_or("未找到 OpenCode 命令行，请在原客户端回复。")?;
+    let mut guard = Lease::claim(&format!("opencode:{session}"))?;
+    guard.turn = Some(turn.filter(|s| !s.is_empty()).ok_or(CONFLICT)?);
+    launch("OpenCode", path, cwd, text, Some((session, guard)))
 }
 
 #[cfg(test)]

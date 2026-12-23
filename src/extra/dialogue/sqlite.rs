@@ -1,5 +1,5 @@
 //! Read just the selected session's visible, authored text. ZCode legacy and
-//! OpenCode v1 use message + part; OpenCode v2 stores their roles and ordinals
+//! OpenCode v1 and MiMo Code use message + part; OpenCode v2 stores roles and ordinals
 //! in columns of session_message + session_part. Never merge migrated copies.
 use super::*;
 
@@ -42,9 +42,27 @@ const ZCODE_VISIBLE: &str = "
         'rewind','selection_side_chat','subagent','subagent_message','target_continuation',
         'task_notification','task_status','todo_reminder','shared_context','workflow_launch')";
 
-fn visible_message(role: &str, zcode: bool) -> String {
-    if !zcode {
-        return format!("{VISIBLE}
+// MiMo stores the parent and its subagents in the same session. Mirror the
+// default agent slice in XiaomiMiMo/MiMo-Code cli/src/session/message-v2.ts.
+fn main_agent(agent: &str, cols: &HashSet<String>) -> &'static str {
+    if agent == "MiMo Code" && cols.contains("agent_id") {
+        " AND agent_id='main'"
+    } else {
+        ""
+    }
+}
+
+fn visible_message(role: &str, agent: &str) -> String {
+    if agent != "ZCode" {
+        // MiMo uses user provenance for automated hook/machine or agent input,
+        // and assistant summary=true for internal compaction messages.
+        let extra = if agent == "MiMo Code" {
+            " AND coalesce(json_type(data,'$.provenance'),'null')='null'
+              AND coalesce(json_type(data,'$.summary'),'null') <> 'true'"
+        } else {
+            ""
+        };
+        return format!("{VISIBLE}{extra}
             AND (coalesce(json_type(data,'$.semantics'),'') <> 'object'
                 OR (json_extract(data,'$.semantics.uiVisibility')='visible'
                     AND coalesce(json_extract(data,'$.semantics.kind'),'') <> 'timeline_event'
@@ -128,17 +146,23 @@ fn part_order(cols: &HashSet<String>, zcode: bool, row: &'static str) -> String 
     }
 }
 
+#[cfg(test)]
 pub(super) fn read(db: &Db, id: &str, limit: usize, zcode: bool) -> Option<Page> {
+    read_for(db, id, limit, if zcode { "ZCode" } else { "OpenCode" })
+}
+
+pub(super) fn read_for(db: &Db, id: &str, limit: usize, agent: &str) -> Option<Page> {
     if !valid_db_session(id) {
         return None;
     }
     db.query("BEGIN", |_| {})?;
-    let result = fetch(db, id, limit, zcode);
+    let result = fetch(db, id, limit, agent);
     db.query("ROLLBACK", |_| {})?;
     result
 }
 
-fn fetch(db: &Db, id: &str, limit: usize, zcode: bool) -> Option<Page> {
+fn fetch(db: &Db, id: &str, limit: usize, agent: &str) -> Option<Page> {
+    let zcode = agent == "ZCode";
     for (messages, parts) in [("session_message", "session_part"), ("message", "part")] {
         let cols = db.columns(messages);
         if !["session_id", "id", "data"]
@@ -156,7 +180,8 @@ fn fetch(db: &Db, id: &str, limit: usize, zcode: bool) -> Option<Page> {
             "json_extract(data,'$.time.created')",
         );
         let order = newest_first(&cols, zcode, "rowid");
-        let visible = visible_message(role, zcode);
+        let main = main_agent(agent, &cols);
+        let visible = visible_message(role, agent);
         let inline = if structured {
             "NULL"
         } else {
@@ -173,7 +198,7 @@ fn fetch(db: &Db, id: &str, limit: usize, zcode: bool) -> Option<Page> {
         let sql = format!(
             "SELECT id,{role},{created},CASE WHEN {visible} THEN 1 ELSE 0 END,
             CASE WHEN {role} IN ('user','assistant') AND {visible} THEN {inline} END
-            FROM {messages} WHERE session_id=?1 AND json_valid(data)
+            FROM {messages} WHERE session_id=?1{main} AND json_valid(data)
             ORDER BY {order} LIMIT 1024"
         );
         db.for_session(&sql, id, |s| {
@@ -212,10 +237,15 @@ fn fetch(db: &Db, id: &str, limit: usize, zcode: bool) -> Option<Page> {
             let message_order = order;
             let order = part_order(&pcols, zcode, "rowid");
             let visible = visible_part(zcode);
-            let subset = if pcols.contains("session_id") {
+            let subset = if pcols.contains("session_id") && main.is_empty() {
                 "session_id=?1".to_string()
             } else {
-                format!("message_id IN (SELECT id FROM {messages} WHERE session_id=?1 AND json_valid(data) ORDER BY {message_order} LIMIT 1024)")
+                let scope = if pcols.contains("session_id") {
+                    "session_id=?1 AND "
+                } else {
+                    ""
+                };
+                format!("{scope}message_id IN (SELECT id FROM {messages} WHERE session_id=?1{main} AND json_valid(data) ORDER BY {message_order} LIMIT 1024)")
             };
             let sql = format!(
                 "SELECT message_id,{order},json_extract(data,'$.text') FROM {parts}
@@ -277,12 +307,15 @@ impl CardBatch {
     pub(in crate::extra) fn fields(
         cols: &HashSet<String>,
         role: &str,
-        zcode: bool,
+        agent: &str,
     ) -> (String, String, String) {
+        let zcode = agent == "ZCode";
         let id = choose(cols, &["id"], "card_row");
-        let filter = visible_message(role, zcode);
+        let filter = visible_message(role, agent);
         let visible = if zcode {
             filter
+        } else if agent == "MiMo Code" {
+            format!("{filter}{}", main_agent(agent, cols))
         } else {
             format!("{role} <> 'user' OR ({filter})")
         };
@@ -393,4 +426,48 @@ impl CardBatch {
         }
         shown
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mimocode_main_thread_cards_and_history_use_the_same_messages() {
+    let db = Db::connect(":memory:", 6).unwrap();
+    for sql in [
+        "CREATE TABLE session(id TEXT PRIMARY KEY,time_updated INT,parent_id TEXT,time_archived INT)",
+        "INSERT INTO session VALUES('ses_a',100,NULL,NULL),('child',100,'ses_a',NULL),('old',100,NULL,1)",
+        "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,agent_id TEXT,time_created INT,data TEXT)",
+        "CREATE TABLE part(session_id TEXT,message_id TEXT,data TEXT)",
+        r#"INSERT INTO message VALUES
+          ('q','ses_a','main',90,'{"role":"user","summary":{"title":"ok"}}'),
+          ('a','ses_a','main',92,'{"role":"assistant","finish":"stop","time":{"completed":98},"tokens":{"total":4}}'),
+          ('h','ses_a','main',99,'{"role":"user","provenance":{"machine":"auto"}}'),
+          ('c','ses_a','main',99,'{"role":"assistant","summary":true}'),
+          ('sub','ses_a','worker',100,'{"role":"user"}'),
+          ('suba','ses_a','worker',101,'{"role":"assistant","tokens":{"total":1024}}')"#,
+        r#"INSERT INTO part VALUES
+          ('ses_a','q','{"type":"text","text":"question"}'),
+          ('ses_a','a','{"type":"text","text":"answer"}'),
+          ('ses_a','h','{"type":"text","text":"automation"}'),
+          ('ses_a','c','{"type":"text","text":"summary"}'),
+          ('ses_a','sub','{"type":"text","text":"hidden"}'),
+          ('ses_a','suba','{"type":"text","text":"hidden"}')"#,
+    ] {
+        db.query(sql, |_| {}).unwrap();
+    }
+    let mut hidden = HashSet::new();
+    let rows = database_rows(&db, "MiMo Code", &mut hidden);
+    assert!(hidden.contains("child"));
+    assert_eq!(rows.len(), 1);
+    let (key, row) = rows["ses_a"].row("MiMo Code", "ses_a", 101).unwrap();
+    assert_eq!(key, "mimocode:ses_a");
+    assert_eq!(row["readonly"], true);
+    assert_eq!(row["status"], "done");
+    assert_eq!(row["lastUser"], "question");
+    assert_eq!(row["tokens"], 4);
+    assert_eq!(row["turnDurationSec"], 8);
+    let page = read_for(&db, "ses_a", 8, "MiMo Code").unwrap();
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.messages[0]["text"], "question");
+    assert_eq!(page.messages[1]["text"], "answer");
+    assert!(read_for(&db, "ses_a", 1, "MiMo Code").unwrap().more);
 }

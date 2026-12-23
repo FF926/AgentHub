@@ -41,11 +41,11 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
             let (_, path) = antigravity::unique(&roots, id)?;
             transcript_history(&path, id, limit)
         }
-        "opencode" | "zcode" => {
-            let (_, path) = roots
+        "opencode" | "zcode" | "mimocode" => {
+            let (agent, path) = roots
                 .iter()
-                .find(|(agent, _)| agent.eq_ignore_ascii_case(source))?;
-            sqlite::read(&Db::open(path)?, id, limit, source == "zcode")
+                .find(|(agent, _)| source_prefix(agent) == source)?;
+            sqlite::read_for(&Db::open(path)?, id, limit, agent)
         }
         "local" | "hermes" => clients::history(key, limit),
         _ => None,

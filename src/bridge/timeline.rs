@@ -186,6 +186,7 @@ fn closed_history<'a>(h: &'a Hub, entry: &Entry, key: &str) -> Option<&'a VecDeq
     let compatible = match (kind, r["agent"].as_str()?) {
         ("codex", "Codex") | ("claude", "Claude Code") => is_uuid(sid) && r["sessionId"] == sid,
         ("antigravity", "Antigravity") => r["agyOrigin"] == "cli" && !sid.is_empty(),
+        ("opencode", "OpenCode") => sid.starts_with("ses_") && r["sessionId"] == sid,
         _ => false,
     };
     if !compatible

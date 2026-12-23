@@ -1,8 +1,9 @@
 //! Local sessions keep only a bounded title and last user prompt for list
 //! cards. The full selected transcript is read separately, on demand.
 mod antigravity;
-mod dialogue;
 mod clients;
+mod dialogue;
+pub(crate) mod opencode;
 mod workspace;
 use crate::observe::{caption, snippet};
 pub(crate) use antigravity::{agy_app_exists, agy_cli_idle};
@@ -88,6 +89,25 @@ pub(crate) fn zcode_directory() -> Option<PathBuf> {
     let home = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
     child(&home, &[".zcode", "cli", "db"])
 }
+
+// XiaomiMiMo/MiMo-Code packages/shared/src/global.ts and cli/src/storage/db.ts.
+// The explicit profile takes precedence over XDG, even when it is empty on disk.
+fn mimocode_database(data: Option<&Path>) -> Option<PathBuf> {
+    let dir = match env::var_os("MIMOCODE_HOME").filter(|s| !s.is_empty()) {
+        Some(home) => child(Path::new(&home), &["data"])?,
+        None => child(data?, &["mimocode"])?,
+    };
+    let path = dir.join("mimocode.db");
+    plain(&path)?.is_file().then_some(path)
+}
+
+fn source_prefix(agent: &str) -> String {
+    match agent {
+        "MiMo Code" => "mimocode".into(),
+        _ => agent.to_ascii_lowercase(),
+    }
+}
+
 fn locations() -> Vec<(&'static str, PathBuf)> {
     let Some(home) = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
         return vec![];
@@ -99,13 +119,17 @@ fn locations() -> Vec<(&'static str, PathBuf)> {
             roots.push(("ZCode", p))
         }
     }
-    if let Some(data) = env_path("XDG_DATA_HOME").or_else(|| child(&home, &[".local", "share"])) {
-        if let Some(dir) = child(&data, &["opencode"]) {
+    let data = env_path("XDG_DATA_HOME").or_else(|| child(&home, &[".local", "share"]));
+    if let Some(data) = data.as_deref() {
+        if let Some(dir) = child(data, &["opencode"]) {
             let p = dir.join("opencode.db");
             if plain(&p).is_some_and(|m| m.is_file()) {
                 roots.push(("OpenCode", p))
             }
         }
+    }
+    if let Some(path) = mimocode_database(data.as_deref()) {
+        roots.push(("MiMo Code", path));
     }
     if let Some(g) = env_path("GEMINI_CLI_HOME").or_else(|| child(&home, &[".gemini"])) {
         for name in CLIENTS {
@@ -373,7 +397,7 @@ impl Session {
             "error" => "本轮出现错误",
             _ => "近期会话 · 状态待确认",
         };
-        let key = format!("{}:{id}", agent.to_ascii_lowercase());
+        let key = format!("{}:{id}", source_prefix(agent));
         let mut v = json!({"agent":agent,"sourceId":key,"project":project,"title":self.title,"lastUser":self.last_user,"cwd":cwd,"status":status,"summary":summary,
             "tokens":self.tokens,"updated":self.time,"readonly":true,
             "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
@@ -399,10 +423,15 @@ type Sessions = HashMap<String, Session>;
 // Rowid windows avoid scanning the whole database even on long-lived accounts.
 #[cfg(test)]
 fn database(db: &Db, zcode: bool) -> Sessions {
-    database_rows(db, zcode, &mut HashSet::new())
+    database_rows(
+        db,
+        if zcode { "ZCode" } else { "OpenCode" },
+        &mut HashSet::new(),
+    )
 }
 
-fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions {
+fn database_rows(db: &Db, agent: &str, hidden: &mut HashSet<String>) -> Sessions {
+    let zcode = agent == "ZCode";
     let mut sessions = Sessions::new();
     let mut selected = HashSet::new();
     for (st, mt) in [("session_v2", "session_message"), ("session", "message")] {
@@ -517,7 +546,7 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
         };
         let pcols = db.columns(parts);
         let structured = pcols.contains("message_id") && pcols.contains("data");
-        let (fields, visible, order) = dialogue::CardBatch::fields(&messages, role, zcode);
+        let (fields, visible, order) = dialogue::CardBatch::fields(&messages, role, agent);
         let mut cards = dialogue::CardBatch::default();
         let sql = format!(
             "SELECT session_id,{role},{clock},json_extract(data,'$.finish'),
@@ -610,7 +639,7 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
         let mut ends = HashMap::<String, u64>::new();
         for (id, prompt, created, completed, status, pet_activity) in candidates {
             let authored = prompt.as_ref().is_some_and(|key| shown.contains(key));
-            if zcode && prompt.is_some() && !authored {
+            if (zcode || agent == "MiMo Code") && prompt.is_some() && !authored {
                 continue;
             }
             if !selected.insert(id.clone()) {
@@ -803,6 +832,7 @@ thread_local! {
 
 pub fn scan() -> Vec<(String, Value)> {
     let mut rows = scan_sources(false);
+    opencode::offer(&mut rows);
     rows.extend(clients::scan(timestamp(SystemTime::now())));
     rows
 }
@@ -900,7 +930,7 @@ fn scan_sources(only_zcode: bool) -> Vec<(String, Value)> {
                     let Some(db) = Db::open(&path) else {
                         continue;
                     };
-                    let mut data = database_rows(&db, agent == "ZCode", &mut child_ids);
+                    let mut data = database_rows(&db, agent, &mut child_ids);
                     if data.is_empty() && child_ids.is_empty() {
                         continue;
                     }
@@ -921,7 +951,7 @@ fn scan_sources(only_zcode: bool) -> Vec<(String, Value)> {
                 hidden.extend(
                     db.hidden
                         .iter()
-                        .map(|id| format!("{}:{id}", agent.to_ascii_lowercase())),
+                        .map(|id| format!("{}:{id}", source_prefix(agent))),
                 );
                 let mut entries: Vec<_> = db.data.iter().collect();
                 entries.sort_unstable_by_key(|(id, s)| (std::cmp::Reverse(s.time), *id));
@@ -1000,7 +1030,7 @@ mod tests {
             "INSERT INTO session_task_link VALUES('linked')",
         ]);
         let mut hidden = HashSet::new();
-        let rows = database_rows(&db, true, &mut hidden);
+        let rows = database_rows(&db, "ZCode", &mut hidden);
         assert_eq!(rows.len(), 2);
         assert!(rows.contains_key("main") && rows.contains_key("fork"));
         for id in ["worker", "planner", "nested", "linked"] {
@@ -1082,7 +1112,7 @@ mod tests {
             time: 100,
             ..Default::default()
         };
-        for provider in ["ZCode", "Antigravity", "OpenCode"] {
+        for provider in ["ZCode", "Antigravity", "OpenCode", "MiMo Code"] {
             for (age, status) in [(301, "running"), (3600, "running"), (86400, "stale")] {
                 assert_eq!(
                     row.row(provider, "session-id", 100 + age).unwrap().1["status"],

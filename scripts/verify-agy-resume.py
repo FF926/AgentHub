@@ -208,8 +208,103 @@ def run(hub, root, mode):
                 raise AssertionError((root / "failure").read_text())
 
 
+def opencode_peer(root):
+    check(sys.argv[1:] == ["acp"], "OpenCode must only be started in ACP mode")
+    mode = (root / "mode").read_text()
+    cwd = str(root / "work")
+    sid = "ses_original"
+    caps = {"sessionCapabilities": {"list": {}, "resume": {}}}
+    for line in sys.stdin:
+        rpc = json.loads(line)
+        method = rpc["method"]
+        args = rpc["params"]
+        with (root / "trace").open("a") as f:
+            f.write(method + "\n")
+        if method == "initialize":
+            result = {"protocolVersion": 1, "agentCapabilities": caps}
+        elif method == "session/list":
+            item = {"sessionId": sid, "cwd": str(root) if mode == "wrong" else cwd}
+            if mode == "child":
+                item["_meta"] = {"opencode/child-session": {"parentID": "ses_parent"}}
+            result = {"sessions": [item]}
+        elif method == "session/resume":
+            check(args == {"sessionId": sid, "cwd": cwd, "mcpServers": []}, "inexact resume")
+            if mode == "raced":
+                with sqlite3.connect(root / ".local/share/opencode/opencode.db") as db:
+                    db.execute("INSERT INTO message VALUES('msg_new',?,'{\"role\":\"user\"}',?)",
+                               (sid, int(time.time()*1000)+1))
+            result = {"sessionId": sid}
+        elif method == "session/prompt":
+            check(mode == "ok" and args["sessionId"] == sid and
+                  args["prompt"] == [{"type": "text", "text": "继续测试"}], "wrong prompt")
+            result = {"stopReason": "end_turn"}
+        else:
+            raise AssertionError("Unexpected method " + method)
+        print(json.dumps(dict(jsonrpc="2.0", id=rpc["id"], result=result)), flush=True)
+
+
+def run_opencode(hub, root, mode):
+    work = root / "work"
+    work.mkdir()
+    directory = root / ".local/share/opencode"
+    directory.mkdir(parents=True)
+    db = sqlite3.connect(directory / "opencode.db")
+    db.execute("CREATE TABLE session(id TEXT, directory TEXT, parent_id TEXT, time_updated INT, time_archived INT, revert TEXT)")
+    db.execute("CREATE TABLE message(id TEXT, session_id TEXT, data TEXT, time_created INT)")
+    now = int(time.time()*1000)
+    db.execute("INSERT INTO session VALUES('ses_original',?,NULL,?,NULL,NULL)", (str(work), now))
+    msg = dict(role="assistant", finish="stop", time=dict(created=now-1000, completed=now))
+    db.execute("INSERT INTO message VALUES('msg_old','ses_original',?,?)", (json.dumps(msg), now-1000))
+    db.commit()
+    db.close()
+    (root / "mode").write_text(mode)
+    peer = root / "opencode"
+    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text().split("\n", 1)[1])
+    peer.chmod(0o700)
+    trace = root / "trace"
+    trace.touch()
+    env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8", PYTHONUTF8="1",
+               PYTHONDONTWRITEBYTECODE="1", AGENTHUB_OPENCODE=str(peer))
+    with subprocess.Popen([str(hub), "--stdio"], env=env, text=True, encoding="utf8",
+                          cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        timer = threading.Timer(18, proc.kill)
+        timer.start()
+
+        def call(op, **kwargs):
+            proc.stdin.write(json.dumps(dict(op=op, **kwargs)) + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())
+
+        def wait_for(test):
+            for _ in range(250):
+                rows = [r for r in call("snapshot")["sessions"] if r["agent"] == "OpenCode"]
+                if len(rows) == 1 and test(rows[0]):
+                    return rows[0]
+                time.sleep(.02)
+            raise AssertionError((mode, trace.read_text(), [(r["status"], r["relay"], r["summary"]) for r in rows]))
+        try:
+            check(call("watch", enabled=True)["ok"], "enable local observation")
+            first = wait_for(lambda r: r["relay"] == "resume" and r["canReply"])
+            check(not trace.read_text(), "observation launched a CLI")
+            send = dict(id=first["id"], request=first["request"], text="继续测试")
+            check(call("send", **send)["ok"], "exact session submit")
+            check(not call("send", **send)["ok"], "duplicate submit")
+            if mode == "ok":
+                wait_for(lambda r: r["id"] != first["id"] and r["status"] == "done" and r["canReply"])
+            else:
+                wait_for(lambda r: r.get("verifyError"))
+            events = trace.read_text().splitlines()
+            check("session/new" not in events and events.count("session/prompt") == int(mode == "ok"),
+                  (mode, events))
+        finally:
+            timer.cancel()
+            proc.kill()
+
+
 if __name__ == "__main__":
-    if Path(__file__).name == "agy":
+    if Path(__file__).name == "opencode":
+        opencode_peer(Path(__file__).parent)
+    elif Path(__file__).name == "agy":
         directory = Path(__file__).parent
         try:
             serve(directory)
@@ -221,6 +316,10 @@ if __name__ == "__main__":
         parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
         options = parser.parse_args()
         check(sys.platform.startswith("linux"), "Run this isolated fixture on Linux.")
+        for case in ("ok", "wrong", "raced", "child"):
+            with tempfile.TemporaryDirectory(prefix="agenthub-oc-") as test:
+                run_opencode(options.hub.resolve(strict=True), Path(test).resolve(), case)
+        print("PASS OpenCode ACP exact resume, rejected mismatched directory, newer turn, subagent and duplicate.")
         for case in ("resume", "load", "missing", "mismatch", "changed", "busy", "absent",
                      "permission", "app", "ide"):
             with tempfile.TemporaryDirectory(prefix="agenthub-agy-") as test:

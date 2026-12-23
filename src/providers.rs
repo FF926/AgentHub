@@ -247,7 +247,7 @@ impl Inventory {
             result.push(json!({"agent":agent,"detected":true,"canStart":false,"available":false,
                 "quota":-1,"weekly":-1,"costUsd":-1,"tokens":tokens,
                 "source":if tokens>0 {"本机记录 · 近期用量"} else {"本机观察"},
-                "hint":"仅显示原客户端提供的信息，请在原客户端回复。"}));
+                "hint":if agent=="OpenCode" {"支持 ACP 的空闲会话可在这里回复。"} else {"仅显示原客户端提供的信息，请在原客户端回复。"}}));
         }
         result
     }

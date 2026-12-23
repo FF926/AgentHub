@@ -1,6 +1,8 @@
 //! Local JSONL readers. No paths, commands or permissions are taken from a record.
 //! Pi: packages/coding-agent/docs/session.md (Pi session tree). The same SDK
 //! is used for JSONL OpenClaw archives, Raft, Cindy, Step Code and Oh My Pi.
+//! Gajae Code: https://github.com/Yeachan-Heo/gajae-code/blob/7d2d42605f16064419a8813f1b3997f064a9157d/docs/session.md
+//! and packages/coding-agent/src/sdk/session-readonly/format.ts (v4/v5 patches).
 //! Format references: https://github.com/yetone/magpie/tree/main/internal/sessions
 //! (pi.go, qoder.go, droid.go, transcript_grok.go, transcript_kimi.go) and
 //! https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/soul/context.py.
@@ -135,7 +137,7 @@ fn message(chat: &mut Chat, m: &Value, at: u64) {
 // Select only the branch ending at the current leaf. Walking backwards
 // avoids splicing a discarded response into an edited question. Keep line
 // slices instead of allocating the entire decoded file.
-fn pi(raw: &str, clipped: bool, chat: &mut Chat) -> Option<()> {
+fn pi(raw: &str, clipped: bool, gajae: bool, chat: &mut Chat) -> Option<()> {
     let head = row(raw.lines().next()?)?;
     if head["type"] == "session" {
         if head["origin"] == "subagent"
@@ -146,15 +148,46 @@ fn pi(raw: &str, clipped: bool, chat: &mut Chat) -> Option<()> {
             return None;
         }
         chat.cwd = field(&head, "cwd").to_owned();
-    } else if !clipped {
+        if gajae {
+            chat.title = crate::observe::caption(field(&head, "title"));
+        }
+    } else if !clipped || gajae {
         return None;
     }
+    let patchable = gajae && matches!(head["version"].as_u64(), Some(4 | 5));
+    let mut patches = HashMap::new();
+    let (mut title, mut cwd) = (None, None);
+    let mut rooted = false;
     let mut want: Option<String> = None;
     let mut branch = Vec::new();
     for line in raw.lines().rev().take(32_768) {
-        let Some(v) = row(line) else { continue };
+        let Some(mut v) = row(line) else { continue };
         if v["type"] == "session" {
             break;
+        }
+        // Patches are not tree nodes. In reverse order the first value
+        // encountered for each field or message is its current replacement.
+        if patchable && v["type"] == "header_patch" {
+            if title.is_none() {
+                title = v["patch"]["title"].as_str().map(crate::observe::caption);
+            }
+            if cwd.is_none() {
+                cwd = v["patch"]["cwd"].as_str().map(str::to_owned);
+            }
+            continue;
+        }
+        if rooted {
+            continue;
+        }
+        if patchable && v["type"] == "entry_patch" {
+            if let Some(id) = v["entryId"].as_str().map(str::to_owned) {
+                if v["patch"]["message"].is_object() {
+                    patches
+                        .entry(id)
+                        .or_insert_with(|| v["patch"]["message"].take());
+                }
+            }
+            continue;
         }
         if let Some(parent) = &want {
             if v["id"].as_str() != Some(parent.as_str()) {
@@ -167,9 +200,19 @@ fn pi(raw: &str, clipped: bool, chat: &mut Chat) -> Option<()> {
         if v["id"].is_string() && v.get("parentId").is_some() {
             want = v["parentId"].as_str().map(str::to_string);
             if want.is_none() {
-                break;
+                // Header edits made before resetLeaf still apply globally.
+                if !patchable || (title.is_some() && cwd.is_some()) {
+                    break;
+                }
+                rooted = true;
             }
         }
+    }
+    if let Some(title) = title {
+        chat.title = title;
+    }
+    if let Some(cwd) = cwd {
+        chat.cwd = cwd;
     }
     for line in branch.into_iter().rev() {
         let v = row(line)?;
@@ -177,7 +220,7 @@ fn pi(raw: &str, clipped: bool, chat: &mut Chat) -> Option<()> {
             chat.title = crate::observe::caption(field(&v, "name"));
             continue;
         }
-        let m = &v["message"];
+        let m = patches.get(field(&v, "id")).unwrap_or(&v["message"]);
         if hidden(&v) || m["provenance"]["kind"] == "inter_session" {
             continue;
         }
@@ -394,8 +437,8 @@ pub(super) fn parse(agent: &str, raw: &str, clipped: bool) -> Option<Chat> {
     let mut chat = Chat::default();
     chat.status = "idle";
     match agent {
-        "Pi" | "OpenClaw" | "Oh My Pi" | "Step Code" | "Raft" | "Cindy" => {
-            pi(raw, clipped, &mut chat)?
+        "Pi" | "OpenClaw" | "Oh My Pi" | "Step Code" | "Raft" | "Cindy" | "Gajae Code" => {
+            pi(raw, clipped, agent == "Gajae Code", &mut chat)?
         }
         "Qoder" | "Qoder CN" | "Droid" => anthropic(raw, agent == "Droid", &mut chat)?,
         "Kimi Code" => kimi(raw, &mut chat),
@@ -415,6 +458,50 @@ mod tests {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn gajae_applies_latest_patches_across_resets_without_replaying_old_branches() {
+        let raw = rows(&[
+            json!({"type":"session","version":5,"id":"s","cwd":"/old","title":"old"}),
+            json!({"type":"message","id":"old","parentId":null,"message":{"role":"user","content":"discard"}}),
+            json!({"type":"header_patch","patch":{"cwd":"/new","title":"before reset"}}),
+            json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"question"}}),
+            json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":"discard"}}),
+            json!({"type":"message","id":"c","parentId":"a","message":{"role":"assistant","content":"replaced"}}),
+            json!({"type":"entry_patch","entryId":"c","patch":{"message":{"role":"assistant","content":"older"}}}),
+            json!({"type":"header_patch","patch":{"title":"current"}}),
+            json!({"type":"entry_patch","entryId":"c","patch":{"message":{"role":"assistant",
+                "content":[{"type":"thinking","text":"private"},{"type":"text","text":"final"}],
+                "timestamp":12345,"stopReason":"stop","usage":{"input":3,"output":4}}}}),
+            json!({"type":"header_patch","patch":{"starred":true}}),
+        ]);
+        let chat = parse("Gajae Code", &raw, false).unwrap();
+        assert_eq!(
+            (&*chat.title, &*chat.cwd, chat.status),
+            ("current", "/new", "done")
+        );
+        assert_eq!((chat.messages.len(), chat.tokens), (2, 7));
+        assert_eq!(chat.messages[0]["text"], "question");
+        assert_eq!(chat.messages[1]["text"], "final");
+        assert_eq!(chat.messages[1]["at"], 12345);
+    }
+
+    #[test]
+    fn gajae_keeps_header_title_and_tool_calls_nonterminal() {
+        let raw = rows(&[
+            json!({"type":"session","version":4,"id":"s","cwd":"/work","title":"example"}),
+            json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hello"}}),
+            json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":"stale","stopReason":"stop"}}),
+            json!({"type":"entry_patch","entryId":"b","patch":{"message":{"role":"assistant",
+                "content":[{"type":"toolCall","name":"exec","text":"private"}],"stopReason":"toolUse"}}}),
+        ]);
+        let chat = parse("Gajae Code", &raw, true).unwrap();
+        assert_eq!(
+            (chat.title.as_str(), chat.status, chat.messages.len()),
+            ("example", "running", 1)
+        );
+        assert!(parse("Gajae Code", raw.split_once('\n').unwrap().1, true).is_none());
     }
 
     #[test]
