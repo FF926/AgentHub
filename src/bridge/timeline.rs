@@ -1,3 +1,4 @@
+mod outgoing;
 use super::*;
 use crate::history::{message, Page, MAX_MESSAGES};
 use std::collections::VecDeque;
@@ -12,6 +13,7 @@ struct Focus {
 pub(super) struct State {
     focus: Option<Focus>,
     live: HashMap<String, VecDeque<Value>>,
+    outgoing: HashMap<String, outgoing::Outgoing>,
     version: u64,
     worker: bool,
 }
@@ -35,10 +37,16 @@ impl State {
             .as_array_mut()
             .and_then(|rows| rows.iter_mut().find(|r| r["id"] == f.id))
         {
-            row["history"] = Value::Array(f.page.messages.clone());
+            let mut messages = f.page.messages.clone();
+            if let Some(echoes) = self.outgoing.get(&f.id) {
+                echoes.append(row, &mut messages);
+            }
+            let overflow = messages.len().saturating_sub(f.limit);
+            if overflow > 0 { messages.drain(..overflow); }
+            row["history"] = Value::Array(messages);
             row["historyLoading"] = json!(f.loading);
             row["historyLimit"] = json!(f.limit);
-            row["historyMore"] = json!(f.page.more && f.limit < MAX_MESSAGES);
+            row["historyMore"] = json!((overflow > 0 || f.page.more) && f.limit < MAX_MESSAGES);
             row["historyHint"] = json!(if f.page.more && f.limit == MAX_MESSAGES {
                 "已显示最近 256 条，更早消息请在原客户端查看。"
             } else {
@@ -110,6 +118,7 @@ impl State {
     }
     pub(super) fn forget(&mut self, id: &str) {
         self.live.remove(id);
+        self.outgoing.remove(id);
         self.close(Some(id));
     }
     pub(super) fn select(&mut self, id: &str, limit: usize) {
@@ -147,6 +156,9 @@ pub(super) fn handle(j: &Value) -> Result<(), String> {
             h.timeline.select(id, limit);
             if first {
                 desktop::refocus(h);
+                if let Some(key) = h.items.get(id).and_then(|entry| entry.key.as_deref()) {
+                    crate::observe::refresh_thread(key);
+                }
             }
         }
         h.changed();
@@ -481,6 +493,13 @@ fn run() {
         let published = mutate(|h| {
             if h.timeline.version != task.version {
                 return false;
+            }
+            if let Some(echoes) = h.timeline.outgoing.get_mut(&task.id) {
+                if task.key.as_deref() == Some(echoes.key()) && !task.conflict
+                    && !task.demo && !page.hint.starts_with("当前只能读取") {
+                    echoes.sync(&page.messages);
+                }
+                if echoes.is_empty() { h.timeline.outgoing.remove(&task.id); }
             }
             let Some(f) = h.timeline.focus.as_mut().filter(|f| f.id == task.id) else {
                 return false;

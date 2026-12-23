@@ -83,7 +83,7 @@ def seed_steering(root):
 def check_steering(listener, call, root):
     sid, turn = LIVE_SID, LIVE_TURN
 
-    def observed(phase):
+    def observed(phase, transcript=None):
         until = time.monotonic() + 9
         state = "missing"
         while time.monotonic() < until:
@@ -91,7 +91,10 @@ def check_steering(listener, call, root):
                 if row.get("sourceId") == "codex:" + sid:
                     state = row.get("relay"), row.get("verifyError")
                     if row.get("relay") == phase:
-                        return row
+                        if transcript is None or (not row.get("historyLoading") and
+                                [m["text"] for m in row.get("history", [])] == transcript):
+                            return row
+                        state = [m["text"] for m in row.get("history", [])]
             time.sleep(.03)
         raise TimeoutError((phase, state))
 
@@ -104,16 +107,26 @@ def check_steering(listener, call, root):
 
     row = observed("queue")
     assert row["turnId"] == turn and row["status"] == "running"
+    call("history", id=row["id"])
+    expected = ["本轮问题"]
+    observed("queue", expected)
     call("verifyThread", id=row["id"], request=row["request"])
     with mock_rpc(listener) as (_, _, reply):
         active(reply)
     row = observed("enqueue")
     assert row["verified"] and row["verifiedTurn"] == turn
     ids = set()
-    for text, receipt in [("补充一", turn), ("补充二", turn), ("补充三", "different")]:
+    path, = (root / "sessions").rglob("rollout-*.jsonl")
+    for i, text in enumerate(["你好", "你好", "继续", "未确认"]):
+        if i == 2:
+            # The client has advanced, but the observer still has the previous turn.
+            turn = "019ba000-0000-7000-8888-afaafbfcfdd5"
+        receipt = "different" if i == 3 else turn
         send = dict(id=row["id"], request=row["request"], text=text)
         call("send", **send)
         call("send", ok=False, **send)
+        pending = observed("sending")
+        assert [m["text"] for m in pending["history"]] == expected + [text]
         with mock_rpc(listener) as (_, _, reply):
             active(reply)
             params = reply("turn/steer", dict(turnId=receipt))
@@ -122,11 +135,28 @@ def check_steering(listener, call, root):
             assert params["clientUserMessageId"] not in ids
             ids.add(params["clientUserMessageId"])
         if receipt == turn:
-            row = observed("delivered")
+            expected.append(text)
+            row = observed("delivered", expected)
+            assert row["verifiedTurn"] == turn
             assert row["canReply"] and row["canText"] and row["request"] != send["request"]
             assert not row.get("replyHint")
+            if i == 1:
+                start = time.monotonic()
+                with path.open("a") as f:
+                    for _ in range(2):
+                        payload = dict(type="item_completed", thread_id=sid, turn_id=turn,
+                                       item=dict(type="UserMessage", content=[dict(type="text", text="你好")]))
+                        f.write(json.dumps(dict(type="event_msg", payload=payload)) + "\n")
+                    msg = dict(type="message", role="assistant", content=[dict(type="output_text", text="收到")])
+                    f.write(json.dumps(dict(type="response_item", payload=msg)) + "\n")
+                expected.append("收到")
+                row = observed("delivered", expected)
+                print("PASS Codex echo before RPC, identical inputs and synchronized answer in %.0f ms" %
+                      ((time.monotonic() - start) * 1000))
         else:
-            assert observed("verify")["verifyError"]
+            assert observed("verify", expected)["verifyError"]
+    call("historyClose", id=row["id"])
+    print("PASS Codex new turn before write and failed echo rollback.")
     print("PASS Codex consecutive inputs on the same active turn, duplicate suppression and mismatched receipt rejection.")
 
 

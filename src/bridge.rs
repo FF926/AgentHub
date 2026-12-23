@@ -233,6 +233,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     }
     for k in [
         "step",
+        "transcriptRevision",
         "questionIndex",
         "questionCount",
         "total",
@@ -447,6 +448,7 @@ impl Hub {
     fn stop_watch(&mut self) {
         crate::codex::external::observe(false);
         self.timeline.close(None);
+        self.timeline.clear_outgoing();
         self.desktop.disconnect();
         self.epoch += 1;
         if let Some(w) = self.watch.take() {
@@ -882,6 +884,7 @@ pub fn observed(key: &str, delta: Value) {
             "agyOrigin",
             "status",
             "turnId",
+            "transcriptRevision",
         ]
         .iter()
         .any(|k| delta.get(k).is_some_and(|v| v != &before[*k]))

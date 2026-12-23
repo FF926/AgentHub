@@ -300,6 +300,43 @@ pub fn follows_thread(a: &Value, b: &Value) -> bool {
             .all(|key| !s(a, key).is_empty() && s(a, key) == s(b, key))
 }
 
+// The transcript can follow a turn change. A checked send still uses the
+// narrower follows_thread() above and never inherits another turn's token.
+pub fn next_chat<'a>(old: &Value, snapshot: &'a Value) -> Option<&'a Value> {
+    if pending(old) || s(old, "id").is_empty() {
+        return None;
+    }
+    let mut candidates = sessions(snapshot).iter().filter(|row| {
+        !pending(row)
+            && same_notice_thread(old, row)
+            && (old["cwd"] == row["cwd"] || follows_thread(old, row))
+            && (old["id"] == row["id"]
+                || (!s(old, "sourceId").is_empty() && !s(old, "cwd").is_empty()))
+    });
+    let row = candidates.next()?;
+    candidates.next().is_none().then_some(row)
+}
+
+// Native edit and RichEdit children each own their mouse events. Sample from
+// the existing outside-click timer so leaving a child also starts the delay.
+#[derive(Default)]
+pub struct ReplyExit {
+    entered: bool,
+    outside_since: Option<Instant>,
+}
+
+impl ReplyExit {
+    pub fn observe(&mut self, now: Instant, inside: bool, busy: bool, delay: u32) -> bool {
+        self.entered |= inside;
+        if inside || busy || !self.entered {
+            self.outside_since = None;
+            return false;
+        }
+        let start = self.outside_since.get_or_insert(now);
+        now.saturating_duration_since(*start) >= Duration::from_millis(u64::from(delay))
+    }
+}
+
 // A keypress can arrive while an observed thread is being checked. Keep
 // a single short-lived intent, tied to the row and editor that created it.
 // A new question, a different turn or even one edit invalidates the intent.
@@ -1447,4 +1484,42 @@ fn verified_send_binds_the_intent_and_preserves_the_next_reply() {
     assert!(submitted(&ready, "不能发").is_none());
     assert!(auto_open(&json!({}), false));
     assert!(!auto_open(&json!({"notifications":{"popupDone":false}}), false));
+}
+
+#[test]
+fn reply_stays_through_reentry_and_draft_edits() {
+    let mut exit = ReplyExit::default();
+    let start = Instant::now();
+    let mut at = |ms, inside, busy| exit.observe(start + Duration::from_millis(ms), inside, busy, 150);
+    assert!(!at(0, false, false));
+    assert!(!at(200, false, false)); // Return pressed with pointer already outside.
+    assert!(!at(300, true, false));
+    assert!(!at(800, true, false));
+    assert!(!at(900, false, false));
+    assert!(!at(1020, true, false));
+    assert!(!at(1080, false, false));
+    assert!(!at(1300, false, true));
+    assert!(!at(1600, false, false));
+    assert!(!at(1749, false, false));
+    assert!(at(1750, false, false));
+}
+
+#[test]
+fn following_a_reply_never_redirects_a_checked_send() {
+    let old = json!({"id":"one","agent":"Codex","sourceId":"codex:a","sessionId":"a",
+        "turnId":"before","cwd":"C:/work","request":"first","status":"running","relay":"verifying"});
+    let mut new = old.clone();
+    new["turnId"] = json!("after");
+    new["request"] = json!("fresh");
+    new["relay"] = json!("queue");
+    assert!(!follows_thread(&old, &new));
+    let rows = json!({"sessions":[new]});
+    assert_eq!(next_chat(&old, &rows).unwrap()["request"], "fresh");
+    assert!(next_chat(&old, &json!({"sessions":[new, new]})).is_none());
+    for (key, value) in [("sessionId","other"), ("sourceId","codex:b"),
+                         ("cwd","C:/other"), ("agent","Other"), ("status","approval")] {
+        let mut wrong = rows.clone();
+        wrong["sessions"][0][key] = json!(value);
+        assert!(next_chat(&old, &wrong).is_none());
+    }
 }

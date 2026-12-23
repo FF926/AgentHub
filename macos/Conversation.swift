@@ -312,6 +312,7 @@ struct ConversationText: NSViewRepresentable {
         var avatarKey=""
         private var opened = Set<Int>()
         private var focusFold:String?
+        private var jumpPending = false
         private var allRows:[HistoryMessage] = []
         private var currentAgent = ""
         private var collapsed=[Int:String]()
@@ -678,7 +679,10 @@ struct ConversationText: NSViewRepresentable {
             focusFold=nil
             (scroll as? TranscriptScroll)?.stop()
             let themeOnly = restyle && !changed && !toggled && self.jump == jump
-            let atBottom = self.jump != jump || previous.isEmpty ||
+            // A receipt can update the document again before the deferred
+            // layout pass. Keep the user's jump until that pass really runs.
+            if self.jump != jump { jumpPending = true }
+            let atBottom = jumpPending || previous.isEmpty ||
                 text.bounds.height - viewport.maxY < (themeOnly ? 1 : 16)
             self.jump = jump
             scroll.scrollerKnobStyle = theme.scheme == .light ? .dark : .light
@@ -739,6 +743,7 @@ struct ConversationText: NSViewRepresentable {
             // SwiftUI assigns the initial frame after creating the view.
             DispatchQueue.main.async { [weak self, weak scroll, weak text] in
                 guard let self, let scroll, let text, self.generation == expected else { return }
+                self.jumpPending = false
                 scroll.layoutSubtreeIfNeeded()
                 if text.frame.width != scroll.contentSize.width {
                     text.setFrameSize(NSSize(width: scroll.contentSize.width, height: text.frame.height))

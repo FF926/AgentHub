@@ -84,7 +84,7 @@ fn verification_and_submission_require_distinct_one_shot_actions() {
     assert_eq!(row["submissionId"], "next");
 }
 #[test]
-fn validation_rejects_wrong_cwd_wrong_thread_and_new_turn() {
+fn validation_rejects_wrong_cwd_wrong_thread_and_invalid_turn() {
     for key in ["session", "cwd", "turn"] {
         let mut h = entry();
         let t = check(&mut h);
@@ -182,4 +182,26 @@ fn live_owner_does_not_need_a_separate_queue_or_writer_lock() {
     assert_eq!(row["relay"], "verify");
     assert_eq!(row["verifyError"], "no receipt");
     assert!(h.queued.is_empty());
+}
+
+#[test]
+fn ordinary_reply_tracks_new_turn_but_never_another_target_or_request() {
+    const NEXT: &str = "e2442dd9-bf39-44c5-8ee9-ef31f29b101e";
+    let mut h = entry();
+    let t = check(&mut h);
+    let mut v = evidence(&t);
+    v.turn_id = NEXT.into();
+    finish(&mut h, &t, Ok(Receipt::Checked(v)));
+    assert_eq!(h.items["original"].row["verifiedTurn"], NEXT);
+    let j = req(&h);
+    let t = reserve(&mut h, &j, true).unwrap();
+    assert!(!bind_write(&mut h, &t, "unknown", "running"));
+    assert!(!bind_write(&mut h, &t, TURN, "approval"));
+    assert!(bind_write(&mut h, &t, TURN, "running"));
+    assert_eq!(h.items["original"].row["verifiedTurn"], TURN);
+    h.items.get_mut("original").unwrap().row["cwd"] = json!("other");
+    assert!(!bind_write(&mut h, &t, TURN, "running"));
+    h.items.get_mut("original").unwrap().row["cwd"] = json!(t.cwd);
+    h.items.get_mut("original").unwrap().row["request"] = json!("replaced");
+    assert!(!bind_write(&mut h, &t, TURN, "running"));
 }

@@ -18,6 +18,7 @@ const MAX_MESSAGES: usize = 256;
 pub(super) struct Record {
     id: String,
     turn_id: String,
+    transcript_revision: u64,
     preview: Preview,
     // A standalone /compact has its own task_started + task_complete, just
     // like a normal turn. Keep the last reply until real work is observed.
@@ -163,6 +164,11 @@ impl Record {
             }
         }
         let said = self.preview.update(source, &v);
+        // Two equal prompts can arrive in the same second and turn. Their
+        // preview is identical, but the open transcript must still advance.
+        if said.is_some() {
+            self.transcript_revision = self.transcript_revision.saturating_add(1);
+        }
         if said == Some(Role::User) {
             self.title.first(&self.preview.user);
         }
@@ -571,6 +577,7 @@ impl Record {
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
         row["title"] = json!(self.title.text());
         row["turnId"] = json!(self.turn_id);
+        row["transcriptRevision"] = json!(self.transcript_revision);
         if !self.pet_activity.is_empty() && !self.maintenance && status == self.status {
             row["petActivity"] = json!(self.pet_activity);
         }
@@ -605,6 +612,26 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_inputs_advance_history_in_the_same_second_but_tool_activity_does_not() {
+        let mut r = Record::default();
+        let mut feed = |line: &[u8]| {
+            r.line(Source::Codex, line, 42, false);
+            r.snapshot(Source::Codex, 42)
+                .map(|(_, row)| row["transcriptRevision"].clone())
+        };
+        feed(br#"{"type":"session_meta","payload":{"id":"thread"}}"#);
+        let message =
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"again"}}"#;
+        assert_eq!(feed(message), Some(json!(1)));
+        assert_eq!(feed(message), Some(json!(2)));
+        assert_eq!(feed(br#"{"type":"response_item","payload":{"type":"function_call","name":"read_file"}}"#), Some(json!(2)));
+        assert_eq!(
+            feed(br#"{"type":"event_msg","payload":{"type":"token_count"}}"#),
+            Some(json!(2))
+        );
+    }
 
     #[test]
     fn pet_activity_uses_typed_events_and_never_keeps_reasoning_or_arguments() {

@@ -71,6 +71,7 @@ enum NoticeChecks {
         values["sessionId"] = "session-a"
         values["cwd"] = "/tmp/codex"
         values["turnId"] = "turn-a"
+        values["nativePending"] = false
         values["relay"] = "verifying"
         values["readonly"] = true
         let checking = try sample()
@@ -93,7 +94,26 @@ enum NoticeChecks {
         guard try !sample().acceptsVerifiedReply(from: checking) else { throw fail }
         values["verifiedTurn"] = "turn-a"
         values["sourceId"] = "codex:session-b"
-        guard try !sample().acceptsVerifiedReply(from: checking) else { throw fail }
+        guard try !sample().acceptsVerifiedReply(from: checking),
+              try !sample().continuesTranscript(writer) else { throw fail }
+        values["sourceId"] = "codex:session-a"
+        values["request"] = "codex-sending"
+        values["relay"] = "sending"
+        values["readonly"] = true
+        let sending = try sample()
+        values["request"] = "codex-next"
+        values["turnId"] = "turn-b"
+        values["verifiedTurn"] = "turn-b"
+        values["relay"] = "enqueue"
+        values["readonly"] = false
+        let nextTurn = try sample()
+        guard nextTurn.continuesTranscript(received), !nextTurn.follows(received),
+              !nextTurn.acceptsVerifiedReply(from: checking) else { throw fail }
+        values["request"] = "codex-failed"
+        values["relay"] = "verify"
+        values["verified"] = false
+        values["verifyError"] = "未发送"
+        let rejected = try sample()
         values = initialRow
         values["status"] = "question"
         values["request"] = ""
@@ -127,6 +147,45 @@ enum NoticeChecks {
         func event(_ row: Session, _ seq: UInt64, _ kind: String) -> HubAlert {
             HubAlert(id: row.id, request: row.request, kind: kind, seq: seq)
         }
+        // No RPCs here. Deliver the same snapshots the desktop would see
+        // while the composer loses focus and a new turn replaces the old one.
+        let chat = HubState(muted: true)
+        chat.open(.detail(writer.key), automatic: true)
+        chat.receive(feed(writer, seq: 0, events: []), alert: false)
+        chat.hover(true)
+        chat.drafts[writer.key] = "你好"
+        chat.dispatchReply(writer, text: "你好") {
+            chat.receive(feed(sending, seq: 1, events: []), alert: false)
+            return true
+        }
+        chat.finishHoverExit()
+        guard chat.expanded, chat.page == .detail(sending.key), chat.drafts.isEmpty,
+              chat.replyScroll == 1, chat.followingReply, !chat.pinned else { throw fail }
+        chat.receive(feed(received, seq: 2, events: []), alert: true)
+        chat.drafts[received.key] = "你好"
+        chat.dispatchReply(received, text: "你好") {
+            chat.receive(feed(nextTurn, seq: 3, events: []), alert: false)
+            return true
+        }
+        guard chat.page == .detail(nextTurn.key), chat.drafts.isEmpty, chat.replyScroll == 2 else { throw fail }
+        chat.hover(false)
+        chat.hover(true)
+        chat.finishHoverExit()
+        guard chat.expanded else { throw fail }
+        chat.drafts[nextTurn.key] = "保留草稿"
+        chat.dispatchReply(nextTurn, text: "保留草稿") {
+            chat.receive(feed(rejected, seq: 4, events: []), alert: false)
+            return true
+        }
+        chat.hover(false)
+        chat.finishHoverExit()
+        guard chat.expanded, chat.drafts[rejected.key] == "保留草稿" else { throw fail }
+        chat.hover(true)
+        chat.drafts.removeAll()
+        chat.hover(false)
+        chat.finishHoverExit()
+        guard !chat.expanded, !chat.followingReply else { throw fail }
+        print("AgentHub macOS post-send hover, repeated reply, turn transition and draft recovery passed")
         var baseline = feed(working, seq: 0, events: [])
         baseline.notifications?.showUsage = true
         var offline = baseline

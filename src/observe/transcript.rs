@@ -14,7 +14,13 @@ pub(super) struct Segment {
 
 pub(super) type Index = HashMap<String, Vec<Segment>>;
 type Owner = thread::ThreadId;
-static INDEX: LazyLock<Mutex<(Option<Owner>, Index)>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Catalog {
+    owner: Option<thread::Thread>,
+    index: Index,
+    requested: HashSet<PathBuf>,
+}
+static INDEX: LazyLock<Mutex<Catalog>> = LazyLock::new(Default::default);
 
 pub(super) struct Scope(Owner);
 impl Scope {
@@ -25,23 +31,66 @@ impl Scope {
         if stopped(stop) {
             return None;
         }
-        let owner = thread::current().id();
-        *index = (Some(owner), Index::new());
-        Some(Self(owner))
+        let owner = thread::current();
+        let id = owner.id();
+        *index = Catalog {
+            owner: Some(owner),
+            ..Catalog::default()
+        };
+        Some(Self(id))
+    }
+
+    pub(super) fn requests(&self) -> HashSet<PathBuf> {
+        let mut state = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner.as_ref().map(thread::Thread::id) == Some(self.0) {
+            std::mem::take(&mut state.requested)
+        } else {
+            HashSet::new()
+        }
     }
 }
 impl Drop for Scope {
     fn drop(&mut self) {
         let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-        if index.0 == Some(self.0) {
+        if index.owner.as_ref().map(thread::Thread::id) == Some(self.0) {
             *index = Default::default();
         }
     }
 }
 pub(super) fn publish(next: Index) {
     let mut index = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    if index.0 == Some(thread::current().id()) {
-        index.1 = next;
+    if index.owner.as_ref().map(thread::Thread::id) == Some(thread::current().id()) {
+        index.index = next;
+    }
+}
+
+/// Request a short follow-up on known log segments only. The observer owns
+/// all I/O. Never accept a path from a client or block a caller on a scan.
+pub(crate) fn refresh_thread(key: &str) {
+    let owner = {
+        let mut catalog = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+        let Catalog {
+            owner,
+            index,
+            requested,
+        } = &mut *catalog;
+        let Some(segments) = index.get(key) else {
+            return;
+        };
+        let before = requested.len();
+        for segment in segments {
+            if requested.len() >= MAX_FILES {
+                break;
+            }
+            requested.insert(segment.path.clone());
+        }
+        if before == requested.len() {
+            return;
+        }
+        owner.clone()
+    };
+    if let Some(owner) = owner {
+        owner.unpark();
     }
 }
 
@@ -58,7 +107,7 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
     let segments = INDEX
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .1
+        .index
         .get(key)?
         .clone();
     let (_, root) = roots().into_iter().find(|(s, _)| *s == source)?;
@@ -279,7 +328,18 @@ impl Chat {
             if self.turn.is_some() {
                 return None;
             }
-            v["timestamp"].as_str().map(|at| hash(&(fingerprint, at)))
+            v["timestamp"].as_str().map(|at| {
+                let group = hash(&(fingerprint, at));
+                if source != Source::Codex {
+                    return group;
+                }
+                // Before task_complete, the reverse reader has no turn ID.
+                // Even an exact timestamp is not a message ID. Match copies
+                // across segments by occurrence, never within this segment.
+                let ordinal = self.occurrences.entry(group).or_default();
+                *ordinal += 1;
+                hash(&(group, *ordinal))
+            })
         });
         if key.is_some_and(|k| !self.seen.insert(k)) {
             return;
@@ -300,6 +360,7 @@ impl Chat {
         budget: &mut u64,
     ) -> io::Result<()> {
         self.turn = None;
+        self.occurrences.clear();
         self.previous = None;
         self.checkpoint = None;
         let mut end = file.metadata()?.len();
@@ -330,6 +391,20 @@ impl Chat {
             self.partial = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn same_timestamp_does_not_collapse_identical_inputs_in_a_live_turn() {
+    let mut chat = Chat::default();
+    let input = br#"{"timestamp":"2026-12-23T08:50:00Z","type":"event_msg","payload":{"type":"user_message","message":"again"}}"#;
+    for _ in 0..2 {
+        chat.occurrences.clear();
+        chat.previous = None;
+        chat.add(Source::Codex, "a", input);
+        chat.add(Source::Codex, "a", input);
+        assert_eq!(chat.items.len(), 2);
     }
 }
 

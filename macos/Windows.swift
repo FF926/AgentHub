@@ -306,6 +306,11 @@ struct PanelPresentation: ViewModifier {
         return layout.contains(anchored, expanded: hub.expanded)
     }
     private func checkOutsidePress() {
+        // SwiftUI can deliver a transient exit when the composer is rebuilt.
+        // Reuse the existing outside-click sampler, including for a key panel.
+        if hub.followingReply && !panel.draggingHUD {
+            hub.hover(hitsHUD(NSEvent.mouseLocation))
+        }
         let buttons = NSEvent.pressedMouseButtons
         let pressed = buttons & ~lastButtons
         lastButtons = buttons

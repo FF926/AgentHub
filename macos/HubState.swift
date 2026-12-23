@@ -134,11 +134,13 @@ enum HUDAdjustment: String {
     private func scheduleResultClose(_ key: RequestKey) {
         resultWork?.cancel()
         let delay = adjustment(.dismiss)
-        guard delay > 0 else { return }
+        guard delay > 0, let original = snapshot.find(key) else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.expanded, !self.hovering, self.pinned, self.page == .detail(key),
-                  self.snapshot.find(key)?.status == "done", self.drafts[key]?.isEmpty != false,
-                  self.choices[key] == nil else { return }
+            guard let self, self.expanded, !self.hovering, self.pinned,
+                  let current = self.focusedConversation, current.continuesTranscript(original),
+                  original.knownTurn == nil || original.knownTurn == current.knownTurn,
+                  current.status == "done", self.drafts[current.key]?.isEmpty != false,
+                  self.choices[current.key] == nil else { return }
             self.collapse()
         }
         resultWork = work
@@ -263,7 +265,7 @@ enum HUDAdjustment: String {
     private var loaded = false
     private var lastAlert: UInt64 = 0
     var scheduleCompletion: (@escaping () -> Void) -> Void = { task in
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { task() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { task() }
     }
     private var settling: [String:HubAlert] = [:]
     private func confirmed(_ event:HubAlert) -> Session? {
@@ -301,7 +303,9 @@ enum HUDAdjustment: String {
               let prompt = snapshot.find(replacement.1), prompt.activeWaiting else { return nil }
         return prompt
     }
-    private var waitingReceipt: [String: RequestKey] = [:]
+    private var waitingReceipt: [String: (key: RequestKey, text: String)] = [:]
+    @Published private(set) var replyScroll = 0
+    private(set) var followingReply = false
 
     func stopPulse() {
         pulseEnd?.cancel()
@@ -446,6 +450,11 @@ enum HUDAdjustment: String {
         // Following the already open transcript is independent of notifying.
         // It must still show a live question even while popups are disabled.
         if let row = follow {
+            if row.pending {
+                followingReply = false
+                dismissWork?.cancel()
+                pinned = true
+            }
             if expanded && !muted && !panelAsleep && next.options.expands(waiting: true) && row.interactive {
                 page = .interaction(row.key)
                 closeHistory()
@@ -481,7 +490,8 @@ enum HUDAdjustment: String {
             // A passive transcript may give way to a fresh reply. Never
             // interrupt typing, a live decision, or an in-flight submission.
             let active = next.find(current)
-            available = replyFocus == nil && pendingSend == nil && choices[current] == nil &&
+            available = (!followingReply || sameDetail || active.map { row.sameConversation(as: $0) } == true) &&
+                replyFocus == nil && pendingSend == nil && choices[current] == nil &&
                 drafts[current]?.isEmpty != false && waitingReceipt[current.id] == nil &&
                 (sameDetail || (active?.activeWaiting != true && active?.channelBusy != true))
         } else {
@@ -495,7 +505,13 @@ enum HUDAdjustment: String {
                 open(.interaction(row.key))
             } else if !expanded || !sameDetail {
                 open(.detail(row.key), automatic: true)
-                if !event.waiting { scheduleResultClose(row.key) }
+                // Prepare the read-only route while the user reads the reply.
+                // Only the composer can create an intent to send a draft.
+                if !event.waiting {
+                    scheduleResultClose(row.key)
+                    if let current = focusedConversation, current.key == row.key, current.canVerify,
+                       current.verifyError?.isEmpty != false { verify(row.key) }
+                }
             } else { layout() }
             return
         }
@@ -567,24 +583,33 @@ enum HUDAdjustment: String {
         guard !tracked.isEmpty else { return }
         for row in next.sessions where tracked.contains(row.id) && !row.pending {
             guard let old = previous.sessions.first(where: { $0.id == row.id }),
-                  row.follows(old) else { continue }
-            let pending = waitingReceipt[row.id]
-            if (row.relay == "delivered" && row.key != old.key) || row.delivery == "accepted" || row.delivery == "handedOff", let pending {
-                drafts.removeValue(forKey: pending)
-                drafts.removeValue(forKey: old.key)
-                waitingReceipt.removeValue(forKey: row.id)
-            } else if row.key != old.key,
-                      let text = drafts[old.key], drafts[row.key] == nil {
+                  row.continuesTranscript(old) else { continue }
+            if row.key != old.key, let text = drafts[old.key], drafts[row.key] == nil {
                 drafts[row.key] = text
                 drafts.removeValue(forKey: old.key)
-                if pending != nil { waitingReceipt[row.id] = row.key }
             }
-            if row.relay != "sending" && !row.sendingDesktop { waitingReceipt.removeValue(forKey: row.id) }
+            if let sent = waitingReceipt[row.id], sent.key == old.key {
+                if row.relay == "sending" || row.sendingDesktop {
+                    waitingReceipt[row.id] = (row.key, sent.text)
+                } else {
+                    // The acknowledged text is no longer a draft. In particular,
+                    // identical consecutive messages are still separate sends.
+                    waitingReceipt.removeValue(forKey: row.id)
+                    if row.verifyError?.isEmpty == false || row.delivery == "rejected" || row.delivery == "unknown" {
+                        restoreReply(sent.text, for: row.key)
+                    }
+                }
+            }
             if page == .detail(old.key) && old.key != row.key { page = .detail(row.key) }
         }
-        waitingReceipt = waitingReceipt.filter { id, key in
-            next.sessions.contains { $0.id == id && $0.key == key && ($0.relay == "sending" || $0.sendingDesktop) }
+        waitingReceipt = waitingReceipt.filter { _, sent in
+            next.find(sent.key) != nil
         }
+    }
+
+    private func restoreReply(_ text: String, for key: RequestKey) {
+        // Never overwrite edits begun after the original send.
+        if drafts[key]?.isEmpty != false { drafts[key] = text }
     }
 
     private func closeHistory() {
@@ -669,6 +694,7 @@ enum HUDAdjustment: String {
     var showPreferences: (() -> Void)?
     var closingHUD = false
     func open(_ target: Page, automatic: Bool = false) {
+        followingReply = false
         if page != target { pendingSend = nil }
         if target == .settings, let showPreferences {
             collapse()
@@ -709,6 +735,7 @@ enum HUDAdjustment: String {
     }
 
     func collapse() {
+        followingReply = false
         pendingSend = nil
         replyFocus = nil
         settling.removeAll()
@@ -817,6 +844,7 @@ enum HUDAdjustment: String {
     }
 
     func pin() {
+        followingReply = false
         pinned.toggle()
         if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: leaveDelay) }
     }
@@ -897,19 +925,22 @@ enum HUDAdjustment: String {
     private func scheduleCollapse(after seconds: Double) {
         dismissWork?.cancel()
         guard expanded, !pinned else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.hovering, !self.pinned, self.expanded else { return }
-            if self.page == .list && self.listScrolling {
-                self.scheduleCollapse(after: 0.16)
-                return
-            }
-            if self.page == .start && !self.prompt.isEmpty { return }
-            if case .detail(let key) = self.page, self.drafts[key]?.isEmpty == false ||
-                self.choices[key] != nil || self.snapshot.find(key)?.status == "approval" { return }
-            self.collapse()
-        }
+        let work = DispatchWorkItem { [weak self] in self?.finishHoverExit() }
         dismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    func finishHoverExit() {
+        guard !hovering, !pinned, expanded else { return }
+        if page == .list && listScrolling {
+            scheduleCollapse(after: 0.16)
+            return
+        }
+        if page == .start && !prompt.isEmpty { return }
+        if case .detail(let key) = page, drafts[key]?.isEmpty == false ||
+            choices[key] != nil || snapshot.find(key)?.pending == true { return }
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+        collapse()
     }
 
     func selectFolder() {
@@ -1083,15 +1114,36 @@ enum HUDAdjustment: String {
                 return
             }
         }
+        if item.pending {
+            if perform(op, fields) { finishSubmission(key) }
+        } else if let text = fields["text"] as? String {
+            dispatchReply(item, text: text) { perform(op, fields) }
+        }
+    }
+
+    // Dispatch refreshes the snapshot synchronously, so remove the submitted
+    // text before it can migrate to a fresh request key as an unsent draft.
+    func dispatchReply(_ item: Session, text: String, send: () -> Bool) {
+        let key = item.key
+        guard expanded, page == .detail(key), !item.pending, drafts[key] == text,
+              waitingReceipt[key.id] == nil else { return }
+        drafts.removeValue(forKey: key)
         if item.usesCodexWriter || item.originalDesktop || item.zSupplement {
-            waitingReceipt[key.id] = key
-            if perform(op, fields) {
-                // Keep the draft until an exact asynchronous receipt arrives.
-                finishSubmission()
-            } else { waitingReceipt.removeValue(forKey: key.id) }
+            waitingReceipt[key.id] = (key, text)
+        }
+        guard send() else {
+            waitingReceipt.removeValue(forKey: key.id)
+            let current = focusedConversation.flatMap { $0.continuesTranscript(item) ? $0.key : nil }
+            restoreReply(text, for: current ?? key)
             return
         }
-        if perform(op, fields) { finishSubmission(key) }
+        guard let current = focusedConversation, current.continuesTranscript(item) else { return }
+        resultWork?.cancel()
+        dismissWork?.cancel()
+        replyScroll &+= 1
+        followingReply = true
+        pinned = false
+        if !hovering { scheduleCollapse(after: leaveDelay) }
     }
 
     func skip(_ key: RequestKey) {

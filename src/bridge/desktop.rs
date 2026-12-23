@@ -426,6 +426,8 @@ pub(super) fn submit(h: &mut Hub, id: &str, j: &Value) -> Result<(), String> {
     job.answer = answer;
     if let Some(a) = &job.answer {
         interactions::remember(h, string(a, "interactionId"));
+    } else {
+        h.timeline.echo(id, &h.items[id].row, &job.request, text);
     }
     h.desktop.receipts.insert(
         id.into(),
@@ -511,6 +513,8 @@ fn finish(h: &mut Hub, job: Job, reply: &Value) {
             receipt.sent = message("user", &job.body, receipt.at);
         }
         h.timeline.invalidate(&job.id);
+    } else {
+        h.timeline.rollback(&job.id, &job.request);
     }
     h.changed();
 }

@@ -32,7 +32,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-pub(crate) use transcript::history;
+pub(crate) use transcript::{history, refresh_thread};
 
 // Apply the same inactivity limit to all local logs. Live adapters report their own state.
 pub(crate) const RUNNING_TTL: u64 = 24 * 3600;
@@ -446,6 +446,19 @@ impl Reader {
                             }
                         }
                     }
+                    // A short follow-up can land in another segment without
+                    // changing the winning preview or its second-resolution time.
+                    if *account == c.record.account {
+                        let revision = old["transcriptRevision"]
+                            .as_u64()
+                            .unwrap_or_default()
+                            .saturating_add(v["transcriptRevision"].as_u64().unwrap_or_default());
+                        if *current >= rank {
+                            old["transcriptRevision"] = Value::from(revision);
+                        } else {
+                            v["transcriptRevision"] = Value::from(revision);
+                        }
+                    }
                     if *current >= rank {
                         continue;
                     }
@@ -552,10 +565,97 @@ impl Batch {
     }
 }
 
+// Some filesystems miss append events or report aliases for the same path.
+// Follow only the requested segments for a bounded period. An unchanged
+// segment costs one metadata check, never a directory scan or transcript read.
+#[derive(Default)]
+struct FollowUps {
+    paths: HashMap<PathBuf, (Instant, Instant)>,
+}
+
+impl FollowUps {
+    fn poll(
+        &mut self,
+        now: Instant,
+        requests: HashSet<PathBuf>,
+        reader: &Reader,
+    ) -> HashSet<PathBuf> {
+        const FAST: Duration = Duration::from_millis(200);
+        for path in requests {
+            if !reader.files.contains_key(&path) {
+                continue;
+            }
+            self.paths
+                .entry(path)
+                .and_modify(|(started, due)| {
+                    *started = now;
+                    *due = (*due).min(now + FAST);
+                })
+                .or_insert((now, now));
+        }
+        let mut changes = HashSet::new();
+        self.paths.retain(|path, (started, due)| {
+            let Some((_, cursor)) = reader.files.get(path) else {
+                return false;
+            };
+            if *due > now {
+                return true;
+            }
+            let unchanged = plain(path).is_some_and(|m| {
+                m.is_file() && m.len() == cursor.len && m.modified().ok() == cursor.modified
+            });
+            if !unchanged {
+                // The usual candidate path checks run again before every read.
+                changes.insert(path.clone());
+            }
+            let elapsed = now.saturating_duration_since(*started);
+            let delay = match elapsed.as_secs() {
+                0..=2 => FAST,
+                3..=11 => Duration::from_secs(1),
+                12..=29 => Duration::from_secs(3),
+                _ => return false,
+            };
+            *due = now + delay;
+            true
+        });
+        changes
+    }
+
+    fn wake(&self) -> Option<Instant> {
+        self.paths.values().map(|(_, due)| *due).min()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn focused_refresh_is_bounded_coalesced_and_stops_when_no_longer_indexed() {
+    let mut follow = FollowUps::default();
+    let mut reader = Reader::default();
+    let path = PathBuf::from("missing-observer-fixture.jsonl");
+    let selected = HashSet::from([path.clone()]);
+    let start = Instant::now();
+    assert!(follow.poll(start, selected.clone(), &reader).is_empty());
+    assert_eq!(follow.wake(), None);
+    reader
+        .files
+        .insert(path.clone(), (Source::Codex, Cursor::default()));
+    assert_eq!(follow.poll(start, selected.clone(), &reader), selected);
+    assert!(follow.poll(start, selected.clone(), &reader).is_empty());
+    assert_eq!(follow.wake(), Some(start + Duration::from_millis(200)));
+    follow.poll(start + Duration::from_secs(4), HashSet::new(), &reader);
+    assert_eq!(follow.wake(), Some(start + Duration::from_secs(5)));
+    follow.poll(start + Duration::from_secs(30), HashSet::new(), &reader);
+    assert_eq!(follow.wake(), None);
+    follow.poll(start, selected, &reader);
+    reader.files.clear();
+    follow.poll(start, HashSet::new(), &reader);
+    assert_eq!(follow.wake(), None);
+}
+
 /// Called on a single dedicated thread after explicit opt-in. On stop, the owner
 /// sends on the channel then unparks this thread, so idle observation needs no timer loop.
 pub fn run(stop: Receiver<()>) {
-    let Some(_catalog) = transcript::Scope::begin(&stop) else {
+    let Some(catalog) = transcript::Scope::begin(&stop) else {
         return;
     };
     let roots = roots();
@@ -573,6 +673,7 @@ pub fn run(stop: Receiver<()>) {
     .ok();
     let mut watched = HashSet::new();
     let mut state = Reader::default();
+    let mut follow = FollowUps::default();
     let codex_home = roots
         .iter()
         .find(|(s, _)| *s == Source::Codex)
@@ -585,9 +686,11 @@ pub fn run(stop: Receiver<()>) {
     while !stopped(&stop) {
         let now = Instant::now();
         let tick = now >= reconcile;
+        let changed = follow.poll(now, catalog.requests(), &state);
         let batch = {
             let mut pending = queue.lock().unwrap_or_else(|p| p.into_inner());
-            if tick || pending.due.is_some_and(|t| t <= now) {
+            pending.paths.extend(changed.iter().cloned());
+            if tick || !changed.is_empty() || pending.due.is_some_and(|t| t <= now) {
                 Some(std::mem::take(&mut *pending))
             } else {
                 None
@@ -697,6 +800,7 @@ pub fn run(stop: Receiver<()>) {
         let wake = reconcile
             .min(extras_at)
             .min(burst.unwrap_or(reconcile))
+            .min(follow.wake().unwrap_or(reconcile))
             .min(last_check + Duration::from_secs(30));
         thread::park_timeout(wake.saturating_duration_since(Instant::now()));
     }

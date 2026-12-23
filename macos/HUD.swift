@@ -1085,7 +1085,7 @@ private struct Detail: View {
                     }
                     HStack(alignment: .top, spacing: 15) {
                         if showEarlierTurns || (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
-                            ConversationPane(hub: hub, row: row, jump: jump, source: source)
+                            ConversationPane(hub: hub, row: row, jump: jump &+ hub.replyScroll, source: source)
                         } else {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 14) {

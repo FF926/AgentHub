@@ -203,8 +203,20 @@ struct Session: Decodable, Identifiable {
     var knownTurn: String? {
         [verifiedTurn, turnId].compactMap { $0 }.first { !$0.isEmpty }
     }
-    // Only the observer's own verified channel transitions may rotate a draft's
-    // request key. A question, approval or new client request is never eligible.
+    // A conversation can outlive its current turn. This only moves the
+    // transcript and the unsent draft, never a send intent or a decision.
+    func continuesTranscript(_ prior: Session) -> Bool {
+        guard !pending, !prior.pending, !id.isEmpty, id == prior.id,
+              sameConversation(as: prior) else { return false }
+        if follows(prior) { return true }
+        guard nativePending != true, prior.nativePending != true,
+              cwd == prior.cwd, sourceId == prior.sourceId else { return false }
+        return ["running", "done", "stale", "error"].contains(status)
+            && ["running", "done", "stale", "error"].contains(prior.status)
+    }
+
+    // Only a verified channel transition on the same turn may complete
+    // an explicitly initiated send. A new turn requires a fresh user action.
     func follows(_ old: Session) -> Bool {
         if localZCode || old.localZCode || originalDesktop || old.originalDesktop || sendingDesktop || old.sendingDesktop {
             return id == old.id && agent == old.agent && sourceId?.isEmpty == false &&

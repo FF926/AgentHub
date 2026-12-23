@@ -122,12 +122,53 @@ impl Ticket {
     }
 }
 
+// The thread and directory are immutable. A normal chat message follows
+// a newly verified turn of that same thread, never a pending interaction.
+// This runs once, immediately before the sole outbound write.
+fn bind_write(h: &mut Hub, t: &Ticket, actual: &str, state: &str) -> bool {
+    if !t.sending
+        || !t.valid(h)
+        || h.watch.is_none()
+        || !h.visible(&t.id)
+        || h.items
+            .values()
+            .any(|e| e.sender.is_some() && e.row["sourceId"] == t.key)
+    {
+        return false;
+    }
+    let Some(prior) = t.turn.as_deref() else {
+        return false;
+    };
+    let r = &mut h.items.get_mut(&t.id).unwrap().row;
+    if target(r) != Some(t.session.as_str())
+        || r["sessionId"] != t.session
+        || r["verified"] != true
+        || r["nativePending"] == true
+        || !matches!(state, "running" | "done")
+        || (prior != actual && !(is_uuid(prior) && is_uuid(actual)))
+        || nonempty(r, "turnId").is_some_and(|id| id != prior && id != actual)
+    {
+        return false;
+    }
+    if actual != prior {
+        r["turnId"] = json!(actual);
+        r["verifiedTurn"] = json!(actual);
+        r["status"] = json!(state);
+        h.timeline.invalidate(&t.id);
+        h.changed();
+    }
+    true
+}
+
 enum Receipt {
     Checked(VerifiedThread),
     Submitted(Submission),
 }
 
 fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
+    if t.sending && result.is_err() {
+        h.timeline.rollback(&t.id, &t.nonce);
+    }
     if !t.valid(h) {
         // The transcript can already have advanced by the time the client
         // replies. Never apply the receipt to the new turn or retry a write.
@@ -147,7 +188,13 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
                 || v.cwd != t.cwd
                 || v.turn_id.is_empty()
                 || !matches!(v.status, "running" | "done")
-                || nonempty(r, "turnId").is_some_and(|id| id != v.turn_id)
+                || target(r) != Some(t.session.as_str())
+                || nonempty(r, "turnId").is_some_and(|id| {
+                    id != v.turn_id
+                        && !(is_uuid(id)
+                            && is_uuid(&v.turn_id)
+                            && (v.live_turn || (v.native_queue && v.writer_open)))
+                })
             {
                 return Err("原会话已切换回合，请刷新后重新连接。".into());
             }
@@ -159,6 +206,7 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
             r["sessionId"] = json!(v.session_id);
             r["status"] = json!(v.status);
             r["verified"] = json!(true);
+            r["turnId"] = json!(v.turn_id);
             r["verifiedTurn"] = json!(v.turn_id);
             r["verifyError"] = json!("");
             let mode = if v.live_turn || (v.native_queue && v.writer_open) {
@@ -173,6 +221,13 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
                 Submission::Steered(id) => (id, false),
                 Submission::Queued(id) => (id, true),
             };
+            // The observer can see the subsequent turn before the acknowledgement.
+            if let Some(latest) = nonempty(r, "turnId")
+                .filter(|id| is_uuid(id))
+                .map(str::to_owned)
+            {
+                r["verifiedTurn"] = json!(latest);
+            }
             set_route(r, "delivered", nonce);
             r["submissionId"] = json!(short(&id, 128));
             r["replyHint"] = json!(if queued {
@@ -190,6 +245,7 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
             r["replyHint"] = json!(message);
         }
     }
+    h.timeline.invalidate(&t.id);
     h.changed();
 }
 
@@ -204,36 +260,35 @@ pub(super) fn begin(j: &Value, sending: bool) -> Result<(), String> {
     } else {
         None
     };
-    let ticket = mutate(|h| reserve(h, j, sending))?;
+    let ticket = mutate(|h| -> Result<Ticket, String> {
+        let t = reserve(h, j, sending)?;
+        if let Some(body) = text.as_deref() {
+            h.timeline.echo(&t.id, &h.items[&t.id].row, &t.nonce, body);
+        }
+        Ok(t)
+    })?;
+    crate::observe::refresh_thread(&ticket.key);
     let t = ticket.clone();
     let worker = thread::Builder::new()
         .name("agenthub-codex-thread".into())
         .spawn(move || {
             if !t.valid(&guard()) {
+                mutate(|h| {
+                    h.timeline.rollback(&t.id, &t.nonce);
+                    h.changed();
+                });
                 return;
             }
             let result = if let Some(body) = text {
-                codex::send_observed(
-                    &t.cwd,
-                    &t.session,
-                    &body,
-                    t.turn.as_deref().unwrap_or_default(),
-                    || {
-                        let h = guard();
-                        t.valid(&h)
-                            && h.watch.is_some()
-                            && h.visible(&t.id)
-                            && !h
-                                .items
-                                .values()
-                                .any(|e| e.sender.is_some() && e.row["sourceId"] == t.key)
-                    },
-                )
+                codex::send_observed(&t.cwd, &t.session, &body, |actual, state| {
+                    mutate(|h| bind_write(h, &t, actual, state))
+                })
                 .map(Receipt::Submitted)
             } else {
                 codex::verify_observed(&t.cwd, &t.session).map(Receipt::Checked)
             };
             mutate(|h| finish(h, &t, result));
+            crate::observe::refresh_thread(&t.key);
         });
     if worker.is_err() {
         let err = "无法启动 Codex 连接，请稍后重试。".to_owned();
@@ -264,7 +319,7 @@ pub(super) fn reconcile(row: &mut Value, before: &Value) -> bool {
         .is_some_and(|(a, b)| a != b);
     let phase = before["relay"].as_str().unwrap_or("");
     if unchanged
-        && !advanced
+        && (!advanced || (busy(before) && target(row) == target(before)))
         && (busy(before)
             || (phase == "enqueue" && status(before) == "running" && status(row) == "done")
             || (before["status"] == row["status"]

@@ -213,8 +213,11 @@ struct App {
     history_id: Option<String>,
     reading: bool,
     feedback: Option<Feedback>,
-    awaiting: HashMap<String, String>,
+    // Keep the submitted body out of the editor. Only an explicit failure
+    // for this same destination can restore it, never the next snapshot.
+    awaiting: HashMap<String, (String, String)>,
     checked_send: Option<CheckedSend>,
+    reply_exit: Option<ReplyExit>,
     delta: i32,
     font: HFONT,
     dpi: i32,
@@ -519,52 +522,55 @@ impl App {
         if !self.task_order.is_empty() {
             self.remember_list();
         }
-        // Verification and dispatch are asynchronous. Follow only an exact
-        // observed identity, even if the user moved away from its open card.
+        // Keep the open transcript attached to a unique conversation across
+        // nonce and turn changes. Pending decisions never inherit its input.
+        if before["demo"] != self.snapshot["demo"] {
+            self.awaiting.clear();
+            self.reply_exit = None;
+            self.checked_send = None;
+            return before;
+        }
         for old in sessions(&before) {
             let old_page = Page::Detail(target(old));
-            if self.page != old_page && !self.drafts.contains_key(&old_page) {
+            let id = s(old, "id");
+            if self.page != old_page && !self.drafts.contains_key(&old_page)
+                && !self.awaiting.contains_key(id) {
                 continue;
             }
-            let Some(new) = sessions(&self.snapshot)
-                .iter()
-                .find(|new| follows_thread(old, new))
-            else {
+            let Some(new) = next_chat(old, &self.snapshot) else {
                 continue;
             };
             let next = Page::Detail(target(new));
-            // Acknowledgements can arrive while the user has another
-            // conversation open. Only clear drafts we submitted ourselves.
-            let acknowledged = if self
-                .awaiting
-                .get(s(new, "id"))
-                .is_some_and(|id| id == s(new, "sourceId"))
-                && (matches!(s(new, "delivery"), "accepted" | "rejected" | "unknown" | "handedOff")
-                    || (old["relay"] == "zPending" && new["relay"] != "zPending"))
-            {
-                self.awaiting.remove(s(new, "id"));
-                matches!(s(new, "delivery"), "accepted" | "handedOff")
-            } else {
-                false
-            };
-            let clear = acknowledged || (new["relay"] == "delivered"
-                && (old["relay"] != "delivered" || old["request"] != new["request"]));
-            if self.page == old_page {
+            if self.page == old_page && old_page != next {
                 self.page = next.clone();
                 if self.bound.as_ref() == Some(&old_page) {
-                    self.bound = if clear { None } else { Some(next.clone()) };
+                    self.bound = Some(next.clone());
                 }
-                if old["request"] != new["request"] {
-                    self.focused = None;
+                self.focused = None;
+            }
+            if old_page != next {
+                if let Some(text) = self.drafts.remove(&old_page) {
+                    self.drafts.entry(next.clone()).or_insert(text);
                 }
             }
-            if let Some(text) = self.drafts.remove(&old_page) {
-                if !clear {
-                    self.drafts.insert(next, text);
+            if new["delivery"] != "pending" && !matches!(s(new,"relay"), "sending" | "zPending") {
+                if let Some((source, text)) = self.awaiting.remove(id) {
+                    let failed = !s(new,"verifyError").is_empty()
+                        || matches!(s(new, "delivery"), "rejected" | "unknown");
+                    if failed && source == s(new, "sourceId") && follows_thread(old, new) {
+                        if self.bound.as_ref() == Some(&next) {
+                            if GetWindowTextLengthW(self.input) == 0 && !COMPOSING.get() {
+                                SetWindowTextW(self.input, wide(&text).as_ptr());
+                                SendMessageW(self.input, EM_SETSEL, usize::MAX, -1);
+                            }
+                        } else {
+                            self.drafts.entry(next).or_insert(text);
+                        }
+                    }
                 }
             }
         }
-        self.awaiting.retain(|id, source| {
+        self.awaiting.retain(|id, (source, _)| {
             sessions(&self.snapshot)
                 .iter()
                 .any(|row| row["id"] == id.as_str() && row["sourceId"] == source.as_str())
@@ -593,13 +599,11 @@ impl App {
             return;
         }
         let Some(cmd) = send.command(row) else { return };
-        let native = row["relay"] == "enqueue";
         if self.operation(cmd) {
-            if !native {
-                self.bound = None;
-                self.drafts.remove(&self.page);
-            }
-            self.finish_submission();
+            self.sent_chat(send.text);
+            // This path runs *inside* a snapshot install. Pick up the core's
+            // local echo immediately even if its notification was coalesced.
+            PostMessageW(self.hwnd, CHANGE, 0, 0);
         }
     }
 
@@ -659,8 +663,8 @@ impl App {
         let immediate=event.filter(|a|a.waiting || stable_done(snapshot,&a.key));
         if let Some(done @ Alert {waiting:false,..})=immediate {
             self.settled.retain(|(_,a,_)|a.key.id!=done.key.id);
-            self.settled.push((std::time::Instant::now()+std::time::Duration::from_millis(400),done,false));
-            if self.settled.len()==1 && SetTimer(self.hwnd,SETTLE_DONE,100,None)==0 {
+            self.settled.push((std::time::Instant::now()+std::time::Duration::from_millis(60),done,false));
+            if self.settled.len()==1 && SetTimer(self.hwnd,SETTLE_DONE,30,None)==0 {
                 let (_,a,_)=self.settled.pop().unwrap();
                 self.present_alert(before,submitted,Some(a));
                 return;
@@ -728,7 +732,7 @@ impl App {
         }
         // Open real replies directly, but do not interrupt an active editor,
         // a decision in progress, or a settings page.
-        let passive = match &self.page {
+        let passive = self.reply_exit.is_none() && match &self.page {
             Page::Tasks => true,
             Page::Detail(k) => !resolve(&self.snapshot, k).is_some_and(waiting_notice)
                 && GetFocus() != self.input,
@@ -805,6 +809,7 @@ impl App {
     }
     unsafe fn fold(&mut self) {
         self.checked_send = None;
+        self.reply_exit = None;
         self.save_draft();
         self.cancel_exit();
         self.dismiss_at = None;
@@ -823,11 +828,59 @@ impl App {
         self.focused = None;
     }
 
+    unsafe fn sent_chat(&mut self, text: String) {
+        let Page::Detail(key) = &self.page else { return };
+        let Some(row) = resolve(&self.snapshot, key) else { return };
+        if matches!(s(row, "relay"), "enqueue" | "delivered" | "desktop" | "zHook") {
+            self.awaiting.insert(key.id.clone(), (s(row, "sourceId").into(), text));
+        }
+        self.drafts.remove(&self.page);
+        SetWindowTextW(self.input, wide("").as_ptr());
+        self.choice = None;
+        self.focused = None;
+        self.reading = false;
+        self.delta = 0;
+        // Force tail-follow even if someone selected or scrolled up before
+        // sending. Later manual scrolling remains undisturbed.
+        if self.chat_target.is_some() {
+            self.chat.bottom();
+        }
+        self.cancel_exit();
+        self.dismiss_at = None;
+        KillTimer(self.hwnd, FINISHED_CLOSE);
+        self.reply_exit = Some(ReplyExit::default());
+        self.track_reply_exit();
+    }
+
+    unsafe fn track_reply_exit(&mut self) {
+        if self.reply_exit.is_none() { return; }
+        let row = match &self.page {
+            Page::Detail(key) if self.expanded && !self.hidden => resolve(&self.snapshot, key),
+            _ => None,
+        };
+        if row.is_none_or(pending) {
+            self.reply_exit = None;
+            return;
+        }
+        let under = WindowFromPoint(cursor());
+        let inside = under == self.hwnd || IsChild(self.hwnd, under) != 0;
+        let busy = self.press.is_some() || COMPOSING.get() || self.checked_send.is_some()
+            || (self.bound.as_ref() == Some(&self.page) && GetWindowTextLengthW(self.input) != 0)
+            || self.drafts.get(&self.page).is_some_and(|v| !v.is_empty());
+        let delay = self.timing_ms(Slider::Leave);
+        if self.reply_exit.as_mut().is_some_and(|exit|
+            exit.observe(std::time::Instant::now(), inside, busy, delay)) {
+            self.fold();
+            self.refresh();
+        }
+    }
+
     unsafe fn page(&mut self, p: Page) {
         self.navigate(p, true);
     }
     unsafe fn navigate(&mut self, p: Page, focus: bool) {
         self.checked_send = None;
+        self.reply_exit = None;
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
         self.save_draft();
@@ -1185,20 +1238,10 @@ impl App {
             }
             _ => return,
         };
-        let native = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v|matches!(s(v, "relay"), "enqueue" | "delivered")));
+        let ordinary = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v| !pending(v)));
         if self.operation(cmd) {
-            if let Page::Detail(key) = &p {
-                if let Some(t) =
-                    resolve(&self.snapshot, key).filter(|row| matches!(s(row, "relay"), "desktop" | "zHook" | "zPending"))
-                {
-                    self.awaiting
-                        .insert(key.id.clone(), s(t, "sourceId").into());
-                    self.finish_submission();
-                    return;
-                }
-            }
-            if native {
-                self.finish_submission();
+            if ordinary {
+                self.sent_chat(typed);
                 return;
             }
             if let Page::Project(_, original, ..) = &p {
@@ -3374,6 +3417,7 @@ impl App {
                 let down=Self::mouse_down_now();
                 if down && !self.outside_held {self.outside_at(cursor());}
                 self.outside_held=down;
+                self.track_reply_exit();
             }
             WM_INPUT if m.hwnd == self.hwnd => {
                 self.outside_input(m);
@@ -3664,6 +3708,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         feedback: None,
         awaiting: HashMap::new(),
         checked_send: None,
+        reply_exit: None,
         delta: 0,
         font: null_mut(),
         dpi: 0,

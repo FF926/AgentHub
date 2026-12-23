@@ -13,7 +13,7 @@ use std::{
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const VERIFY_FAILED: Failure = "无法读取原会话，请检查 Codex 登录、版本和本机历史记录。";
-const TURN_CHANGED: Failure = "原会话已进入另一轮，本次未发送。请核对最新内容后再试。";
+const TARGET_CHANGED: Failure = "无法确认原会话或当前操作已失效，消息没有发出。";
 const NOT_READY: Failure = "无法确认原会话的最新一轮，请在 Codex 中打开该会话后重新核对。";
 const UNCERTAIN: Failure = "未收到完整的入队回执，请先查看原会话和它的队列，避免重复发送。";
 
@@ -68,6 +68,13 @@ fn status(thread: &Value, last: &Value, writer: bool) -> Result<&'static str, Fa
     let state = thread["status"]["type"].as_str().ok_or(NOT_READY)?;
     if !matches!(state, "idle" | "notLoaded" | "active") || !last["error"].is_null() {
         return Err(NOT_READY);
+    }
+    if state == "active"
+        && thread["status"]["activeFlags"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty())
+    {
+        return Err("请先处理原会话的提问或审批。");
     }
     match last["status"].as_str() {
         Some("completed") if state != "active" => Ok("done"),
@@ -243,8 +250,7 @@ pub fn send_observed(
     cwd: &str,
     session: &str,
     text: &str,
-    expected_turn: &str,
-    current: impl FnOnce() -> bool,
+    current: impl FnOnce(&str, &'static str) -> bool,
 ) -> Result<Submission, String> {
     if text.trim().is_empty() || text.len() > 32768 || text.contains('\0') {
         return Err("请输入有效消息。".into());
@@ -254,16 +260,15 @@ pub fn send_observed(
     getrandom::fill(&mut random).map_err(|_| "无法生成本次消息编号，未发送。")?;
     let message_id = format!("agenthub-{:032x}", u128::from_le_bytes(random));
     if let Some(active) = ActiveTurn::inspect(cwd, session)? {
-        if active.turn != expected_turn || !current() {
-            return Err(TURN_CHANGED.into());
+        // Ordinary chat is scoped to the verified thread. Bind the actual
+        // write to the active turn read on this connection, never a cached ID.
+        if !current(&active.turn, "running") {
+            return Err(TARGET_CHANGED.into());
         }
         active.submit(&message_id, text)?;
         return Ok(Submission::Steered(message_id));
     }
     let (server, verified) = Probe::inspect(cwd, session)?;
-    if expected_turn != verified.turn_id {
-        return Err(TURN_CHANGED.into());
-    }
     if !verified.native_queue {
         return Err("当前 Codex 无法访问原会话队列，未发送。请更新 Codex 或使用本机续聊。".into());
     }
@@ -273,8 +278,8 @@ pub fn send_observed(
     if server.deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1) {
         return Err("核对耗时过长，消息未发送，请重试。".into());
     }
-    if !current() {
-        return Err(TURN_CHANGED.into());
+    if !current(&verified.turn_id, verified.status) {
+        return Err(TARGET_CHANGED.into());
     }
     let result = server
         .call(
@@ -360,7 +365,7 @@ mod tests {
         assert!(verify_observed("project", id).is_err());
         assert!(verify_observed("", "codex:abc").is_err());
         assert!(resume::local_dir("/work/../../other").is_none());
-        assert!(send_observed(".", id, "", "turn", || true).is_err());
+        assert!(send_observed(".", id, "", |_, _| true).is_err());
     }
 
     #[cfg(windows)]
