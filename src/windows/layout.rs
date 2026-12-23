@@ -796,7 +796,9 @@ impl App {
             } else if user != heading { user } else { "" };
             f.text(Area(left, top + 38, W - 88, 23), list_line(preview), 14,
                 if warning { AMBER } else { 0xdadadf });
-            f.hit(Area(x + 8, top + 3, W - 16, ROW - 6), Cmd::Open(key.clone()));
+            // Adjacent rows share an edge, so the cursor stays a hand across
+            // separators. The nested origin link below still wins hit testing.
+            f.hit(Area(x + 8, top, W - 16, ROW), Cmd::Open(key.clone()));
 
             // The status anchors the left edge. The only action on this
             // baseline is the optional jump back to the native session.

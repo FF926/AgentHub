@@ -170,6 +170,71 @@ impl App {
 }
 
 impl App {
+    // Replay pointer travel on the real HWND. A model-only test misses
+    // repaints caused by moving between the card and its nested action.
+    unsafe fn smoke_list_pointer(&mut self, row: &Value, second: &Value) -> bool {
+        let pinned = self.pinned;
+        self.pinned = false;
+        self.reset_list();
+        self.refresh();
+        let hwnd = self.hwnd;
+        let first = Cmd::Open(target(row));
+        let next = Cmd::Open(target(second));
+        let jump = Cmd::Jump(native_link(row).unwrap());
+        let meter = Cmd::Meter("Codex");
+        let rect = |cmd: &Cmd| VIEW.with(|v| {
+            let f = v.borrow();
+            f.hits.iter().rev().find(|(_, c)| c == cmd).map(|(a, _)| a.scaled(f.dpi))
+        });
+        let (Some(a), Some(b), Some(link), Some(icon)) =
+            (rect(&first), rect(&next), rect(&jump), rect(&meter))
+        else { return smoke_failure() };
+        let geometry = || VIEW.with(|v| {
+            let f = v.borrow();
+            (f.panel, f.hits.clone())
+        });
+        let before = geometry();
+        let msg = |message, x: i32, y: i32| MSG {
+            hwnd, message, lParam: (x | (y << 16)) as isize, ..MSG::default()
+        };
+        let over = |cmd: &Cmd| VIEW.with(|v| {
+            let f = v.borrow();
+            f.hover.map(|i| &f.hits[i].1) == Some(cmd)
+        });
+        let x = (a.left + a.right) / 2;
+        let y = (a.top + a.bottom) / 2;
+        let ix = (icon.left + icon.right) / 2;
+        let iy = (icon.top + icon.bottom) / 2;
+        self.handle(&msg(WM_MOUSEMOVE, ix, iy));
+        self.handle(&msg(WM_MOUSEHOVER, ix, iy));
+        if self.preview != Some("Codex") || self.scope.is_some() || self.tab != 2 {
+            return smoke_failure();
+        }
+        self.handle(&msg(WM_MOUSEMOVE, x, y));
+        if self.preview.is_some() || !over(&first) || geometry() != before || a.bottom != b.top {
+            return smoke_failure();
+        }
+        redraw_panel(hwnd);
+        let lx = (link.left + link.right) / 2;
+        let ly = (link.top + link.bottom) / 2;
+        for _ in 0..12 {
+            for (cx, cy, cmd) in [(lx, ly, &jump), (x, ly, &first), (x, a.bottom - 1, &first),
+                                  (x, b.top, &next), (x, b.top + 1, &next), (x, y, &first)] {
+                self.handle(&msg(WM_MOUSEMOVE, cx, cy));
+                if !over(cmd) || GetUpdateRect(hwnd, null_mut(), 0) != 0 {
+                    return smoke_failure();
+                }
+            }
+        }
+        self.pinned = pinned;
+        self.reset_list();
+        if geometry() != before || self.motion.panel.moving() {
+            return smoke_failure();
+        }
+        eprintln!("AgentHub list hover: 72 pointer moves, zero invalidations, stable filter and hit map");
+        true
+    }
+
     // No provider calls, fixture data is rendered directly into offscreen
     // frames. A header filter must stay reachable at fractional DPI even
     // while the session footer owns notice or paging actions.
@@ -241,6 +306,8 @@ impl App {
             self.scope = (material != 2).then_some("Codex");
             passed &= self.layout(144).smoke_named(self.hwnd, name);
         }
+        self.scope = None;
+        passed &= self.smoke_list_pointer(&row, &second);
         self.snapshot = snapshot;
         (self.scope, self.tab, self.dock) = (scope, tab, dock);
         draw::set_theme(theme);

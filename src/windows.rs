@@ -517,8 +517,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             PostMessageW(hwnd, CHANGE, 1, 0);
             0
         }
-        WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
-            let hot = pet || VIEW.with(|v| v.borrow().hover.is_some());
+        WM_SETCURSOR if w as HWND == hwnd && l as u16 == HTCLIENT as u16 => {
+            // Windows asks for the cursor before delivering WM_MOUSEMOVE.
+            // Hit-test this point instead of using the previous row's hover.
+            let hot = pet || VIEW.with(|v| {
+                let mut pt = cursor();
+                ScreenToClient(hwnd, &mut pt) != 0
+                    && v.try_borrow().is_ok_and(|f| f.at(pt.x, pt.y).is_some())
+            });
             SetCursor(LoadCursorW(
                 null_mut(),
                 if hot { IDC_HAND } else { IDC_ARROW },
@@ -3238,7 +3244,7 @@ impl App {
             return;
         }
         VIEW.with(|v| v.borrow_mut().set_hover(self.hwnd, None));
-        if dest == self.input || dest == self.detail || dest == self.chat.hwnd {
+        if dest == self.input || dest == self.detail || dest == self.search_edit || dest == self.chat.hwnd {
             // Moving from the panel into a native child isn't leaving the HUD.
             self.cancel_exit();
             if self.expanded && self.preview.take().is_some() {
@@ -3419,11 +3425,11 @@ impl App {
                 }) {
                     return true;
                 }
-                // Hover does not grab focus or expose a previous draft.
+                // Pick an initial scope only when opening the panel. Crossing another
+                // meter on the way to a row may preview usage, never reset the
+                // filter, scroll offset or panel transition. Click still switches.
                 if let Some(Cmd::Meter(name)) = hit() {
-                    if !self.expanded
-                        || (!self.pinned && self.page == Page::Tasks && self.scope != Some(name))
-                    {
+                    if !self.expanded {
                         self.scope_list(Some(name));
                         self.preview = None;
                         self.page = Page::Tasks;

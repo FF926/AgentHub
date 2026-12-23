@@ -111,10 +111,18 @@ impl Frame {
         }
     }
 
+    // The row and its nested "open original" link have distinct click
+    // targets. Use the hand cursor for both, without tinting cached text
+    // or switching render paths on every pointer crossing. Keyboard focus
+    // remains a separate, visible outline.
+    pub(super) fn paint_hover(&self) -> Option<usize> {
+        self.hover.filter(|i| !self.rows.as_ref().is_some_and(|rows| rows.indices.contains(i)))
+    }
+
     pub(super) unsafe fn paint_rows(&self, dc: HDC, r: RECT) -> bool {
         if let Some(rows) = &self.rows {
             let v = rows.viewport.scaled(self.dpi);
-            if self.hover.is_none()
+            if self.paint_hover().is_none()
                 && self.focus.is_none()
                 && self.transition.is_none()
                 && r.top >= v.top

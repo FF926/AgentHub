@@ -668,9 +668,9 @@ impl Frame {
         if self.hover == next {
             return;
         }
-        let old = self.highlight_area(self.hover);
+        let old = self.highlight_area(self.paint_hover());
         self.hover = next;
-        let new = self.highlight_area(self.hover);
+        let new = self.highlight_area(self.paint_hover());
         if old == new {
             return;
         }
@@ -759,7 +759,7 @@ impl Frame {
         for op in dirty {
             self.damage(hwnd, op.area());
         }
-        for (a, b) in [(self.hover, old.hover), (self.focus, old.focus)] {
+        for (a, b) in [(self.paint_hover(), old.paint_hover()), (self.focus, old.focus)] {
             let (a, b) = (self.highlight_area(a), old.highlight_area(b));
             if a != b {
                 for area in [a, b].into_iter().flatten() {
@@ -976,7 +976,7 @@ impl Frame {
         if !pet {
             self.draw_inbox(dst, self.cue);
         }
-        for (idx, focus) in [(self.hover, false), (self.focus, true)] {
+        for (idx, focus) in [(self.paint_hover(), false), (self.focus, true)] {
             if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
                 if matches!(cmd, Cmd::Toggle) {
                     continue;
