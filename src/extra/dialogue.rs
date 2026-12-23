@@ -47,7 +47,7 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
                 .find(|(agent, _)| source_prefix(agent) == source)?;
             sqlite::read_for(&Db::open(path)?, id, limit, agent)
         }
-        "local" | "hermes" => clients::history(key, limit),
+        "local" | "hermes" | "goose" => clients::history(key, limit),
         _ => None,
     }
 }

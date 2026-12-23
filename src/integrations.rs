@@ -142,7 +142,11 @@ pub fn handle(provider: &str, input: Value) -> Value {
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or(n.name);
-        bridge::notify(n.name, n.cwd, project, n.row(provider));
+        let mut event = n.row(provider);
+        if n.status == "done" && crate::acp::native::program(n.name).is_some() {
+            event["sessionId"] = json!(n.session);
+        }
+        bridge::notify(n.name, n.cwd, project, event);
     }
     json!({})
 }

@@ -17,6 +17,8 @@ AgentHub 用客户端内置的命令钩子接收本机状态。选择你使用�
 | [Devin CLI](https://cognitionai-enterprise.mintlify.app/cli/extensibility/hooks/overview) | `devin` | macOS 用 `~/.config/devin/config.json`，Windows 用 `%APPDATA%\devin\config.json` | 无 |
 | [iFlow CLI](https://docs.iflow.cn/en/cli/examples/hooks/) | `iflow` | `~/.iflow/settings.json` | 无 |
 
+TRAE CLI、Kiro CLI、Devin CLI 的 Stop 通知可以作为[原会话回复](clients.md)的入口。需开启本机观察，并在电脑上登录支持会话列表和恢复能力的对应 CLI。只有点击发送才会建立独立连接，核对同一会话和目录。运行中、待审批和提问事件不会用来发送消息。
+
 ## 设置
 
 1. 完整解压并将 AgentHub 放在固定的本机路径，检查程序来源。打开 AgentHub，退出演示。关闭准备接入的客户端，避免它同时写入配置。

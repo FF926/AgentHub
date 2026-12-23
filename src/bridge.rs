@@ -200,6 +200,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("petActivity", 16),
         ("sourceId", 256),
         ("sessionId", 128),
+        ("nativeRevision", 128),
         ("identityHint", 240),
         ("lastUser", 250),
         ("lastAssistant", 510),
@@ -656,6 +657,7 @@ pub fn update(id: &str, delta: Value) -> String {
 // Each external write is bound to the validated local transcript identity. A
 // passive row can never grant permission or answer an unrelated live question.
 struct Continuation {
+    native: Option<crate::acp::native::Target>,
     id: String,
     agent: String,
     cwd: String,
@@ -663,7 +665,18 @@ struct Continuation {
     turn: Option<String>,
     text: String,
 }
+pub(crate) fn native_current(target: &crate::acp::native::Target) -> bool {
+    let h = guard();
+    !h.stopping && !h.testing && h.watch.is_some()
+        && h.items.get(&target.id).is_some_and(|e|
+            e.key.as_deref() == Some(target.source.as_str())
+                && crate::acp::native::Target::from_row(&e.row).as_ref() == Some(target))
+}
+
 fn route(row: &Value) -> &'static str {
+    if crate::acp::native::Target::from_row(row).is_some() {
+        return "resume";
+    }
     let sid = row["sessionId"].as_str().unwrap_or_default();
     match row["agent"].as_str() {
         Some("Antigravity") => return antigravity::channel(row),
@@ -722,12 +735,14 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         }
         "queue" => "本轮正常结束后在本机续聊。可在发送前取消。",
         "resume" if row["agent"] == "OpenCode" => "发送时通过本机 OpenCode 核对原会话和工作目录。",
+        "resume" if row["agent"] == "Pi" || row["agent"] == "Step Code" => "在原会话回复，工具和扩展已禁用。",
+        "resume" if crate::acp::native::Target::from_row(row).is_some() => "发送时核对客户端版本、原会话和工作目录。",
         "resume" => "在本机继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
         _ if row["agent"] == "OpenCode" => "仅可在已完成且支持恢复的本机 OpenCode 会话中回复。",
         _ if row["agent"] == "MiMo Code" => "本机只读会话，请在 MiMo Code 中回复。",
-        _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:")) =>
+        _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:") || k.starts_with("goose:")) =>
             "本机只读会话，请在原客户端回复。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
@@ -743,7 +758,10 @@ fn launch(c: Continuation) -> Result<(), String> {
         "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
         "Antigravity" => crate::acp::resume_agy(c.cwd, c.session, c.text),
         "OpenCode" => crate::acp::resume_opencode(c.cwd, c.session, c.text, c.turn),
-        _ => Err("客户端不支持续聊".into()),
+        _ => match c.native {
+            Some(target) => crate::acp::native::resume(target, c.text),
+            None => Err("客户端不支持续聊".into()),
+        },
     };
     if let Err(ref msg) = res {
         mutate(|h| {
@@ -764,6 +782,7 @@ fn claim(r: &mut Value, id: &str, text: String) -> Continuation {
     r["readonly"] = json!(true);
     r["summary"] = json!("正在核对原始会话…");
     Continuation {
+        native: crate::acp::native::Target::from_row(r),
         id: id.into(),
         agent: r["agent"].as_str().unwrap_or("").into(),
         cwd: r["cwd"].as_str().unwrap_or("").into(),
@@ -822,6 +841,7 @@ impl Hub {
                 && !self.inventory.ready.contains(agent)
                 && r["relay"] != "agyResume"
                 && !(agent == "OpenCode" && r["relay"] == "resume")
+                && crate::acp::native::Target::from_row(r).is_none()
             {
                 if agent == "Codex" {
                     return Err("未找到本机 Codex 运行程序。请检查桌面版并刷新用量。消息未发送。".into());
@@ -934,6 +954,7 @@ pub fn observed(key: &str, delta: Value) {
         }
         for k in [
             "sessionId",
+            "nativeRevision",
             "identityHint",
             "title",
             "lastUser",
@@ -970,6 +991,7 @@ pub fn observed(key: &str, delta: Value) {
         let mut next = None;
         let mut relay = route(row);
         let same = before["cwd"] == row["cwd"]
+            && before["nativeRevision"] == row["nativeRevision"]
             && before["sessionId"] == row["sessionId"]
             && before["sourceId"] == row["sourceId"]
             && active_turn(&before)

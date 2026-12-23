@@ -317,6 +317,9 @@ if __name__ == "__main__":
         parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
         options = parser.parse_args()
         check(sys.platform.startswith("linux"), "Run this isolated fixture on Linux.")
+        for script in ("verify-native-resume.py", "verify-pi-rpc.py"):
+            subprocess.run([sys.executable, str(Path(__file__).with_name(script)),
+                            "--hub", str(options.hub.resolve(strict=True))], check=True)
         for case in ("ok", "wrong", "raced", "child"):
             with tempfile.TemporaryDirectory(prefix="agenthub-oc-") as test:
                 run_opencode(options.hub.resolve(strict=True), Path(test).resolve(), case)

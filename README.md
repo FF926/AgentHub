@@ -141,7 +141,7 @@ Windows 打开「设置 → 主题与动效 → 界面主题、刘海呼吸与�
 
 ## 能回复哪些会话
 
-按客户端、地区版本和 CLI 分开统计，共 40 个来源。其中 5 个在满足接入条件时可回复原会话，27 个提供本机只读记录，8 个可通过内置钩子上报状态。安装、登录、版本与接入状态决定本机能看到哪些功能。详见[来源和能力清单](docs/clients.md)与[按需接入状态通知](docs/agent-hooks.md)。
+共接入 **41 个来源**，按客户端、地区版和 CLI 分开统计。原有 5 个原会话回复入口，新增 24 个实验性入口。另有 7 个仅查看记录，5 个仅接收状态。详情见[原会话回复条件与客户端清单](docs/clients.md)和[按需接入状态通知](docs/agent-hooks.md)。
 
 | 来源 | 已在其他窗口启动 | 在 AgentHub 新建 |
 | --- | --- | --- |
@@ -150,6 +150,8 @@ Windows 打开「设置 → 主题与动效 → 界面主题、刘海呼吸与�
 | ZCode | 本机问答接收问题与单次审批，授权桌面扩展后可续聊 | 实验性新建与追问，需额外安装第三方 `zcode-acp server` |
 | Antigravity | App 经 Sidecar 发送，CLI 经核验续聊。可选命令复核与 MCP 问答 | 实验性新建与追问，需已登录且支持 `agy acp` 的原生 CLI |
 | OpenCode | 读取本机记录。已登录的 `opencode acp` 可在核对目标后续聊已完成的会话，详见[支持条件](docs/clients.md) | 暂不支持 |
+| Gemini CLI、Qwen Code、Cursor、Copilot CLI、Kimi Code、Goose 等 21 个本机来源 | 从已完成的主会话发送，使用本机运行程序核对编号、目录和最新记录 | 暂不支持 |
+| TRAE CLI、Kiro CLI、Devin CLI | 通过内置钩子获知停止事件，发送时要求原客户端确认相同会话 | 暂不支持 |
 
 ZCode 与 Antigravity 的安装要求、日志位置和可选 Stop 通知见[接入指南](docs/signals.md)。ACP 接入仅做模拟协议验证，真实客户端兼容性仍需实测。
 

@@ -15,8 +15,12 @@ use std::{
     time::SystemTime,
 };
 
+mod addresses;
+mod addresses_alt;
+mod cline;
 mod codewhale;
 mod google;
+mod goose;
 mod hermes;
 mod ide;
 mod pi;
@@ -26,6 +30,7 @@ const PER_CLIENT: usize = 6;
 
 #[derive(Default)]
 struct Chat {
+    native_id: Option<String>,
     title: String,
     cwd: String,
     status: &'static str,
@@ -120,6 +125,20 @@ impl Chat {
         row["lastAssistant"] = json!(reply);
         row["detail"] = json!("");
         row["status"] = json!(state);
+        if let Some(sid) = self.native_id.as_ref().filter(|_| state == "done") {
+            row["sessionId"] = json!(sid);
+            // A cached card never authorizes the send. Rebuild this identity on
+            // disk before restoration and again before the first prompt.
+            let revision = fingerprint(&(
+                agent,
+                key,
+                sid,
+                &self.cwd,
+                self.user_count,
+                serde_json::to_vec(&self.messages).ok()?,
+            ));
+            row["nativeRevision"] = json!(format!("{revision:016x}"));
+        }
         if state == "idle" {
             row["summary"] = if reply.is_empty() {
                 json!("近期对话")
@@ -176,6 +195,33 @@ impl Log {
             key,
         }
     }
+    // The client may finalize metadata after flushing the last message.
+    fn version(&self) -> (Stamp, Option<Stamp>) {
+        let p = &self.path;
+        let sidecar = match self.agent {
+            "Cline"
+                if p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".messages.json")) =>
+            {
+                stamp(&p.with_extension("").with_extension("json"))
+            }
+            "Grok Build" => stamp(&p.with_file_name("summary.json")),
+            "Mistral Vibe" => stamp(&p.with_file_name("meta.json")),
+            "CodeBuddy" => stamp(&p.with_extension("meta.json")),
+            "Gemini CLI" => p
+                .ancestors()
+                .nth(2)
+                .and_then(|dir| stamp(&dir.join(".project_root"))),
+            "Kimi Code" if p.file_name().is_some_and(|n| n == "wire.jsonl") => p
+                .ancestors()
+                .find(|dir| dir.file_name().is_some_and(|n| n == "sessions"))
+                .and_then(Path::parent)
+                .and_then(|dir| stamp(&dir.join("session_index.jsonl"))),
+            _ => None,
+        };
+        (self.stamp, sidecar)
+    }
+
     fn read(&self) -> Option<Chat> {
         if stamp(&self.path)? != self.stamp {
             return None;
@@ -219,6 +265,9 @@ impl Log {
         let mut c = match self.agent {
             "Gemini CLI" | "Qwen Code" | "Copilot CLI" | "CodeBuddy" | "WorkBuddy"
             | "WorkBuddy AI" | "Cursor" => google::parse(self.agent, raw, clipped)?,
+            "Cline" if self.path.file_name()?.to_str()?.ends_with(".messages.json") => {
+                cline::parse(&self.path, raw, clipped)?
+            }
             "Amp" | "Mistral Vibe" | "Cline" | "Roo Code" | "DeepSeek Harness" => {
                 ide::parse(self.agent, raw, clipped)?
             }
@@ -226,6 +275,24 @@ impl Log {
             _ => pi::parse(self.agent, raw, clipped)?,
         };
         c.clipped |= clipped;
+        if !clipped && c.status == "done" && crate::acp::native::supports(self.agent) {
+            if let Some((sid, cwd)) = addresses::address(self.agent, &self.path, raw)
+                .or_else(|| addresses_alt::address(self.agent, &self.path, raw))
+            {
+                let dir_ok = if cwd.is_empty() {
+                    c.cwd.is_empty() && crate::acp::native::uses_listed_dir(self.agent)
+                } else {
+                    (c.cwd.is_empty() || Path::new(&c.cwd) == Path::new(&cwd))
+                        && cwd.len() < 2048
+                        && Path::new(&cwd).is_absolute()
+                        && !cwd.chars().any(char::is_control)
+                };
+                if dir_ok && crate::acp::native::valid_sid(&sid) {
+                    c.native_id = Some(sid);
+                    c.cwd = cwd;
+                }
+            }
+        }
         Some(c)
     }
 }
@@ -339,7 +406,9 @@ fn latest_session(p: &Path) -> bool {
         !entries.take(128).flatten().any(|e| {
             let file = e.file_name();
             let n = file.to_str().unwrap_or("");
-            version(n).is_some_and(|k| k > v || (k == v && n.ends_with(".zstd") && !name.ends_with(".zstd")))
+            version(n).is_some_and(|k| {
+                k > v || (k == v && n.ends_with(".zstd") && !name.ends_with(".zstd"))
+            })
         })
     })
 }
@@ -377,13 +446,18 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
                 return;
             }
             if agent == "CodeWhale" {
-                let Some(name) = p.file_name().and_then(|v| v.to_str()) else { return };
-                if matches!(name, "latest.json" | "offline_queue.json") || name.ends_with(".offline_queue.json") {
+                let Some(name) = p.file_name().and_then(|v| v.to_str()) else {
+                    return;
+                };
+                if matches!(name, "latest.json" | "offline_queue.json")
+                    || name.ends_with(".offline_queue.json")
+                {
                     return;
                 }
                 // A migration can leave an older copy under ~/.deepseek.
-                if pattern.starts_with(".deepseek/") && child(home, &[".codewhale", "sessions"])
-                    .is_some_and(|dir| plain(&dir.join(name)).is_some())
+                if pattern.starts_with(".deepseek/")
+                    && child(home, &[".codewhale", "sessions"])
+                        .is_some_and(|dir| plain(&dir.join(name)).is_some())
                 {
                     return;
                 }
@@ -405,6 +479,7 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("Amp", ".local/share/amp/threads/T-*.json"),
         ("Mistral Vibe", ".vibe/logs/session/*/messages.jsonl"),
         ("Cline", ".cline/data/tasks/*/api_conversation_history.json"),
+        ("Cline", ".cline/data/sessions/*/*.messages.json"),
         ("Gemini CLI", ".gemini/tmp/*/chats/session-*.json"),
         ("Gemini CLI", ".gemini/tmp/*/chats/session-*.jsonl"),
         ("Qwen Code", ".qwen/projects/*/chats/*.jsonl"),
@@ -434,7 +509,11 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
     }
     if let Some(root) = env_path("DSH_HOME").or_else(|| child(home, &[".dsh"])) {
         add("DeepSeek Harness", &root, "sessions/*/*/session*.jsonl");
-        add("DeepSeek Harness", &root, "sessions/*/*/session*.jsonl.zstd");
+        add(
+            "DeepSeek Harness",
+            &root,
+            "sessions/*/*/session*.jsonl.zstd",
+        );
     }
     if let Some(kimi) = env_path("KIMI_CODE_HOME").or_else(|| child(home, &[".kimi-code"])) {
         add("Kimi Code", &kimi, "sessions/*/*/agents/main/wire.jsonl");
@@ -479,7 +558,7 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
 
 // Keep only compact card projections in the observer thread. Closing the
 // selected page discards the transcript. Disabling observation drops this cache.
-type Index = HashMap<String, (Stamp, Option<Value>)>;
+type Index = HashMap<String, ((Stamp, Option<Stamp>), Option<Value>)>;
 thread_local! { static CARDS: RefCell<Index> = RefCell::new(HashMap::new()); }
 
 pub(super) fn scan(now: u64) -> Vec<(String, Value)> {
@@ -492,16 +571,17 @@ pub(super) fn scan(now: u64) -> Vec<(String, Value)> {
             if !visited.insert(log.key.clone()) {
                 continue;
             }
-            if cache.get(&log.key).is_none_or(|(s, _)| *s != log.stamp) {
+            let version = log.version();
+            if cache.get(&log.key).is_none_or(|(s, _)| *s != version) {
                 let modified = timestamp(log.stamp.1);
                 let card = log
                     .read()
                     .and_then(|chat| chat.row(log.agent, &log.key, modified, now));
-                cache.insert(log.key.clone(), (log.stamp, card));
+                cache.insert(log.key.clone(), (version, card));
             }
             if let Some((_, Some(card))) = cache.get(&log.key) {
                 let mut row = card.clone();
-                row["transcriptRevision"] = json!(fingerprint(&log.stamp));
+                row["transcriptRevision"] = json!(fingerprint(&version));
                 if row["status"] == "running" && now.saturating_sub(timestamp(log.stamp.1)) >= 3600
                 {
                     row["status"] = json!("idle");
@@ -512,12 +592,84 @@ pub(super) fn scan(now: u64) -> Vec<(String, Value)> {
         }
         cache.retain(|k, _| visited.contains(k));
     });
+    // Session IDs can be repeated by copied logs and migrated profiles.
+    // Require a single binding and an installed runtime. Never probe by
+    // launching processes in the background.
+    let mut counts = HashMap::new();
+    let mut installed = HashMap::new();
+    for (_, r) in &rows {
+        if let (Some(agent), Some(sid)) = (r["agent"].as_str(), r["sessionId"].as_str()) {
+            *counts
+                .entry((agent.to_owned(), sid.to_owned()))
+                .or_insert(0usize) += 1;
+        }
+    }
+    for (_, r) in &mut rows {
+        if let (Some(agent), Some(sid)) = (r["agent"].as_str(), r["sessionId"].as_str()) {
+            if counts.get(&(agent.to_owned(), sid.to_owned())) != Some(&1)
+                || !*installed
+                    .entry(agent.to_owned())
+                    .or_insert_with(|| crate::acp::native::program(agent).is_some())
+            {
+                r.as_object_mut().unwrap().remove("sessionId");
+                r.as_object_mut().unwrap().remove("nativeRevision");
+            }
+        }
+    }
     rows.extend(hermes::scan(&home, now));
+    rows.extend(goose::scan(&home, now));
     rows
+}
+
+// Resolve an opaque source key exclusively from the same bounded discovery
+// as the UI. No path supplied by a message or the frontend is opened.
+pub(crate) fn current(
+    agent: &str,
+    key: &str,
+    sid: &str,
+    cwd: &str,
+    revision: &str,
+) -> Option<PathBuf> {
+    let home = home()?;
+    let now = timestamp(SystemTime::now());
+    let mut target = None;
+    for log in discover(&home, now)
+        .into_iter()
+        .filter(|l| l.agent == agent)
+    {
+        let Some(chat) = log.read() else { continue };
+        if chat.native_id.as_deref() != Some(sid) {
+            continue;
+        }
+        if log.key != key || target.is_some() || stamp(&log.path)? != log.stamp {
+            return None;
+        }
+        let row = chat.row(agent, key, timestamp(log.stamp.1), now)?;
+        if row["status"] != "done" || row["nativeRevision"] != revision || chat.cwd != cwd {
+            return None;
+        }
+        target = Some(log.path);
+    }
+    target
+}
+
+pub(crate) fn listed_matches(agent: &str, path: &Path, cwd: &str) -> bool {
+    addresses::listed_matches(agent, path, cwd) || addresses_alt::listed_matches(agent, path, cwd)
+}
+
+pub(crate) fn goose_unchanged(key: &str, sid: &str, cwd: &str, revision: &str) -> bool {
+    goose::unchanged(key, sid, cwd, revision)
+}
+
+pub(crate) fn hermes_unchanged(key: &str, sid: &str, cwd: &str, revision: &str) -> bool {
+    hermes::unchanged(key, sid, cwd, revision)
 }
 
 pub(super) fn history(key: &str, limit: usize) -> Option<Page> {
     let home = home()?;
+    if key.starts_with("goose:") {
+        return goose::history(&home, key, limit);
+    }
     if key.starts_with("hermes:") {
         return hermes::history(&home, key, limit);
     }

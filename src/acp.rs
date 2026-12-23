@@ -1,8 +1,10 @@
 //! ACP 1 sessions created by this client, plus explicitly selected, idle
-//! Antigravity or OpenCode sessions the original provider confirms it can restore.
+//! sessions the original provider confirms it can restore.
 //! We neither join an IDE process nor emulate its keyboard.
 mod form;
 mod restore;
+pub(crate) mod native;
+mod pi_rpc;
 use crate::bridge::{self, Action, Connection};
 pub use restore::{resolve_agy, resume_agy, resume_opencode};
 use serde_json::{json, Value};
@@ -123,7 +125,7 @@ fn find_agy() -> Option<PathBuf> {
 }
 fn js(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("js") || s.eq_ignore_ascii_case("mjs"))
+        .is_some_and(|s| s.eq_ignore_ascii_case("js") || s.eq_ignore_ascii_case("mjs") || s.eq_ignore_ascii_case("cjs"))
 }
 pub(crate) fn opencode_path() -> Option<PathBuf> {
     if let Some(name) = env::var_os("AGENTHUB_OPENCODE") {
@@ -169,21 +171,31 @@ impl Drop for Wire {
     }
 }
 impl Wire {
-    fn spawn(agent: &str, path: &Path, cwd: &Path) -> ResultA<Self> {
-        let mut cmd = if js(path) {
+    fn command(path: &Path) -> ResultA<Command> {
+        Ok(if js(path) {
             let mut cmd = Command::new(find("node").ok_or(FAIL)?);
             cmd.arg(path);
             cmd
         } else {
             Command::new(path)
-        };
+        })
+    }
+
+    fn spawn(agent: &str, path: &Path, cwd: &Path) -> ResultA<Self> {
+        let mut cmd = Self::command(path)?;
         if agent == "Antigravity" {
             cmd.arg("acp").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         } else if agent == "OpenCode" {
             cmd.arg("acp");
-        } else {
+        } else if agent == "ZCode" {
             cmd.arg("server");
+        } else {
+            cmd.args(native::arguments(agent).ok_or(FAIL)?);
         }
+        Self::start_process(cmd, cwd, true)
+    }
+
+    fn start_process(mut cmd: Command, cwd: &Path, jsonrpc: bool) -> ResultA<Self> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -230,7 +242,7 @@ impl Wire {
                     let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                         return;
                     };
-                    if msg["jsonrpc"] != "2.0" || input.send(msg).is_err() {
+                    if (jsonrpc && msg["jsonrpc"] != "2.0") || !msg.is_object() || input.send(msg).is_err() {
                         return;
                     }
                 }
@@ -436,10 +448,10 @@ fn run(
     path: &Path,
     cwd: &str,
     c: &Connection,
-    mut message: String,
+    message: String,
     target: Option<(String, restore::Lease)>,
 ) -> ResultA<()> {
-    let (w, sid, mut id, _owner) = if let Some((sid, guard)) = target {
+    let (w, sid, id, _owner) = if let Some((sid, guard)) = target {
         let (w, id) = restore::reopen(agent, &sid, path, cwd, guard.turn.as_deref())?;
         (w, sid, id, Some(guard))
     } else {
@@ -461,6 +473,12 @@ fn run(
         };
         (w, sid, 2u64, lease)
     };
+    let source = format!("{}:{sid}", agent.to_ascii_lowercase());
+    converse(agent, c, w, &sid, id, message, &source)
+}
+
+fn converse(agent: &str, c:&Connection, w:Wire, sid:&str, mut id:u64,
+            mut message:String, source:&str) -> ResultA<()> {
     if !bridge::can_receive() {
         return Err("连接已结束，消息未发送。");
     }
@@ -468,11 +486,11 @@ fn run(
         id += 1;
         bridge::update(
             &c.id,
-            json!({"sourceId":format!("{}:{sid}",agent.to_ascii_lowercase()),"status":"running","summary":"已连接，正在等待回复…","detail":"","petActivity":"thinking"}),
+            json!({"sourceId":source,"status":"running","summary":"已连接，正在等待回复…","detail":"","petActivity":"thinking"}),
         );
         w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
         bridge::chat(&c.id, "user", &message);
-        let end = received(&w, c, &sid, id, agent)?;
+        let end = received(&w, c, sid, id, agent)?;
         if matches!(end["stopReason"].as_str(), Some("cancelled" | "canceled")) {
             bridge::update(
                 &c.id,

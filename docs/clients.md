@@ -1,6 +1,6 @@
 # Windows 与 macOS 智能体接入范围
 
-AgentHub 按客户端和版本区分 **40 个来源**。其中 5 个可在满足条件时回复原会话，27 个只读本机记录，8 个通过可选钩子报告状态。地区版、桌面版和命令行版仅在表中单独列出时分别计数。
+AgentHub 按客户端、地区版和 CLI 分开统计，共 **41 个来源**。原有 5 个回复入口，本轮新增 24 个实验性入口。其余 7 个仅查看本机记录，5 个仅收状态。这里统计的是代码提供的接入路径，不代表 29 款客户端的所有版本或所有会话都能发送。
 
 ## 在弹窗中回复
 
@@ -18,9 +18,48 @@ AgentHub 按客户端和版本区分 **40 个来源**。其中 5 个可在满足
 
 AgentHub 会在 PATH、常用安装目录和 `~/.opencode/bin` 查找可执行程序，也可通过 `AGENTHUB_OPENCODE` 指定已登录的官方程序绝对路径。Windows 需指向原生 `.exe`。仅观察记录不会启动它。发送时通过标准输入连接原客户端，要求其列出并恢复同一编号和目录，不会自动新建、分叉或直接写入数据库。若最新消息已改变、任务未结束、存在子会话标记、使用额外工作目录或版本无法验证目标，请回原端处理。发送可能消耗账户额度。
 
-## 只读本机记录
+## 新增的 24 个原会话回复入口
 
-开启「本机观察」后，在对应客户端发起一次对话，等它将记录写入本机，再打开 AgentHub 会话列表。下列来源无需加装 AgentHub 插件。详情只显示能从兼容记录中提取的消息。提问、审批和续聊仍在原客户端进行。
+Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录对应客户端，打开「本机观察」，在原客户端完成一轮对话，再从 AgentHub 点开它。可回复的卡片按回车即可发送。下面 21 个来源直接使用本机记录定位会话，最后 3 个需要先配置客户端内置的事件钩子。均无需安装 AgentHub 编辑器插件。
+
+| 来源 | 本机启动方式 | 能回复的原会话 | 程序路径变量后缀 |
+| --- | --- | --- | --- |
+| Gemini CLI | `gemini --acp` | 主会话的完整编号、项目标识和 `.project_root` 一致 | GEMINI |
+| Qwen Code | `qwen --acp` | `projects` 目录下明确完成的主会话 | QWEN |
+| Cursor | `cursor-agent acp` | 原生列表中的完整编号和项目路径匹配本机记录。只有 `agent` 命令时可指定其绝对路径 | CURSOR |
+| GitHub Copilot CLI | `copilot --acp --stdio` | `session-state` 记录包含会话编号和原始项目 | COPILOT |
+| [Kimi Code](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/reference/kimi-acp.md) | `kimi acp` | 会话索引与已结束的主会话 `wire.jsonl` 一致 | KIMI |
+| [CodeBuddy](https://www.codebuddy.cn/docs/cli/acp) | `codebuddy --acp` | 项目记录与会话元数据提供相同目录 | CODEBUDDY |
+| [Qoder](https://docs.qoder.com/cli/acp) | `qoder --acp` | 国际版项目下的原会话 | QODER |
+| [Qoder CN](https://docs.qoder.cn/cli/acp) | `qodercn --acp` | 国内版独立项目目录，不跨区恢复 | QODERCN |
+| [Droid](https://docs.factory.ai/cli/droid-exec/overview) | `droid exec --output-format acp` | 带有效会话头的本地主任务 | DROID |
+| Mistral Vibe | `vibe-acp` | 旧版消息文件和 `meta.json`，要求客户端仍可按相同编号恢复 | VIBE |
+| Grok Build | `grok agent stdio` | `summary.json` 与主会话的更新记录匹配 | GROK |
+| MiMo Code | `mimo acp` | 数据库内未归档、未回滚的主任务，最新主智能体消息已正常结束 | MIMO |
+| DeepSeek Harness | `dsh --profile acp` | 有持久化记录且 ACP 能恢复的主会话 | DSH |
+| CodeWhale | `codewhale serve --acp` | 文件名和完整 UUID 一致的本地会话 | CODEWHALE |
+| Hermes | `hermes acp` | 当前配置下原本通过 ACP 建立的会话，需确认最后一轮已结束 | HERMES |
+| [Goose](https://goose-docs.ai/docs/guides/logs/) | `goose acp` | 当前配置的 `sessions.db` 中可核对的用户或 ACP 主会话 | GOOSE |
+| Cline CLI | `cline --acp` | v1 的 `sessions/<id>/<id>.messages.json` 与同目录清单匹配。旧版编辑器任务只读 | CLINE |
+| Oh My Pi | `omp acp` | 原会话文件名和会话头一致 | OMP |
+| Gajae Code | `gjc acp` | 可核对编号和最新目录的本机主分支 | GJC |
+| Pi | `pi --mode rpc` | 原路径、会话编号和空闲状态一致，仅文本，不启用工具及扩展 | PI |
+| Step Code | `step --mode rpc` | 同上，使用独立配置目录和自己的会话文件 | STEP |
+| [TRAE CLI](https://docs.trae.cn/cli_agent-client-protocol) | `traecli acp serve` | 开启 `traecli` 钩子，收到 Stop 后核对原生列表 | TRAECLI |
+| [Kiro CLI](https://kiro.dev/docs/cli/acp/) | `kiro-cli acp --agent-engine=v3 --workspace-trust=untrusted` | 开启 `kiro` 钩子，需要支持工作区信任选项的 3.9+ 版本和匹配的 V3 会话 | KIRO |
+| Devin CLI | `devin acp` | 开启 `devin` 钩子，需当前版本可列出并恢复对应的本地编号 | DEVIN |
+
+### 发送前会检查什么
+
+- 客户端从 PATH 和常用安装目录发现。可把 `AGENTHUB_` 加上表格最后一列指定程序绝对路径，例如 `AGENTHUB_GEMINI`。Windows 支持原生 exe 和能通过 Node 启动的兼容 JS 入口，不执行 cmd 或 PowerShell 包装脚本。程序和原会话需使用同一用户配置。
+- 只查看记录不会启动这些运行程序。提交时核对最新记录、原会话编号和工作目录。[ACP](https://agentclientprotocol.com/protocol/session-setup) 客户端声明支持列举时，必须找到精确匹配。部分只支持加载的版本可凭完整本机记录调用 `session/load`。Pi 和 Step Code 另核对运行程序返回的实际文件。历史回放不触发通知或审批。
+- 这批入口只对已结束、可以核验的会话开放。客户端不支持恢复、原任务忙碌、目录不匹配或本机记录已变时停止。不会改写第三方数据库、自动新建替代会话、调用最近会话或模拟键盘。网络断开后交付结果可能未知，请在原端确认后再操作。
+- 发送会启动原程序，按其当前账号、模型和权限运行，可能执行项目配置、调用工具或消耗额度。只在信任的项目使用。可交互的 ACP 请求沿用原有的单次审批和问答流程。一个项目可能同时存在多个会话，原窗口不一定实时刷新，避免两边同时发送。
+- 这些适配使用离线记录和模拟协议测试。真实客户端可能限制版本、平台、登录方式和可恢复会话范围，尤其是编辑器与命令行之间。钩子本身只发送状态，不能返回审批决定。
+
+## 查看本机记录
+
+开启「本机观察」后，在对应客户端发起一次对话，等它将记录写入本机，再打开 AgentHub 会话列表。下表是本机读取范围。**WorkBuddy、WorkBuddy AI、OpenClaw、Raft、Cindy、Roo Code、Amp** 目前仅供查看。已有记录无法确认当前可写目标时也只显示对话。
 
 | 来源 | 可读取的本机格式及限制 |
 | --- | --- |
@@ -38,13 +77,13 @@ AgentHub 会在 PATH、常用安装目录和 `~/.opencode/bin` 查找可执行�
 | DeepSeek Harness | 读取最新一代主会话的 JSONL 和默认的 Zstandard 多帧日志，支持 `DSH_HOME`。只读校验通过、解压后不超过 4 MiB 的完整记录 |
 | Hermes | 默认目录和具名配置中的 `state.db`，优先读取近期主会话 |
 
-只读来源按近 7 天筛选。MiMo Code 数据库最多展示 12 条会话。文件扫描每个来源最多选 6 个文件，合计最多 32 个。Hermes 数据库另取最多 6 条会话。单个文件超过 4 MiB 时，只尝试读取兼容 JSONL 的近期片段，要求完整文件的来源会跳过。客户端没有保存记录、改变了格式或使用未识别的自定义目录时，列表可能为空。日志中的 Token 计数可能只覆盖部分消息，不能据此判断套餐余量。
+本机记录按近 7 天筛选。MiMo Code 数据库最多展示 12 条会话。文件扫描每个来源最多选 6 个文件，合计最多 32 个。Hermes 数据库另取最多 6 条会话。单个文件超过 4 MiB 时，只尝试读取兼容 JSONL 的近期片段，要求完整文件的来源会跳过。客户端没有保存记录、改变了格式或使用未识别的自定义目录时，列表可能为空。日志中的 Token 计数可能只覆盖部分消息，不能据此判断套餐余量。
 
 接入方式参考 [Magpie 的会话读取说明](https://github.com/yetone/magpie/blob/main/docs/subsystems/gateway-sessions.md)、[Vibe Island](https://vibeisland.app/) 与 [CodeIsland](https://github.com/wxtsky/CodeIsland) 的客户端清单。各项目的统计口径、接入条件和可写操作不同。
 
-## 仅接收状态
+## 通过内置钩子接收状态
 
-按[免插件钩子设置与移除](agent-hooks.md)选择需要的客户端，先预览配置，确认后应用并重启客户端。钩子仅接收配置生效后的事件，不提取对话正文或用量。收到待处理提醒后，请在原窗口处理。
+按[免插件钩子设置与移除](agent-hooks.md)选择需要的客户端，先预览配置，确认后应用并重启客户端。钩子仅接收配置生效后的事件，不提取对话正文或用量。收到待处理提醒后，请在原窗口处理。TRAE 国际版、TRAE 国内版、QoderWork、QwenWork 和 iFlow CLI 目前只接收状态。其余三款 CLI 的原会话回复由上表的独立连接处理。
 
 | 来源 | 提交与停止事件 | 待处理提醒 |
 | --- | --- | --- |

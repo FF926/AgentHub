@@ -237,7 +237,7 @@ impl Hub {
         }
         let old = self.items.iter().find(|(_, e)| {
             e.sender.is_none()
-                && e.key.is_none()
+                && (e.key.is_none() || e.key.as_deref() == Some(key))
                 && e.row["agent"] == agent
                 && e.row["sourceId"] == event["sourceId"]
                 && e.row["hookAt"].is_u64()
@@ -252,7 +252,11 @@ impl Hub {
             }
             id.clone()
         } else {
-            self.prune(false, 47);
+            if key.starts_with("hooks-") && self.watch.is_some() && crate::acp::native::supports(agent) {
+                self.prune(true, 148);
+            } else {
+                self.prune(false, 47);
+            }
             self.token()
         };
         let mut row = empty(&id);
@@ -264,6 +268,18 @@ impl Hub {
         );
         merge(&mut row, event, String::new(), true);
         row["hookAt"] = json!(at);
+        // Hooks are still one-way. A fresh Stop is a candidate for a
+        // separate, user-initiated ACP connection, never a hook response.
+        let observed = key.starts_with("hooks-") && self.watch.is_some()
+            && crate::acp::native::supports(agent);
+        if observed && status(event) == "done" && event["sessionId"].is_string() {
+            row["nativeRevision"] = json!(self.token());
+            if route(&row) == "resume" {
+                set_route(&mut row, "resume", self.token());
+                row["detail"] = json!("");
+                row["summary"] = json!("本轮已停止，发送时核对原会话");
+            }
+        }
         if event["inputSignal"] == true && status(event) == "stale" {
             // A typed prompt from a read-only hook is a notice, not a
             // response channel. The underlying card remains dismissible.
@@ -276,7 +292,7 @@ impl Hub {
             id,
             Entry {
                 row,
-                key: None,
+                key: observed.then(|| key.to_owned()),
                 sender: None,
             },
         );

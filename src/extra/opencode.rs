@@ -5,8 +5,8 @@ use super::{locations, valid_id, Db};
 use serde_json::{json, Value};
 use std::path::Path;
 
-fn open() -> Option<Db> {
-    let (_, path) = locations().into_iter().find(|r| r.0 == "OpenCode")?;
+fn open(agent: &str) -> Option<Db> {
+    let (_, path) = locations().into_iter().find(|r| r.0 == agent)?;
     Db::open(&path)
 }
 
@@ -55,6 +55,7 @@ fn finished(db: &Db, sid: &str, cwd: &str) -> Option<String> {
 }
 
 pub(super) fn offer(rows: &mut [(String, Value)]) {
+    offer_mimo(rows);
     let mut candidates = rows
         .iter_mut()
         .filter(|(key, r)| {
@@ -64,7 +65,7 @@ pub(super) fn offer(rows: &mut [(String, Value)]) {
     if candidates.peek().is_none() || crate::acp::opencode_path().is_none() {
         return;
     }
-    let Some(db) = open() else { return };
+    let Some(db) = open("OpenCode") else { return };
     for (key, row) in candidates {
         let Some(sid) = key.strip_prefix("opencode:") else {
             continue;
@@ -77,7 +78,73 @@ pub(super) fn offer(rows: &mut [(String, Value)]) {
     }
 }
 pub(crate) fn unchanged(sid: &str, cwd: &str, expected: &str) -> bool {
-    open().and_then(|db| finished(&db, sid, cwd)).as_deref() == Some(expected)
+    open("OpenCode")
+        .and_then(|db| finished(&db, sid, cwd))
+        .as_deref()
+        == Some(expected)
+}
+
+// MiMo stores tool subagents in the same session. Its default native
+// channel is the main agent only, even when a worker wrote a later row.
+fn mimo_turn(db: &Db, sid: &str, cwd: &str) -> Option<String> {
+    if !valid_id(sid) || !Path::new(cwd).is_absolute() {
+        return None;
+    }
+    let sql = "SELECT s.directory,m.id,json_extract(m.data,'$.role'),m.data
+        FROM session s JOIN message m ON m.session_id=s.id
+        WHERE s.id=?1 AND s.parent_id IS NULL AND s.time_archived IS NULL
+          AND s.revert IS NULL AND m.agent_id='main'
+        ORDER BY m.time_created DESC,m.id DESC LIMIT 1";
+    let mut id = None;
+    db.for_session(sql, sid, |r| {
+        if Path::new(r.text(0)) != Path::new(cwd)
+            || r.text(2) != "assistant"
+            || !valid_id(r.text(1))
+        {
+            return;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(r.text(3)) else {
+            return;
+        };
+        if msg["error"].is_null()
+            && msg["finish"] == "stop"
+            && msg["time"]["completed"].as_u64().is_some_and(|t| t > 0)
+        {
+            id = Some(r.text(1).to_owned());
+        }
+    })?;
+    id
+}
+
+pub(super) fn offer_mimo(rows: &mut [(String, Value)]) {
+    if !rows
+        .iter()
+        .any(|(_, r)| r["agent"] == "MiMo Code" && r["status"] == "done")
+        || crate::acp::native::program("MiMo Code").is_none()
+    {
+        return;
+    }
+    let Some(db) = open("MiMo Code") else { return };
+    for (key, row) in rows {
+        let Some(sid) = key.strip_prefix("mimocode:") else {
+            continue;
+        };
+        if row["status"] != "done" {
+            continue;
+        }
+        if let Some(turn) = mimo_turn(&db, sid, row["cwd"].as_str().unwrap_or_default()) {
+            row["sessionId"] = json!(sid);
+            row["nativeRevision"] = json!(turn);
+            row["detail"] = json!("");
+        }
+    }
+}
+
+pub(crate) fn mimo_unchanged(sid: &str, cwd: &str, expected: &str) -> bool {
+    open("MiMo Code")
+        .and_then(|db| mimo_turn(&db, sid, cwd))
+        .as_deref()
+        == Some(expected)
 }
 
 #[cfg(test)]

@@ -62,7 +62,7 @@ fn check_log(session: &str) -> ResultA<()> {
     Ok(())
 }
 
-fn local_dir(dir: &str) -> ResultA<&Path> {
+pub(super) fn local_dir(dir: &str) -> ResultA<&Path> {
     let p = Path::new(dir);
     if !p.is_absolute()
         || dir.len() > 4096
@@ -160,7 +160,7 @@ pub(super) fn initialize(w: &Wire, deadline: Instant) -> ResultA<Value> {
     Ok(response["agentCapabilities"].take())
 }
 
-fn restore_method(caps: &Value) -> ResultA<&'static str> {
+pub(super) fn restore_method(caps: &Value) -> ResultA<&'static str> {
     let feature = &caps["sessionCapabilities"];
     if !feature["list"].is_object() {
         return Err(UNSUPPORTED);
@@ -174,7 +174,7 @@ fn restore_method(caps: &Value) -> ResultA<&'static str> {
     }
 }
 
-fn directory(page: &Value, session: &str) -> ResultA<Option<String>> {
+pub(super) fn directory(page: &Value, session: &str) -> ResultA<Option<String>> {
     let entries = page["sessions"].as_array().ok_or(FAIL)?;
     let mut matching = entries.iter().filter(|v| v["sessionId"] == session);
     let Some(item) = matching.next() else {
@@ -254,7 +254,7 @@ pub fn resolve_agy(session: &str) -> Result<String, String> {
     Ok(listed("Antigravity", session, &path)?.dir)
 }
 
-fn validate(result: &Value, session: &str, cwd: &str) -> ResultA<()> {
+pub(super) fn validate(result: &Value, session: &str, cwd: &str) -> ResultA<()> {
     if result.get("sessionId").is_some_and(|v| v != session)
         || result.get("cwd").is_some_and(|v| v != cwd)
         || result["locked"] == true

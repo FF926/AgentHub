@@ -1,7 +1,7 @@
 //! Local sessions keep only a bounded title and last user prompt for list
 //! cards. The full selected transcript is read separately, on demand.
 mod antigravity;
-mod clients;
+pub(crate) mod clients;
 mod dialogue;
 pub(crate) mod opencode;
 mod workspace;
