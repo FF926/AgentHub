@@ -338,6 +338,8 @@ struct PanelPresentation: ViewModifier {
             guard let self, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
             let editor = self.panel.firstResponder as? NSTextView
             guard editor?.hasMarkedText() != true else { return false }
+            if let editor, editor.isEditable, event.keyCode == 36 || event.keyCode == 76,
+               self.hub.replyReturn(editor.string, repeated: event.isARepeat) { return true }
             if self.motion.moving && editor?.isEditable != true { return true }
             let number = Int(event.charactersIgnoringModifiers ?? "")
             return self.hub.interactionKey(code: event.keyCode, number: number,

@@ -235,7 +235,7 @@ private func signalChange() { changes.add(data: 1) }
                 try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
             }
             let ready = try sample()
-            guard ready.originalDesktop, ready.editable, ready.needsConfirmation,
+            guard ready.originalDesktop, ready.editable, ready.continuationRoute,
                   !ready.project.isEmpty, ready.title?.isEmpty == false, !ready.promptPreview.isEmpty else { throw fail }
             fields["request"] = "next"
             fields["delivery"] = "pending"
@@ -260,7 +260,7 @@ private func signalChange() { changes.add(data: 1) }
         let interactive = try JSONDecoder().decode(Session.self, from: encoded)
         guard interactive.interactive, !interactive.originalDesktop,
               interactive.canSkipQuestion, interactive.skipExplanation == "全部跳过将拒绝本次提问。",
-              interactive.editable, !interactive.needsConfirmation else { throw fail }
+              interactive.editable, !interactive.continuationRoute else { throw fail }
         fields["detail"] = interactive.summary + "\n可多选" + interactive.options.indices.map {
             "\n" + interactive.options[$0] + "  " + interactive.explanation($0)
         }.joined()

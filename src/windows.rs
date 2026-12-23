@@ -78,6 +78,8 @@ const QUOTA_EXPIRY: usize = 44;
 static PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
  static EDIT_LINES:Cell<i32>=const{Cell::new(1)};
+ static EDIT_REVISION: Cell<u64> = const { Cell::new(0) };
+ static COMPOSING: Cell<bool> = const { Cell::new(false) };
  static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static PET_VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static TASKBAR:Cell<u32>=const{Cell::new(0)};
@@ -212,6 +214,7 @@ struct App {
     reading: bool,
     feedback: Option<Feedback>,
     awaiting: HashMap<String, String>,
+    checked_send: Option<CheckedSend>,
     delta: i32,
     font: HFONT,
     dpi: i32,
@@ -323,6 +326,19 @@ fn is_pet(hwnd: HWND) -> bool {
 
 // No borrowed App in a Win32 callback. Modal folder pickers, tray menus and
 // standard EDIT controls can dispatch nested synchronous messages.
+// IME start/end are often sent synchronously to the edit control. The
+// message pump alone cannot reliably tell a candidate selection from Send.
+unsafe extern "system" fn reply_edit(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_IME_STARTCOMPOSITION => COMPOSING.set(true),
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => COMPOSING.set(false),
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let pet = is_pet(hwnd);
     match msg {
@@ -334,6 +350,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_COMMAND if !pet && w & 0xffff == 11 && (w >> 16) == 0x0300 && l != 0 => {
+            EDIT_REVISION.set(EDIT_REVISION.get().wrapping_add(1));
             // EN_CHANGE may be delivered during refresh. Defer geometry changes.
             let lines = edit_lines(l as HWND);
             if EDIT_LINES.replace(lines) != lines {
@@ -530,7 +547,8 @@ impl App {
             } else {
                 false
             };
-            let clear = acknowledged || new["relay"] == "delivered";
+            let clear = acknowledged || (new["relay"] == "delivered"
+                && (old["relay"] != "delivered" || old["request"] != new["request"]));
             if self.page == old_page {
                 self.page = next.clone();
                 if self.bound.as_ref() == Some(&old_page) {
@@ -551,8 +569,40 @@ impl App {
                 .iter()
                 .any(|row| row["id"] == id.as_str() && row["sourceId"] == source.as_str())
         });
+        self.finish_checked_send(&before);
         before
     }
+
+    unsafe fn finish_checked_send(&mut self, before: &Value) {
+        let Some(mut send) = self.checked_send.take() else { return };
+        let Page::Detail(key) = &self.page else { return };
+        if !self.expanded || self.hidden || self.demo() || !self.watching()
+            || self.bound.as_ref() != Some(&self.page) || COMPOSING.get()
+        { return; }
+        let Some(previous) = resolve(before, &send.key) else { return };
+        let Some(row) = resolve(&self.snapshot, key) else { return };
+        if !send.matches(previous, row, &read_text(self.input), EDIT_REVISION.get()) {
+            return;
+        }
+        if matches!(s(row, "relay"), "verifying" | "agyChecking") {
+            // Only attach to the first verification. Do not follow a retry.
+            if matches!(s(previous, "relay"), "verifying" | "agyChecking")
+                && send.key != *key { return; }
+            send.key = key.clone();
+            self.checked_send = Some(send);
+            return;
+        }
+        let Some(cmd) = send.command(row) else { return };
+        let native = row["relay"] == "enqueue";
+        if self.operation(cmd) {
+            if !native {
+                self.bound = None;
+                self.drafts.remove(&self.page);
+            }
+            self.finish_submission();
+        }
+    }
+
     unsafe fn update(&mut self, conditional: bool) {
         PENDING.store(false, Ordering::Release);
         let before =
@@ -595,11 +645,21 @@ impl App {
             self.settled.clear();
         }
         let snapshot=&self.snapshot;
+        // Rotation by a read-only identity check must not lose a completion.
+        for (_, alert, _) in &mut self.settled {
+            if resolve(snapshot, &alert.key).is_none() {
+                if let Some(old) = resolve(before, &alert.key) {
+                    if let Some(row) = sessions(snapshot).iter().find(|r| follows_thread(old, r)) {
+                        alert.key = target(row);
+                    }
+                }
+            }
+        }
         self.settled.retain(|(_,a,_)| stable_done(snapshot,&a.key));
         let immediate=event.filter(|a|a.waiting || stable_done(snapshot,&a.key));
         if let Some(done @ Alert {waiting:false,..})=immediate {
             self.settled.retain(|(_,a,_)|a.key.id!=done.key.id);
-            self.settled.push((std::time::Instant::now()+std::time::Duration::from_millis(1500),done,submitted));
+            self.settled.push((std::time::Instant::now()+std::time::Duration::from_millis(400),done,false));
             if self.settled.len()==1 && SetTimer(self.hwnd,SETTLE_DONE,100,None)==0 {
                 let (_,a,_)=self.settled.pop().unwrap();
                 self.present_alert(before,submitted,Some(a));
@@ -647,7 +707,8 @@ impl App {
                 .get(&self.page)
                 .is_some_and(|text| !text.is_empty())
         };
-        let busy = self.press.is_some() || self.reading || self.choice.is_some() || draft;
+        let busy = self.press.is_some() || self.reading || self.choice.is_some() || draft
+            || COMPOSING.get() || self.checked_send.is_some();
         // Keep the currently displayed conversation up to date even with
         // notifications disabled. A preview can turn into a real form after
         // the host delivers its request token. Never redirect an open draft.
@@ -665,12 +726,18 @@ impl App {
                 }
             }
         }
-        let mut popup_allowed = !submitted
-            && !busy
-            && !self.hidden
-            && self.error.is_empty()
-            && (!self.expanded || self.page == Page::Tasks || resolved);
-        if resolved && popup_allowed && !self.quiet && auto_open(&self.snapshot, true) {
+        // Open real replies directly, but do not interrupt an active editor,
+        // a decision in progress, or a settings page.
+        let passive = match &self.page {
+            Page::Tasks => true,
+            Page::Detail(k) => !resolve(&self.snapshot, k).is_some_and(waiting_notice)
+                && GetFocus() != self.input,
+            _ => false,
+        };
+        let mut popup_allowed = !busy && !self.hidden
+            && (!self.expanded || self.error.is_empty() && (passive || resolved));
+        if resolved && !submitted && event.is_none() && popup_allowed
+            && !self.quiet && auto_open(&self.snapshot, true) {
             if let Some(next) = prompt_queue(&self.snapshot).into_iter().next() {
                 self.navigate(Page::Detail(next), false);
                 popup_allowed = false;
@@ -689,7 +756,9 @@ impl App {
             return;
         }
         if event.popup && popup_allowed {
+            self.error.clear();
             self.navigate(Page::Detail(event.key.clone()), false);
+            self.check_open_thread(&event.key);
             let ms = self.timing_ms(Slider::Dismiss);
             if !event.waiting && ms > 0 {
                 self.dismiss_at = Some((
@@ -735,6 +804,7 @@ impl App {
         }
     }
     unsafe fn fold(&mut self) {
+        self.checked_send = None;
         self.save_draft();
         self.cancel_exit();
         self.dismiss_at = None;
@@ -757,6 +827,7 @@ impl App {
         self.navigate(p, true);
     }
     unsafe fn navigate(&mut self, p: Page, focus: bool) {
+        self.checked_send = None;
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
         self.save_draft();
@@ -1045,7 +1116,7 @@ impl App {
             && read_text(self.detail) == text
     }
     unsafe fn send(&mut self, p: Page) {
-        if self.page != p {
+        if self.page != p || !self.expanded || self.hidden || COMPOSING.get() {
             return;
         }
         let typed = if self.bound.as_ref() == Some(&p) {
@@ -1087,17 +1158,18 @@ impl App {
                     self.error = "请重新核对完整请求。".into();
                     return;
                 }
-                if matches!(
-                    s(t, "relay"),
-                    "verify"
-                        | "verifying"
-                        | "sending"
-                        | "delivered"
-                        | "agyCheck"
-                        | "agyChecking"
-                        | "agyUnsupported"
-                ) {
-                    self.error = "请先确认连接状态，再手动发送。".into();
+                if verify_command(t).is_some() || matches!(s(t, "relay"), "verifying" | "agyChecking") {
+                    if self.demo() { return; }
+                    let intent = CheckedSend::new(t, typed, EDIT_REVISION.get());
+                    if let Some(cmd) = verify_command(t) {
+                        if !self.operation(cmd) { return; }
+                    } else if !matches!(s(t, "relay"), "verifying" | "agyChecking") {
+                        return;
+                    }
+                    self.checked_send = intent;
+                    return;
+                }
+                if matches!(s(t, "relay"), "sending" | "agyUnsupported") {
                     return;
                 }
                 let text = if t["status"] == "question" {
@@ -1109,57 +1181,11 @@ impl App {
                     self.error = "请填写回复或选择有效选项。".into();
                     return;
                 };
-                if matches!(s(t, "relay"), "desktop" | "zHook") {
-                    let info = if t["relay"] == "zHook" {
-                        "仅在当前轮结束时交给 ZCode，交接前可取消。本轮开始 30 分钟后失效。"
-                    } else if t["delivery"] == "unknown" {
-                        "上条消息未收到回执，可能已经送达。请先检查原窗口，避免重复发送。"
-                    } else if t["agent"] == "ZCode" {
-                        "通过本机 ZCode 扩展发送。正在处理其他消息时会由 ZCode 排队。"
-                    } else {
-                        "通过 Antigravity App 的本机扩展发送到这条对话。"
-                    };
-                    let preview: String = text.chars().take(140).collect();
-                    let tail = if preview.len() < text.len() {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    let prompt=format!(
-                      "{} · {}\r\n{}\r\n会话 {}\r\n\r\n{info}\r\n\r\n你的消息\r\n{preview}{tail}\r\n\r\n可能消耗账户额度。确认发送至原会话？",
-                      s(t,"agent"),s(t,"project"),headline(t),s(t,"sessionId")
-                    );
-                    if !confirm(self.hwnd, &prompt) {
-                        return;
-                    }
-                } else if matches!(s(t, "relay"), "resume" | "queue" | "enqueue" | "agyResume") {
-                    let timing = if t["relay"] == "agyResume" {
-                        "将通过 agy 继续此 CLI 会话。请先确认原客户端已停止执行。"
-                    } else if t["relay"] == "enqueue" {
-                        "提交至原客户端队列，使用原会话的权限。已提交的消息退出后仍然保留。"
-                    } else if t["relay"] == "queue" {
-                        "本轮正常结束后自动续聊。排队 30 分钟后过期，关闭观察或退出将取消。"
-                    } else {
-                        "将恢复这条历史会话，请确认原窗口已停止操作。"
-                    };
-                    let session = if s(t, "sessionId").is_empty() {
-                        s(t, "sourceId")
-                    } else {
-                        s(t, "sessionId")
-                    };
-                    let prompt=format!(
-                        "{} · {}\r\n{}\r\n\r\n{timing}\r\n\r\n发送消息可能消耗账户额度。请确认项目和会话无误。继续吗？",
-                        s(t,"agent"), if session.is_empty(){s(t,"id")}else{session}, s(t,"cwd")
-                    );
-                    if !confirm(self.hwnd, &prompt) {
-                        return;
-                    }
-                }
                 req
             }
             _ => return,
         };
-        let native = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v|v["relay"]=="enqueue"));
+        let native = matches!(&p, Page::Detail(key) if resolve(&self.snapshot,key).is_some_and(|v|matches!(s(v, "relay"), "enqueue" | "delivered")));
         if self.operation(cmd) {
             if let Page::Detail(key) = &p {
                 if let Some(t) =
@@ -1250,11 +1276,20 @@ impl App {
     unsafe fn in_preferences(&self)->bool {
         !self.prefs.hwnd.is_null() && GetForegroundWindow()==self.prefs.hwnd
     }
+    // Manual and automatic opens use the same read-only preparation path.
+    fn check_open_thread(&mut self, key: &Target) {
+        if self.demo() || provider(&self.snapshot, "Codex")["canStart"] != true { return; }
+        let request = resolve(&self.snapshot, key)
+            .filter(|t| t["agent"] == "Codex" && !pending(t) && s(t, "verifyError").is_empty())
+            .and_then(verify_command);
+        if let Some(req) = request { self.operation(req); }
+    }
+
     unsafe fn act(&mut self, c: Cmd) {
         if c==Cmd::Settings && !self.prefs.smoke {self.show_settings();return}
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
-        // Check here too. Ctrl+Enter, queued key events and stale mouse
+        // Check here too. Enter, queued key events and stale mouse
         // captures must obey the same guard as a fresh hit on a button.
         let submitting = matches!(
             &c,
@@ -1311,21 +1346,8 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Open(key) => {
-                let auto = resolve(&self.snapshot, &key).and_then(|t| {
-                    if self.demo()
-                        || external_agy(t)
-                        || !s(t, "verifyError").is_empty()
-                        || provider(&self.snapshot, "Codex")["canStart"] != true
-                    {
-                        None
-                    } else {
-                        verify_command(t)
-                    }
-                });
-                self.page(Page::Detail(key));
-                if let Some(req) = auto {
-                    self.operation(req);
-                }
+                self.page(Page::Detail(key.clone()));
+                self.check_open_thread(&key);
             }
             Cmd::Jump(link) => {
                 let request = navigation_request(&self.snapshot, &link);
@@ -1952,7 +1974,7 @@ impl App {
         self.dock = prev;
         let original = self.snapshot["notifications"].clone();
         if keys.map(|key| original[key].as_bool())
-            != [true, true, true, false, true, true, true, false].map(Some)
+            != [true, true, true, true, true, true, true, false].map(Some)
         {
             return crate::windows::smoke_failure();
         }
@@ -2851,6 +2873,7 @@ impl App {
             {
                 if let Some(link) =
                     notification_link(&self.snapshot, &key, self.balloon_native.as_ref())
+                        .filter(|_| resolve(&self.snapshot, &key).is_some_and(|t| t["nativePending"] == true))
                 {
                     self.act(Cmd::Jump(link));
                     return;
@@ -3242,22 +3265,27 @@ impl App {
             self.act(Cmd::Refresh(None));
             return true;
         }
-        if m.hwnd == self.input && key == VK_RETURN && ctrl {
-            if m.lParam & (1 << 30) == 0 {
+        if m.hwnd == self.input && key == VK_RETURN {
+            if COMPOSING.get() || GetKeyState(VK_SHIFT as i32) < 0
+                || GetKeyState(VK_MENU as i32) < 0 {
+                return false;
+            }
+            if m.lParam & (1 << 30) == 0 && self.expanded && !self.hidden
+                && self.bound.as_ref() == Some(&self.page)
+            {
                 if let Page::Detail(k) = &self.page {
-                    if let Some(t) = resolve(&self.snapshot, k) {
-                        if matches!(s(t, "relay"), "verify" | "agyCheck") {
-                            self.act(Cmd::Verify(k.clone()));
-                            return true;
-                        }
-                        if local_composer(t) && !can_edit(t) {
-                            self.error = "原会话未连接。草稿已保留，可复制到原窗口。".into();
-                            self.refresh();
-                            return true;
-                        }
+                    let Some(t) = resolve(&self.snapshot, k) else { return true };
+                    if t["status"] == "approval" { return true; }
+                    if local_composer(t) && !can_edit(t)
+                        && !matches!(s(t, "relay"), "agyCheck" | "agyChecking") {
+                        self.error = "原会话未连接。草稿已保留，可复制到原窗口。".into();
+                        self.refresh();
+                        return true;
                     }
                 }
-                self.act(Cmd::Send(self.page.clone()))
+                if GetWindowTextLengthW(self.input) > 0 || self.choice.is_some() {
+                    self.act(Cmd::Send(self.page.clone()));
+                }
             }
             return true;
         }
@@ -3615,6 +3643,9 @@ unsafe fn create(smoke: bool) -> Option<App> {
     if input.is_null() || detail.is_null() || chat.hwnd.is_null() {
         return None;
     }
+    if SetWindowSubclass(input, Some(reply_edit), 1, 0) == 0 {
+        return None;
+    }
     SendMessageW(input, EM_SETLIMITTEXT, 32768, 0);
     SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
     let snapshot = agenthub::request(json!({"op":"snapshot"}));
@@ -3632,6 +3663,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         reading: false,
         feedback: None,
         awaiting: HashMap::new(),
+        checked_send: None,
         delta: 0,
         font: null_mut(),
         dpi: 0,

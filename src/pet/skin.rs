@@ -135,7 +135,7 @@ impl Notifications {
         popup: true,
         sound: true,
         popup_waiting: true,
-        popup_done: false,
+        popup_done: true,
         show_counts: true,
         show_usage: false,
         island: true,
@@ -180,6 +180,10 @@ struct Settings {
     display: DisplayOptions,
     #[serde(default)]
     notifications: Notifications,
+    // Older profiles wrote popupDone=false even when the user never touched
+    // notifications. Apply the new direct-reply default once per profile.
+    #[serde(default)]
+    reply_popup_version: u8,
     version: u8,
     theme: Theme,
     mode: Mode,
@@ -189,12 +193,22 @@ struct Settings {
 impl Settings {
     const DEFAULT: Self = Self {
         notifications: Notifications::DEFAULT,
+        reply_popup_version: 1,
         display: DisplayOptions::DEFAULT,
         version: 1,
         theme: Theme::Classic,
         mode: Mode::Auto,
         custom: None,
     };
+
+    fn migrate_reply_popup(&mut self) {
+        if self.reply_popup_version == 0 {
+            if self.notifications.popup && self.notifications.popup_waiting {
+                self.notifications.popup_done = true;
+            }
+            self.reply_popup_version = 1;
+        }
+    }
 
     fn palette(&self) -> Result<Skin, &'static str> {
         if self.version != 1 {
@@ -355,9 +369,10 @@ fn load_once(loaded: &mut bool) {
     }
     *loaded = true;
     let Ok(path) = preferences() else { return };
-    let Ok(p) = read_object::<Settings>(&path) else {
+    let Ok(mut p) = read_object::<Settings>(&path) else {
         return;
     };
+    p.migrate_reply_popup();
     let Ok(palette) = p.palette() else { return };
     let mut s = state();
     if s.before_demo.is_some() {
@@ -568,6 +583,28 @@ fn read_object<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_reply_defaults_preserve_muted_profiles_and_new_opt_outs() {
+        let mut data = json!(Settings::DEFAULT);
+        assert_eq!(data["notifications"]["popupDone"], true);
+        data.as_object_mut().unwrap().remove("reply_popup_version");
+        data["notifications"]["popupDone"] = json!(false);
+        let mut old: Settings = serde_json::from_value(data.clone()).unwrap();
+        old.migrate_reply_popup();
+        assert!(old.notifications.popup_done);
+        old.notifications.popup_done = false;
+        let mut saved: Settings = serde_json::from_value(json!(old)).unwrap();
+        saved.migrate_reply_popup();
+        assert!(!saved.notifications.popup_done);
+        for toggle in ["popup", "popupWaiting"] {
+            data["notifications"][toggle] = json!(false);
+            let mut muted: Settings = serde_json::from_value(data.clone()).unwrap();
+            muted.migrate_reply_popup();
+            assert!(!muted.notifications.popup_done);
+            data["notifications"][toggle] = json!(true);
+        }
+    }
     const MINT: &str = include_str!("../../examples/otter-mint.json");
     const APRICOT: &str = include_str!("../../examples/otter-apricot.json");
 

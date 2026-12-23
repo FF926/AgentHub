@@ -52,7 +52,7 @@ enum NoticeChecks {
         values["canText"] = true
         let supplement = try sample()
         values["sessionId"] = "other-session"
-        guard supplement.editable, supplement.needsConfirmation,
+        guard supplement.editable, supplement.continuationRoute,
               try !sample().editable else { throw fail }
         values["sessionId"] = "session-for-notice-test"
         values["request"] = "queued-token"
@@ -64,6 +64,36 @@ enum NoticeChecks {
               queuedSupplement.follows(supplement) else { throw fail }
         values["sourceId"] = "zcode:other-session"
         guard try !sample().follows(queuedSupplement) else { throw fail }
+        // Verified targeting follows a nonce change on this exact turn only.
+        values = initialRow
+        values["agent"] = "Codex"
+        values["sourceId"] = "codex:session-a"
+        values["sessionId"] = "session-a"
+        values["cwd"] = "/tmp/codex"
+        values["turnId"] = "turn-a"
+        values["relay"] = "verifying"
+        values["readonly"] = true
+        let checking = try sample()
+        values["request"] = "codex-verified"
+        values["relay"] = "enqueue"
+        values["verifiedTurn"] = "turn-a"
+        values["verified"] = true
+        values["canReply"] = true
+        values["canText"] = true
+        values["readonly"] = false
+        values["verifyError"] = ""
+        let writer = try sample()
+        guard checking.checkingReply, !checking.editable, writer.acceptsVerifiedReply(from: checking),
+              writer.panelIdentity == checking.panelIdentity else { throw fail }
+        values["request"] = "codex-followup"
+        values["relay"] = "delivered"
+        let received = try sample()
+        guard received.editable, received.follows(writer) else { throw fail }
+        values["verifiedTurn"] = "turn-b"
+        guard try !sample().acceptsVerifiedReply(from: checking) else { throw fail }
+        values["verifiedTurn"] = "turn-a"
+        values["sourceId"] = "codex:session-b"
+        guard try !sample().acceptsVerifiedReply(from: checking) else { throw fail }
         values = initialRow
         values["status"] = "question"
         values["request"] = ""
@@ -227,6 +257,7 @@ enum NoticeChecks {
         opt.sound = false
         let automatic = HubState(muted: false)
         automatic.playNotice = { tones.append($0) }
+        automatic.open(.detail(working.key), automatic: true)
         automatic.receive(baseline, alert: false)
         var automaticFinish: (() -> Void)?
         automatic.scheduleCompletion = { automaticFinish = $0 }
@@ -240,7 +271,10 @@ enum NoticeChecks {
         compact.receive(baseline, alert: false)
         var compactFinish: (() -> Void)?
         compact.scheduleCompletion = { compactFinish = $0 }
-        compact.receive(feed(done, seq: 3, events: [completion]), alert: true)
+        var bannerOnly = NotificationOptions()
+        guard bannerOnly.popupDone else { throw fail }
+        bannerOnly.popupDone = false
+        compact.receive(feed(done, seq: 3, events: [completion], bannerOnly), alert: true)
         guard let compactFinish else { throw fail }
         compactFinish()
         guard !compact.expanded, compact.compact == completion else { throw fail }

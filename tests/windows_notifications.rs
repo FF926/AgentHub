@@ -128,7 +128,7 @@ fn direct_reads_settings_and_mute_never_replay_notifications() {
     assert!(inbox.latest_unread(&complete).is_none());
     let another = frame(3, "done", &done);
     let default = inbox.observe(&another, false).unwrap();
-    assert!(default.sound && !default.popup && !default.waiting);
+    assert!(default.sound && default.popup && !default.waiting);
     complete = frame(4, "done", &done);
     complete["notifications"] = json!({"popupDone":true});
     let popup = inbox.observe(&complete, false).unwrap();

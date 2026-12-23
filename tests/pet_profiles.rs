@@ -229,7 +229,7 @@ fn notification_settings_survive_restart_and_do_not_change_the_skin() {
     let original = snapshot(&mut hub);
     assert_eq!(
         original["notifications"],
-        json!({"effect":"breathe","banner":true,"popup":true,"sound":true,"popupWaiting":true,"popupDone":false,"showCounts":true,"showUsage":false,"island":true})
+        json!({"effect":"breathe","banner":true,"popup":true,"sound":true,"popupWaiting":true,"popupDone":true,"showCounts":true,"showUsage":false,"island":true})
     );
     assert_eq!(original["alerts"], json!([]));
     let mut expected = original["notifications"].clone();

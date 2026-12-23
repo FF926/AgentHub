@@ -2,6 +2,7 @@
 """Isolated native Codex hook + simulated shared control socket, no user profile or model."""
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -28,7 +29,8 @@ def read_rpc(file):
     return json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(file.read(size))))
 
 
-def mock_control(listener, call, wait, root):
+@contextmanager
+def mock_rpc(listener):
     sock, _ = listener.accept()
     with sock, sock.makefile("rb") as file:
         sock.settimeout(10)
@@ -55,6 +57,72 @@ def mock_control(listener, call, wait, root):
 
         reply("initialize", dict(userAgent="codex test"))
         assert read_rpc(file)["method"] == "initialized"
+        yield file, emit, reply
+
+
+def check_steering(listener, call, root):
+    sid = "019ba000-0000-7000-8888-afaafbfcfdd3"
+    turn = "019ba000-0000-7000-8888-afaafbfcfdd4"
+    logs = root / "sessions" / time.strftime("%Y/%m/%d")
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / f"rollout-2026-12-22T12-00-00-{sid}.jsonl"
+    events = [
+        dict(type="session_meta", payload=dict(id=sid, cwd=str(root))),
+        dict(type="event_msg", payload=dict(type="task_started", turn_id=turn)),
+        dict(type="event_msg", payload=dict(type="item_completed", thread_id=sid, turn_id=turn,
+             item=dict(type="UserMessage", content=[dict(type="text", text="本轮问题")]))),
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in events))
+
+    def observed(phase):
+        until = time.monotonic() + 9
+        state = "missing"
+        while time.monotonic() < until:
+            for row in call("snapshot")["sessions"]:
+                if row.get("sourceId") == "codex:" + sid:
+                    state = row.get("relay"), row.get("verifyError")
+                    if row.get("relay") == phase:
+                        return row
+            time.sleep(.03)
+        raise TimeoutError((phase, state))
+
+    def active(reply):
+        meta = dict(id=sid, cwd=str(root), source="appServer", ephemeral=False,
+                    status=dict(type="active", activeFlags=[]))
+        assert reply("thread/read", dict(thread=meta))["threadId"] == sid
+        page = reply("thread/turns/list", dict(data=[dict(id=turn, status="inProgress")]))
+        assert page["threadId"] == sid and page["limit"] == 1 and page["sortDirection"] == "desc"
+
+    row = observed("queue")
+    assert row["turnId"] == turn and row["status"] == "running"
+    call("verifyThread", id=row["id"], request=row["request"])
+    with mock_rpc(listener) as (_, _, reply):
+        active(reply)
+    row = observed("enqueue")
+    assert row["verified"] and row["verifiedTurn"] == turn
+    ids = set()
+    for text, receipt in [("补充一", turn), ("补充二", turn), ("补充三", "different")]:
+        send = dict(id=row["id"], request=row["request"], text=text)
+        call("send", **send)
+        call("send", ok=False, **send)
+        with mock_rpc(listener) as (_, _, reply):
+            active(reply)
+            params = reply("turn/steer", dict(turnId=receipt))
+            assert params["threadId"] == sid and params["expectedTurnId"] == turn
+            assert params["input"] == [dict(type="text", text=text, text_elements=[])]
+            assert params["clientUserMessageId"] not in ids
+            ids.add(params["clientUserMessageId"])
+        if receipt == turn:
+            row = observed("delivered")
+            assert row["canReply"] and row["canText"] and row["request"] != send["request"]
+            assert not row.get("replyHint")
+        else:
+            assert observed("verify")["verifyError"]
+    print("PASS Codex consecutive live turns, duplicate suppression and mismatched receipt rejection.")
+
+
+def mock_control(listener, call, wait, root):
+    with mock_rpc(listener) as (file, emit, reply):
         reply("thread/loaded/list", dict(data=[SID, CHILD], nextCursor=None))
         meta = dict(id=SID, cwd=str(root), source="appServer", ephemeral=False,
                     status=dict(type="active", activeFlags=["waitingOnUserInput"]))
@@ -107,6 +175,7 @@ def mock_control(listener, call, wait, root):
         call("approve", ok=False, id=row["id"], request=row["request"], allow=True)
         emit(dict(method="thread/status/changed", params=dict(threadId=SID, status=dict(type="idle"))))
         assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=SID)
+        check_steering(listener, call, root)
         print("PASS Codex late subscription cleanup, pending replay, exact reply, duplicate/child/stale suppression.")
 
 
@@ -118,6 +187,7 @@ def check(hub, root):
     env["AGENTHUB_CODEX"] = str(root / "missing.exe")
     listener = None
     if os.name == "posix":
+        (root / "sessions" / time.strftime("%Y/%m/%d")).mkdir(parents=True)
         directory = root / "app-server-control"
         directory.mkdir(mode=0o700)
         path = directory / "app-server-control.sock"

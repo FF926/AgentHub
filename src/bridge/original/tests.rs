@@ -39,6 +39,7 @@ fn evidence(t: &Ticket) -> VerifiedThread {
         session_id: SID.into(),
         turn_id: TURN.into(),
         status: "running",
+        live_turn: false,
         native_queue: true,
         writer_open: true,
     }
@@ -57,11 +58,30 @@ fn verification_and_submission_require_distinct_one_shot_actions() {
     let send = reserve(&mut h, &next, true).unwrap();
     assert_eq!(send.turn.as_deref(), Some(TURN));
     assert!(reserve(&mut h, &next, true).is_err());
-    finish(&mut h, &send, Ok(Receipt::Submitted("receipt".into())));
+    finish(
+        &mut h,
+        &send,
+        Ok(Receipt::Submitted(Submission::Queued("receipt".into()))),
+    );
     assert_eq!(h.items["original"].row["relay"], "delivered");
     let again = req(&h);
-    assert!(reserve(&mut h, &again, true).is_err());
+    assert!(reserve(&mut h, &next, true).is_err());
     assert!(reserve(&mut h, &again, false).is_err());
+    let follow = reserve(&mut h, &again, true).unwrap();
+    assert!(reserve(&mut h, &again, true).is_err());
+    finish(
+        &mut h,
+        &follow,
+        Ok(Receipt::Submitted(Submission::Steered("next".into()))),
+    );
+    let row = &h.items["original"].row;
+    assert_eq!(row["canReply"], true);
+    assert_eq!(row["canText"], true);
+    assert_eq!(row["readonly"], false);
+    assert_eq!(row["relay"], "delivered");
+    assert_eq!(row["replyHint"], "");
+    assert_eq!(row["verifiedTurn"], TURN);
+    assert_eq!(row["submissionId"], "next");
 }
 #[test]
 fn validation_rejects_wrong_cwd_wrong_thread_and_new_turn() {
@@ -143,4 +163,23 @@ fn writer_owned_queue_remains_selected_when_same_turn_finishes() {
     assert!(reconcile(&mut row, original));
     assert_eq!(row["relay"], "enqueue");
     assert_eq!(row["request"], original["request"]);
+}
+
+#[test]
+fn live_owner_does_not_need_a_separate_queue_or_writer_lock() {
+    let mut h = entry();
+    let t = check(&mut h);
+    let mut v = evidence(&t);
+    v.native_queue = false;
+    v.writer_open = false;
+    v.live_turn = true;
+    finish(&mut h, &t, Ok(Receipt::Checked(v)));
+    let j = req(&h);
+    let ticket = reserve(&mut h, &j, true).unwrap();
+    assert_eq!(ticket.turn.as_deref(), Some(TURN));
+    finish(&mut h, &ticket, Err("no receipt".into()));
+    let row = &h.items["original"].row;
+    assert_eq!(row["relay"], "verify");
+    assert_eq!(row["verifyError"], "no receipt");
+    assert!(h.queued.is_empty());
 }

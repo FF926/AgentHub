@@ -1585,18 +1585,8 @@ impl App {
             }
             return;
         }
-        if t["relay"] == "agyChecking" {
-            f.center(Area(x + 322, row, 130, 31), "正在连接…", 13, FAINT);
-            return;
-        }
-        if t["relay"] == "agyCheck" {
-            f.button(
-                Area(x + 326, row, 128, 32),
-                "连接原会话",
-                BASE,
-                MINT,
-                Cmd::Verify(k.clone()),
-            );
+        if matches!(s(t,"relay"), "agyCheck" | "agyChecking") {
+            send_button(f, x + 326, row, "发送", Cmd::Send(self.page.clone()));
         } else if verified {
             send_button(f, x + 326, row, "继续原会话", Cmd::Send(self.page.clone()));
         }
@@ -1828,7 +1818,7 @@ impl App {
         } else if !s(t, "verifyError").is_empty() {
             s(t, "verifyError")
         } else if editable {
-            "输入消息，Ctrl + Enter 发送"
+            "Enter 发送，Shift + Enter 换行"
         } else if pending(t) {
             "暂无法核对完整请求，请到原客户端处理。"
         } else {
@@ -1863,20 +1853,11 @@ impl App {
                 f.fill(Area(x + 17, field + 1, W - 34, 50 + extra), radius - 1, INPUT);
                 34
             };
-            let action_space = if matches!(relay, "verify" | "verifying") { 137 } else { 70 };
-            f.input = Some(Area(x + left, field + 15, W - left - action_space, 24 + extra));
-            let button_y = field + 9 + extra;
-            if relay == "verifying" {
-                f.center(Area(x + W - 128, button_y, 104, 34), "连接中…", 13, FAINT);
-            } else if relay == "verify" {
-                f.button(Area(x + W - 128, button_y, 104, 34), "连接原会话",
-                    BASE, MINT, Cmd::Verify(key.clone()));
-            } else {
-                let action = Area(x + W - 58, button_y, 34, 34);
-                f.fill(action, 17, PRIMARY);
-                f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", ON_PRIMARY);
-                f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
-            }
+            f.input = Some(Area(x + left, field + 15, W - left - 70, 24 + extra));
+            let action = Area(x + W - 58, field + 9 + extra, 34, 34);
+            f.fill(action, 17, PRIMARY);
+            f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", ON_PRIMARY);
+            f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
         } else {
             f.text(Area(x + 24, form + 6, W - 48, 34), hint, 13, hint_color);
         }
@@ -1892,7 +1873,7 @@ fn shows_history(app: &App, t: &Value) -> bool {
 fn composer_note_height(t: &Value) -> i32 {
     if matches!(s(t, "delivery"), "unknown" | "rejected")
         || !s(t, "verifyError").is_empty()
-        || matches!(s(t, "relay"), "resume" | "queue" | "zHook")
+        || matches!(s(t, "relay"), "queue" | "zHook")
         || t["delivery"] == "handedOff"
     { 28 } else { 0 }
 }

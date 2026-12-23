@@ -74,7 +74,7 @@ struct Session: Decodable, Identifiable {
     // A passive notification or a continuation token is never itself an answer channel.
     var interactive: Bool {
         guard pending, !readonly, !request.isEmpty, !id.isEmpty, !channelBusy,
-              !needsConfirmation, !summary.isEmpty else { return false }
+              !continuationRoute, !summary.isEmpty else { return false }
         if status == "approval" { return detail.contains { !$0.isWhitespace } }
         return !options.isEmpty || canText || canSkipQuestion || canReturn == true
     }
@@ -136,7 +136,7 @@ struct Session: Decodable, Identifiable {
     // Keep the native scroll view anchored when the same external row gains
     // a fresh request token. Sends still bind to the actual key, never this one.
     var panelIdentity: RequestKey {
-        guard !pending, externalAgy || originalDesktop || agent == "ZCode",
+        guard !pending, externalAgy || originalDesktop || agent == "ZCode" || agent == "Codex",
               let sourceId, !sourceId.isEmpty else { return key }
         return RequestKey(id: id, request: "history/" + (agyOrigin ?? agent) + "/" + sourceId)
     }
@@ -154,7 +154,10 @@ struct Session: Decodable, Identifiable {
     }
     var editable: Bool {
         guard !readonly, !request.isEmpty, relay != "queued", !sendingDesktop else { return false }
-        if relay == "zPending" { return false }
+        if relay == "zPending" || relay == "sending" || verifying { return false }
+        if usesCodexWriter {
+            return verified == true && !pending && canReply && canText && knownTurn != nil
+        }
         if relay == "zHook" {
             guard zSupplement, let sid = sessionId, !sid.isEmpty, sourceId == "zcode:" + sid else { return false }
             return status == "running" && verified == true && canText && canReply && !cwd.isEmpty
@@ -175,7 +178,24 @@ struct Session: Decodable, Identifiable {
         (relay == "verify" || relay == "queue" || relay == "resume")
     }
     var channelBusy: Bool { verifying || relay == "sending" || relay == "queued" || sendingDesktop }
-    var needsConfirmation: Bool { zSupplement || originalDesktop || relay == "resume" || relay == "queue" || relay == "enqueue" || relay == "agyResume" }
+    var continuationRoute: Bool {
+        zSupplement || originalDesktop || ["resume", "queue", "enqueue", "delivered", "agyResume"].contains(relay ?? "")
+    }
+    var usesCodexWriter: Bool { agent == "Codex" && (relay == "enqueue" || relay == "delivered") }
+    var checkingReply: Bool { canVerify || canCheckAgy || verifying }
+
+    // A single explicit send may follow read-only verification of this exact
+    // thread. Never let an interaction, different project or later turn inherit it.
+    func acceptsVerifiedReply(from prior: Session) -> Bool {
+        guard verified == true, editable, !request.isEmpty, request != prior.request,
+              !pending, verifyError?.isEmpty != false, follows(prior), sameConversation(as: prior),
+              let sid = sessionId, !sid.isEmpty else { return false }
+        if agent == "Codex" {
+            return sourceId == "codex:" + sid && knownTurn != nil &&
+                (usesCodexWriter || relay == "resume" || relay == "queue")
+        }
+        return externalAgy && agyOrigin == "cli" && relay == "agyResume" && sourceId == "antigravity:" + sid
+    }
     var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
     var threadTag: String {
         String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
@@ -215,8 +235,7 @@ struct Session: Decodable, Identifiable {
         if relay == "agyUnsupported" { return "查看对话" }
         if verifying { return "连接中…" }
         if relay == "sending" { return "发送中…" }
-        if relay == "delivered" { return "已交给 Codex" }
-        if relay == "enqueue" { return "发到原会话" }
+        if usesCodexWriter { return status == "running" ? "补充指令" : "发到原会话" }
         if relay == "queued" { return "查看排队" }
         if readonly { return "查看详情" }
         if status == "approval" { return "查看请求" }
@@ -248,7 +267,7 @@ struct Session: Decodable, Identifiable {
         if let hint = replyHint, !hint.isEmpty { return hint }
         if externalAgy {
             if verifying { return "正在核对原会话与工作目录…" }
-            if canCheckAgy { return "先连接并核对会话，再确认发送。" }
+            if canCheckAgy { return "发送时自动核对原会话。" }
             if editable { return "将继续已核对的 Antigravity CLI 会话。" }
             return "可复制草稿到原窗口，或另建独立会话。"
         }
@@ -291,7 +310,7 @@ struct NotificationOptions: Decodable, Equatable {
     var popup = true
     var banner = true
     var popupWaiting = true
-    var popupDone = false
+    var popupDone = true
     var showCounts = true
     var showUsage = false
     var island = true

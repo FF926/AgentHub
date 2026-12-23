@@ -4,6 +4,7 @@
 //! See openai/codex, app-server/src/request_processors/thread_replay_tests.rs.
 mod local;
 mod permission;
+pub(super) mod steer;
 mod wire;
 
 use super::{

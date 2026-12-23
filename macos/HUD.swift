@@ -542,6 +542,10 @@ private struct ReplyEditor: View {
                 .accessibilityHidden(true)
                 .overlay(alignment: .topLeading) {
                     TextEditor(text: $text).focused($focused)
+                        .onChange(of: focused) { active in
+                            hub.replyFocus = active ? hub.focusedConversation?.panelIdentity : nil
+                        }
+                        .onDisappear { if focused { hub.replyFocus = nil } }
                         .font(.system(size: 14)).scrollContentBackground(.hidden).scrollIndicators(.hidden)
                         .accessibilityLabel(Text(placeholder))
                         .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
@@ -566,7 +570,7 @@ private struct ReplyEditor: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.return, modifiers: .command)
-            .accessibilityLabel(Text(label)).help(label + "  ⌘↩")
+            .accessibilityLabel(Text(label)).help(label + (hub.focusedConversation == nil || label == "复制草稿" || label == "已复制" ? "  ⌘↩" : "  ↩  ·  ⇧↩ 换行"))
             .disabled(!valid || busy).opacity(valid && !busy ? 1 : 0.48)
         }
         .padding(.leading, 11).padding(.trailing, 8)
@@ -686,7 +690,6 @@ private struct AgyComposer: View {
     @ObservedObject var hub: HubState
     let row: Session
     @Binding var draft: String
-    @Binding var confirm: String?
     @State private var copied = false
 
     private var ready: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -694,8 +697,7 @@ private struct AgyComposer: View {
     private var canReply: Bool { row.editable && !hub.snapshot.demo }
     private var copyOnly: Bool { !canConnect && !canReply && !row.verifying }
     private var title: String {
-        if row.verifying { return "正在连接…" }
-        if canConnect { return "连接原会话" }
+        if row.checkingReply { return "发送" }
         if canReply { return "继续原会话" }
         return copied ? "已复制" : "复制草稿"
     }
@@ -730,12 +732,11 @@ private struct AgyComposer: View {
             }
             actions
             ReplyEditor(hub: hub, text: $draft, label: title,
-                        valid: canConnect || ((copyOnly || canReply) && ready),
+                        valid: ready && (canConnect || row.verifying || copyOnly || canReply),
                         placeholder: copyOnly ? "写好回复后，复制到原窗口…" : "输入给 Antigravity 的消息…",
-                        busy: row.verifying) {
+                        busy: hub.awaitingVerification(row)) {
                 if let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.hasMarkedText() { return }
-                if canConnect { hub.checkAgy(row.key) }
-                else if canReply { confirm = hub.answer(for: row) }
+                if canConnect || row.verifying || canReply { hub.submit(row.key) }
                 else if copyOnly { copy() }
             }
         }.onChange(of: draft) { _ in copied = false }
@@ -747,7 +748,6 @@ private struct AgyComposer: View {
 private struct Detail: View {
     @ObservedObject var hub: HubState
     let key: RequestKey
-    @State private var draftToConfirm: String?
     @State private var copiedDraft = false
     @State private var showIdentity = false
     @State private var agyDraft: AgyDraft?
@@ -934,55 +934,15 @@ private struct Detail: View {
         }
     }
 
-    private func confirmation(_ row: Session, _ text: String) -> some View {
-        let note: String
-        if row.zSupplement {
-            note = "这条补充只在本轮结束时交给 ZCode，可能消耗额度。交接前可在会话中取消。"
-        } else if row.originalDesktop {
-            note = row.delivery == "unknown" ?
-                "上次发送结果未知。请确认原会话未收到消息，再决定是否发送。" :
-                "发到 \(row.agent) 桌面的当前会话。沿用原会话的上下文和权限，可能消耗额度。"
-        }
-        else if row.relay == "agyResume" { note = "将使用 agy CLI 继续已核对的原会话，可能消耗额度。" }
-        else if row.relay == "queue" { note = "当前任务正常结束后，在本机继续原会话。" }
-        else if row.relay == "enqueue" { note = "提交到原客户端的队列，按原会话权限处理。退出本应用不会撤回。" }
-        else { note = "将在本机继续此会话，可能消耗额度。" }
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("\(row.agent)  ·  #\(row.threadTag)")
-                .font(.headline)
-            if row.originalDesktop {
-                Text(row.panelTitle).lineLimit(1).help(row.panelTitle).foregroundColor(.dim)
-            } else {
-                Text(row.cwd).lineLimit(1).truncationMode(.middle).help(row.cwd).foregroundColor(.dim)
-            }
-            Text(note).foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
-            ScrollView {
-                Text(text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: min(70, hub.cardHeight * 0.15))
-            HStack {
-                Button("返回编辑") { draftToConfirm = nil }.buttonStyle(Chip())
-                Spacer()
-                Button(row.relay == "queue" || row.zSupplement ? "确认排队" : "确认发送") {
-                    draftToConfirm = nil
-                    hub.submit(key, confirmedText: text)
-                }.modifier(HubPrimary())
-                    .disabled(hub.answer(for: row) != text)
-            }
-        }.padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
-    }
-
     private func compose(_ row: Session) -> some View {
-        let verify = row.relay == "verify" || row.verifying
-        let eligible = verify ? row.canVerify : hub.answer(for: row) != nil
-        let label = row.status == "question" ? "提交回答" : row.replyTitle
-        let prompt = verify ? "先写消息，连接后再确认发送…" : "回复 \(row.agent)…"
+        let checking = row.checkingReply
+        let eligible = checking ? !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty :
+            hub.answer(for: row) != nil
+        let label = row.status == "question" ? "提交回答" : (checking ? "发送" : row.replyTitle)
         return ReplyEditor(hub: hub, text: draft, label: label, valid: eligible,
-                           placeholder: prompt, busy: row.verifying) {
-            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-            if verify { hub.verify(key) }
-            else if row.needsConfirmation { draftToConfirm = hub.answer(for: row) }
-            else { hub.submit(key) }
+                           placeholder: row.status == "running" ? "补充指令…" : "回复 \(row.agent)…",
+                           busy: hub.awaitingVerification(row)) {
+            hub.submit(key)
         }
     }
 
@@ -1036,12 +996,10 @@ private struct Detail: View {
                 Text(row.guidance).foregroundColor(.dim).lineLimit(2).help(row.guidance)
                 Spacer()
             }.frame(minHeight: 38)
-        } else if let draftToConfirm {
-            confirmation(row, draftToConfirm)
         } else if row.localZCode && row.readonly && !hub.snapshot.demo {
             zcodeDraft(row)
         } else if row.externalAgy {
-            AgyComposer(hub: hub, row: row, draft: draft, confirm: $draftToConfirm)
+            AgyComposer(hub: hub, row: row, draft: draft)
         } else if row.relay == "queued" {
             HStack {
                 Label(row.guidance, systemImage: "clock").foregroundColor(.honey)
@@ -1075,7 +1033,7 @@ private struct Detail: View {
                         .disabled(hub.answer(for: row) == nil)
                 }
             }
-        } else if row.relay == "sending" || row.relay == "delivered" {
+        } else if row.relay == "sending" || (row.relay == "delivered" && !row.editable) {
             HStack {
                 if row.relay == "sending" { ProgressView().controlSize(.small) }
                 else { Image(systemName: "checkmark.circle.fill").foregroundColor(.running) }
@@ -1083,18 +1041,16 @@ private struct Detail: View {
                 Spacer()
             }
         } else {
-            if !row.guidance.isEmpty && row.guidance != hub.message && (!row.editable || row.zSupplement ||
-                row.verifyError?.isEmpty == false || row.delivery != nil || row.verifying) {
+            if !row.guidance.isEmpty && row.guidance != hub.message &&
+                (row.verifyError?.isEmpty == false || row.delivery == "unknown" || row.delivery == "rejected" ||
+                 (!row.checkingReply && !row.editable) || row.zSupplement) {
                 Text(row.guidance).font(.system(size: 12))
                     .foregroundColor(row.delivery == "accepted" ? .running :
                         (row.verifyError?.isEmpty == false || row.delivery == "unknown" || row.delivery == "rejected" ? .honey : .dim))
                     .lineLimit(3).help(row.guidance).textSelection(.enabled)
             }
-            if (row.canVerify && row.relay != "verify") || (row.readonly && !row.verifying) {
+            if row.readonly && !row.checkingReply {
                 HStack(spacing: 12) {
-                    if row.canVerify && row.relay != "verify" {
-                        Button("连接原会话") { hub.verify(key) }
-                    }
                     if row.readonly && (row.agent == "ZCode" || row.agyOrigin == "app") && !hub.snapshot.demo {
                         if row.agent == "ZCode" && hub.snapshot.desktop?.zcodeConnected == true {
                             Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
@@ -1109,7 +1065,7 @@ private struct Detail: View {
                     Spacer()
                 }.buttonStyle(.plain).foregroundColor(.sky).font(.system(size: 12)).frame(minHeight: 26)
             }
-            if row.editable || row.verifying || row.relay == "verify" {
+            if row.editable || row.checkingReply {
                 compose(row)
             }
         }
@@ -1169,14 +1125,10 @@ private struct Detail: View {
         }
         .onDisappear { resetCopy?.cancel() }
         .onChange(of: key) { _ in
-            draftToConfirm = nil
             copied = false
             copiedDraft = false
             showEarlierTurns = false
             showIdentity = false
-        }
-        .onChange(of: hub.snapshot.find(key)?.relay) { _ in
-            draftToConfirm = nil
         }
     }
 }

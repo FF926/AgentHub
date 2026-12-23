@@ -1,8 +1,8 @@
-//! A read-only check and an explicit, one-shot enqueue are separate operations.
+//! Read-only checks are separate from one-shot sends to a verified destination.
 //! Results bind to the observer generation, card, directory, thread and nonce.
 //! No CLI process starts while the application state is locked.
 use super::*;
-use crate::codex::{self, VerifiedThread};
+use crate::codex::{self, Submission, VerifiedThread};
 
 #[derive(Clone)]
 struct Ticket {
@@ -64,7 +64,7 @@ fn reserve(h: &mut Hub, j: &Value, sending: bool) -> Result<Ticket, String> {
         return Err("已有 4 个会话正在连接，请稍后重试。".into());
     }
     let turn = if sending {
-        if r["relay"] != "enqueue"
+        if !matches!(r["relay"].as_str(), Some("enqueue" | "delivered"))
             || r["verified"] != true
             || r["readonly"] != false
             || r["canReply"] != true
@@ -124,7 +124,7 @@ impl Ticket {
 
 enum Receipt {
     Checked(VerifiedThread),
-    Submitted(String),
+    Submitted(Submission),
 }
 
 fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
@@ -132,11 +132,10 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
         // The transcript can already have advanced by the time the client
         // replies. Never apply the receipt to the new turn or retry a write.
         if t.sending && h.epoch == t.epoch && !h.stopping && !h.testing {
-            h.notice = match result {
-                Ok(Receipt::Submitted(_)) => "Codex 已接收，请在原会话查看进度。".into(),
-                _ => "会话状态已改变，请先核实原客户端的消息队列。".into(),
-            };
-            h.changed();
+            if !matches!(result, Ok(Receipt::Submitted(_))) {
+                h.notice = "会话状态已改变，请先核实原客户端的消息队列。".into();
+                h.changed();
+            }
         }
         return;
     }
@@ -162,18 +161,25 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
             r["verified"] = json!(true);
             r["verifiedTurn"] = json!(v.turn_id);
             r["verifyError"] = json!("");
-            let mode = if v.native_queue && v.writer_open {
+            let mode = if v.live_turn || (v.native_queue && v.writer_open) {
                 "enqueue"
             } else {
                 route(r)
             };
             set_route(r, mode, nonce);
         }
-        Ok(Receipt::Submitted(id)) => {
+        Ok(Receipt::Submitted(submission)) => {
+            let (id, queued) = match submission {
+                Submission::Steered(id) => (id, false),
+                Submission::Queued(id) => (id, true),
+            };
             set_route(r, "delivered", nonce);
-            r["summary"] = json!("原会话已接收 · 等待执行");
             r["submissionId"] = json!(short(&id, 128));
-            h.notice = "消息已交给原 Codex 队列，退出 AgentHub 不会撤回。".into();
+            r["replyHint"] = json!(if queued {
+                "已交给原会话队列"
+            } else {
+                ""
+            });
         }
         Err(err) => {
             r["verified"] = json!(false);
@@ -207,8 +213,23 @@ pub(super) fn begin(j: &Value, sending: bool) -> Result<(), String> {
                 return;
             }
             let result = if let Some(body) = text {
-                codex::enqueue_observed(&t.cwd, &t.session, &body, t.turn.as_deref())
-                    .map(Receipt::Submitted)
+                codex::send_observed(
+                    &t.cwd,
+                    &t.session,
+                    &body,
+                    t.turn.as_deref().unwrap_or_default(),
+                    || {
+                        let h = guard();
+                        t.valid(&h)
+                            && h.watch.is_some()
+                            && h.visible(&t.id)
+                            && !h
+                                .items
+                                .values()
+                                .any(|e| e.sender.is_some() && e.row["sourceId"] == t.key)
+                    },
+                )
+                .map(Receipt::Submitted)
             } else {
                 codex::verify_observed(&t.cwd, &t.session).map(Receipt::Checked)
             };
@@ -222,12 +243,11 @@ pub(super) fn begin(j: &Value, sending: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn is_enqueue(j: &Value) -> bool {
+pub(super) fn is_native_send(j: &Value) -> bool {
     nonempty(j, "id").is_some_and(|id| {
-        guard()
-            .items
-            .get(id)
-            .is_some_and(|e| e.key.is_some() && e.row["relay"] == "enqueue")
+        guard().items.get(id).is_some_and(|e| {
+            e.key.is_some() && matches!(e.row["relay"].as_str(), Some("enqueue" | "delivered"))
+        })
     })
 }
 
@@ -267,9 +287,6 @@ pub(super) fn reconcile(row: &mut Value, before: &Value) -> bool {
             "replyHint",
         ] {
             row[k] = before[k].clone()
-        }
-        if phase == "delivered" {
-            row["summary"] = before["summary"].clone()
         }
         return true;
     }

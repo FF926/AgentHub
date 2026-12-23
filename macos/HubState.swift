@@ -189,6 +189,38 @@ enum HUDAdjustment: String {
     var stripWidth: CGFloat { strip.width }
     var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
+    // Set only while a reply TextEditor has focus in the floating panel.
+    var replyFocus: RequestKey?
+    private struct VerifiedSend {
+        let row: Session
+        let text: String
+        let expires = ProcessInfo.processInfo.systemUptime + 30
+    }
+    @Published private var pendingSend: VerifiedSend?
+    func awaitingVerification(_ row: Session) -> Bool { pendingSend?.row.id == row.id }
+
+    func replyReturn(_ text: String, repeated: Bool) -> Bool {
+        guard let row = focusedConversation, replyFocus == row.panelIdentity,
+              row.status != "approval", row.editable || row.checkingReply else { return false }
+        if !repeated, drafts[row.key] == text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            submit(row.key)
+        }
+        return true
+    }
+
+    // Only an explicit Return or send click can arm a send. Passive checks,
+    // typing, navigation and receipt updates can never initiate another one.
+    private func finishVerifiedSend() {
+        guard let intent = pendingSend else { return }
+        guard let row = focusedConversation, !panelAsleep, !snapshot.demo, snapshot.watching,
+              ProcessInfo.processInfo.systemUptime < intent.expires,
+              row.sameConversation(as: intent.row), row.id == intent.row.id,
+              drafts[row.key] == intent.text, !row.pending else { pendingSend = nil; return }
+        if row.verifying && row.follows(intent.row) { return }
+        pendingSend = nil
+        guard row.acceptsVerifiedReply(from: intent.row) else { return }
+        submit(row.key)
+    }
     @Published var choices: [RequestKey: Int] = [:]
     var layout: () -> Void = {}
     var moveHUD: (Bool) -> Void = { _ in }
@@ -231,7 +263,7 @@ enum HUDAdjustment: String {
     private var loaded = false
     private var lastAlert: UInt64 = 0
     var scheduleCompletion: (@escaping () -> Void) -> Void = { task in
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { task() }
     }
     private var settling: [String:HubAlert] = [:]
     private func confirmed(_ event:HubAlert) -> Session? {
@@ -337,6 +369,7 @@ enum HUDAdjustment: String {
     }
 
     func receive(_ next: Snapshot, alert: Bool) {
+        defer { finishVerifiedSend() }
         let prior = snapshot
         let continuous = loaded && prior.demo == next.demo
         // A manual refresh or history fetch may consume the revision before
@@ -344,6 +377,7 @@ enum HUDAdjustment: String {
         let events: [HubAlert]
         if !continuous || next.alertSeq.map({ $0 < lastAlert }) == true {
             events = []
+            pendingSend = nil
             replacement = nil
             unread = []
             compact = nil
@@ -440,8 +474,19 @@ enum HUDAdjustment: String {
         if !next.demo && option("system") == 1 { notifySystem?(event,row.agent) }
         if expanded && page == .interaction(row.key) { layout(); return }
         let sameDetail = page == .detail(row.key)
-        let available = !expanded || (page == .list && !hovering && !listScrolling) ||
-            (sameDetail && drafts[row.key]?.isEmpty != false)
+        let available: Bool
+        if !expanded {
+            available = true
+        } else if case .detail(let current) = page {
+            // A passive transcript may give way to a fresh reply. Never
+            // interrupt typing, a live decision, or an in-flight submission.
+            let active = next.find(current)
+            available = replyFocus == nil && pendingSend == nil && choices[current] == nil &&
+                drafts[current]?.isEmpty != false && waitingReceipt[current.id] == nil &&
+                (sameDetail || (active?.activeWaiting != true && active?.channelBusy != true))
+        } else {
+            available = page == .list && !listScrolling
+        }
         let popup = next.options.expands(waiting: event.waiting)
         if popup && available {
             compact = nil
@@ -524,11 +569,11 @@ enum HUDAdjustment: String {
             guard let old = previous.sessions.first(where: { $0.id == row.id }),
                   row.follows(old) else { continue }
             let pending = waitingReceipt[row.id]
-            if row.relay == "delivered" || row.delivery == "accepted" || row.delivery == "handedOff", let pending {
+            if (row.relay == "delivered" && row.key != old.key) || row.delivery == "accepted" || row.delivery == "handedOff", let pending {
                 drafts.removeValue(forKey: pending)
                 drafts.removeValue(forKey: old.key)
                 waitingReceipt.removeValue(forKey: row.id)
-            } else if row.key != old.key, row.relay != "delivered",
+            } else if row.key != old.key,
                       let text = drafts[old.key], drafts[row.key] == nil {
                 drafts[row.key] = text
                 drafts.removeValue(forKey: old.key)
@@ -624,6 +669,7 @@ enum HUDAdjustment: String {
     var showPreferences: (() -> Void)?
     var closingHUD = false
     func open(_ target: Page, automatic: Bool = false) {
+        if page != target { pendingSend = nil }
         if target == .settings, let showPreferences {
             collapse()
             showPreferences()
@@ -663,6 +709,8 @@ enum HUDAdjustment: String {
     }
 
     func collapse() {
+        pendingSend = nil
+        replyFocus = nil
         settling.removeAll()
         hovering = false
         meterWork?.cancel()
@@ -994,13 +1042,29 @@ enum HUDAdjustment: String {
         return true
     }
 
-    func submit(_ key: RequestKey, allow: Bool? = nil, confirmedText: String? = nil) {
+    func submit(_ key: RequestKey, allow: Bool? = nil) {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-        guard let item = snapshot.find(key), !item.readonly, !key.request.isEmpty, item.relay != "queued" else {
+        guard let item = snapshot.find(key), !key.request.isEmpty, item.relay != "queued" else {
             message = "请求已失效，请返回会话列表重新核对。"
             return
         }
-        if item.pending && !canDecide(item, fromDetail: item.status == "question") { return }
+        if item.pending {
+            guard canDecide(item, fromDetail: item.status == "question") else { return }
+        } else {
+            guard expanded, !panelAsleep, page == .detail(key), allow == nil,
+                  waitingReceipt[key.id] == nil, pendingSend == nil else { return }
+            if item.checkingReply {
+                guard !snapshot.demo, snapshot.watching, let text = drafts[key],
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                pendingSend = VerifiedSend(row: item, text: text)
+                if !item.verifying && !perform(item.canCheckAgy ? "checkAgy" : "verifyThread",
+                                              ["id": key.id, "request": key.request]) {
+                    pendingSend = nil
+                }
+                return
+            }
+        }
+        guard !item.readonly else { return }
         var fields: [String: Any] = ["id": key.id, "request": key.request]
         let op: String
         if let allow {
@@ -1009,10 +1073,6 @@ enum HUDAdjustment: String {
             fields["allow"] = allow
         } else {
             guard let answer = answer(for: item) else { return }
-            if item.needsConfirmation && confirmedText != answer {
-                message = "请核对本机会话和待发送内容后确认。"
-                return
-            }
             op = "send"
             fields["text"] = answer
         }
@@ -1023,7 +1083,7 @@ enum HUDAdjustment: String {
                 return
             }
         }
-        if item.relay == "enqueue" || item.originalDesktop || item.zSupplement {
+        if item.usesCodexWriter || item.originalDesktop || item.zSupplement {
             waitingReceipt[key.id] = key
             if perform(op, fields) {
                 // Keep the draft until an exact asynchronous receipt arrives.

@@ -683,7 +683,7 @@ fn active_turn(r: &Value) -> Option<String> {
         .find_map(|k| r[k].as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 fn set_route(row: &mut Value, relay: &str, request: String) {
-    let editable = matches!(relay, "queue" | "resume" | "enqueue" | "agyResume");
+    let editable = matches!(relay, "queue" | "resume" | "enqueue" | "delivered" | "agyResume");
     row["readonly"] = json!(!editable);
     row["canReply"] = json!(editable);
     row["canText"] = json!(editable);
@@ -698,11 +698,10 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "agyChecking" => "正在核对原会话和工作目录…",
         "agyResume" => "已核对原 CLI 会话，发送后沿用该会话的上下文。",
         "agyUnsupported" => antigravity::reason(row),
-        "verify" => "先连接原会话，核对后再发送。",
+        "verify" => "发送时自动核对原会话。",
         "verifying" => "正在核对 Codex 会话和工作目录…",
-        "enqueue" => "交给原 Codex，在当前任务后执行，沿用原会话权限。",
+        "enqueue" | "delivered" => "",
         "sending" => "正在提交给原 Codex，请勿重复发送。",
-        "delivered" => "已加入原 Codex 队列，退出 AgentHub 不会撤回。",
         "" if row["identityHint"].as_str().is_some_and(|v| !v.is_empty()) => {
             row["identityHint"].as_str().unwrap()
         }
@@ -1197,7 +1196,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
         antigravity::begin(&j)?;
     } else if op == "verifyThread" {
         original::begin(&j, false)?;
-    } else if op == "send" && original::is_enqueue(&j) {
+    } else if op == "send" && original::is_native_send(&j) {
         original::begin(&j, true)?;
     } else if matches!(
         op,

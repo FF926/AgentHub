@@ -1,6 +1,6 @@
-//! A short-lived Codex app-server checks an observed thread without loading it.
-//! Queue writes are separate, user-initiated operations. Only the original
-//! client decides when and how to run them, using its own model and permissions.
+//! Check the live owner first. A separate stdio app-server is useful for
+//! persisted metadata and the durable queue, never for steering a live turn.
+use super::external::steer::ActiveTurn;
 use super::{identifier, is_thread_id, resume, Action, Event, Failure, Transport, BAD_REPLY};
 use serde_json::{json, Value};
 use std::{
@@ -24,6 +24,7 @@ pub struct VerifiedThread {
     pub cwd: String,
     pub turn_id: String,
     pub status: &'static str,
+    pub live_turn: bool,
     pub native_queue: bool,
     pub writer_open: bool,
 }
@@ -194,6 +195,7 @@ impl Probe {
             cwd: cwd.to_owned(),
             turn_id: identifier(&last["id"])?,
             status: status(thread, last, writer_open)?,
+            live_turn: false,
             native_queue,
             writer_open,
         };
@@ -202,6 +204,17 @@ impl Probe {
 }
 
 pub fn verify_observed(cwd: &str, session: &str) -> Result<VerifiedThread, String> {
+    if let Some(active) = ActiveTurn::inspect(cwd, session)? {
+        return Ok(VerifiedThread {
+            session_id: session.to_owned(),
+            cwd: cwd.to_owned(),
+            turn_id: active.turn,
+            status: "running",
+            live_turn: true,
+            native_queue: false,
+            writer_open: false,
+        });
+    }
     Ok(Probe::inspect(cwd, session)?.1)
 }
 
@@ -219,20 +232,36 @@ fn confirm(result: &Value, message_id: &str, text: &str) -> Result<String, Failu
     identifier(&receipt["id"]).map_err(|_| UNCERTAIN)
 }
 
-/// Acknowledges acceptance into Codex's durable queue, not model completion.
-/// Do not resume the thread, change its permissions or auto-retry a write.
-pub fn enqueue_observed(
+pub enum Submission {
+    Steered(String),
+    Queued(String),
+}
+
+/// Recheck the destination immediately before one user-initiated write.
+/// Never create a second turn, change permissions, or replay a failed steer.
+pub fn send_observed(
     cwd: &str,
     session: &str,
     text: &str,
-    expected_turn: Option<&str>,
-) -> Result<String, String> {
+    expected_turn: &str,
+    current: impl FnOnce() -> bool,
+) -> Result<Submission, String> {
     if text.trim().is_empty() || text.len() > 32768 || text.contains('\0') {
         return Err("请输入有效消息。".into());
     }
     let _lease = resume::Lease::claim(session)?;
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| "无法生成本次消息编号，未发送。")?;
+    let message_id = format!("agenthub-{:032x}", u128::from_le_bytes(random));
+    if let Some(active) = ActiveTurn::inspect(cwd, session)? {
+        if active.turn != expected_turn || !current() {
+            return Err(TURN_CHANGED.into());
+        }
+        active.submit(&message_id, text)?;
+        return Ok(Submission::Steered(message_id));
+    }
     let (server, verified) = Probe::inspect(cwd, session)?;
-    if expected_turn.is_some_and(|expected| expected != verified.turn_id) {
+    if expected_turn != verified.turn_id {
         return Err(TURN_CHANGED.into());
     }
     if !verified.native_queue {
@@ -244,9 +273,9 @@ pub fn enqueue_observed(
     if server.deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(1) {
         return Err("核对耗时过长，消息未发送，请重试。".into());
     }
-    let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|_| "无法生成本次消息编号，未发送。")?;
-    let message_id = format!("agenthub-{:032x}", u128::from_le_bytes(random));
+    if !current() {
+        return Err(TURN_CHANGED.into());
+    }
     let result = server
         .call(
             5,
@@ -258,7 +287,7 @@ pub fn enqueue_observed(
         )
         .map_err(|_| UNCERTAIN)?
         .ok_or("原客户端拒绝了入队请求，请检查 Codex 版本和当前会话。")?;
-    Ok(confirm(&result, &message_id, text)?)
+    Ok(Submission::Queued(confirm(&result, &message_id, text)?))
 }
 
 #[cfg(test)]
@@ -331,7 +360,7 @@ mod tests {
         assert!(verify_observed("project", id).is_err());
         assert!(verify_observed("", "codex:abc").is_err());
         assert!(resume::local_dir("/work/../../other").is_none());
-        assert!(enqueue_observed(".", id, "", None).is_err());
+        assert!(send_observed(".", id, "", "turn", || true).is_err());
     }
 
     #[cfg(windows)]

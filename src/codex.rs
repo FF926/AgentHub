@@ -4,7 +4,7 @@ pub(crate) mod external;
 mod observed;
 mod prompt;
 mod resume;
-pub use observed::{enqueue_observed, verify_observed, VerifiedThread};
+pub use observed::{send_observed, verify_observed, Submission, VerifiedThread};
 pub(crate) use resume::is_thread_id;
 pub(crate) mod transport;
 use self::{

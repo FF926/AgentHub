@@ -206,8 +206,10 @@ pub fn can_edit(t: &Value) -> bool {
             "done" | "running" => {
                 t["canReply"] == true
                     && match s(t, "relay") {
-                        "queued" | "sending" | "verify" | "verifying" | "delivered" => false,
+                        "queued" | "sending" | "verify" | "verifying" => false,
                         "enqueue" => t["verified"] == true && t["agent"] == "Codex",
+                        "delivered" => t["verified"] == true && t["agent"] == "Codex"
+                            && t["canText"] == true && !s(t, "verifiedTurn").is_empty(),
                         _ => true,
                     }
             }
@@ -296,6 +298,66 @@ pub fn follows_thread(a: &Value, b: &Value) -> bool {
         && ["id", "agent", "sourceId", "cwd"]
             .iter()
             .all(|key| !s(a, key).is_empty() && s(a, key) == s(b, key))
+}
+
+// A keypress can arrive while an observed thread is being checked. Keep
+// a single short-lived intent, tied to the row and editor that created it.
+// A new question, a different turn or even one edit invalidates the intent.
+pub struct CheckedSend {
+    pub key: Target,
+    pub text: String,
+    pub edit: u64,
+    started: Instant,
+    source: String,
+    cwd: String,
+    turn: String,
+}
+
+impl CheckedSend {
+    pub fn new(row: &Value, text: String, edit: u64) -> Option<Self> {
+        if text.trim().is_empty() || pending(row)
+            || s(row, "request").is_empty() || s(row, "id").is_empty()
+            || s(row, "sourceId").is_empty()
+            || !(row["agent"] == "Codex" && row["verified"] != true
+                    && matches!(s(row, "relay"), "verify" | "verifying" | "queue" | "resume")
+                || external_agy(row) && row["agyOrigin"] == "cli"
+                    && matches!(s(row, "relay"), "agyCheck" | "agyChecking"))
+        {
+            return None;
+        }
+        Some(Self {
+            key: target(row), text, edit, started: Instant::now(),
+            source: s(row, "sourceId").to_owned(), cwd: s(row, "cwd").to_owned(),
+            turn: s(row, "turnId").to_owned(),
+        })
+    }
+
+    pub fn matches(&self, previous: &Value, row: &Value, text: &str, edit: u64) -> bool {
+        self.started.elapsed() < Duration::from_secs(20)
+            && self.text == text && self.edit == edit
+            && self.key == target(previous) && follows_thread(previous, row)
+            && self.source == s(row, "sourceId")
+            && (self.cwd.is_empty() || self.cwd == s(row, "cwd"))
+            && (self.turn.is_empty() || self.turn == s(row, "turnId")
+                || self.turn == s(row, "verifiedTurn"))
+    }
+
+    pub fn command(&self, row: &Value) -> Option<Value> {
+        if row["verified"] != true || !s(row, "verifyError").is_empty() || pending(row)
+            || self.source != s(row, "sourceId") || self.key.id != s(row, "id")
+            || !matches!(s(row, "status"), "running" | "done")
+        { return None; }
+        let verified = match s(row, "agent") {
+            "Codex" => matches!(s(row, "relay"), "enqueue" | "queue" | "resume")
+                && !s(row, "verifiedTurn").is_empty()
+                && (self.turn.is_empty() || self.turn == s(row, "verifiedTurn"))
+                && self.source.strip_prefix("codex:") == Some(s(row, "sessionId")),
+            "Antigravity" => external_agy(row) && row["relay"] == "agyResume",
+            _ => false,
+        };
+        if !verified { return None; }
+        submitted(row, &self.text)
+    }
 }
 
 pub fn project_agent(t: &Value) -> Option<&'static str> {
@@ -395,7 +457,7 @@ pub fn submitted(t: &Value, text: &str) -> Option<Value> {
         || (t["relay"] == "desktop" && !desktop_target(t))
         || matches!(
             s(t, "relay"),
-            "verify" | "verifying" | "sending" | "delivered"
+            "verify" | "verifying" | "sending"
         )
     {
         return None;
@@ -728,6 +790,7 @@ pub fn card_action(v: &Value) -> &'static str {
         "verifying" => return "连接中",
         "enqueue" => return "发送消息",
         "sending" => return "发送中",
+        "delivered" if can_edit(v) => return "直接回复",
         "delivered" => return "已提交",
         _ => {}
     }
@@ -1007,7 +1070,7 @@ pub fn answer_text<'a>(row: &'a Value, selected: Option<usize>, typed: &'a str) 
 pub fn notice_option(snapshot: &Value, key: &str) -> bool {
     snapshot["notifications"][key].as_bool().unwrap_or(matches!(
         key,
-        "sound" | "banner" | "popup" | "popupWaiting" | "showCounts" | "island"
+        "sound" | "banner" | "popup" | "popupWaiting" | "popupDone" | "showCounts" | "island"
     ))
 }
 
@@ -1349,4 +1412,39 @@ fn zcode_supplements_follow_one_verified_turn() {
     row["delivery"] = json!("");
     row["status"] = json!("stale");
     assert!(!visible_session(&snap, &row));
+}
+
+#[test]
+fn verified_send_binds_the_intent_and_preserves_the_next_reply() {
+    let before = json!({"agent":"Codex","id":"a","sourceId":"codex:abc",
+        "turnId":"one","cwd":"C:/work","relay":"verifying","request":"check","status":"running"});
+    let intent = CheckedSend::new(&before, "继续".into(), 3).unwrap();
+    let mut unchecked = before.clone();
+    unchecked["relay"] = json!("queue");
+    assert!(CheckedSend::new(&unchecked, "继续".into(), 3).is_some());
+    let mut ready = before.clone();
+    ready["request"] = json!("verified");
+    ready["sessionId"] = json!("abc");
+    ready["verifiedTurn"] = json!("one");
+    ready["verified"] = json!(true);
+    ready["canReply"] = json!(true);
+    ready["canText"] = json!(true);
+    ready["readonly"] = json!(false);
+    ready["relay"] = json!("enqueue");
+    assert!(intent.matches(&before, &ready, "继续", 3));
+    assert!(!intent.matches(&before, &ready, "继续", 4));
+    assert!(!intent.matches(&before, &ready, "取消", 3));
+    assert_eq!(intent.command(&ready).unwrap()["request"], "verified");
+    for (key, value) in [("verifiedTurn","two"), ("sessionId","other"), ("status","approval")] {
+        let mut changed = ready.clone();
+        changed[key] = json!(value);
+        assert!(intent.command(&changed).is_none());
+    }
+    ready["relay"] = json!("delivered");
+    assert!(intent.command(&ready).is_none());
+    assert!(submitted(&ready, "再补充").is_some());
+    ready["readonly"] = json!(true);
+    assert!(submitted(&ready, "不能发").is_none());
+    assert!(auto_open(&json!({}), false));
+    assert!(!auto_open(&json!({"notifications":{"popupDone":false}}), false));
 }
