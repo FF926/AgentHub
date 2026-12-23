@@ -182,6 +182,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         // Don't inherit a tool, cancellation or pause from the previous turn.
         if let Some(map) = row.as_object_mut() {
             map.remove("petActivity");
+            map.remove("turnDurationSec");
         }
     }
     for (k, n) in [
@@ -225,6 +226,11 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         "running" | "question" | "approval" | "done" | "error" | "stale"
     ) {
         row["status"] = json!("error")
+    }
+    if status(row) == "done" {
+        if let Some(seconds) = delta["turnDurationSec"].as_u64().filter(|s| *s > 0) {
+            row["turnDurationSec"] = json!(seconds);
+        }
     }
     if let Some(cost) = delta["costUsd"]
         .as_f64()
@@ -1288,6 +1294,16 @@ mod reply_tests {
         assert!(!zcode_activity(key, &row, 0, 500));
         row["status"] = json!("stale");
         assert!(!zcode_activity(key, &row, 490, 500));
+    }
+
+    #[test]
+    fn duration_only_belongs_to_its_completed_turn() {
+        let mut row = empty("local");
+        let done = json!({"status":"done","turnDurationSec":125});
+        merge(&mut row, &done, String::new(), true);
+        assert_eq!(row["turnDurationSec"], 125);
+        merge(&mut row, &json!({"status":"running"}), String::new(), true);
+        assert!(row.get("turnDurationSec").is_none());
     }
 
     fn observed_hub(state: &str) -> Hub {

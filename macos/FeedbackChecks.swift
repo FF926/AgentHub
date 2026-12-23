@@ -105,21 +105,61 @@ enum FeedbackChecks {
 
     private static func panelChecks() throws {
         let fail = HubClient.Failure(message: "弹窗反向、取消或收起时页面保持异常。")
+        guard abs(PanelCurve.edge.sample(0.25) - 0.77538) < 0.0001,
+              abs(PanelCurve.content.sample(0.25) - 0.59977) < 0.0001,
+              PanelGlide.duration == 0.240 else { throw fail }
         for opening in [true, false] {
             let path = PanelTravel(from: opening ? 0 : 1, expanded: opening, start: 0)
+            guard path.duration == (opening ? 0.340 : 0.260) else { throw fail }
             var previous = path.from
             for frame in 0...32 {
                 let position = path.position(at: path.duration * Double(frame) / 32)
                 guard (0...1).contains(position), (opening ? position >= previous : position <= previous)
                 else { throw fail }
                 previous = position
-                let reverse = PanelTravel(from: position, expanded: !opening, start: 0)
-                guard reverse.position(at: 0) == position, reverse.position(at: 1) == path.from
-                else { throw fail }
+                let instant = path.duration * Double(frame) / 32
+                var reverse = path.retarget(!opening, at: instant)
+                reverse.start = instant
+                for layer in [PanelCurve.edge, .content] {
+                    guard reverse.position(at: instant, layer: layer) == path.position(at: instant, layer: layer),
+                          reverse.position(at: 1, layer: layer) == path.from else { throw fail }
+                }
             }
             guard previous == path.end else { throw fail }
         }
+        var rapid = PanelTravel(from: 0, expanded: true, start: 0)
+        for tick in 1...24 {
+            let now = Double(tick) * 0.027
+            var next = rapid.retarget(!rapid.expanded, at: now)
+            next.start = now
+            for layer in [PanelCurve.edge, .content] {
+                let sample = next.position(at: now, layer: layer)
+                guard (0...1).contains(sample), sample == rapid.position(at: now, layer: layer)
+                else { throw fail }
+            }
+            rapid = next
+        }
         let panel = PanelMotion(expanded: true)
+        let bar = CGRect(x: 200, y: 740, width: 260, height: 40)
+        let tall = CGRect(x: 80, y: 196, width: 500, height: 540)
+        let short = CGRect(x: 90, y: 406, width: 480, height: 330)
+        let chat = HUDLayout(bar: bar, card: tall)
+        let list = HUDLayout(bar: bar, card: short)
+        panel.present(chat, animated: true, at: 0) {}
+        panel.present(list, animated: true, at: 0) {}
+        guard let fold = panel.glide, let layout = panel.layout,
+              layout.bar == bar, layout.frame.contains(tall),
+              fold.rect(at: 0) == tall, fold.rect(at: PanelGlide.duration) == short
+        else { throw fail }
+        let sample = fold.rect(at: 0.040)
+        guard abs(sample.maxY - tall.maxY) < 0.0001, sample.height > short.height,
+              sample.height < tall.height else { throw fail }
+        panel.present(list, animated: true, at: 0.030) {}
+        guard panel.glide?.start == 0 else { throw fail }
+        panel.present(chat, animated: true, at: 0.040) {}
+        guard panel.glide?.from == sample else { throw fail }
+        panel.present(list, animated: false, at: 0.050) {}
+        guard panel.glide == nil, panel.layout == list else { throw fail }
         panel.update(expanded: false, animated: true, page: .start) {}
         panel.update(expanded: false, animated: true, page: .list) {}
         guard panel.holdingFrame, panel.closingPage == .start else { throw fail }

@@ -292,6 +292,7 @@ struct Session {
     // Only an authored message can establish recent ZCode conversation activity.
     // A session rename or a usage adjustment can change `time` independently.
     z_message_at: u64,
+    turn_duration: u64,
     tokens: u64,
     cost: Option<f64>,
     status: &'static str,
@@ -377,6 +378,9 @@ impl Session {
             "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
         if !self.pet_activity.is_empty() && status == self.status {
             v["petActivity"] = json!(self.pet_activity);
+        }
+        if status == "done" && self.turn_duration > 0 {
+            v["turnDurationSec"] = json!(self.turn_duration);
         }
         if agent == "ZCode" && self.z_message_at != 0 {
             v["zMessageAt"] = json!(self.z_message_at);
@@ -572,11 +576,12 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
             };
             // A user-role row may contain only runtime reminders in its parts.
             // Wait for the shared parts pass before treating it as activity.
-            let prompt = (zcode && role == "user").then(|| (id.to_owned(), s.text(8).to_owned()));
+            let prompt = (role == "user").then(|| (id.to_owned(), s.text(8).to_owned()));
             candidates.push((
                 id.to_owned(),
                 prompt,
-                sec(s.n(2)).max(sec(s.n(4))),
+                sec(s.n(2)),
+                sec(s.n(4)),
                 status,
                 pet_activity,
             ));
@@ -599,10 +604,31 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
             }
         });
         let shown = cards.apply(db, parts, &pcols, &mut sessions, zcode);
-        for (id, prompt, at, status, pet_activity) in candidates {
-            if prompt.is_some_and(|key| !shown.contains(&key)) || !selected.insert(id.clone()) {
+        // Walk backwards from the latest completed reply to the preceding
+        // visible prompt. Never use activity, usage or file modification times.
+        let mut ends = HashMap::<String, u64>::new();
+        for (id, prompt, created, completed, status, pet_activity) in candidates {
+            let authored = prompt.as_ref().is_some_and(|key| shown.contains(key));
+            if zcode && prompt.is_some() && !authored {
                 continue;
             }
+            if !selected.insert(id.clone()) {
+                if authored {
+                    if let Some(end) = ends.remove(&id) {
+                        let duration = end.saturating_sub(created);
+                        if created > 0 && (1..=WEEK).contains(&duration) {
+                            if let Some(row) = sessions.get_mut(&id) {
+                                row.turn_duration = duration;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if status == "done" && completed > 0 && completed >= created {
+                ends.insert(id.clone(), completed);
+            }
+            let at = created.max(completed);
             if let Some(row) = sessions.get_mut(&id) {
                 row.time = row.time.max(at);
                 row.status = status;
@@ -776,6 +802,24 @@ thread_local! {
 
 pub fn scan() -> Vec<(String, Value)> {
     scan_sources(false)
+}
+
+// FSEvents may merge two consecutive WAL updates (e.g. message then
+// text). Compare just the two file stamps, never re-open a clean DB.
+pub(crate) fn zcode_changed() -> bool {
+    let Some(dir) = zcode_directory() else {
+        return false;
+    };
+    let path = dir.join("db.sqlite");
+    let Some(db) = stamp(&path) else {
+        return false;
+    };
+    let wal = stamp(&dir.join("db.sqlite-wal"));
+    CACHE.with_borrow(|cache| {
+        cache
+            .get(&path)
+            .is_some_and(|prev| db != prev.stamp || wal != prev.wal)
+    })
 }
 
 pub(crate) fn scan_zcode() -> Vec<(String, Value)> {

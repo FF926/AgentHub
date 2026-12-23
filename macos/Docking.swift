@@ -95,7 +95,13 @@ struct TopBand: Equatable {
 struct HUDLayout: Equatable {
     let bar: CGRect
     let card: CGRect?
-    var frame: CGRect { card.map { bar.union($0) } ?? bar }
+    // Reserve the old card extent during a resize. Hit testing continues to
+    // use only the destination card and the fixed strip.
+    var reservedCard: CGRect? = nil
+    var frame: CGRect {
+        let target = card.map { bar.union($0) } ?? bar
+        return reservedCard.map { target.union($0) } ?? target
+    }
 
     func local(_ rect: CGRect) -> CGRect {
         CGRect(x: rect.minX - frame.minX, y: frame.maxY - rect.maxY,

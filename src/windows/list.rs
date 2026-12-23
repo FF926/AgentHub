@@ -4,11 +4,33 @@ use super::*;
 use std::time::Instant;
 
 impl App {
+    pub(super) fn searching_tasks(&self) -> bool {
+        self.page == Page::Tasks && self.task_query.is_some()
+    }
+
+    pub(super) unsafe fn clear_task_search(&mut self) {
+        if self.task_query.take().is_some() {
+            SetWindowTextW(self.search_edit, wide("").as_ptr());
+            self.reset_list();
+        }
+    }
+
+    pub(super) unsafe fn update_task_search(&mut self) {
+        if !self.expanded || self.hidden || !self.searching_tasks() || SEARCH_COMPOSING.get() {
+            return;
+        }
+        let next = read_text(self.search_edit).trim().to_lowercase();
+        if self.task_query.as_ref() != Some(&next) {
+            self.task_query = Some(next);
+            self.reset_list();
+            self.focused = None;
+            self.refresh();
+        }
+    }
+
     pub(super) fn task_rows(&self) -> Vec<&Value> {
         let mut rows = filtered(&self.snapshot, self.tab);
-        if let Some(name) = self.scope {
-            rows.retain(|r| r["agent"] == name);
-        }
+        rows.retain(|r| task_matches(r, self.scope, self.task_query.as_deref()));
         if !self.task_order.is_empty() {
             rows.sort_by_key(|t| {
                 self.task_order
@@ -26,7 +48,7 @@ impl App {
             sessions(&self.snapshot)
                 .iter()
                 .filter(|r| visible_session(&self.snapshot,r))
-                .filter(|r| name.is_none_or(|a| r["agent"] == a))
+                .filter(|r| task_matches(r, name, self.task_query.as_deref()))
         };
         self.tab = if rows().any(pending) {
             1
@@ -169,7 +191,7 @@ impl App {
             for dpi in [96, 120, 144, 192] {
                 let f = self.layout(dpi);
                 for command in [
-                    Cmd::Tab(0), Cmd::Tab(1), Cmd::Tab(2), Cmd::AllAgents, Cmd::New,
+                    Cmd::Tab(0), Cmd::Tab(1), Cmd::Tab(2), Cmd::AllAgents, Cmd::TaskSearch, Cmd::New,
                     Cmd::Pin, Cmd::Fold, Cmd::Usage, Cmd::Settings,
                     Cmd::Open(target(&row)), Cmd::Jump(native_link(&row).unwrap()),
                 ] {
@@ -180,6 +202,15 @@ impl App {
                 }
             }
         }
+        self.scope = None;
+        self.task_query = Some("组件库".to_owned());
+        let matched = self.layout(144);
+        passed &= matched.input.is_some()
+            && self.task_rows() == vec![&second]
+            && matched.hits.iter().any(|(_, c)| *c == Cmd::ClearTaskSearch)
+            && matched.hits.iter().any(|(_, c)| *c == Cmd::EndTaskSearch)
+            && !matched.hits.iter().any(|(_, c)| *c == Cmd::Open(target(&row)));
+        self.task_query = None;
         self.dock = Dock::Free;
         for (material, name) in [(0, "agenthub-scoped.bmp"), (3, "agenthub-scoped-glass.bmp"),
                                  (2, "agenthub-sessions.bmp")] {

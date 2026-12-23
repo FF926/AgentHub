@@ -67,6 +67,13 @@ struct Session: Decodable, Identifiable {
     let canText, canReply, readonly: Bool
     let step, total: Int
     let tokens: UInt64
+    let costUsd: Double?
+    let turnDurationSec: UInt64?
+    var reportedCost: String? { AgentInfo.usd(costUsd) }
+    var turnDuration: String? {
+        guard status == "done", let value = turnDurationSec, value > 0 else { return nil }
+        return value < 60 ? "\(value) 秒" : "\(value / 60) 分 \(value % 60) 秒"
+    }
     let quota, updated: Double
 
     var key: RequestKey { RequestKey(id: id, request: request) }
@@ -463,8 +470,9 @@ struct AgentInfo: Decodable, Identifiable {
         guard let text = stripValue else { return 30 }
         return text.count > 4 ? 88 : 73
     }
-    var price: String? {
-        guard let usd = costUsd, usd.isFinite, usd >= 0 else { return nil }
+    var price: String? { Self.usd(costUsd) }
+    static func usd(_ amount: Double?) -> String? {
+        guard let usd = amount, usd.isFinite, usd >= 0 else { return nil }
         return usd > 0 && usd < 0.01 ? "<$0.01" : String(format: "$%.2f", usd)
     }
     var subtitle: String {

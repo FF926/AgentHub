@@ -163,55 +163,108 @@ struct PanelReveal: Shape {
     }
 }
 
-/// One monotonic clock for the moving edge, scale and content travel. Sampling
-/// the same curve when interrupted avoids jumping to the old animation's end.
+/// Sample the easing functions in elapsed time, not the Bezier parameter.
+/// The panel uses the unroll and row timings in Magpie's app.js. Evaluate
+/// them against a single monotonic clock so the two layers can turn together.
+enum PanelCurve {
+    case edge, content
+
+    func sample(_ elapsed: TimeInterval) -> CGFloat {
+        guard elapsed > 0 else { return 0 }
+        guard elapsed < 1 else { return 1 }
+        let x1 = self == .edge ? 0.23 : 0.25
+        let x2 = self == .edge ? 0.32 : 0.10
+        let y1 = self == .edge ? 1.0 : 0.30
+        func cubic(_ t: Double, _ a: Double, _ b: Double) -> Double {
+            let r = 1 - t
+            return 3 * r * r * t * a + 3 * r * t * t * b + t * t * t
+        }
+        var lo = 0.0, hi = 1.0
+        for _ in 0..<18 {
+            let mid = (lo + hi) / 2
+            if cubic(mid, x1, x2) < elapsed { lo = mid } else { hi = mid }
+        }
+        return CGFloat(cubic((lo + hi) / 2, y1, 1))
+    }
+}
+
 struct PanelTravel {
     let from: CGFloat
     let expanded: Bool
     var start: TimeInterval? = nil
+    var contentFrom: CGFloat? = nil
     var end: CGFloat { expanded ? 1 : 0 }
-    var moving: Bool { from != end }
-    var duration: TimeInterval {
-        (expanded ? 0.22 : 0.16) * sqrt(Double(abs(end - from)))
+
+    private var distance: Double {
+        Double(max(abs(end - from), abs(end - (contentFrom ?? from))))
+    }
+    var moving: Bool { distance > 0 }
+    var duration: TimeInterval { (expanded ? 0.340 : 0.260) * sqrt(distance) }
+
+    func position(at now: TimeInterval, layer: PanelCurve = .edge) -> CGFloat {
+        let initial = layer == .edge ? from : contentFrom ?? from
+        guard moving, let start, now > start else { return initial }
+        let span = layer == .content && expanded ? 0.320 * sqrt(distance) : duration
+        let elapsed = (now - start) / span
+        guard elapsed < 1 else { return end }
+        return initial + (end - initial) * layer.sample(elapsed)
     }
 
-    func position(at now: TimeInterval) -> CGFloat {
-        guard moving, let start else { return from }
-        let t = CGFloat((now - start) / duration)
-        if t <= 0 { return from }
-        if t >= 1 { return end }
-        let tail = 1 - t
-        let ease = expanded ? 1 - tail * tail * tail * (1 + 1.35 * t) : t * t * (3 - 2 * t)
-        return from + (end - from) * ease
+    func retarget(_ opening: Bool, at now: TimeInterval) -> PanelTravel {
+        PanelTravel(from: position(at: now), expanded: opening,
+                    contentFrom: position(at: now, layer: .content))
     }
 }
 
-/// Keep the card mounted across reversals. Only its transform and mask tick,
-/// never the status strip, the NSPanel frame, or the session data.
+/// A page switch can be interrupted by a second selection or a history
+/// load. Work in display coordinates to preserve the top or rail anchor.
+struct PanelGlide {
+    static let duration: TimeInterval = 0.240
+    let from: CGRect
+    let target: CGRect
+    let start: TimeInterval
+
+    func rect(at now: TimeInterval) -> CGRect {
+        let t = PanelCurve.edge.sample((now - start) / Self.duration)
+        if t == 0 { return from }
+        if t == 1 { return target }
+        func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
+        return CGRect(x: mix(from.minX, target.minX), y: mix(from.minY, target.minY),
+                      width: mix(from.width, target.width), height: mix(from.height, target.height))
+    }
+}
+
+/// Keep the editor and scroll view mounted. No window alpha, scaling of
+/// text, overlapping versions of a page, or animated movement of the strip.
 struct PanelPresentation: ViewModifier {
     let travel: PanelTravel
     let placement: Placement
+    let size: CGSize
+    let glide: PanelGlide?
 
     func body(content: Content) -> some View {
-        let anchor: UnitPoint = placement == .left ? .leading : placement == .right ? .trailing : .top
-        return TimelineView(.animation(paused: !travel.moving)) { _ in
-            let progress = travel.position(at: ProcessInfo.processInfo.systemUptime)
-            let remaining = 1 - progress
-            let shift = 14 * remaining
-            // The rounded edge finishes first. The last few points settle
-            // into place without dimming the text or fading the glass.
+        TimelineView(.animation(paused: !travel.moving && glide == nil)) { _ in
+            let now = ProcessInfo.processInfo.systemUptime
+            let progress = travel.position(at: now)
+            let shift = 10 * (1 - travel.position(at: now, layer: .content))
+            let target = glide?.target ?? CGRect(origin: .zero, size: size)
+            let card = glide?.rect(at: now) ?? target
             content
+                .frame(width: card.width, height: card.height)
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
                         y: placement.vertical ? 0 : -shift)
-                .clipShape(PanelReveal(placement: placement, progress: min(1, progress * 1.12)))
-                .scaleEffect(1 - 0.042 * remaining, anchor: anchor)
+                .clipShape(PanelReveal(placement: placement, progress: progress))
+                .offset(x: card.midX - target.midX, y: target.midY - card.midY)
         }
     }
 }
 
 @MainActor final class PanelMotion: ObservableObject {
     @Published private(set) var travel: PanelTravel
-    @Published var layout: HUDLayout?
+    @Published private(set) var layout: HUDLayout?
+    @Published private(set) var glide: PanelGlide?
+    private var completion: Task<Void, Never>?
+    private var hadCard = false
     private(set) var closingPage: Page?
     private var movement: Task<Void, Never>?
     var moving: Bool { travel.moving }
@@ -222,7 +275,44 @@ struct PanelPresentation: ViewModifier {
         travel = PanelTravel(from: expanded ? 1 : 0, expanded: expanded)
     }
 
+    private func cancelGlide() {
+        completion?.cancel()
+        completion = nil
+        if glide != nil { glide = nil }
+    }
+
+    func present(_ target: HUDLayout, animated: Bool, at now: TimeInterval,
+                 onSettled: @escaping () -> Void) {
+        defer { hadCard = revealed && target.card != nil }
+        var next = target
+        if animated, revealed, hadCard, let old = layout?.card, let card = target.card {
+            if old != card {
+                // Keep the currently visible part of a shrinking card on
+                // screen. The window only resizes at the two endpoints.
+                let current = glide?.rect(at: now) ?? old
+                cancelGlide()
+                if current != card {
+                    glide = PanelGlide(from: current, target: card, start: now)
+                    completion = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(nanoseconds: UInt64(PanelGlide.duration * 1e9)) }
+                        catch { return }
+                        guard let self, !Task.isCancelled else { return }
+                        self.completion = nil
+                        self.glide = nil
+                        onSettled()
+                    }
+                }
+            }
+            next.reservedCard = glide?.from.integral
+        } else {
+            cancelGlide()
+        }
+        if layout != next { layout = next }
+    }
+
     func settle(_ expanded: Bool) {
+        cancelGlide()
+        hadCard = false
         movement?.cancel()
         movement = nil
         closingPage = nil
@@ -234,8 +324,7 @@ struct PanelPresentation: ViewModifier {
     func update(expanded: Bool, animated: Bool, page: Page = .list, onSettled: @escaping () -> Void) {
         guard animated else { settle(expanded); return }
         guard expanded != revealed else { return }
-        let current = travel.position(at: ProcessInfo.processInfo.systemUptime)
-        let next = PanelTravel(from: current, expanded: expanded)
+        let next = travel.retarget(expanded, at: ProcessInfo.processInfo.systemUptime)
         // A reversal before the first frame has nothing left to animate.
         guard next.moving else { settle(expanded); return }
         movement?.cancel()
@@ -343,6 +432,10 @@ struct PanelPresentation: ViewModifier {
             guard let self, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
             let editor = self.panel.firstResponder as? NSTextView
             guard editor?.hasMarkedText() != true else { return false }
+            if self.hub.page == .list && self.hub.searching && event.keyCode == 53 {
+                self.hub.searchSessions(false)
+                return true
+            }
             if let editor, editor.isEditable, event.keyCode == 36 || event.keyCode == 76,
                self.hub.replyReturn(editor.string, repeated: event.isARepeat) { return true }
             if self.motion.moving && editor?.isEditable != true { return true }
@@ -438,6 +531,28 @@ struct PanelPresentation: ViewModifier {
         }
     }
 
+    private var stripReturn: Task<Void, Never>?
+
+    private func watchStripReturn() {
+        guard stripReturn == nil, let bar = motion.layout?.bar else { return }
+        stripReturn = Task { @MainActor [weak self] in
+            // An explicit click to collapse while already on the strip
+            // must not open it again until there is a fresh entry.
+            var wasInside = bar.contains(NSEvent.mouseLocation)
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 16_000_000) }
+                catch { return }
+                guard let self, self.motion.holdingFrame, !self.asleep else { return }
+                let inside = bar.contains(NSEvent.mouseLocation)
+                guard inside != wasInside else { continue }
+                wasInside = inside
+                self.hub.closingHUD = false
+                self.hub.hover(inside)
+                self.hub.closingHUD = self.motion.holdingFrame
+            }
+        }
+    }
+
     private func dismissOutside() {
         guard !asleep, !panel.draggingHUD, NSApp.modalWindow == nil, panel.attachedSheet == nil else { return }
         if let event = hub.compact { hub.closeCompact(event) }
@@ -449,6 +564,8 @@ struct PanelPresentation: ViewModifier {
         hub.panelAsleep = asleep
         if asleep {
             motion.settle(hub.expanded)
+            stripReturn?.cancel()
+            stripReturn = nil
             player.stop()
             panel.orderOut(nil)
             companion?.orderOut(nil)
@@ -468,7 +585,8 @@ struct PanelPresentation: ViewModifier {
         let policy = MotionPolicy.current(hub.snapshot.pet)
         if hub.rimMotionAllowed != (policy == .normal) { hub.rimMotionAllowed = policy == .normal }
         if policy != .normal { hub.stopPulse() }
-        motion.update(expanded: hub.expanded, animated: panel.isVisible && policy == .normal && SessionWheel.advanced,
+        let animated = panel.isVisible && policy == .normal && SessionWheel.advanced
+        motion.update(expanded: hub.expanded, animated: animated,
                       page: hub.page) {
             [weak self] in self?.place()
         }
@@ -478,10 +596,16 @@ struct PanelPresentation: ViewModifier {
             // History close, a notification, or an island expiry may change
             // the desired card size. Hold the SwiftUI layout as well as the
             // panel frame until the clip finishes.
+            // When the user leaves and comes back during the roll-up,
+            // the transparent panel no longer receives SwiftUI hover events.
+            // Sample just the strip until the roll-up finishes.
+            watchStripReturn()
             placePet()
             placeNotice(on: screen)
             return
         }
+        stripReturn?.cancel()
+        stripReturn = nil
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let band = top && hub.option("notch") == 1 ?
@@ -497,7 +621,9 @@ struct PanelPresentation: ViewModifier {
             desired = hub.snapshot.find(key)?.interactionHeight(width: width) ?? 225
         case .list:
             let count = hub.listRows.count
-            desired = count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row)
+            // Keep the search field under the pointer as the result count changes.
+            desired = hub.searching ? 440 :
+                (count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row))
         case .detail(let key):
             width = min(available, hub.theme.detailWidth)
             if let item = hub.snapshot.find(key) {
@@ -549,8 +675,10 @@ struct PanelPresentation: ViewModifier {
         let level: NSWindow.Level = band == nil ? .floating :
             NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         if panel.level != level { panel.level = level }
-        if motion.layout != layout { motion.layout = layout }
-        panel.present(layout.frame, on: screen)
+        motion.present(layout, animated: animated, at: ProcessInfo.processInfo.systemUptime) {
+            [weak self] in self?.place()
+        }
+        panel.present(motion.layout?.frame ?? layout.frame, on: screen)
         placePet()
         placeNotice(on: screen)
     }

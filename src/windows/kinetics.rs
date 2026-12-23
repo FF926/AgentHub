@@ -109,63 +109,111 @@ impl HoverExit {
     }
 }
 
+// A display-time cubic curve, with the timeline on its x axis. The tray
+// unroll and tab timings follow Magpie's public panel interaction design.
+// Solve x(t) with bounded Newton steps; never advance by a frame count.
+fn glide(time: f64, content: bool) -> f64 {
+    if time <= 0. || time >= 1. { return time.clamp(0., 1.); }
+    let (x1, x2, y1) = if content { (0.25, 0.10, 0.30) } else { (0.23, 0.32, 1.) };
+    let (a, b, c) = (1. + 3. * (x1 - x2), 3. * (x2 - 2. * x1), 3. * x1);
+    let mut t = time;
+    for _ in 0..7 {
+        let error = t * (c + t * (b + t * a)) - time;
+        if error.abs() < 1e-8 { break; }
+        t = (t - error / (c + t * (2. * b + t * 3. * a))).clamp(0., 1.);
+    }
+    let u = 1. - t;
+    t * (3. * y1 * u * u + t * (3. * u + t))
+}
+
+struct Track {
+    value: f32,
+    end: f32,
+    flight: Option<(Instant, f32, f64)>,
+}
+
+impl Track {
+    fn at(value: f32) -> Self {
+        Self { value, end: value, flight: None }
+    }
+
+    fn aim(&mut self, now: Instant, end: f32, ms: f64) {
+        // An update may arrive before the previous timer paints. The last
+        // presented value is the only safe starting point for a reversal.
+        if ms <= 0. || self.value == end {
+            *self = Self::at(end);
+        } else if self.end != end {
+            self.flight = Some((now, self.value, ms));
+            self.end = end;
+        }
+    }
+
+    fn sample(&mut self, now: Instant, content: bool) {
+        let Some((start, origin, ms)) = self.flight else { return };
+        let elapsed = now.saturating_duration_since(start).as_secs_f64() * 1000.;
+        if elapsed >= ms {
+            *self = Self::at(self.end);
+        } else {
+            self.value = (origin as f64 + f64::from(self.end - origin) * glide(elapsed / ms, content)) as f32;
+        }
+    }
+}
+
 pub(super) struct Panel {
     pub open: bool,
-    presented: f32,
-    transition: Option<(Instant, f32)>,
+    edge: Track,
+    body: Track,
+    shade: Track,
 }
 
 impl Panel {
     pub fn new() -> Self {
-        Self {
-            open: true,
-            presented: 1.,
-            transition: None,
-        }
+        Self { open: true, edge: Track::at(1.), body: Track::at(0.), shade: Track::at(0.) }
     }
 
     pub fn moving(&self) -> bool {
-        self.transition.is_some()
+        self.edge.flight.is_some() || self.body.flight.is_some() || self.shade.flight.is_some()
     }
 
     pub fn target(&mut self, now: Instant, open: bool, allow_motion: bool) {
         let end = if open { 1. } else { 0. };
-        if !allow_motion {
-            self.transition = None;
-            self.presented = end;
-        } else if self.open != open {
-            // A delayed timer hasn't shown the frame its timestamp implies.
-            // Reverse from the last actual clip, not an unseen extrapolation.
-            self.transition = (self.presented != end).then_some((now, self.presented));
+        if !allow_motion || self.open != open {
+            let distance = if allow_motion { f64::from(end - self.edge.value).abs().sqrt() } else { 0. };
+            self.edge.aim(now, end, distance * if open { 340. } else { 260. });
+            self.shade.aim(now, 1. - end, distance * if open { 320. } else { 260. });
+            if !open || !allow_motion {
+                // Freeze the current height during a fold, even when the
+                // destination tab was still growing a moment ago.
+                self.body = Track::at(self.body.value);
+            }
         }
         self.open = open;
     }
 
-    pub fn position(&mut self, now: Instant) -> f32 {
-        let end = if self.open { 1. } else { 0. };
-        let Some((start, origin)) = self.transition else {
-            return end;
-        };
-        // A short reversal should take a fraction of a full journey. Scaling
-        // by sqrt(distance) keeps acceleration bounded even near an endpoint.
-        let travel = f64::from(end - origin);
-        let duration = if self.open { 0.220 } else { 0.160 };
-        let t = now.saturating_duration_since(start).as_secs_f64()
-            / (duration * travel.abs().sqrt());
-        if t >= 1. {
-            self.transition = None;
-            self.presented = end;
-            return end;
+    pub fn layout(&mut self, now: Instant, height: i32, switched: bool, animate: bool) {
+        let live = animate && self.edge.value > 0. && self.body.value > 0.;
+        self.body.aim(now, height as f32, if live { 240. } else { 0. });
+        if switched && live && self.shade.value < 0.55 {
+            // Fade only the new, already laid-out page. Never cache pixels
+            // from a preceding conversation or duplicate a native editor.
+            self.shade = Track::at(0.55);
+            self.shade.aim(now, 0., 240.);
         }
-        // Enter quickly, then settle with zero velocity and acceleration.
-        // A symmetric exit keeps the content legible as it starts to fold.
-        let eased = if self.open {
-            1. - (1. - t).powi(4) * (1. + 4. * t)
-        } else {
-            t * t * (3. - 2. * t)
-        };
-        self.presented = (f64::from(origin) + travel * eased) as f32;
-        self.presented
+    }
+
+    pub fn position(&mut self, now: Instant) -> f32 {
+        self.edge.sample(now, false);
+        self.body.sample(now, false);
+        self.shade.sample(now, true);
+        self.edge.value
+    }
+
+    pub fn height(&self) -> i32 {
+        self.body.value.round() as i32
+    }
+
+    pub fn veil(&self) -> u8 {
+        (self.shade.value * 115.).round() as u8
     }
 }
 
@@ -311,24 +359,79 @@ mod tests {
     }
 
     #[test]
-    fn panel_settles_early_and_shortens_partial_reversals() {
+    fn panel_timing_and_partial_reversals_do_not_restart_on_refresh() {
         let mut panel = Panel::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, false);
         panel.target(start, true, true);
-        assert!((0.80..0.83).contains(&panel.position(at(110))));
-        assert_eq!(panel.position(at(220)), 1.);
+        assert!((0.86..0.88).contains(&panel.position(at(110))));
+        assert!((0.96..0.97).contains(&panel.position(at(170))));
+        assert_eq!(panel.position(at(340)), 1.);
         assert!(!panel.moving());
-        panel.target(at(220), false, true);
-        let last = panel.position(at(260));
-        panel.target(at(262), true, true);
-        assert_eq!(panel.position(at(262)), last);
-        assert_eq!(panel.position(at(350)), 1.);
+        panel.target(at(340), false, true);
+        let last = panel.position(at(380));
+        assert!((0.42..0.44).contains(&last));
+        panel.target(at(382), true, true);
+        assert_eq!(panel.position(at(382)), last);
+        for ms in 383..645 {
+            panel.target(at(ms), true, true);
+            panel.position(at(ms));
+        }
+        assert_eq!(panel.position(at(645)), 1.);
         assert!(!panel.moving());
-        panel.target(at(350), false, true);
-        assert_eq!(panel.position(at(510)), 0.);
+        panel.target(at(650), false, true);
+        assert_eq!(panel.position(at(910)), 0.);
         assert!(!panel.moving());
+    }
+
+    #[test]
+    fn switching_destinations_and_folding_use_the_last_displayed_height() {
+        let mut panel = Panel::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        panel.layout(start, 218, false, true);
+        panel.layout(at(1), 468, true, true);
+        panel.position(at(61));
+        let h = panel.height();
+        assert!((218..468).contains(&h));
+        panel.layout(at(90), 304, true, true);
+        panel.position(at(90));
+        assert_eq!(panel.height(), h);
+        panel.target(at(102), false, true);
+        let last = panel.position(at(121));
+        assert_eq!(panel.height(), h);
+        panel.target(at(122), true, true);
+        panel.layout(at(122), 520, true, true);
+        assert_eq!(panel.position(at(122)), last);
+        assert_eq!(panel.height(), h);
+        for ms in 123..365 {
+            panel.layout(at(ms), 520, false, true);
+            panel.position(at(ms));
+        }
+        assert_eq!(panel.height(), 520);
+        assert_eq!(panel.veil(), 0);
+        assert!(!panel.moving());
+        panel.layout(at(370), 520, true, true);
+        assert!(panel.veil() > 0);
+        panel.target(at(377), true, false);
+        panel.layout(at(377), 254, true, false);
+        assert_eq!(panel.height(), 254);
+        assert_eq!(panel.veil(), 0);
+        assert!(!panel.moving());
+    }
+
+    #[test]
+    fn curves_are_monotone_and_never_overshoot() {
+        for content in [true, false] {
+            let mut previous = 0.;
+            for tick in 0..=1000 {
+                let next = glide(f64::from(tick) / 1000., content);
+                assert!((previous..=1.).contains(&next));
+                previous = next;
+            }
+            assert_eq!(previous, 1.);
+        }
     }
 
     #[test]
@@ -338,30 +441,30 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         panel.target(start, false, true);
         let mid = panel.position(at(75));
-        assert!((0.5..0.56).contains(&mid));
+        assert!((0.16..0.18).contains(&mid));
         panel.target(at(75), true, true);
         assert_eq!(panel.position(at(75)), mid);
         let mut previous = mid;
-        for ms in 76..315 {
+        for ms in 76..395 {
             panel.target(at(ms), true, true);
             let value = panel.position(at(ms));
             assert!((previous..=1.).contains(&value));
             previous = value;
         }
-        assert_eq!(panel.position(at(315)), 1.);
+        assert_eq!(panel.position(at(395)), 1.);
         assert!(!panel.moving());
-        panel.target(at(316), false, true);
+        panel.target(at(396), false, true);
         let mut previous = 1.;
-        for ms in 317..506 {
+        for ms in 397..656 {
             let value = panel.position(at(ms));
             assert!((0.0..=previous).contains(&value));
             previous = value;
         }
-        assert_eq!(panel.position(at(506)), 0.);
+        assert_eq!(panel.position(at(656)), 0.);
         assert!(!panel.moving());
-        panel.target(at(507), true, true);
-        panel.target(at(508), true, false);
-        assert_eq!(panel.position(at(508)), 1.);
+        panel.target(at(657), true, true);
+        panel.target(at(658), true, false);
+        assert_eq!(panel.position(at(658)), 1.);
         assert!(!panel.moving());
     }
 }

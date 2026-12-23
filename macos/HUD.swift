@@ -464,7 +464,14 @@ private struct SessionList: View {
         let rows = order.arrange(hub.listRows)
         let ids = rows.map(\.id)
         return Group {
-            if rows.isEmpty {
+            if rows.isEmpty && !hub.sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 23)).foregroundColor(.dim)
+                    Text("当前筛选下没有匹配的会话").font(.system(size: 14, weight: .medium))
+                    Button("清空搜索") { hub.sessionQuery = "" }.buttonStyle(Chip(fg: .sky))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
                 VStack(spacing: 15) {
                     Image(nsImage: hub.icon).resizable().interpolation(.none)
                         .scaledToFit().frame(width: 68, height: 68)
@@ -871,6 +878,8 @@ private struct Detail: View {
                 Text(row.cwd).textSelection(.enabled)
             }
             if row.tokens > 0 { Text("\(row.tokens.formatted()) tokens").monospacedDigit() }
+            if let price = row.reportedCost { Text("会话已上报费用 \(price)").monospacedDigit() }
+            if let duration = row.turnDuration { Text("本轮用时 \(duration)").monospacedDigit() }
             if !row.guidance.isEmpty { Text(row.guidance).foregroundColor(.dim).textSelection(.enabled) }
             if row.cwd.hasPrefix("/") && !row.cwd.hasPrefix("//") {
                 Button("在访达中显示目录") {
@@ -1891,6 +1900,35 @@ private struct SessionFilters: View {
 }
 
 @MainActor
+private struct SessionSearch: View {
+    @ObservedObject var hub: HubState
+    @FocusState private var focused: Bool
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundColor(.dim)
+                TextField("搜索项目、智能体或最近消息", text: $hub.sessionQuery)
+                    .textFieldStyle(.plain).focused($focused)
+                    .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
+                    .onExitCommand { hub.searchSessions(false) }
+                if !hub.sessionQuery.isEmpty {
+                    Button {
+                        hub.sessionQuery = ""
+                        focused = true
+                    } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.dim) }
+                    .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                }
+            }
+            .padding(.horizontal, 10).frame(height: 31)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            Button("取消") { hub.searchSessions(false) }.buttonStyle(.plain).foregroundColor(.sky)
+        }
+        .font(.system(size: 13)).padding(.horizontal, 6).padding(.vertical, 5)
+        .onAppear { focused = true }
+    }
+}
+
+@MainActor
 private struct Cards: View {
     @ObservedObject var hub: HubState
     let page: Page
@@ -1920,6 +1958,11 @@ private struct Cards: View {
                 Text(page.title).font(.headline)
             }
             Spacer(minLength: 3)
+            if page == .list {
+                Tool(system: "magnifyingglass", text: "搜索会话 ⌘F", active: hub.searching) {
+                    hub.searchSessions(!hub.searching)
+                }.keyboardShortcut("f", modifiers: .command)
+            }
             if !hub.snapshot.demo && page == .list {
                 Tool(system: "plus", text: "新建会话") { hub.open(.start) }
             }
@@ -2008,6 +2051,7 @@ private struct Cards: View {
                     }
                 }.padding(.horizontal, 9).padding(.vertical, 6)
             }
+            if page == .list && hub.searching { SessionSearch(hub: hub) }
             bodyPage.frame(maxWidth: .infinity, maxHeight: .infinity)
             if displayFooter {
                 footer.overlay(alignment: .top) {
@@ -2016,7 +2060,7 @@ private struct Cards: View {
             }
         }
         .padding(.horizontal, displayFooter ? 12 : 15)
-        .frame(width: hub.panelWidth, height: hub.cardHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent, coverHeight: 54)
         }
@@ -2069,7 +2113,9 @@ struct HUD: View {
                 }
             }
             .environment(\.materialAlpha, cardAlpha)
-            .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement))
+            .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement,
+                                        size: CGSize(width: hub.panelWidth, height: hub.cardHeight),
+                                        glide: motion.glide))
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)

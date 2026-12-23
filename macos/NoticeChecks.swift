@@ -192,6 +192,36 @@ enum NoticeChecks {
         offline.desktop = nil
         guard offline.stripAgents.isEmpty, offline.sorted.isEmpty,
               baseline.stripAgents.map(\.agent) == ["ZCode"] else { throw fail }
+        values = initialRow
+        values["zLocalActivity"] = true
+        values["title"] = "地图校验"
+        values["lastUser"] = "核对最近的海洋数据"
+        let localRow = try sample()
+        values["status"] = "done"
+        values["turnDurationSec"] = 125
+        values["costUsd"] = 0.001
+        let measured = try sample()
+        guard localRow.turnDuration == nil, measured.turnDuration == "2 分 5 秒",
+              measured.reportedCost == "<$0.01" else { throw fail }
+        var passive = feed(localRow, seq: 0, events: [])
+        passive.desktop = nil
+        guard passive.visibleSession(localRow), !localRow.editable else { throw fail }
+        let search = HubState(muted: false)
+        search.receive(passive, alert: false)
+        search.open(.list)
+        search.searchSessions(true)
+        search.sessionQuery = "  zCoDe  地图    海洋 "
+        guard search.listRows.map({ $0.id }) == [localRow.id] else { throw fail }
+        search.filter = 1
+        guard search.listRows.isEmpty else { throw fail }
+        search.filter = 0
+        search.sessionQuery = "no-such-title"
+        guard search.listRows.isEmpty else { throw fail }
+        search.collapse()
+        guard !search.searching, search.sessionQuery.isEmpty, search.listRows.count == 1 else { throw fail }
+        search.receive(offline, alert: false)
+        guard search.listRows.isEmpty else { throw fail }
+        print("AgentHub macOS plugin-free ZCode visibility and scoped local search passed")
         var opt = NotificationOptions()
         opt.popupWaiting = false
         opt.showCounts = false
@@ -313,6 +343,16 @@ enum NoticeChecks {
         guard !quiet.expanded, quiet.compact == nil, quiet.pulse == nil, quiet.badge.count == 1,
               tones == [true, false] else { throw fail }
 
+        let reading = HubState(muted: false)
+        var duplicateSounds = 0
+        reading.playNotice = { _ in duplicateSounds += 1 }
+        reading.scheduleCompletion = { $0() }
+        reading.receive(baseline, alert: false)
+        reading.open(.detail(done.key), automatic: true)
+        reading.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
+        guard reading.page == .detail(done.key), duplicateSounds == 0,
+              reading.compact == nil, reading.unread.isEmpty else { throw fail }
+        reading.collapse()
         opt.sound = false
         let automatic = HubState(muted: false)
         automatic.playNotice = { tones.append($0) }

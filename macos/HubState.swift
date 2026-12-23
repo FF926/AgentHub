@@ -91,7 +91,33 @@ enum HUDAdjustment: String {
     }
     var enterDelay: Double { Double(adjustment(.enter)) / 1000 }
     var leaveDelay: Double { Double(adjustment(.leave)) / 1000 }
-    var scopedRows: [Session] { snapshot.sorted.filter { scope == nil || $0.agent == scope } }
+    @Published private(set) var searching = false
+    @Published var sessionQuery = ""
+    var scopedRows: [Session] {
+        let words = sessionQuery.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
+        return snapshot.sorted.filter { item in
+            guard scope == nil || item.agent == scope else { return false }
+            if words.isEmpty { return true }
+            let fields = [item.project, item.title ?? "", item.cwd, item.agent,
+                          item.lastUser ?? "", item.lastAssistant ?? "", item.summary]
+            return words.allSatisfy { word in
+                fields.contains { $0.localizedCaseInsensitiveContains(word) }
+            }
+        }
+    }
+    func searchSessions(_ show: Bool) {
+        guard page == .list, expanded else { return }
+        searching = show
+        if show {
+            pinned = true
+            dismissWork?.cancel()
+            activateEditor()
+        } else {
+            sessionQuery = ""
+            resignEditor()
+        }
+        layout()
+    }
     var listRows: [Session] { scopedRows.filter { filter == 1 ? $0.pending : filter == 2 ? $0.status == "running" : true } }
     func preferList(_ name: String?) {
         scope = name
@@ -381,6 +407,8 @@ enum HUDAdjustment: String {
         let events: [HubAlert]
         if !continuous || next.alertSeq.map({ $0 < lastAlert }) == true {
             events = []
+            searching = false
+            sessionQuery = ""
             pendingSend = nil
             replacement = nil
             unread = []
@@ -479,10 +507,17 @@ enum HUDAdjustment: String {
     private func deliverSettled(_ event:HubAlert) {
         let next = snapshot
         guard !muted, !panelAsleep, let row = confirmed(event) else { layout(); return }
+        let sameDetail = page == .detail(row.key)
+        // Don't repeat a completion over its own open transcript. A new
+        // question or approval must still get the user's attention.
+        if expanded && sameDetail && !event.waiting {
+            if compact?.key == row.key { compact = nil }
+            layout()
+            return
+        }
         remind(event)
         if !next.demo && option("system") == 1 { notifySystem?(event,row.agent) }
         if expanded && page == .interaction(row.key) { layout(); return }
-        let sameDetail = page == .detail(row.key)
         let available: Bool
         if !expanded {
             available = true
@@ -495,7 +530,7 @@ enum HUDAdjustment: String {
                 drafts[current]?.isEmpty != false && waitingReceipt[current.id] == nil &&
                 (sameDetail || (active?.activeWaiting != true && active?.channelBusy != true))
         } else {
-            available = page == .list && !listScrolling
+            available = page == .list && !listScrolling && !searching
         }
         let popup = next.options.expands(waiting: event.waiting)
         if popup && available {
@@ -761,6 +796,8 @@ enum HUDAdjustment: String {
     }
 
     func collapse() {
+        searching = false
+        sessionQuery = ""
         followingReply = false
         pendingSend = nil
         replyFocus = nil

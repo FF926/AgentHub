@@ -457,6 +457,46 @@ pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
     rows
 }
 
+// Search only what the user already has in the local list. The caller
+// first applies visible_session, so a query cannot surface hidden records.
+// Normalize the needle once per edit, not once per visible card.
+pub fn task_matches(row: &Value, scope: Option<&str>, needle: Option<&str>) -> bool {
+    if scope.is_some_and(|name| row["agent"] != name) {
+        return false;
+    }
+    let Some(needle) = needle.filter(|q| !q.is_empty()) else {
+        return true;
+    };
+    let fields = ["project", "title", "cwd", "agent", "lastUser", "lastAssistant", "summary"]
+        .map(|key| s(row, key).to_lowercase());
+    needle.split_whitespace().all(|term| fields.iter().any(|field| field.contains(term)))
+}
+
+#[test]
+fn session_search_keeps_scope_visibility_and_status_filters() {
+    let row = json!({
+        "agent":"Codex", "project":"海图", "title":"Build 地图", "cwd":"C:/Projects/Delta",
+        "lastUser":"检查用量", "lastAssistant":"已修复", "summary":"发布成功", "status":"done",
+        "history":[{"role":"assistant","text":"另一个历史消息"}], "id":"opaque"
+    });
+    for query in ["海图  build", "地图 delta", "codex 检查", "已修复 成功", "  "] {
+        assert!(task_matches(&row, None, Some(query)));
+    }
+    for query in ["历史消息", "opaque", "build 缺失"] {
+        assert!(!task_matches(&row, None, Some(query)));
+    }
+    assert!(!task_matches(&row, Some("ZCode"), Some("海图")));
+    let snapshot = json!({"sessions":[row,
+        {"agent":"ZCode","sourceId":"zcode:sess_test","status":"done","title":"海图"},
+        {"agent":"Codex","status":"stale","title":"海图"},
+        {"agent":"Codex","status":"running","title":"海图"},
+        {"agent":"Codex","status":"question","title":"其他"}
+    ]});
+    let count = |tab| filtered(&snapshot, tab).into_iter()
+        .filter(|r| task_matches(r, None, Some("海图"))).count();
+    assert_eq!([count(0), count(1), count(2)], [2, 0, 1]);
+}
+
 // Keep provider ordering within each group. A log hint may need attention
 // but can never answer a live request, so the two are separate priorities.
 pub fn priority(t: &Value) -> u8 {

@@ -317,7 +317,7 @@ struct InteractionCard: View {
             DecisionFooter(hub: hub, row: row, ready: ready, writing: writing)
         }
         .padding(.horizontal, 13)
-        .frame(width: hub.panelWidth, height: hub.cardHeight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(shape)
         .overlay(shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
         .simultaneousGesture(TapGesture().onEnded {

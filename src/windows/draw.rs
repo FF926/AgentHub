@@ -205,6 +205,8 @@ struct Mask {
     notch: bool,
     panel: Option<Area>,
     feather: Option<(Reveal, u8)>,
+    veil: u8,
+    resizing: bool,
     caps: [u32; 2],
     hairline: u32,
 }
@@ -337,6 +339,8 @@ impl Mask {
             notch: frame.notch,
             panel,
             feather,
+            veil: frame.veil,
+            resizing: frame.reflow.is_some(),
             caps,
             hairline: hairline(),
         }
@@ -430,6 +434,31 @@ impl Mask {
         }
         Some(mat)
     }
+    // The existing click-through plane tints only the panel's opaque spans.
+    // The strip, gap, antialiased corners and the desktop remain untouched.
+    fn shade_panel(&self, surf: &mut Surface<'_>) {
+        let Some(area) = self.panel.filter(|_| self.veil > 0) else { return };
+        let r = area.scaled(self.dpi);
+        if r.left < 0 || r.top < 0 || r.right > surf.w || r.bottom > surf.h { return; }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let ink = outline::premultiply(themed(BASE), self.veil);
+        let mut previous = None;
+        // rounded emits nested rectangles. Paint each scanline just once.
+        let mut fill = |top, end, inset| {
+            for y in top..end {
+                let row = (r.top + y) * surf.w;
+                surf.data[(row + r.left + inset) as usize..(row + r.right - inset) as usize].fill(ink);
+            }
+        };
+        outline::rounded(w, h, px(self.dpi, PANEL_RADIUS), |inset, top| {
+            if let Some((start, pad)) = previous.replace((top, inset)) {
+                fill(start, top, pad);
+                fill(h - top, h - start, pad);
+            }
+        }, |_, _, _| {});
+        if let Some((start, pad)) = previous { fill(start, h - start, pad); }
+    }
+
     // Soften the moving edge on the existing click-through plane. Native
     // text, IME and selection remain at their final coordinates throughout.
     fn soften_edge(&self, surf: &mut Surface<'_>) {
@@ -458,7 +487,9 @@ impl Mask {
         for (i, inset) in insets.into_iter().enumerate() {
             if inset * 2 >= span { continue; }
             let t = 1. - i as f32 / depth as f32;
-            let ink = outline::premultiply(base, (f32::from(alpha) * t * t * (3. - 2. * t)).round() as u8);
+            let edge_alpha = f32::from(alpha) * t * t * (3. - 2. * t);
+            let ink = outline::premultiply(base,
+                self.veil + (edge_alpha * f32::from(255 - self.veil) / 255.).round() as u8);
             let offset = match edge {
                 Reveal::Up | Reveal::Left => i as i32,
                 Reveal::Down | Reveal::Right => length - 1 - i as i32,
@@ -492,6 +523,7 @@ impl Mask {
         if region.is_null() {
             return false;
         }
+        self.shade_panel(&mut dst.surface());
         self.soften_edge(&mut dst.surface());
         // UpdateLayeredWindow copies the pixels before returning.
         if UpdateLayeredWindow(
@@ -510,7 +542,7 @@ impl Mask {
             DeleteObject(region);
             return false;
         }
-        if self.feather.is_some() {
+        if self.feather.is_some() || self.veil > 0 || self.resizing {
             fringe.scratch = Some(dst);
         }
         true
@@ -556,6 +588,8 @@ pub(super) struct Frame {
     rows: Option<rows::Rows>,
     pub cue: attention::Cue,
     pub panel: Option<Area>,
+    reflow: Option<Area>,
+    veil: u8,
     pub cover: Option<Area>,
     pub input: Option<Area>,
     pub detail: Option<(Area, String)>,
@@ -794,8 +828,25 @@ impl Frame {
             },
         )]
     }
+    // Lay out controls once at the new size. Only the outer region follows
+    // the height curve. Reserve the larger extent before caching the bitmap.
+    pub fn present_panel(&mut self, height: i32, veil: u8) {
+        self.veil = veil;
+        self.reflow = self.panel.filter(|p| p.3 != height && height > 0).map(|panel| {
+            let Area(x, y, w, h) = panel;
+            let top = match Reveal::from_strip(self.strip, panel) {
+                Reveal::Down => y,
+                Reveal::Up => y + h - height,
+                Reveal::Left | Reveal::Right => y + (h + 1) / 2 - (height + 1) / 2,
+            };
+            Area(x, top, w, height)
+        });
+        if let Some(Area(_, y, _, h)) = self.reflow {
+            self.height = self.height.max(y + h);
+        }
+    }
     fn visible_panel(&self, amount: f32) -> Option<Area> {
-        let panel @ Area(x, y, w, h) = self.panel?;
+        let panel @ Area(x, y, w, h) = self.reflow.or(self.panel)?;
         if amount <= 0. {
             return None;
         }
@@ -807,7 +858,7 @@ impl Frame {
         // The cross-axis settles first so lines stop being clipped sideways.
         let spread = |origin: i32, size: i32, center: i32| {
             let pivot = (center - origin).clamp(0, size);
-            let inset = 0.32 * (1. - amount).powi(3);
+            let inset = 0.10 * (1. - amount).powi(3);
             let left = (pivot as f32 * inset).round() as i32;
             let right = ((size - pivot) as f32 * inset).round() as i32;
             (origin + left, size - left - right)
@@ -980,7 +1031,7 @@ impl Frame {
             self.transition = None;
         } else if self.transition.is_none() {
             let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
-            if let Some(mut dst) = Dib::new(w, h, 0x101116) {
+            if let Some(mut dst) = Dib::new(w, h, themed(BASE)) {
                 self.render(&mut dst, false);
                 self.transition = Some(dst);
             }
@@ -1854,6 +1905,45 @@ impl Surface<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn height_glide_pins_the_strip_and_shades_only_the_current_panel() {
+        for dpi in [96, 120, 144] {
+            for (strip, panel) in [
+                (Area(90, 2, 80, 44), Area(54, 54, 170, 120)),
+                (Area(90, 240, 80, 44), Area(54, 112, 170, 120)),
+                (Area(2, 84, 44, 74), Area(54, 81, 170, 120)),
+                (Area(232, 84, 44, 74), Area(54, 81, 170, 120)),
+            ] {
+                let mut frame = Frame::with_size(dpi, 285, 285, strip, Some(panel));
+                let anchor = Reveal::from_strip(strip, panel);
+                let mut last = None;
+                for height in [162, 135, 121, 120, 117, 86] {
+                    frame.present_panel(height, 81);
+                    let mask = Mask::new(&frame, 1.);
+                    let area = mask.panel.unwrap();
+                    assert_eq!(area.3, height);
+                    assert!(mask.islands[0].0 == strip);
+                    assert!(Reveal::from_strip(strip, area) == anchor);
+                    let anchor_y = match anchor {
+                        Reveal::Down => area.1,
+                        Reveal::Up => area.1 + area.3,
+                        _ => area.1 + (area.3 + 1) / 2,
+                    };
+                    assert_eq!(*last.get_or_insert(anchor_y), anchor_y);
+                    let (w, h) = mask.size;
+                    let mut pixels = vec![0; (w * h) as usize];
+                    mask.shade_panel(&mut Surface { data: &mut pixels, w, h });
+                    let at = |x, y| pixels[(px(dpi, y) * w + px(dpi, x)) as usize];
+                    assert_eq!(at(strip.0 + 5, strip.1 + 5), 0);
+                    assert_eq!(at(area.0, area.1), 0);
+                    assert_eq!(at(area.0 + 42, area.1 + 32) >> 24, 81);
+                }
+                frame.present_panel(panel.3, 0);
+                assert!(frame.visible_panel(1.) == Some(panel) && frame.reflow.is_none());
+            }
+        }
+    }
 
     #[test]
     fn panel_reveal_tracks_the_anchor_and_feathers_only_inside_the_mask() {

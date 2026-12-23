@@ -94,6 +94,7 @@ const W: i32 = 484;
 const SIDE: i32 = 56;
 const H: i32 = 44;
 const HEAD: i32 = 50;
+const SEARCH_HEIGHT: i32 = 42;
 const ROW: i32 = TASK_ROW_HEIGHT;
 const FOOT: i32 = 44;
 const GAP: i32 = 8;
@@ -170,7 +171,7 @@ fn options(t: &Value) -> Vec<&str> {
 
 fn panel_size(app: &App, count: usize) -> i32 {
     match &app.page {
-        Page::Tasks => panel_height(count),
+        Page::Tasks => panel_height(count) + if app.searching_tasks() { SEARCH_HEIGHT } else { 0 },
         Page::Usage => HEAD + USAGE_ROW * (strip_agents(&app.snapshot, std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()).len().max(1) as i32) + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
@@ -495,13 +496,14 @@ impl App {
             self.detail(&mut f, x, y, ph, key);
             return f;
         }
-        let counts = if let Some(agent) = self.scope.filter(|_| self.page == Page::Tasks) {
-            let items = || data.iter().filter(|r| r["agent"] == agent);
-            [
-                items().count(),
-                items().filter(|r| pending(r)).count(),
-                items().filter(|r| r["status"] == "running").count(),
-            ]
+        let counts = if self.page == Page::Tasks && (self.scope.is_some() || self.searching_tasks()) {
+            let mut totals = [0; 3];
+            for row in data.iter().filter(|r| task_matches(r, self.scope, self.task_query.as_deref())) {
+                totals[0] += 1;
+                totals[1] += usize::from(pending(row));
+                totals[2] += usize::from(row["status"] == "running");
+            }
+            totals
         } else {
             [data.len(), wait, running]
         };
@@ -612,12 +614,11 @@ impl App {
             if let Some(name) = self.scope {
                 // Remove the filter with one tap even when the footer is
                 // showing a notice, a quota preview, or paging controls.
-                let width = if matches!(name, "Codex" | "ZCode") { 70 } else { 102 };
-                let start = x + 359 - width;
-                f.center(Area(start, top, width - 20, 32), name, 12, SKY);
-                f.glyph(Area(x + 338, top + 9, 14, 14), "close", SKY);
-                f.hit(Area(start, top, width, 32), Cmd::AllAgents);
+                f.center(Area(x + 249, top, 66, 32), name, 12, SKY);
+                f.glyph(Area(x + 315, top + 9, 14, 14), "close", SKY);
+                f.hit(Area(x + 249, top, 82, 32), Cmd::AllAgents);
             }
+            tool(f, x + 333, top, "search", if self.searching_tasks() { SKY } else { FAINT }, Cmd::TaskSearch);
         } else {
             tool(f, x + 9, top, "back", WHITE, Cmd::Back);
             let title = match &self.page {
@@ -667,7 +668,27 @@ impl App {
     }
 
     fn tasks(&self, f: &mut Frame, x: i32, y: i32, rows: &[&Value]) {
+        let y = if let Some(query) = &self.task_query {
+            let top = y + HEAD + 2;
+            f.fill(Area(x + 16, top, W - 84, 32), 11, INPUT);
+            f.glyph(Area(x + 26, top + 8, 16, 16), "search", FAINT);
+            f.input = Some(Area(x + 49, top + 6, W - 156, 21));
+            if !query.is_empty() {
+                tool(f, x + W - 102, top, "close", FAINT, Cmd::ClearTaskSearch);
+            }
+            let cancel = Area(x + W - 62, top, 50, 32);
+            f.center(cancel, "取消", 13, SKY);
+            f.hit(cancel, Cmd::EndTaskSearch);
+            y + SEARCH_HEIGHT
+        } else {
+            y
+        };
         if rows.is_empty() {
+            if self.task_query.as_ref().is_some_and(|q| !q.is_empty()) {
+                f.center(Area(x + 12, y + 100, W - 24, 24), "当前列表没有匹配的会话", -15, WHITE);
+                f.button(Area(x + 182, y + 138, 120, 32), "清空搜索", SKY, BTN, Cmd::ClearTaskSearch);
+                return;
+            }
             let first = filtered(&self.snapshot, 0).is_empty();
             f.otter(Area(x + 211, y + 60, 62, 62));
             f.center(
@@ -1659,6 +1680,13 @@ impl App {
         );
         if n(t, "tokens") > 0 {
             info.push_str(&format!("\r\n{} tokens", token_text(n(t, "tokens"))));
+        }
+        if let Some(amount) = cost(t) {
+            info.push_str(&format!("\r\n会话已上报费用 {amount}"));
+        }
+        let seconds = n(t, "turnDurationSec");
+        if seconds > 0 {
+            info.push_str(&format!("\r\n本轮用时 {} 分 {} 秒", seconds / 60, seconds % 60));
         }
         if !s(t, "historyHint").is_empty() {
             info.push_str("\r\n");

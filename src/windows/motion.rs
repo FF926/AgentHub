@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 
 pub(super) struct Motion {
     pub panel: Panel,
+    page: Option<(std::mem::Discriminant<Page>, u8, Option<&'static str>, String)>,
     pub(super) fringe: Fringe,
     pub system_reduced: bool,
     pub system_eco: bool,
@@ -43,6 +44,7 @@ impl Motion {
     pub unsafe fn new(hwnd: HWND, smoke: bool) -> Self {
         let mut state = Self {
             panel: Panel::new(),
+            page: None,
             fringe: Fringe::new(hwnd),
             system_reduced: false,
             system_eco: false,
@@ -87,12 +89,14 @@ impl App {
         }
     }
 
-    // Never submit a prompt while its disclosure is clipped or while its
-    // hit map is about to disappear. The strip still toggles or drags.
+    // Allow visible navigation during the glide. Mouse-up still checks
+    // the exact command captured on mouse-down. Decisions stay gated.
     pub(super) unsafe fn block_during_motion(&mut self, m: &MSG) -> bool {
         if m.hwnd == self.pet {
             return false;
         }
+        let navigation = |cmd: &Cmd| self.expanded && matches!(cmd,
+            Cmd::Back | Cmd::Open(_) | Cmd::Tab(_) | Cmd::Usage | Cmd::AllAgents | Cmd::Fold);
         match m.message {
             WM_KEYDOWN => {
                 let key = m.wParam as u16;
@@ -106,21 +110,18 @@ impl App {
                     || VIEW.with(|v| {
                         let frame = v.borrow();
                         let r = frame.strip.scaled(frame.dpi);
-                        PtInRect(
-                            &r,
-                            POINT {
-                                x: m.lParam as i16 as i32,
-                                y: (m.lParam >> 16) as i16 as i32,
-                            },
-                        ) == 0
+                        let p = POINT { x: m.lParam as i16 as i32, y: (m.lParam >> 16) as i16 as i32 };
+                        PtInRect(&r, p) == 0 && !frame.at(p.x, p.y)
+                            .is_some_and(|i| navigation(&frame.hits[i].1))
                     })
             }
-            WM_LBUTTONUP if self.press.as_ref().is_some_and(|p| !p.draggable) => {
+            WM_LBUTTONUP if self.press.as_ref().is_some_and(|p| !p.draggable && !navigation(&p.cmd)) => {
                 self.press = None;
                 ReleaseCapture();
                 true
             }
-            WM_MOUSEHOVER | WM_MOUSEWHEEL => true,
+            WM_MOUSEHOVER => self.expanded,
+            WM_MOUSEWHEEL => true,
             _ => false,
         }
     }
@@ -128,17 +129,32 @@ impl App {
     /// During collapse keep the existing window and draft until the final
     /// frame. During reveal use the target layout from the start. Neither
     /// direction resizes child controls or re-reads the model on each tick.
-    pub(super) unsafe fn panel_position(&mut self) -> Option<(f32, bool)> {
+    pub(super) unsafe fn panel_position(&mut self, frame: &mut Frame) -> Option<(f32, bool)> {
         let now = Instant::now();
         let open = self.expanded && !self.hidden;
         let animate = self.prefs.values[7]!=0 && !self.hidden && !self.motion.smoke && self.mode() == Mode::Auto;
         let panel = &mut self.motion.panel;
         let moving = panel.moving();
         panel.target(now, open, animate);
+        if let Some(area) = frame.panel.filter(|_| open) {
+            // A new request token or a streamed update in the same chat
+            // must not restart the page transition.
+            let id = match &self.page {
+                Page::Detail(key) => key.id.clone(),
+                _ => String::new(),
+            };
+            let page = (std::mem::discriminant(&self.page), self.tab, self.scope, id);
+            let switched = self.motion.page.as_ref().is_some_and(|prev| *prev != page);
+            self.motion.page = Some(page);
+            panel.layout(now, area.3, switched, animate);
+        }
         // 16 ms can round up to two 15.6 ms system ticks. Request the
         // default Win32 minimum without changing global timer resolution.
         if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 10, None) == 0 {
             panel.target(now, open, false);
+            if let Some(area) = frame.panel.filter(|_| open) {
+                panel.layout(now, area.3, false, false);
+            }
         }
         // Only the timer presents closing frames. Snapshot refreshes must
         // not advance this clip behind the compositor's back.
@@ -147,6 +163,7 @@ impl App {
             return None;
         }
         let amount = panel.position(now);
+        if open { frame.present_panel(panel.height(), panel.veil()); }
         if moving && !panel.moving() {
             KillTimer(self.hwnd, PANEL_ANIM);
         }
@@ -178,6 +195,7 @@ impl App {
             !prev.is_null() && !next.is_null() && GetWindowRgn(self.hwnd, prev) != RGN_ERROR;
         let pos = bounds(self.hwnd);
         VIEW.with(|v| {
+            v.borrow_mut().present_panel(panel.height(), panel.veil());
             self.motion
                 .fringe
                 .present(&v.borrow(), self.hwnd, amount, pos.left, pos.top)

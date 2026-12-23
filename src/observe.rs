@@ -751,6 +751,7 @@ pub fn run(stop: Receiver<()>) {
     let mut reconcile = Instant::now();
     let mut last_check = Instant::now();
     let mut extras_at = Instant::now();
+    let mut zcode_check_at = None;
     let mut extras_live = HashSet::<String>::new();
     let mut excluded = HashSet::<String>::new();
     while !stopped(&stop) {
@@ -834,13 +835,14 @@ pub fn run(stop: Receiver<()>) {
             state.emit(seconds(SystemTime::now()), bridge::observed);
             last_check = now;
         }
-        let refresh_zcode = changes
+        let mut refresh_zcode = changes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take_due(now);
         if now >= extras_at {
+            let dir = crate::extra::zcode_directory();
+            zcode_check_at = dir.as_ref().map(|_| now + Duration::from_millis(950));
             if let Some(w) = &mut watcher {
-                let dir = crate::extra::zcode_directory();
                 if dir != zcode_root {
                     if let Some(old) = zcode_root.take() {
                         let _ = w.unwatch(&old);
@@ -848,6 +850,12 @@ pub fn run(stop: Receiver<()>) {
                     zcode_root = dir.filter(|p| w.watch(p, RecursiveMode::NonRecursive).is_ok());
                 }
             }
+        }
+        // On a busy WAL, a change to just the last part need not produce
+        // a second native event. Keep the fallback bounded to metadata.
+        if zcode_check_at.is_some_and(|deadline| now >= deadline) {
+            refresh_zcode |= crate::extra::zcode_changed();
+            zcode_check_at = Some(now + Duration::from_millis(950));
         }
         if now >= extras_at || refresh_zcode {
             // A WAL burst must not enumerate other clients' history or
@@ -902,6 +910,7 @@ pub fn run(stop: Receiver<()>) {
         let db_burst = changes.lock().unwrap_or_else(|p| p.into_inner()).due;
         let wake = reconcile
             .min(db_burst.unwrap_or(reconcile))
+            .min(zcode_check_at.unwrap_or(reconcile))
             .min(extras_at)
             .min(burst.unwrap_or(reconcile))
             .min(follow.wake().unwrap_or(reconcile))

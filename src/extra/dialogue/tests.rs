@@ -271,6 +271,7 @@ fn zcode_cards_and_history_use_the_same_sequence_and_visible_records() {
     assert_eq!(row.status, "done");
     let (_, card) = row.row("ZCode", "a", 1750000101).unwrap();
     assert_eq!(card["zMessageAt"], 1750000005);
+    assert_eq!(card["turnDurationSec"], 3);
     assert_eq!(card["updated"], 1750000100);
     assert!(row
         .row("OpenCode", "a", 1750000101)
@@ -309,5 +310,6 @@ fn zcode_old_and_mixed_databases_keep_real_prompts_without_timestamps_as_order()
         assert_eq!(cards["s"].last_user, "next");
         assert_eq!(cards["s"].status, "running");
         assert_eq!(cards["s"].z_message_at, 1000);
+        assert_eq!(cards["s"].turn_duration, 0);
     }
 }

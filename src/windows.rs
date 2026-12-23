@@ -22,6 +22,7 @@ mod outside;
 mod preferences;
 const LOST_FOCUS:u32=WM_APP+118;
 const DRAFT_REFLOW:u32=WM_APP+119;
+const TASK_SEARCH_CHANGED: u32 = WM_APP + 150;
 const THEME_ITEM:usize=0x3400;
 mod scroll;
 mod sliders;
@@ -80,6 +81,7 @@ thread_local! {
  static EDIT_LINES:Cell<i32>=const{Cell::new(1)};
  static EDIT_REVISION: Cell<u64> = const { Cell::new(0) };
  static COMPOSING: Cell<bool> = const { Cell::new(false) };
+ static SEARCH_COMPOSING: Cell<bool> = const { Cell::new(false) };
  static VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static PET_VIEW:RefCell<Frame>=RefCell::new(Frame::default());
  static TASKBAR:Cell<u32>=const{Cell::new(0)};
@@ -135,6 +137,9 @@ enum Cmd {
     Usage,
     Meter(&'static str),
     Settings,
+    TaskSearch,
+    ClearTaskSearch,
+    EndTaskSearch,
     Tab(u8),
     Open(Target),
     Jump(NativeLink),
@@ -209,6 +214,8 @@ struct App {
     hwnd: HWND,
     pet: HWND,
     input: HWND,
+    search_edit: HWND,
+    task_query: Option<String>,
     detail: HWND,
     chat: chat::Chat,
     chat_target: Option<Target>,
@@ -436,6 +443,21 @@ unsafe extern "system" fn reply_edit(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
+// Keep the IME candidate window and the search text independent from the
+// reply control. Never resize the list while composing uncommitted text.
+unsafe extern "system" fn search_subclass(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_IME_STARTCOMPOSITION => SEARCH_COMPOSING.set(true),
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS if SEARCH_COMPOSING.replace(false) => {
+            PostMessageW(GetParent(hwnd), TASK_SEARCH_CHANGED, 0, 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let pet = is_pet(hwnd);
     match msg {
@@ -444,6 +466,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_PAINT => {
             let view = if pet { &PET_VIEW } else { &VIEW };
             view.with(|v| v.borrow().paint(hwnd, pet));
+            0
+        }
+        WM_COMMAND if !pet && w & 0xffff == 14 && (w >> 16) == 0x0300 && l != 0 => {
+            if !SEARCH_COMPOSING.get() {
+                PostMessageW(hwnd, TASK_SEARCH_CHANGED, 0, 0);
+            }
             0
         }
         WM_COMMAND if !pet && w & 0xffff == 11 && (w >> 16) == 0x0300 && l != 0 => {
@@ -459,7 +487,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let dc = w as HDC;
             SetTextColor(dc, rgb(draw::themed(WHITE)));
             let bg = rgb(draw::themed(match GetDlgCtrlID(l as HWND) {
-                11 => INPUT,
+                11 | 14 => INPUT,
                 13 => BASE,
                 _ => TILE,
             }));
@@ -827,7 +855,7 @@ impl App {
         // Open real replies directly, but do not interrupt an active editor,
         // a decision in progress, or a settings page.
         let passive = self.reply_exit.is_none() && match &self.page {
-            Page::Tasks => true,
+            Page::Tasks => !self.searching_tasks(),
             Page::Detail(k) => !resolve(&self.snapshot, k).is_some_and(waiting_notice)
                 && GetFocus() != self.input,
             _ => false,
@@ -844,13 +872,19 @@ impl App {
         let Some(event) = event else {
             return;
         };
+        // A completion already visible in its own chat needs no second
+        // signal. New questions and permission requests still need attention.
+        let visible = self.expanded && !self.hidden && self.page == Page::Detail(event.key.clone());
+        if visible && !event.waiting {
+            return;
+        }
         if !self.demo() {
             self.start_attention(event.waiting, Some(&event.key));
         }
         if event.sound && !self.demo() {
             self.ring_notice(event.waiting);
         }
-        if self.expanded && !self.hidden && self.page == Page::Detail(event.key.clone()) {
+        if visible {
             return;
         }
         if event.popup && popup_allowed {
@@ -905,6 +939,15 @@ impl App {
         self.checked_send = None;
         self.reply_exit = None;
         self.save_draft();
+        self.clear_task_search();
+        // A previously armed hover must not undo a deliberate click to fold.
+        let mut hover = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_CANCEL | TME_HOVER,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        TrackMouseEvent(&mut hover);
         self.cancel_exit();
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
@@ -1068,10 +1111,6 @@ impl App {
         self.arm_prompt();
         self.draw_pet(false);
         self.reconcile_attention();
-        let Some((amount, animate)) = self.panel_position() else {
-            return;
-        };
-        self.sync_material();
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
         let scale=if self.expanded {i32::from(self.prefs.values[4])}else{100};
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)
@@ -1080,6 +1119,10 @@ impl App {
             .max(48);
         let d = self.band.slot.map_or(d,|s|s.dpi);
         let (mut f, host) = self.anchored_layout(d, r);
+        let Some((amount, animate)) = self.panel_position(&mut f) else {
+            return;
+        };
+        self.sync_material();
         f.cue = VIEW.with(|v| v.borrow().cue);
         let (x, y) = (host.left, host.top);
         let (w, h) = (host.right - x, host.bottom - y);
@@ -1095,7 +1138,7 @@ impl App {
             if !defer_hide {
                 self.chat.hide();
             }
-            for ctrl in [self.input, self.detail] {
+            for ctrl in [self.input, self.search_edit, self.detail] {
                 SendMessageW(ctrl, WM_SETFONT, new as usize, 0);
             }
             DeleteObject(self.font);
@@ -1106,7 +1149,14 @@ impl App {
             self.motion.fringe.hide();
             ShowWindow(self.hwnd, SW_HIDE);
         }
-        if let Some(area) = f.input {
+        // The layout has a single editor slot, but search never binds a
+        // reply draft or changes its selection, undo stack or revision.
+        if let Some(area) = f.input.filter(|_| self.searching_tasks()) {
+            place_child(self.search_edit, area, d);
+        } else if !defer_hide {
+            ShowWindow(self.search_edit, SW_HIDE);
+        }
+        if let Some(area) = f.input.filter(|_| !self.searching_tasks()) {
             if self.bound.as_ref() != Some(&self.page) {
                 self.save_draft();
                 let v = self.drafts.get(&self.page).map_or("", String::as_str);
@@ -1205,6 +1255,7 @@ impl App {
             self.backdrop.hide();
             ShowWindow(self.hwnd,SW_HIDE);
             ShowWindow(self.input,SW_HIDE);
+            ShowWindow(self.search_edit, SW_HIDE);
             ShowWindow(self.detail,SW_HIDE);
             self.chat.hide();
             return;
@@ -1230,6 +1281,7 @@ impl App {
         self.backdrop.follow(self.hwnd);
         if defer_hide {
             ShowWindow(self.input, SW_HIDE);
+            ShowWindow(self.search_edit, SW_HIDE);
             ShowWindow(self.detail, SW_HIDE);
             self.chat.hide();
         }
@@ -1519,6 +1571,7 @@ impl App {
                 | Cmd::Other(_)
         );
         let other_requested = matches!(c, Cmd::Other(_));
+        let refocus_search = matches!(c, Cmd::Back | Cmd::Tab(_) | Cmd::AllAgents | Cmd::Meter(_));
         let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
         self.feedback = None;
@@ -1536,6 +1589,28 @@ impl App {
                 } else {
                     self.fold();
                 }
+            }
+            Cmd::TaskSearch | Cmd::ClearTaskSearch | Cmd::EndTaskSearch => {
+                if self.page != Page::Tasks || self.hidden || !self.expanded {
+                    return;
+                }
+                self.cancel_exit();
+                self.pinned = true;
+                if c == Cmd::EndTaskSearch {
+                    SetFocus(self.hwnd);
+                    self.clear_task_search();
+                } else {
+                    if c == Cmd::ClearTaskSearch {
+                        self.clear_task_search();
+                    }
+                    self.task_query.get_or_insert_with(String::new);
+                }
+                self.refresh();
+                if self.searching_tasks() {
+                    SetFocus(self.search_edit);
+                    SendMessageW(self.search_edit, EM_SETSEL, 0, -1);
+                }
+                return;
             }
             Cmd::Tab(t) => {
                 self.tab = t;
@@ -1989,6 +2064,7 @@ impl App {
             }
             Cmd::Demo => {
                 if self.operation(json!({"op":"demo","enabled":!self.demo()})) {
+                    self.clear_task_search();
                     self.tab = 0;
                     self.reset_list();
                     self.page(Page::Tasks);
@@ -2003,6 +2079,7 @@ impl App {
             }
             Cmd::Hide => {
                 self.save_draft();
+                self.clear_task_search();
                 if self.tray_ok {
                     self.hidden = true
                 } else {
@@ -2045,6 +2122,8 @@ impl App {
             && (!answering_by_number || other_requested)
         {
             SetFocus(self.input);
+        } else if refocus_search && self.searching_tasks() {
+            SetFocus(self.search_edit);
         }
     }
 
@@ -3241,7 +3320,12 @@ impl App {
                         }
                     }
                 } else if !pet {
-                    if !self.expanded && self.motion.panel.moving(){return true}
+                    // A pointer coming back to the strip can reverse the fold.
+                    // The closing card itself must never arm another hover.
+                    if !self.expanded && self.motion.panel.moving() && !VIEW.with(|v| {
+                        let frame = v.borrow();
+                        PtInRect(&frame.strip.scaled(frame.dpi), POINT { x, y }) != 0
+                    }) { return true; }
                     self.cancel_exit();
                     self.track_pointer();
                     if self.preview.is_some() {
@@ -3423,10 +3507,25 @@ impl App {
     unsafe fn key(&mut self, m: &MSG) -> bool {
         let key = m.wParam as u16;
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        if m.hwnd == self.search_edit {
+            if !self.searching_tasks() || !self.expanded || self.hidden {
+                return true;
+            }
+            if SEARCH_COMPOSING.get() {
+                return false;
+            }
+            if key == VK_RETURN {
+                return true;
+            }
+        }
+        if ctrl && key == VK_F && self.page == Page::Tasks && self.expanded && !self.hidden {
+            self.act(Cmd::TaskSearch);
+            return true;
+        }
         if self.prompt_key(m, key, ctrl) {
             return true;
         }
-        if ctrl && key == VK_A && [self.chat.hwnd, self.input, self.detail].contains(&m.hwnd) {
+        if ctrl && key == VK_A && [self.chat.hwnd, self.input, self.search_edit, self.detail].contains(&m.hwnd) {
             SendMessageW(m.hwnd, EM_SETSEL, 0, -1);
             return true;
         }
@@ -3444,7 +3543,9 @@ impl App {
             }
         }
         if key == VK_ESCAPE {
-            if self.page != Page::Tasks {
+            if self.searching_tasks() {
+                self.act(Cmd::EndTaskSearch);
+            } else if self.page != Page::Tasks {
                 self.act(Cmd::Back)
             } else {
                 self.pinned = true;
@@ -3502,7 +3603,7 @@ impl App {
             if len == 0 {
                 return true;
             }
-            let idx = if m.hwnd == self.input {
+            let idx = if m.hwnd == self.input || m.hwnd == self.search_edit {
                 Some(len - 1)
             } else if m.hwnd == self.detail || m.hwnd == self.chat.hwnd {
                 Some(count)
@@ -3523,6 +3624,8 @@ impl App {
                 } else {
                     self.detail
                 }
+            } else if self.searching_tasks() {
+                self.search_edit
             } else {
                 self.input
             });
@@ -3564,7 +3667,8 @@ impl App {
         {
             self.stop_list();
         }
-        if self.motion.panel.moving() && self.block_during_motion(m) {
+        if self.motion.panel.moving() && !(m.hwnd == self.search_edit && m.message == WM_KEYDOWN)
+            && self.block_during_motion(m) {
             return true;
         }
         match m.message {
@@ -3593,6 +3697,7 @@ impl App {
                 self.tray(NIM_ADD, None);
                 self.refresh();
             }
+            TASK_SEARCH_CHANGED if m.hwnd == self.hwnd => self.update_task_search(),
             DRAFT_REFLOW if m.hwnd==self.hwnd => {
                 if self.expanded && !self.hidden && matches!(self.page, Page::Detail(_)) {
                     self.refresh();
@@ -3608,6 +3713,7 @@ impl App {
             HIDE => self.act(Cmd::Hide),
             POPUP => self.popup(m.wParam == 1),
             WM_KEYDOWN => return self.key(m),
+            WM_MOUSEWHEEL if m.hwnd == self.search_edit => self.list_wheel((m.wParam >> 16) as i16),
             WM_MOUSEWHEEL
                 if m.hwnd == self.input
                     || m.hwnd == self.detail
@@ -3826,7 +3932,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
             0,
             wide("EDIT").as_ptr(),
             null(),
-            WS_CHILD | WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | extra) as u32,
+            WS_CHILD | WS_TABSTOP | extra as u32,
             0,
             0,
             1,
@@ -3837,15 +3943,19 @@ unsafe fn create(smoke: bool) -> Option<App> {
             null(),
         )
     };
-    let input = edit(ES_WANTRETURN, 11);
-    let detail = edit(ES_READONLY, 12);
+    let input = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 11);
+    let detail = edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 12);
+    let search_edit = edit(ES_AUTOHSCROLL, 14);
     let chat = chat::Chat::create(hwnd);
-    if input.is_null() || detail.is_null() || chat.hwnd.is_null() {
+    if input.is_null() || detail.is_null() || search_edit.is_null() || chat.hwnd.is_null() {
         return None;
     }
-    if SetWindowSubclass(input, Some(reply_edit), 1, 0) == 0 {
+    if SetWindowSubclass(input, Some(reply_edit), 1, 0) == 0
+        || SetWindowSubclass(search_edit, Some(search_subclass), 1, 0) == 0 {
         return None;
     }
+    SendMessageW(search_edit, EM_SETLIMITTEXT, 192, 0);
+    SendMessageW(search_edit, 0x1501, 1, wide("搜索项目、智能体或最近消息").as_ptr() as isize); // EM_SETCUEBANNER
     SendMessageW(input, EM_SETLIMITTEXT, 32768, 0);
     SendMessageW(detail, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);
     let snapshot = agenthub::request(json!({"op":"snapshot"}));
@@ -3856,6 +3966,8 @@ unsafe fn create(smoke: bool) -> Option<App> {
         hwnd,
         pet,
         input,
+        search_edit,
+        task_query: None,
         detail,
         chat,
         chat_target: None,

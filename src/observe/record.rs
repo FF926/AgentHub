@@ -18,6 +18,8 @@ const MAX_MESSAGES: usize = 256;
 pub(super) struct Record {
     id: String,
     turn_id: String,
+    turn_started_ms: Option<(String, u64)>,
+    turn_duration_sec: Option<u64>,
     transcript_revision: u64,
     preview: Preview,
     // A standalone /compact has its own task_started + task_complete, just
@@ -46,6 +48,40 @@ fn identifier(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+// Only provider times belong in elapsed time. The observer's mtime fallback
+// can be the time an entire transcript was copied or synced.
+fn turn_time_ms(seconds: &Value, timestamp: &Value) -> Option<u64> {
+    if let Some(t) = seconds.as_u64().filter(|&n| n > 0 && n <= 253_402_300_799) {
+        return Some(t * 1000);
+    }
+    let stamp = timestamp.as_str()?;
+    let whole = event_time(stamp)?;
+    let suffix = stamp
+        .strip_suffix('Z')
+        .or_else(|| stamp.strip_suffix("+00:00"))?
+        .get(19..)?;
+    let mut ms = 0;
+    if !suffix.is_empty() {
+        let digits = suffix.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|n| n.is_ascii_digit()) {
+            return None;
+        }
+        for (place, digit) in [100, 10, 1].into_iter().zip(digits.bytes()) {
+            ms += place * u64::from(digit - b'0');
+        }
+    }
+    Some(whole * 1000 + ms)
+}
+
+fn duration_seconds(ms: u64) -> Option<u64> {
+    (ms > 0).then(|| (ms.saturating_add(500) / 1000).max(1))
+}
+
+fn reported_duration(value: &Value) -> Option<u64> {
+    let ms = u64::try_from(value.as_i64()?).ok()?;
+    duration_seconds(ms)
 }
 
 impl Record {
@@ -175,7 +211,7 @@ impl Record {
         let activity = match source {
             Source::Codex => {
                 let kind = payload["type"].as_str().unwrap_or_default();
-                let event = self.codex(ty, payload, at);
+                let event = self.codex(ty, payload, at, &v["timestamp"]);
                 if said.is_some()
                     || (ty == "response_item" && event.is_some())
                     || (ty == "event_msg"
@@ -211,6 +247,12 @@ impl Record {
             }
         };
         if let Some((status, summary)) = activity {
+            if status != "done" {
+                self.turn_duration_sec = None;
+            }
+            if matches!(status, "stale" | "error") {
+                self.turn_started_ms = None;
+            }
             // Only these fixed provider labels reach this point, before the
             // timeline replaces the preview with any user or assistant text.
             self.pet_activity = match summary {
@@ -287,6 +329,16 @@ impl Record {
         .filter(|s| uuid(s));
         if let Some(id) = id {
             if self.turn_id.is_empty() || ty == "turn_context" {
+                if !self.turn_id.eq_ignore_ascii_case(id) {
+                    self.turn_duration_sec = None;
+                    if self
+                        .turn_started_ms
+                        .as_ref()
+                        .is_some_and(|(known, _)| !known.eq_ignore_ascii_case(id))
+                    {
+                        self.turn_started_ms = None;
+                    }
+                }
                 self.turn_id = id.to_ascii_lowercase();
             } else if !self.turn_id.eq_ignore_ascii_case(id) {
                 return false;
@@ -322,10 +374,21 @@ impl Record {
         self.plan = (done, rows.len());
     }
 
-    fn codex(&mut self, ty: &str, p: &Value, at: u64) -> Option<(&'static str, &'static str)> {
+    fn codex(
+        &mut self,
+        ty: &str,
+        p: &Value,
+        at: u64,
+        timestamp: &Value,
+    ) -> Option<(&'static str, &'static str)> {
         let kind = p["type"].as_str()?;
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
+                self.turn_started_ms = p["turn_id"]
+                    .as_str()
+                    .filter(|id| identifier(id))
+                    .zip(turn_time_ms(&p["started_at"], timestamp))
+                    .map(|(id, at)| (id.to_owned(), at));
                 self.plan = (0, 0);
                 self.maintenance = false;
                 self.previous_answer = Some(self.preview.begin_turn());
@@ -333,6 +396,18 @@ impl Record {
             }
             ("event_msg", "user_message") => Some(("running", "已收到新消息")),
             ("event_msg", "task_complete" | "turn_complete" | "turn_completed") => {
+                // Codex can include both Unix times in the terminal event,
+                // even when a bounded log tail omitted the start.
+                let start = self.turn_started_ms.take();
+                self.turn_duration_sec = reported_duration(&p["duration_ms"]).or_else(|| {
+                    let end = turn_time_ms(&p["completed_at"], timestamp)?;
+                    let begin = turn_time_ms(&p["started_at"], &Value::Null).or_else(|| {
+                        let (id, at) = start?;
+                        id.eq_ignore_ascii_case(p["turn_id"].as_str()?)
+                            .then_some(at)
+                    })?;
+                    duration_seconds(end.checked_sub(begin)?)
+                });
                 if let Some(previous) = self.previous_answer.take() {
                     if self.maintenance {
                         self.preview.assistant = previous;
@@ -436,6 +511,10 @@ impl Record {
                 if matches!(self.status, "error" | "stale") {
                     return None;
                 }
+                if v["subtype"] == "turn_duration" {
+                    self.turn_duration_sec = reported_duration(&v["durationMs"])
+                        .or_else(|| reported_duration(&v["duration_ms"]));
+                }
                 Some(("done", "本轮任务已结束"))
             }
             "user" if parts.iter().any(|p| p["type"] == "tool_result") => {
@@ -460,6 +539,8 @@ impl Record {
                     m["stop_reason"].as_str(),
                     Some("end_turn" | "stop_sequence")
                 ) {
+                    // Claude's authoritative turn_duration follows the answer.
+                    self.turn_duration_sec = None;
                     return Some(("done", "本轮任务已完成"));
                 }
                 if let Some(call) = parts.iter().rev().find(|p| p["type"] == "tool_use") {
@@ -577,6 +658,12 @@ impl Record {
         let mut row = json!({"agent":agent,"sourceId":key,"cwd":self.cwd,"project":project,"status":status,"summary":summary,"detail":detail,"tokens":self.tokens,"updated":self.updated,"step":self.plan.0,"total":self.plan.1,"readonly":true,"canReply":false,"canText":false,"options":[]});
         row["title"] = json!(self.title.text());
         row["turnId"] = json!(self.turn_id);
+        if let Some(seconds) = self
+            .turn_duration_sec
+            .filter(|_| status == "done" && !self.maintenance)
+        {
+            row["turnDurationSec"] = json!(seconds);
+        }
         row["transcriptRevision"] = json!(self.transcript_revision);
         if !self.pet_activity.is_empty() && !self.maintenance && status == self.status {
             row["petActivity"] = json!(self.pet_activity);
@@ -612,6 +699,157 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_duration_prefers_reported_ms_and_never_uses_file_time_or_previous_turn() {
+        let mut r = Record::default();
+        r.line(
+            Source::Codex,
+            br#"{"type":"session_meta","payload":{"id":"thread"}}"#,
+            9,
+            false,
+        );
+        let mut feed = |stamp: &str, payload: Value| {
+            let line = json!({"type":"event_msg","timestamp":stamp,"payload":payload});
+            r.line(Source::Codex, line.to_string().as_bytes(), 9, false);
+            r.snapshot(Source::Codex, 9)
+                .unwrap()
+                .1
+                .get("turnDurationSec")
+                .cloned()
+        };
+        assert_eq!(
+            feed(
+                "",
+                json!({"type":"task_complete","turn_id":"one","started_at":100,"completed_at":150,"duration_ms":2750})
+            ),
+            Some(json!(3))
+        );
+        assert_eq!(
+            feed("", json!({"type":"task_started","turn_id":"two"})),
+            None
+        );
+        assert_eq!(
+            feed(
+                "2026-01-01T00:00:10Z",
+                json!({"type":"task_complete","turn_id":"two"})
+            ),
+            None
+        );
+        assert_eq!(
+            feed(
+                "2026-01-01T00:01:01.950Z",
+                json!({"type":"task_started","turn_id":"three"})
+            ),
+            None
+        );
+        assert_eq!(
+            feed(
+                "2026-01-01T00:01:04.120Z",
+                json!({"type":"task_complete","turn_id":"three"})
+            ),
+            Some(json!(2))
+        );
+        assert_eq!(
+            feed(
+                "",
+                json!({"type":"turn_completed","started_at":110,"completed_at":121})
+            ),
+            Some(json!(11))
+        );
+        assert_eq!(
+            feed(
+                "",
+                json!({"type":"turn_completed","started_at":121,"completed_at":110})
+            ),
+            None
+        );
+        assert_eq!(
+            feed("", json!({"type":"turn_completed","duration_ms":5})),
+            Some(json!(1))
+        );
+        assert_eq!(
+            feed(
+                "",
+                json!({"type":"turn_completed","duration_ms":1000,"status":"failed"})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_duration_is_bound_to_a_matching_turn() {
+        let mut r = Record::default();
+        let first = "00000000-0000-0000-0000-000000000001";
+        let second = "00000000-0000-0000-0000-000000000002";
+        r.line(
+            Source::Codex,
+            br#"{"type":"session_meta","payload":{"id":"thread"}}"#,
+            1,
+            false,
+        );
+        for p in [
+            json!({"type":"task_started","turn_id":first,"started_at":100}),
+            json!({"type":"task_started","turn_id":second,"started_at":120}),
+            json!({"type":"task_complete","turn_id":first,"duration_ms":90000}),
+            json!({"type":"task_complete","turn_id":second,"completed_at":126}),
+        ] {
+            r.line(
+                Source::Codex,
+                json!({"type":"event_msg","payload":p})
+                    .to_string()
+                    .as_bytes(),
+                99,
+                false,
+            );
+        }
+        assert_eq!(
+            r.snapshot(Source::Codex, 99).unwrap().1["turnDurationSec"],
+            6
+        );
+    }
+
+    #[test]
+    fn claude_duration_only_uses_a_turn_summary_and_resets_with_new_messages() {
+        let mut r = Record::default();
+        let mut feed = |mut v: Value| {
+            v["sessionId"] = json!("thread");
+            r.line(Source::Claude, v.to_string().as_bytes(), 123, false);
+            r.snapshot(Source::Claude, 123)
+                .unwrap()
+                .1
+                .get("turnDurationSec")
+                .cloned()
+        };
+        assert_eq!(
+            feed(json!({"type":"assistant","message":{"stop_reason":"end_turn"}})),
+            None
+        );
+        assert_eq!(
+            feed(json!({"type":"system","subtype":"turn_duration","durationMs":12003})),
+            Some(json!(12))
+        );
+        assert_eq!(
+            feed(json!({"type":"system","subtype":"stop_hook_summary","durationMs":1800})),
+            Some(json!(12))
+        );
+        assert_eq!(
+            feed(json!({"type":"user","message":{"content":"next"}})),
+            None
+        );
+        assert_eq!(
+            feed(json!({"type":"assistant","message":{"stop_reason":"end_turn"}})),
+            None
+        );
+        assert_eq!(
+            feed(json!({"type":"system","subtype":"turn_duration","durationMs":-1})),
+            None
+        );
+        assert_eq!(
+            feed(json!({"type":"system","subtype":"turn_duration","duration_ms":5100})),
+            Some(json!(5))
+        );
+    }
 
     #[test]
     fn identical_inputs_advance_history_in_the_same_second_but_tool_activity_does_not() {
