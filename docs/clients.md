@@ -1,6 +1,6 @@
 # Windows 与 macOS 智能体接入范围
 
-AgentHub 按客户端、地区版和 CLI 分开统计，共 **41 个来源**。原有 5 个回复入口，本轮新增 24 个实验性入口。其余 7 个仅查看本机记录，5 个仅收状态。这里统计的是代码提供的接入路径，不代表 29 款客户端的所有版本或所有会话都能发送。
+AgentHub 按客户端、地区版和 CLI 分开统计，共 **44 个来源**。原有 5 个回复入口，本轮新增 27 个实验性入口。其余 7 个仅查看本机记录，5 个仅收状态。这里统计的是代码提供的接入路径，不代表 32 个来源的所有版本或所有会话都能发送。
 
 ## 在弹窗中回复
 
@@ -18,9 +18,9 @@ AgentHub 按客户端、地区版和 CLI 分开统计，共 **41 个来源**。�
 
 AgentHub 会在 PATH、常用安装目录和 `~/.opencode/bin` 查找可执行程序，也可通过 `AGENTHUB_OPENCODE` 指定已登录的官方程序绝对路径。Windows 需指向原生 `.exe`。仅观察记录不会启动它。发送时通过标准输入连接原客户端，要求其列出并恢复同一编号和目录，不会自动新建、分叉或直接写入数据库。若最新消息已改变、任务未结束、存在子会话标记、使用额外工作目录或版本无法验证目标，请回原端处理。发送可能消耗账户额度。
 
-## 新增的 24 个原会话回复入口
+## 新增的 27 个原会话回复入口
 
-Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录对应客户端，打开「本机观察」，在原客户端完成一轮对话，再从 AgentHub 点开它。可回复的卡片按回车即可发送。下面 21 个来源直接使用本机记录定位会话，最后 3 个需要先配置客户端内置的事件钩子。均无需安装 AgentHub 编辑器插件。
+Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录对应客户端，打开「本机观察」，在原客户端完成一轮对话，再从 AgentHub 点开它。可回复的卡片按回车即可发送。下面 24 个来源直接使用本机记录定位会话，最后 3 个需要先配置客户端内置的事件钩子。均无需安装 AgentHub 编辑器插件。
 
 | 来源 | 本机启动方式 | 能回复的原会话 | 程序路径变量后缀 |
 | --- | --- | --- | --- |
@@ -35,6 +35,9 @@ Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录�
 | [Droid](https://docs.factory.ai/cli/droid-exec/overview) | `droid exec --output-format acp` | 带有效会话头的本地主任务 | DROID |
 | Mistral Vibe | `vibe-acp` | 旧版消息文件和 `meta.json`，要求客户端仍可按相同编号恢复 | VIBE |
 | Grok Build | `grok agent stdio` | `summary.json` 与主会话的更新记录匹配 | GROK |
+| [Auggie](https://www.augmentcode.com/changelog/auggie-cli-0-8-0-release-notes) | `auggie --acp` | Augment Code 已结束的单工作区主会话，需保留完整快照 | AUGGIE |
+| [Kilo Code](https://github.com/Kilo-Org/kilocode) | `kilo acp` | 默认 `kilo.db` 中已完成的本地单目录主会话，排除远程工作区、压缩中与待处理输入 | KILO |
+| [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) | `mcode acp` | 本机 v2 会话目录、清单和运行索引一致，要求空闲、可见的根会话 | MCODE |
 | MiMo Code | `mimo acp` | 数据库内未归档、未回滚的主任务，最新主智能体消息已正常结束 | MIMO |
 | DeepSeek Harness | `dsh --profile acp` | 有持久化记录且 ACP 能恢复的主会话 | DSH |
 | CodeWhale | `codewhale serve --acp` | 文件名和完整 UUID 一致的本地会话 | CODEWHALE |
@@ -63,6 +66,9 @@ Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录�
 
 | 来源 | 可读取的本机格式及限制 |
 | --- | --- |
+| Kilo Code | `~/.local/share/kilo/kilo.db`，支持 XDG 数据目录，跳过自定义 `KILO_DB` |
+| MiniMax Code | `~/.minimax/v2/sessions` 的消息与 `sqlite/runtime-state.sqlite` 索引 |
+| Auggie | `~/.augment/sessions` 中以完整会话编号命名的 JSON 快照，支持 `AUGMENT_HOME` |
 | MiMo Code | 本机 `mimocode.db`，读取主智能体的消息，支持 `MIMOCODE_HOME` |
 | Gajae Code | 读取 `~/.gjc/agent/sessions` 的主分支记录。迁移后同一编号优先使用 v2 目录 |
 | CodeWhale（原 DeepSeek TUI） | 本机 JSON 会话。相同文件名优先使用 `.codewhale`，兼容旧目录 `.deepseek` |
@@ -77,7 +83,7 @@ Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录�
 | DeepSeek Harness | 读取最新一代主会话的 JSONL 和默认的 Zstandard 多帧日志，支持 `DSH_HOME`。只读校验通过、解压后不超过 4 MiB 的完整记录 |
 | Hermes | 默认目录和具名配置中的 `state.db`，优先读取近期主会话 |
 
-本机记录按近 7 天筛选。MiMo Code 数据库最多展示 12 条会话。文件扫描每个来源最多选 6 个文件，合计最多 32 个。Hermes 数据库另取最多 6 条会话。单个文件超过 4 MiB 时，只尝试读取兼容 JSONL 的近期片段，要求完整文件的来源会跳过。客户端没有保存记录、改变了格式或使用未识别的自定义目录时，列表可能为空。日志中的 Token 计数可能只覆盖部分消息，不能据此判断套餐余量。
+本机记录按近 7 天筛选。MiMo Code 和 Kilo Code 数据库各最多展示 12 条会话。文件扫描每个来源最多选 6 个文件，合计最多 32 个。Hermes 数据库另取最多 6 条会话。单个文件超过 4 MiB 时，只尝试读取兼容 JSONL 的近期片段，要求完整文件的来源会跳过。客户端没有保存记录、改变了格式或使用未识别的自定义目录时，列表可能为空。日志中的 Token 计数可能只覆盖部分消息，不能据此判断套餐余量。
 
 接入方式参考 [Magpie 的会话读取说明](https://github.com/yetone/magpie/blob/main/docs/subsystems/gateway-sessions.md)、[Vibe Island](https://vibeisland.app/) 与 [CodeIsland](https://github.com/wxtsky/CodeIsland) 的客户端清单。各项目的统计口径、接入条件和可写操作不同。
 

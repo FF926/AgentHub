@@ -104,6 +104,7 @@ fn mimocode_database(data: Option<&Path>) -> Option<PathBuf> {
 fn source_prefix(agent: &str) -> String {
     match agent {
         "MiMo Code" => "mimocode".into(),
+        "Kilo Code" => "kilo".into(),
         _ => agent.to_ascii_lowercase(),
     }
 }
@@ -121,6 +122,16 @@ fn locations() -> Vec<(&'static str, PathBuf)> {
     }
     let data = env_path("XDG_DATA_HOME").or_else(|| child(&home, &[".local", "share"]));
     if let Some(data) = data.as_deref() {
+        // Kilo uses OpenCode's session schema but has an independent
+        // profile. Never pair default-profile rows with a custom database.
+        if env::var_os("KILO_DB").is_none() {
+            if let Some(dir) = child(data, &["kilo"]) {
+                let p = dir.join("kilo.db");
+                if plain(&p).is_some_and(|m| m.is_file()) {
+                    roots.push(("Kilo Code", p));
+                }
+            }
+        }
         if let Some(dir) = child(data, &["opencode"]) {
             let p = dir.join("opencode.db");
             if plain(&p).is_some_and(|m| m.is_file()) {

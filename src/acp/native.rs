@@ -40,6 +40,9 @@ fn profile(agent: &str) -> Option<Profile> {
         ),
         "MiMo Code" => ("mimo", &["acp"], "MIMO", &["@mimo-ai/cli"]),
         "Cline" => ("cline", &["--acp"], "CLINE", &["cline", "@cline/cli"]),
+        "Kilo Code" => ("kilo", &["acp"], "KILO", &[]),
+        "MiniMax Code" => ("mcode", &["acp"], "MCODE", &["@minimax-ai/code"]),
+        "Auggie" => ("auggie", &["--acp"], "AUGGIE", &["@augmentcode/auggie"]),
         "Goose" => ("goose", &["acp"], "GOOSE", &[]),
         "Hermes" => ("hermes", &["acp"], "HERMES", &[]),
         "Qoder" => ("qoder", &["--acp"], "QODER", &["@qoder-ai/qodercli"]),
@@ -225,8 +228,13 @@ impl Target {
             if prefix != expected || key != sid || row["liveHook"] != true {
                 return None;
             }
-        } else if agent == "MiMo Code" {
-            if prefix != "mimocode" || key != sid {
+        } else if matches!(agent, "MiMo Code" | "Kilo Code") {
+            let expected = if agent == "Kilo Code" {
+                "kilo"
+            } else {
+                "mimocode"
+            };
+            if prefix != expected || key != sid {
                 return None;
             }
         } else {
@@ -258,9 +266,12 @@ impl Target {
             restore::local_dir(&self.cwd)?;
         }
         let ok = match self.agent.as_str() {
-            "MiMo Code" => {
-                crate::extra::opencode::mimo_unchanged(&self.sid, &self.cwd, &self.revision)
-            }
+            "MiMo Code" | "Kilo Code" => crate::extra::opencode::native_unchanged(
+                &self.agent,
+                &self.sid,
+                &self.cwd,
+                &self.revision,
+            ),
             "Goose" => clients::goose_unchanged(&self.source, &self.sid, &self.cwd, &self.revision),
             "Hermes" => {
                 clients::hermes_unchanged(&self.source, &self.sid, &self.cwd, &self.revision)
@@ -329,7 +340,7 @@ fn method(t: &Target, caps: &Value) -> ResultA<(&'static str, bool)> {
     if hook(&t.agent).is_none()
         && !matches!(
             t.agent.as_str(),
-            "Goose" | "Cursor" | "MiMo Code" | "Hermes"
+            "Goose" | "Cursor" | "MiMo Code" | "Hermes" | "Kilo Code" | "MiniMax Code"
         )
         && !t.cwd.is_empty()
         && caps["loadSession"] == true

@@ -187,7 +187,7 @@ fn closed_history<'a>(h: &'a Hub, entry: &Entry, key: &str) -> Option<&'a VecDeq
         ("codex", "Codex") | ("claude", "Claude Code") => is_uuid(sid) && r["sessionId"] == sid,
         ("antigravity", "Antigravity") => r["agyOrigin"] == "cli" && !sid.is_empty(),
         ("opencode", "OpenCode") => sid.starts_with("ses_") && r["sessionId"] == sid,
-        ("local" | "hermes" | "goose" | "mimocode", name) => crate::acp::native::supports(name),
+        ("local" | "hermes" | "goose" | "mimocode" | "kilo", name) => crate::acp::native::supports(name),
         _ => false,
     };
     if !compatible

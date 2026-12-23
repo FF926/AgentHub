@@ -36,6 +36,9 @@ CLIENTS = {
     "gjc": ("Gajae Code", ["acp"]),
     "dsh": ("DeepSeek Harness", ["--profile", "acp"]),
     "grok": ("Grok Build", ["agent", "stdio"]),
+    "kilo": ("Kilo Code", ["acp"]),
+    "auggie": ("Auggie", ["--acp"]),
+    "mcode": ("MiniMax Code", ["acp"]),
     "mimo": ("MiMo Code", ["acp"]),
     "goose": ("Goose", ["acp"]),
     "hermes": ("Hermes", ["acp"]),
@@ -59,9 +62,17 @@ def seed(root, cli):
     answer = dict(role="assistant", content=[dict(type="text", text="world")])
     if cli in HOOKS:
         return
-    if cli in {"mimo", "goose", "hermes"}:
+    if cli == "auggie":
+        path = root / ".augment/sessions" / f"{SID}.json"
+        folders = [dict(folder_root=cwd, repository_root=cwd)]
+        exchange = dict(request_id="r", request_message="hello", response_text="world",
+                        request_nodes=[dict(ide_state_node=dict(workspace_folders=folders))],
+                        response_nodes=[dict(type=10, token_usage=dict(input_tokens=1, output_tokens=2))])
+        write(path, dict(sessionId=SID, chatHistory=[dict(completed=True, exchange=exchange)]))
+        return
+    if cli in {"mimo", "goose", "hermes", "mcode", "kilo"}:
         from native_dbs import seed_db
-        seed_db(root, cli, SID)
+        seed_db(root, cli, "ses_" + SID if cli == "kilo" else SID)
         return
     if cli == "gemini":
         folder = root / ".gemini/tmp/work"
@@ -290,6 +301,8 @@ def run(hub, root, cli, mode):
 if __name__ == "__main__":
     script = Path(__file__).resolve()
     if script.name in CLIENTS:
+        if script.name == "kilo":
+            SID = "ses_" + SID
         try:
             serve(script.parent, script.name)
         except Exception as exc:
@@ -303,7 +316,7 @@ if __name__ == "__main__":
         hub = options.hub.resolve(strict=True)
         cases = {"gemini": ["load", "mismatch"],
                  "qwen": ["resume", "mismatch", "busy", "absent", "directory", "unsupported", "raced"],
-                 "codebuddy": ["load"], "cursor": ["load"], "devin": ["load"]}
+                 "auggie": ["load"], "codebuddy": ["load"], "cursor": ["load"], "devin": ["load"]}
         for cli in CLIENTS:
             for mode in cases.get(cli, ["resume"]):
                 with tempfile.TemporaryDirectory(prefix="agenthub-native-") as folder:

@@ -1,12 +1,15 @@
 """Minimal current-profile stores for the Linux native reply integration test."""
 
+import base64
 import json
 import sqlite3
 import time
 
 
 def seed_db(root, cli, sid):
-    path = root / {"mimo": ".local/share/mimocode/mimocode.db",
+    path = root / {"kilo": ".local/share/kilo/kilo.db",
+                   "mcode": ".minimax/v2/sqlite/runtime-state.sqlite",
+                   "mimo": ".local/share/mimocode/mimocode.db",
                    "hermes": ".hermes/state.db",
                    "goose": ".local/share/goose/sessions/sessions.db"}[cli]
     path.parent.mkdir(parents=True)
@@ -14,7 +17,32 @@ def seed_db(root, cli, sid):
     now = int(time.time()) - 1
     db = sqlite3.connect(path)
     try:
-        if cli == "mimo":
+        if cli == "mcode":
+            folder = "2026/01/01/00-00-00-000-session_" + base64.urlsafe_b64encode(sid.encode()).decode().rstrip("=")
+            session = root / ".minimax/v2/sessions" / folder
+            session.mkdir(parents=True)
+            file = session / "messages.jsonl"
+            manifest = dict(schemaVersion=1, source="local-runtime", layout="v2-final-dated-session",
+                            sessionId=sid, createdAtMs=1767225600000, paths=dict(messages=str(file)))
+            (session / "manifest.json").write_text(json.dumps(manifest))
+            rows = [dict(message_id="u1", turn_id="t1", message=dict(role="user", content="hello",
+                         canonicalTextRange=dict(startOffset=0, endOffset=5))),
+                    dict(message_id="a1", turn_id="t1", message=dict(role="assistant", stopReason="stop",
+                         content=[dict(type="text", text="world")]))]
+            file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            db.execute("CREATE TABLE local_runtime_sessions(session_id TEXT PRIMARY KEY, workspace_dir TEXT,"
+                       "title TEXT,history_relative_dir TEXT,created_at_ms INT,status TEXT,session_type TEXT,"
+                       "session_kind TEXT,runtime TEXT,archived INT,visibility TEXT,parent_session_id TEXT,columnar_version INT)")
+            db.execute("INSERT INTO local_runtime_sessions VALUES(?,?,'demo',?,1767225600000,'idle',"
+                       "'root','conversation','pi-agent',0,'visible',NULL,3)", (sid, cwd, folder))
+        elif cli == "kilo":
+            db.execute("CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, "
+                       "time_updated INT, time_archived INT, revert TEXT, workspace_id TEXT, time_compacting INT)")
+            db.execute("CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INT)")
+            db.execute("INSERT INTO session VALUES(?,?,NULL,?,NULL,NULL,NULL,NULL)", (sid, cwd, now*1000))
+            msg = dict(role="assistant", finish="stop", time=dict(created=now*1000-1000, completed=now*1000))
+            db.execute("INSERT INTO message VALUES('msg_final',?,?,?)", (sid, json.dumps(msg), now*1000-1000))
+        elif cli == "mimo":
             db.execute("CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, "
                        "time_updated INT, time_archived INT, revert TEXT)")
             db.execute("CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, agent_id TEXT, "

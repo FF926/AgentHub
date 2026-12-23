@@ -17,12 +17,14 @@ use std::{
 
 mod addresses;
 mod addresses_alt;
+mod auggie;
 mod cline;
 mod codewhale;
 mod google;
 mod goose;
 mod hermes;
 mod ide;
+mod minimax;
 mod pi;
 const LIMIT: u64 = 4 * 1024 * 1024;
 const RECENT: usize = 32;
@@ -196,7 +198,7 @@ impl Log {
         }
     }
     // The client may finalize metadata after flushing the last message.
-    fn version(&self) -> (Stamp, Option<Stamp>) {
+    fn version(&self) -> u64 {
         let p = &self.path;
         let sidecar = match self.agent {
             "Cline"
@@ -205,6 +207,21 @@ impl Log {
             {
                 stamp(&p.with_extension("").with_extension("json"))
             }
+            "MiniMax Code" => {
+                let index = p.ancestors().nth(6).and_then(|v2| child(v2, &["sqlite"]));
+                return fingerprint(&(
+                    self.stamp,
+                    stamp(&p.with_file_name("manifest.json")),
+                    index
+                        .as_ref()
+                        .and_then(|d| stamp(&d.join("runtime-state.sqlite"))),
+                    index.and_then(|d| stamp(&d.join("runtime-state.sqlite-wal"))),
+                ));
+            }
+            "Oh My Pi" => p
+                .ancestors()
+                .nth(3)
+                .and_then(|dir| stamp(&dir.join("acp-session-handles.json"))),
             "Grok Build" => stamp(&p.with_file_name("summary.json")),
             "Mistral Vibe" => stamp(&p.with_file_name("meta.json")),
             "CodeBuddy" => stamp(&p.with_extension("meta.json")),
@@ -219,7 +236,7 @@ impl Log {
                 .and_then(|dir| stamp(&dir.join("session_index.jsonl"))),
             _ => None,
         };
-        (self.stamp, sidecar)
+        fingerprint(&(self.stamp, sidecar))
     }
 
     fn read(&self) -> Option<Chat> {
@@ -271,6 +288,8 @@ impl Log {
             "Amp" | "Mistral Vibe" | "Cline" | "Roo Code" | "DeepSeek Harness" => {
                 ide::parse(self.agent, raw, clipped)?
             }
+            "Auggie" => auggie::parse(&self.path, raw, clipped)?,
+            "MiniMax Code" => minimax::parse(&self.path, raw, clipped)?,
             "CodeWhale" => codewhale::parse(raw, clipped)?,
             _ => pi::parse(self.agent, raw, clipped)?,
         };
@@ -426,6 +445,9 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
             if stamp.0 == 0 || at > now + 60 || now.saturating_sub(at) > WEEK {
                 return;
             }
+            if agent == "Auggie" && p.file_name().is_some_and(|n| n == "session.json") {
+                return;
+            }
             if agent == "Cursor"
                 && p.parent()
                     .and_then(Path::file_name)
@@ -495,6 +517,10 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("Gajae Code", ".gjc/agent/sessions/-*/*.jsonl"),
         ("Oh My Pi", ".omp/agent/sessions/*/*.jsonl"),
         ("OpenClaw", ".openclaw/agents/*/sessions/*.jsonl"),
+        (
+            "MiniMax Code",
+            ".minimax/v2/sessions/*/*/*/*/messages.jsonl",
+        ),
         ("Droid", ".factory/sessions/*.jsonl"),
         ("Droid", ".factory/sessions/*/*.jsonl"),
         ("Grok Build", ".grok/sessions/*/*/updates.jsonl"),
@@ -506,6 +532,9 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("Raft", ".slock/agents/*/.builtin-sessions/*.jsonl"),
     ] {
         add(agent, home, pattern);
+    }
+    if let Some(root) = env_path("AUGMENT_HOME").or_else(|| child(home, &[".augment"])) {
+        add("Auggie", &root, "sessions/*.json");
     }
     if let Some(root) = env_path("DSH_HOME").or_else(|| child(home, &[".dsh"])) {
         add("DeepSeek Harness", &root, "sessions/*/*/session*.jsonl");
@@ -558,7 +587,7 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
 
 // Keep only compact card projections in the observer thread. Closing the
 // selected page discards the transcript. Disabling observation drops this cache.
-type Index = HashMap<String, ((Stamp, Option<Stamp>), Option<Value>)>;
+type Index = HashMap<String, (u64, Option<Value>)>;
 thread_local! { static CARDS: RefCell<Index> = RefCell::new(HashMap::new()); }
 
 pub(super) fn scan(now: u64) -> Vec<(String, Value)> {
@@ -581,7 +610,7 @@ pub(super) fn scan(now: u64) -> Vec<(String, Value)> {
             }
             if let Some((_, Some(card))) = cache.get(&log.key) {
                 let mut row = card.clone();
-                row["transcriptRevision"] = json!(fingerprint(&version));
+                row["transcriptRevision"] = json!(version);
                 if row["status"] == "running" && now.saturating_sub(timestamp(log.stamp.1)) >= 3600
                 {
                     row["status"] = json!("idle");

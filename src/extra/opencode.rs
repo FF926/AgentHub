@@ -55,7 +55,8 @@ fn finished(db: &Db, sid: &str, cwd: &str) -> Option<String> {
 }
 
 pub(super) fn offer(rows: &mut [(String, Value)]) {
-    offer_mimo(rows);
+    offer_native(rows, "MiMo Code", "mimocode:", mimo_turn);
+    offer_native(rows, "Kilo Code", "kilo:", kilo_turn);
     let mut candidates = rows
         .iter_mut()
         .filter(|(key, r)| {
@@ -116,23 +117,55 @@ fn mimo_turn(db: &Db, sid: &str, cwd: &str) -> Option<String> {
     id
 }
 
-pub(super) fn offer_mimo(rows: &mut [(String, Value)]) {
+// Kilo-Org/kilocode packages/core/src/session/sql.ts. A workspace
+// can be remote. Only accept the local, single-directory message store.
+fn kilo_turn(db: &Db, sid: &str, cwd: &str) -> Option<String> {
+    db.query("BEGIN", |_| {})?;
+    let result = (|| {
+        let mut local = false;
+        db.for_session("SELECT 1 FROM session WHERE id=?1 AND workspace_id IS NULL AND time_compacting IS NULL",sid,|_|local=true)?;
+        if !local {
+            return None;
+        }
+        if !db.columns("session_input").is_empty() {
+            let mut pending = false;
+            db.for_session(
+                "SELECT 1 FROM session_input WHERE session_id=?1 AND promoted_seq IS NULL LIMIT 1",
+                sid,
+                |_| pending = true,
+            )?;
+            if pending {
+                return None;
+            }
+        }
+        finished(db, sid, cwd)
+    })();
+    db.query("ROLLBACK", |_| {})?;
+    result
+}
+
+fn offer_native(
+    rows: &mut [(String, Value)],
+    agent: &str,
+    prefix: &str,
+    tip: fn(&Db, &str, &str) -> Option<String>,
+) {
     if !rows
         .iter()
-        .any(|(_, r)| r["agent"] == "MiMo Code" && r["status"] == "done")
-        || crate::acp::native::program("MiMo Code").is_none()
+        .any(|(_, r)| r["agent"] == agent && r["status"] == "done")
+        || crate::acp::native::program(agent).is_none()
     {
         return;
     }
-    let Some(db) = open("MiMo Code") else { return };
+    let Some(db) = open(agent) else { return };
     for (key, row) in rows {
-        let Some(sid) = key.strip_prefix("mimocode:") else {
+        let Some(sid) = key.strip_prefix(prefix) else {
             continue;
         };
-        if row["status"] != "done" {
+        if row["agent"] != agent || row["status"] != "done" {
             continue;
         }
-        if let Some(turn) = mimo_turn(&db, sid, row["cwd"].as_str().unwrap_or_default()) {
+        if let Some(turn) = tip(&db, sid, row["cwd"].as_str().unwrap_or_default()) {
             row["sessionId"] = json!(sid);
             row["nativeRevision"] = json!(turn);
             row["detail"] = json!("");
@@ -140,16 +173,38 @@ pub(super) fn offer_mimo(rows: &mut [(String, Value)]) {
     }
 }
 
-pub(crate) fn mimo_unchanged(sid: &str, cwd: &str, expected: &str) -> bool {
-    open("MiMo Code")
-        .and_then(|db| mimo_turn(&db, sid, cwd))
-        .as_deref()
-        == Some(expected)
+pub(crate) fn native_unchanged(agent: &str, sid: &str, cwd: &str, expected: &str) -> bool {
+    let actual = open(agent).and_then(|db| match agent {
+        "MiMo Code" => mimo_turn(&db, sid, cwd),
+        "Kilo Code" => kilo_turn(&db, sid, cwd),
+        _ => None,
+    });
+    actual.as_deref() == Some(expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kilo_rejects_remote_workspaces_and_pending_inputs() {
+        let db = Db::connect(":memory:", 6).unwrap();
+        let cwd = if cfg!(windows) { "C:/demo" } else { "/demo" };
+        let execute = |sql: &str| db.query(sql, |_| {}).unwrap();
+        execute("CREATE TABLE session(id TEXT,directory TEXT,parent_id TEXT,time_archived INT,revert TEXT,workspace_id TEXT,time_compacting INT)");
+        execute("CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT)");
+        execute("CREATE TABLE session_input(session_id TEXT,promoted_seq INTEGER)");
+        execute(&format!("INSERT INTO session VALUES('ses_k','{cwd}',NULL,NULL,NULL,NULL,NULL)"));
+        execute(r#"INSERT INTO message VALUES('msg_k','ses_k','{"role":"assistant","finish":"stop","time":{"completed":2}}',1)"#);
+        let tip = || kilo_turn(&db, "ses_k", cwd);
+        assert_eq!(tip().as_deref(), Some("msg_k"));
+        execute("INSERT INTO session_input VALUES('ses_k',NULL)");
+        assert!(tip().is_none());
+        execute("UPDATE session_input SET promoted_seq=1");
+        assert!(tip().is_some());
+        execute("UPDATE session SET workspace_id='remote'");
+        assert!(tip().is_none());
+    }
+
     #[test]
     fn completed_root_only_and_never_another_directory() {
         let db = Db::connect(":memory:", 6).unwrap();

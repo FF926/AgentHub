@@ -41,7 +41,7 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
             let (_, path) = antigravity::unique(&roots, id)?;
             transcript_history(&path, id, limit)
         }
-        "opencode" | "zcode" | "mimocode" => {
+        "opencode" | "zcode" | "mimocode" | "kilo" => {
             let (agent, path) = roots
                 .iter()
                 .find(|(agent, _)| source_prefix(agent) == source)?;

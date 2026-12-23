@@ -741,7 +741,8 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
         _ if row["agent"] == "OpenCode" => "仅可在已完成且支持恢复的本机 OpenCode 会话中回复。",
-        _ if row["agent"] == "MiMo Code" => "本机只读会话，请在 MiMo Code 中回复。",
+        _ if row["agent"] == "MiMo Code" || row["agent"] == "Kilo Code" =>
+            "本机只读会话，请在原客户端回复。",
         _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:") || k.starts_with("goose:")) =>
             "本机只读会话，请在原客户端回复。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
@@ -947,6 +948,7 @@ pub fn observed(key: &str, delta: Value) {
             || ((key.starts_with("antigravity:")
                 || key.starts_with("zcode:")
                 || key.starts_with("mimocode:")
+                || key.starts_with("kilo:")
                 || key.starts_with("opencode:"))
                 && delta["updated"] != before["updated"])
         {
