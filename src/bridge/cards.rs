@@ -225,7 +225,8 @@ impl Hub {
             || self.hidden(event)
             || text(event, "sourceId").is_empty()
             || event["liveHook"] != true
-            || !matches!(status(event), "done" | "error" | "stale")
+            || !(matches!(status(event), "done" | "error" | "stale")
+                || (status(event) == "running" && text(event,"sourceId").starts_with("hooks-")))
         {
             return;
         }

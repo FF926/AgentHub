@@ -12,6 +12,72 @@ from threading import Timer
 import time
 
 
+def seed_clients(root):
+    def lines(path, *rows):
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf8')
+
+    lines('.gemini/tmp/proj/chats/session-main.jsonl',
+          dict(kind='main', sessionId='main'),
+          dict(type='user', id='q', content='hello'),
+          dict(type='gemini', id='a', content='answer', tokens={'total': 15}))
+    lines('.pi/agent/sessions/proj/one.jsonl',
+          dict(type='session', id='s', cwd=str(root)),
+          dict(type='message', id='a', parentId=None, message=dict(role='user', content='hello')),
+          dict(type='message', id='b', parentId='a', message=dict(role='assistant', stopReason='stop',
+               content=[dict(type='thinking', text='PRIVATE'), dict(type='text', text='answer')])))
+    lines('.cursor/projects/demo/agent-transcripts/same/same.jsonl',
+          dict(role='user', message=dict(content=[dict(type='text', text='<user_query>hello</user_query>')])),
+          dict(role='assistant', message=dict(content=[dict(type='text', text='answer')])),
+          dict(type='turn_ended'))
+    (root / '.hermes').mkdir()
+    db = sqlite3.connect(root / '.hermes/state.db')
+    try:
+        db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY)')
+        db.execute('CREATE TABLE messages(session_id TEXT,role TEXT,timestamp REAL,content TEXT)')
+        db.execute("INSERT INTO sessions VALUES('s')")
+        db.executemany("INSERT INTO messages VALUES('s',?,?,?)",
+                       [('user', time.time()-1, 'hello'), ('assistant', time.time(), 'answer')])
+        db.commit()
+    finally:
+        db.close()
+
+
+def verify_clients(bin_path, root, request, start):
+    for agent in ('Gemini CLI', 'Pi', 'Cursor', 'Hermes'):
+        snap = request('snapshot')
+        rows = [r for r in snap['sessions'] if r['agent'] == agent]
+        assert len(rows) == 1 and rows[0]['lastUser'] == 'hello', (agent, len(rows))
+        row = rows[0]
+        assert row['readonly'] and not row.get('canReply') and 'PRIVATE' not in str(row), agent
+        assert any(p['agent'] == agent and not p.get('canStart') for p in snap['providers']), agent
+        request('send', False, id=row['id'], request=row.get('request', ''), text='must not send')
+        request('history', id=row['id'])
+        for _ in range(150):
+            current = next(r for r in request('snapshot')['sessions'] if r['id'] == row['id'])
+            if current.get('history'):
+                break
+            time.sleep(.02)
+        assert [m['text'] for m in current.get('history', [])] == ['hello', 'answer'], agent
+        request('historyClose', id=row['id'])
+    key = 'hooks-traecli:client-48'
+    seen = set()
+    for kind, status in [('UserPromptSubmit', 'running'), ('PermissionRequest', 'question'), ('Stop', 'done')]:
+        proc = start([bin_path, 'hook', 'traecli'])
+        proc.stdin.write(json.dumps(dict(hook_event_name=kind, session_id='client-48', cwd=str(root),
+                                         prompt='PRIVATE', tool_input=dict(command='PRIVATE'))))
+        proc.stdin.close()
+        assert json.loads(proc.stdout.readline()) == {} and proc.wait(timeout=4) == 0
+        rows = [r for r in request('snapshot')['sessions'] if r.get('sourceId') == key]
+        assert len(rows) == 1 and 'PRIVATE' not in str(rows), kind
+        r = rows[0]
+        seen.add(r['id'])
+        assert r['status'] == status and r['readonly'] and not r.get('canReply'), (kind, r['status'])
+    assert len(seen) == 1
+    print('PASS local Gemini, Pi, Cursor and Hermes transcripts and read-only TRAE CLI hooks.')
+
+
 def check(bin_path, root, offline):
     env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT') if k in os.environ}
     env.update({k: str(root) for k in ('HOME', 'PATH', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TEMP', 'TMP')})
@@ -67,6 +133,7 @@ def check(bin_path, root, offline):
             db.execute('INSERT INTO message VALUES(?,?,?,?,1)', ('m1', sid, '{"role":"user"}', old))
             db.execute('INSERT INTO part VALUES(?,?,?,0)', ('m1', sid, '{"type":"text","text":"hello"}'))
             db.commit()
+            seed_clients(root)
             request('watch', enabled=True)
 
             def read_row(predicate):
@@ -99,6 +166,7 @@ def check(bin_path, root, offline):
             read_row(lambda r: len(r.get('history', [])) == 2 and r['history'][-1]['text'] == 'final')
             assert json.loads(cfg.read_bytes()) == original and not list(cfg.parent.glob('*.bak'))
             request('historyClose', id=row['id'])
+            verify_clients(bin_path, root, request, start)
             request('watch', enabled=False)
             print('PASS ZCode read-only WAL updates and delayed parts without hooks or plugins.')
 

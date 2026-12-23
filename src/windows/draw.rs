@@ -791,7 +791,8 @@ impl Frame {
             ("ZCode", true) => include_bytes!("../../assets/icons/zcode-ring.bmp"),
             ("ZCode", false) => include_bytes!("../../assets/icons/zcode-card.bmp"),
             _ => {
-                self.center(r, "AI", -12, WHITE);
+                let label = OBSERVED.iter().find(|(name, _)| *name == agent).map_or("AI", |(_, label)| *label);
+                self.center(r, label, -(r.2 / 2).clamp(9, 14), SKY);
                 return;
             }
         };

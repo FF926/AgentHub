@@ -932,7 +932,45 @@ pub fn pill_value(v: &Value, now: u64) -> String {
     }
 }
 
-pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
+// Previous client names are kept static for native click targets. Never feed
+// a provider received via IPC into the list of launchable executables.
+pub const OBSERVED: &[(&str, &str)] = &[
+    ("OpenCode", "OC"),
+    ("Gemini CLI", "G"),
+    ("Qwen Code", "Q"),
+    ("Cursor", "Cu"),
+    ("Copilot CLI", "Co"),
+    ("CodeBuddy", "CB"),
+    ("WorkBuddy", "WB"),
+    ("WorkBuddy AI", "WA"),
+    ("Pi", "π"),
+    ("Oh My Pi", "Oπ"),
+    ("OpenClaw", "Cl"),
+    ("Droid", "D"),
+    ("Grok Build", "Gr"),
+    ("Kimi Code", "K"),
+    ("Qoder", "Qo"),
+    ("Qoder CN", "QC"),
+    ("Step Code", "St"),
+    ("Raft", "Ra"),
+    ("Cindy", "Ci"),
+    ("Hermes", "H"),
+    ("Amp", "A"),
+    ("Mistral Vibe", "M"),
+    ("Cline", "C"),
+    ("Roo Code", "R"),
+    ("DeepSeek Harness", "DS"),
+    ("TRAE", "Tr"),
+    ("TRAE CN", "TC"),
+    ("TRAE CLI", "TL"),
+    ("Kiro CLI", "Ki"),
+    ("Devin CLI", "De"),
+    ("iFlow CLI", "iF"),
+    ("QoderWork", "QW"),
+    ("QwenWork", "Qw"),
+];
+
+pub fn account_agents(snapshot: &Value) -> Vec<&'static str> {
     AGENTS
         .into_iter()
         .filter(|&name| {
@@ -940,6 +978,39 @@ pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
                 || sessions(snapshot).iter().any(|r| r["agent"] == name && visible_session(snapshot, r))
         })
         .collect()
+}
+
+pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
+    let mut result = account_agents(snapshot);
+    if snapshot["demo"] == true {return result}
+    for r in sessions(snapshot).iter().filter(|r| visible_session(snapshot,r)) {
+        if let Some(&(name,_)) = OBSERVED.iter().find(|(name,_)| *name == s(r,"agent")) {
+            if !result.contains(&name) { result.push(name) }
+        }
+    }
+    if result.len()>4 {
+        // Keep the bar compact. Pending / running work has priority over inactive history.
+        result.sort_by_key(|&name| sessions(snapshot).iter()
+            .filter(|r| r["agent"] == name && visible_session(snapshot,r))
+            .map(|r| (if pending(r) {0} else if r["status"]=="running" {1} else {2}, std::cmp::Reverse(n(r,"updated"))))
+            .min().unwrap_or((3,std::cmp::Reverse(0))));
+        result.truncate(4);
+    }
+    result
+}
+
+#[test]
+fn observed_sources_have_separate_filters_not_commands() {
+    let mut snapshot=json!({"sessions":[]});
+    for name in ["Gemini CLI","OpenCode","Qwen Code","Cursor","Kiro CLI"] {
+        snapshot["sessions"].as_array_mut().unwrap().push(json!({"agent":name,"status":"done"}));
+        assert!(refresh_command(&snapshot,Some(name)).is_none());
+    }
+    snapshot["sessions"][4]["status"]=json!("running");
+    assert_eq!(strip_agents(&snapshot,1).len(),4);
+    assert_eq!(strip_agents(&snapshot,1)[0],"Kiro CLI");
+    assert_eq!(filtered(&snapshot,0).len(),5);
+    assert!(account_agents(&snapshot).is_empty());
 }
 
 /// A log event alone cannot authorize a response. Only a host with a live

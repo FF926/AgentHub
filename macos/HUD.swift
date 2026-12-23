@@ -70,6 +70,7 @@ extension Session {
         case "running": return "waveform.path.ecg"
         case "error": return "exclamationmark.circle"
         case "done": return "checkmark.circle"
+        case "idle": return "clock"
         default: return "link.badge.plus"
         }
     }
@@ -1266,7 +1267,7 @@ private struct AgentUsage: View {
                     hub.open(.start)
                 }
             }
-            if !hub.snapshot.demo {
+            if !hub.snapshot.demo && AgentInfo.names.contains(item.agent) {
                 Tool(system: "arrow.clockwise", text: "仅刷新 \(item.agent) 用量", active: active) {
                     hub.refreshUsage(item.agent)
                 }.disabled(active)
@@ -1363,7 +1364,7 @@ private struct UsageView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if hub.snapshot.stripAgents.isEmpty { Text("暂无已接入的智能体").foregroundStyle(.secondary).padding() }
-                    ForEach(hub.snapshot.stripAgents) { item in
+                    ForEach(hub.snapshot.visibleAgents) { item in
                         AgentUsage(hub: hub, item: item).id(item.agent)
                         Divider().padding(.horizontal, 8)
                     }

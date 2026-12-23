@@ -203,7 +203,7 @@ struct Session: Decodable, Identifiable {
         }
         return externalAgy && agyOrigin == "cli" && relay == "agyResume" && sourceId == "antigravity:" + sid
     }
-    var removable: Bool { !channelBusy && ["done", "stale", "error"].contains(status) }
+    var removable: Bool { !channelBusy && ["done", "idle", "stale", "error"].contains(status) }
     var threadTag: String {
         String((sourceId.flatMap { $0.isEmpty ? nil : $0 } ?? id).suffix(8))
     }
@@ -312,6 +312,7 @@ struct Session: Decodable, Identifiable {
         case "done": return "已完成"
         case "running": return "运行中"
         case "error": return "异常"
+        case "idle": return "近期"
         default: return liveHook == true ? "通知" : "已断开"
         }
     }
@@ -692,11 +693,24 @@ struct Snapshot: Decodable {
         }
         return true
     }
-    var stripAgents: [AgentInfo] {
-        agents.filter { item in
+    var visibleAgents: [AgentInfo] {
+        let observed = (providers ?? []).filter { !AgentInfo.names.contains($0.agent) }
+        return (agents + observed).filter { item in
             demo || online(item.agent) ||
             sessions.contains { $0.agent == item.agent && visibleSession($0) }
         }
+    }
+    var stripAgents: [AgentInfo] {
+        let items = visibleAgents
+        guard items.count > 4 else { return items }
+        // The session list stays complete even when the notch has four slots.
+        let order = sorted.map { $0.agent }
+        let ranked = items.sorted { lhs, rhs in
+            let a = order.firstIndex(of: lhs.agent) ?? Int.max
+            let b = order.firstIndex(of: rhs.agent) ?? Int.max
+            return a < b
+        }
+        return Array(ranked.prefix(4))
     }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }

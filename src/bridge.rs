@@ -223,7 +223,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     }
     if !matches!(
         status(row),
-        "running" | "question" | "approval" | "done" | "error" | "stale"
+        "running" | "question" | "approval" | "done" | "error" | "stale" | "idle"
     ) {
         row["status"] = json!("error")
     }
@@ -720,6 +720,8 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
+        _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:")) =>
+            "本机只读会话，请在原客户端回复。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
     };
@@ -944,7 +946,7 @@ pub fn observed(key: &str, delta: Value) {
         if row["agent"] == "Antigravity" {
             antigravity::refresh(row, &before, token);
             if *row != before {
-                h.prune(true, 84);
+                h.prune(true, 132);
                 h.changed()
             }
             return None;
@@ -1005,7 +1007,7 @@ pub fn observed(key: &str, delta: Value) {
             set_route(row, relay, request);
         }
         if *row != before {
-            h.prune(true, 84);
+            h.prune(true, 132);
             h.changed()
         }
         next

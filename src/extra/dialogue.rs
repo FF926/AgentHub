@@ -47,6 +47,7 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
                 .find(|(agent, _)| agent.eq_ignore_ascii_case(source))?;
             sqlite::read(&Db::open(path)?, id, limit, source == "zcode")
         }
+        "local" | "hermes" => clients::history(key, limit),
         _ => None,
     }
 }

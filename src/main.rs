@@ -69,7 +69,7 @@ fn main() {
                         | "zcode-review"
                         | "zcode-reply"
                 )
-            ) =>
+            ) || args.get(1).is_some_and(|p| agenthub::integrations::supported(p)) =>
         {
             let provider = &args[1];
             let mut bytes = Vec::new();

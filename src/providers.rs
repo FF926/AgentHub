@@ -175,7 +175,7 @@ impl Inventory {
         row["usageError"] = json!(delta["usageError"].as_str().unwrap_or(""));
     }
     pub fn render(&self, rows: &[&Value], demo: bool, watching: bool, now: u64) -> Vec<Value> {
-        AGENTS.into_iter().map(|agent|{
+        let mut result: Vec<Value> = AGENTS.into_iter().map(|agent|{
             let mut item=json!({"agent":agent,"available":false,"canStart":false,"detected":false,
              "quota":-1,"weekly":-1,"tokens":0,"costUsd":-1.0,"resetAt":0,"weeklyResetAt":0,
              "quotaAt":0,"weeklyAt":0,"usageError":"","hint":"","source":"","sessions":0});
@@ -231,7 +231,25 @@ impl Inventory {
                 })
             }
             item
-        }).collect()
+        }).collect();
+        // Keep the launcher and quota refresh allowlists separate. Extra clients
+        // surface only from observed sessions and never synthesize an allowance.
+        let mut extra: std::collections::BTreeMap<&str, u64> = Default::default();
+        for row in rows {
+            let agent = row["agent"].as_str().unwrap_or_default();
+            if demo || agent.is_empty() || AGENTS.contains(&agent) || row["status"] == "stale" && row["inputSignal"] != true {
+                continue;
+            }
+            let total = extra.entry(agent).or_default();
+            *total = total.saturating_add(value(row, "tokens"));
+        }
+        for (agent, tokens) in extra {
+            result.push(json!({"agent":agent,"detected":true,"canStart":false,"available":false,
+                "quota":-1,"weekly":-1,"costUsd":-1,"tokens":tokens,
+                "source":if tokens>0 {"本机记录 · 近期用量"} else {"本机观察"},
+                "hint":"仅显示原客户端提供的信息，请在原客户端回复。"}));
+        }
+        result
     }
 }
 

@@ -9,6 +9,7 @@ fn status(t: &Value) -> (&'static str, u32, u32) {
         return (title, fg, bg);
     }
     match s(t, "status") {
+        "idle" => ("近期", FAINT, BTN),
         "stale" if t["liveHook"] == true => ("通知", SKY, BTN),
         "stale" => ("已断开", RED, 0x3b2020),
         _ => ("异常", RED, 0x3b2020),
@@ -172,7 +173,7 @@ fn options(t: &Value) -> Vec<&str> {
 fn panel_size(app: &App, count: usize) -> i32 {
     match &app.page {
         Page::Tasks => panel_height(count) + if app.searching_tasks() { SEARCH_HEIGHT } else { 0 },
-        Page::Usage => HEAD + USAGE_ROW * (strip_agents(&app.snapshot, std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()).len().max(1) as i32) + FOOT,
+        Page::Usage => HEAD + USAGE_ROW * (account_agents(&app.snapshot).len().max(1) as i32) + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
         Page::Notifications | Page::Display => 554,
@@ -529,6 +530,12 @@ impl App {
         let weekly = reading(v, true, now);
         let price = cost(v);
         f.logo(Area(x + 14, y + 12, 20, 20), name, true);
+        if !AGENTS.contains(&name) {
+            let count = n(v, "tokens");
+            let desc = if count == 0 { "查看会话".into() } else { format!("{} tokens",token_text(count)) };
+            f.text(Area(x + 43, y + 6, 279, 32), format!("{name}   ·   {desc}"), 12, FAINT);
+            return;
+        }
         if short.is_none() && weekly.is_none() && !usage_detail(v, now).is_empty() {
             f.text(
                 Area(x + 43, y + 6, 285, 32),
@@ -835,9 +842,9 @@ impl App {
     }
 
     fn usage(&self, f: &mut Frame, x: i32, y: i32, now: u64) {
-        let agents = strip_agents(&self.snapshot, now);
+        let agents = account_agents(&self.snapshot);
         if agents.is_empty() {
-            f.text(Area(x + 16, y + HEAD + 12, 240, 24), "暂无已接入的智能体", 13, FAINT);
+            f.text(Area(x + 16, y + HEAD + 12, W-32, 24), "暂无套餐读数，单次用量见会话信息", 13, FAINT);
         }
         for (i, agent) in agents.into_iter().enumerate() {
             let v = provider(&self.snapshot, agent);
@@ -1698,7 +1705,7 @@ impl App {
         let pin = if self.pinned { "取消固定" } else { "固定窗口" };
         items.push((pin.into(), Cmd::Pin));
         items.push(("收起窗口".into(), Cmd::Fold));
-        if matches!(s(t, "status"), "stale" | "done" | "error")
+        if matches!(s(t, "status"), "stale" | "done" | "error" | "idle")
             && t["delivery"] != "pending" && (!can_draft(t) || local_composer(t))
             && !matches!(s(t, "relay"), "sending" | "queued" | "agyChecking")
         {

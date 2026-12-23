@@ -14,6 +14,7 @@ mod observe;
 pub mod pet;
 mod providers;
 mod signals;
+pub mod integrations;
 mod usage;
 pub use bridge::desktop::zreply::reply_hook as zcode_reply_hook;
 pub use bridge::desktop::zreview::zcode_hook;
@@ -53,6 +54,7 @@ fn dispatch(mut data: Value, connected: impl Fn() -> bool) -> Value {
             bridge::desktop::zreview::receive(event, p == "zcode-native", connected)
         }
         Some(p @ ("zcode" | "antigravity")) => signals::handle(p, event),
+        Some(p) if integrations::supported(p) => integrations::handle(p, event),
         _ => json!({}),
     }
 }
@@ -64,6 +66,10 @@ pub fn forward_hook(provider: &str, event: Value) -> Value {
             None => return json!({}),
         },
         "zcode" | "antigravity" => match signals::sanitize(provider, &event) {
+            Some(value) => (value, 3),
+            None => return json!({}),
+        },
+        p if integrations::supported(p) => match integrations::sanitize(p, &event) {
             Some(value) => (value, 3),
             None => return json!({}),
         },

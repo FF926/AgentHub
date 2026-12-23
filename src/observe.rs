@@ -880,7 +880,9 @@ pub fn run(stop: Receiver<()>) {
                     hidden.insert(id);
                     continue;
                 }
-                if v["status"] == "running" {
+                // Remove vanished local transcripts (including finished ones)
+                // on the next full scan. Never let a ZCode-only wake retire them.
+                if v["status"] == "running" || id.starts_with("local:") || id.starts_with("hermes:") {
                     live.insert(id.clone());
                 }
                 if refresh_zcode && id.starts_with("zcode:") {

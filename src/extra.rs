@@ -2,6 +2,7 @@
 //! cards. The full selected transcript is read separately, on demand.
 mod antigravity;
 mod dialogue;
+mod clients;
 mod workspace;
 use crate::observe::{caption, snippet};
 pub(crate) use antigravity::{agy_app_exists, agy_cli_idle};
@@ -801,7 +802,9 @@ thread_local! {
 }
 
 pub fn scan() -> Vec<(String, Value)> {
-    scan_sources(false)
+    let mut rows = scan_sources(false);
+    rows.extend(clients::scan(timestamp(SystemTime::now())));
+    rows
 }
 
 // FSEvents may merge two consecutive WAL updates (e.g. message then

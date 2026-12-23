@@ -117,7 +117,48 @@ struct AgentLogo: View {
 
     var monogram: String {
         let name = agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let short = Self.initials[name] { return short }
         return name.lowercased() == "opencode" ? "OC" : (name.first.map { String($0).uppercased() } ?? "?")
+    }
+    private static let initials = [
+        "OpenCode": "OC",
+        "Gemini CLI": "G",
+        "Qwen Code": "Q",
+        "Cursor": "Cu",
+        "Copilot CLI": "Co",
+        "CodeBuddy": "CB",
+        "WorkBuddy": "WB",
+        "WorkBuddy AI": "WA",
+        "Pi": "π",
+        "Oh My Pi": "Oπ",
+        "OpenClaw": "Cl",
+        "Droid": "D",
+        "Grok Build": "Gr",
+        "Kimi Code": "K",
+        "Qoder": "Qo",
+        "Qoder CN": "QC",
+        "Step Code": "St",
+        "Raft": "Ra",
+        "Cindy": "Ci",
+        "Hermes": "H",
+        "Amp": "A",
+        "Mistral Vibe": "M",
+        "Cline": "C",
+        "Roo Code": "R",
+        "DeepSeek Harness": "DS",
+        "TRAE": "Tr",
+        "TRAE CN": "TC",
+        "TRAE CLI": "TL",
+        "Kiro CLI": "Ki",
+        "Devin CLI": "De",
+        "iFlow CLI": "iF",
+        "QoderWork": "QW",
+        "QwenWork": "Qw",
+    ]
+    private var initialTint: Color {
+        let colors: [UInt32] = [0x435481, 0x246c72, 0x675097, 0x355f95, 0x8c4c51, 0x346752]
+        let index = agent.utf8.reduce(0) { ($0 + Int($1)) % colors.count }
+        return Color(rgb: colors[index])
     }
 
     var body: some View {
@@ -130,7 +171,7 @@ struct AgentLogo: View {
                     .font(.system(size: side * 0.51, weight: .bold, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.7).foregroundColor(.white)
                     .frame(width: side, height: side)
-                    .background(Color(rgb: 0x435481), in: RoundedRectangle(cornerRadius: side * 0.26))
+                    .background(initialTint, in: RoundedRectangle(cornerRadius: side * 0.26))
             }
         }
         .frame(width: side, height: side).fixedSize().accessibilityHidden(true)

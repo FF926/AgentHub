@@ -46,7 +46,7 @@ impl Track {
         } else if waiting(row) && active && (review::actionable(row) || native) {
             Stage::Waiting
         } else if status(row) == "running"
-            && row["liveHook"] != true
+            && (row["liveHook"] != true || field(row, "sourceId").starts_with("hooks-"))
             && row["delivery"] != "pending"
         {
             Stage::Working
