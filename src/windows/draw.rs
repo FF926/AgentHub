@@ -846,7 +846,7 @@ impl Frame {
             self.height = self.height.max(y + h);
         }
     }
-    fn visible_panel(&self, amount: f32) -> Option<Area> {
+    pub(super) fn visible_panel(&self, amount: f32) -> Option<Area> {
         let panel @ Area(x, y, w, h) = self.reflow.or(self.panel)?;
         if amount <= 0. {
             return None;

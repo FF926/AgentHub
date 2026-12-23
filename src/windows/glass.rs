@@ -1,6 +1,6 @@
 // The HUD uses a layered GDI window for native RichEdit, selection and IME.
-// Keep the compositor's translucent surface on its own non-interactive plane
-// directly behind it. No desktop readback, screenshots or polling.
+// Each visible island gets its own tightly bounded, non-interactive material.
+// No desktop readback, screenshots or polling.
 use super::*;
 
 // DWM owns the blur kernel. Crossfade the neutral tint and the native
@@ -119,11 +119,89 @@ mod tests {
             assert!(fallback_coverage(opacity) >= opacity);
             assert!(fallback_coverage(opacity) <= fallback_coverage(opacity + 1));
         }
-        let mut failed = Backdrop { attempted: true, surface: null_mut() };
+        let mut failed = Backdrop::default();
+        failed.strip.attempted = true;
         unsafe {
             assert_eq!(failed.configure(217, Some(0)), fallback_coverage(217));
             assert_eq!(failed.configure(217, Some(99)), 217);
             assert_eq!(failed.configure(217, None), 217);
+        }
+    }
+
+    // Native region and HWND checks, independent of screenshots and the
+    // demo's normally disabled backdrop. Exercise the same GDI operations
+    // with plain windows on runners where system materials are unavailable.
+    #[test]
+    fn backdrop_bounds_follow_visible_pixels_through_fold_and_reversal() {
+        unsafe {
+            let window = || {
+                let h = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    wide("STATIC").as_ptr(), null(), WS_POPUP | WS_DISABLED,
+                    -16000, -16000, 726, 909, null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+                );
+                assert!(!h.is_null());
+                Pane { surface: h, attempted: true }
+            };
+            let pane = || {
+                let mut p = Pane::default();
+                if p.ensure() { p } else { window() }
+            };
+            let owner = window();
+            let hud = owner.surface;
+            let mut bg = Backdrop { strip: pane(), panel: pane() };
+            ShowWindow(hud, SW_SHOWNOACTIVATE);
+            let check = |surface, area: RECT| {
+                let host = bounds(hud);
+                let r = bounds(surface);
+                assert_ne!(IsWindowVisible(surface), 0);
+                assert_eq!(
+                    (r.left - host.left, r.top - host.top, r.right - host.left, r.bottom - host.top),
+                    (area.left, area.top, area.right, area.bottom),
+                );
+                let shape = CreateRectRgn(0, 0, 0, 0);
+                assert!(!shape.is_null());
+                assert!(GetWindowRgn(surface, shape) > NULLREGION);
+                assert_eq!(PtInRegion(shape, 0, 0), 0);
+                assert_ne!(PtInRegion(shape, (r.right - r.left) / 2, (r.bottom - r.top) / 2), 0);
+                DeleteObject(shape);
+            };
+            // At 150% the panel ends at y=831, the strip starts at 843.
+            // Neither the 129px above the panel nor the gap gets a window.
+            for (dpi, strip, panel) in [
+                (144, Area(92, 562, 206, 44), Area(0, 86, 484, 468)),
+                (120, Area(0, 112, 56, 214), Area(64, 43, 484, 468)),
+                (96, Area(142, 0, 200, 44), Area(0, 52, 484, 468)),
+            ] {
+                let frame = Frame::with_size(dpi, 484, 606, strip, Some(panel));
+                VIEW.with(|v| v.replace(frame));
+                for amount in [1., 0.6, 0.25, 0.73, 0., 1.] {
+                    let visible = VIEW.with(|v| {
+                        let f = v.borrow();
+                        f.region(hud, amount);
+                        f.visible_panel(amount)
+                    });
+                    bg.follow(hud);
+                    check(bg.strip.surface, strip.scaled(dpi));
+                    if let Some(area) = visible {
+                        check(bg.panel.surface, area.scaled(dpi));
+                    } else {
+                        assert_eq!(IsWindowVisible(bg.panel.surface), 0);
+                    }
+                }
+                VIEW.with(|v| {
+                    v.borrow_mut().panel = None;
+                    v.borrow().region(hud, 1.);
+                });
+                bg.follow(hud);
+                check(bg.strip.surface, strip.scaled(dpi));
+                assert_eq!(IsWindowVisible(bg.panel.surface), 0);
+            }
+            ShowWindow(hud, SW_HIDE);
+            bg.follow(hud);
+            assert_eq!(IsWindowVisible(bg.strip.surface), 0);
+            assert_eq!(IsWindowVisible(bg.panel.surface), 0);
+            VIEW.with(|v| v.replace(Frame::default()));
         }
     }
 
@@ -210,11 +288,11 @@ unsafe extern "system" fn background_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
 }
 
 #[derive(Default)]
-pub(super) struct Backdrop {
+struct Pane {
     surface: HWND,
     attempted: bool,
 }
-impl Backdrop {
+impl Pane {
     unsafe fn create() -> HWND {
         let name = wide("AgentHub.Material");
         let module = GetModuleHandleW(null());
@@ -237,47 +315,116 @@ impl Backdrop {
             DestroyWindow(panel);
             return null_mut();
         }
+        // The HUD animates its own outline. Do not leave a second DWM
+        // transition or system border behind when a pane folds away.
+        DwmSetWindowAttribute(panel, 3, &1, len); // DWMWA_TRANSITIONS_FORCEDISABLED
+        DwmSetWindowAttribute(panel, 34, &-2, len); // DWMWA_BORDER_COLOR / NONE
         panel
     }
 
-    unsafe fn configure(&mut self, opacity: u8, strength: Option<u8>) -> u8 {
-        let Some(strength) = strength else {
-            if self.attempted { *self = Self::default(); }
-            return opacity;
-        };
+    unsafe fn ensure(&mut self) -> bool {
         if !self.attempted {
             self.attempted = true;
             self.surface = Self::create();
         }
-        if self.surface.is_null() {
-            if strength == 0 { fallback_coverage(opacity) } else { opacity }
-        } else {
-            coverage(opacity, strength)
+        !self.surface.is_null()
+    }
+
+    unsafe fn hide(&self) {
+        if !self.surface.is_null() && IsWindowVisible(self.surface) != 0 {
+            ShowWindow(self.surface, SW_HIDE);
         }
     }
 
-    pub(super) unsafe fn hide(&self) {
-        if !self.surface.is_null() { ShowWindow(self.surface, SW_HIDE); }
-    }
-
-    pub(super) unsafe fn follow(&self, hud: HWND) {
-        if self.surface.is_null() { return; }
-        if IsWindowVisible(hud) == 0 { self.hide(); return; }
-        let clip = CreateRectRgn(0, 0, 0, 0);
-        if clip.is_null() { self.hide(); return; }
-        if GetWindowRgn(hud, clip) <= NULLREGION || SetWindowRgn(self.surface, clip, 0) == 0 {
+    unsafe fn place(&mut self, hud: HWND, host: RECT, shape: HRGN, limit: RECT) {
+        // The HUD has a fixed maximal client area for the native editor.
+        // Even when DWM composites an entire HWND without respecting its
+        // complex region, it must not cover unused space or the gap.
+        let clip = CreateRectRgnIndirect(&limit);
+        if clip.is_null() {
+            self.hide();
+            return;
+        }
+        let mut r = RECT::default();
+        // Use the actual *presented* clip. During a reversed transition
+        // the logical page and the visible height can be different.
+        if CombineRgn(clip, clip, shape, RGN_AND) <= NULLREGION
+            || GetRgnBox(clip, &mut r) <= NULLREGION
+            || OffsetRgn(clip, -r.left, -r.top) <= NULLREGION
+            || !self.ensure()
+            || SetWindowRgn(self.surface, clip, 1) == 0
+        {
             DeleteObject(clip);
             self.hide();
             return;
         }
-        let r = bounds(hud);
-        if SetWindowPos(self.surface, hud, r.left, r.top, r.right-r.left, r.bottom-r.top,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW) == 0 { self.hide(); }
+        // SetWindowRgn now owns clip. Keep the native curve in pane-local
+        // coordinates and apply the host's physical screen origin only once.
+        if SetWindowPos(
+            self.surface, hud, host.left + r.left, host.top + r.top,
+            r.right - r.left, r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+        ) == 0 {
+            self.hide();
+        }
     }
 }
-impl Drop for Backdrop {
+impl Drop for Pane {
     fn drop(&mut self) {
         if !self.surface.is_null() { unsafe { DestroyWindow(self.surface); } }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Backdrop {
+    strip: Pane,
+    panel: Pane,
+}
+impl Backdrop {
+    unsafe fn configure(&mut self, opacity: u8, strength: Option<u8>) -> u8 {
+        let Some(strength) = strength else {
+            if self.strip.attempted { *self = Self::default(); }
+            return opacity;
+        };
+        if self.strip.ensure() {
+            coverage(opacity, strength)
+        } else if strength == 0 {
+            fallback_coverage(opacity)
+        } else {
+            opacity
+        }
+    }
+
+    pub(super) unsafe fn hide(&self) {
+        self.panel.hide();
+        self.strip.hide();
+    }
+
+    pub(super) unsafe fn follow(&mut self, hud: HWND) {
+        if self.strip.surface.is_null() { return; }
+        let (strip, panel) = VIEW.with(|v| {
+            let frame = v.borrow();
+            (frame.strip.scaled(frame.dpi), frame.visible_panel(1.).map(|p| p.scaled(frame.dpi)))
+        });
+        self.sync(hud, strip, panel);
+    }
+
+    unsafe fn sync(&mut self, hud: HWND, strip: RECT, panel: Option<RECT>) {
+        if IsWindowVisible(hud) == 0 { self.hide(); return; }
+        let shape = CreateRectRgn(0, 0, 0, 0);
+        if shape.is_null() { self.hide(); return; }
+        if GetWindowRgn(hud, shape) > NULLREGION {
+            let host = bounds(hud);
+            if let Some(area) = panel {
+                self.panel.place(hud, host, shape, area);
+            } else {
+                self.panel.hide();
+            }
+            self.strip.place(hud, host, shape, strip);
+        } else {
+            self.hide();
+        }
+        DeleteObject(shape);
     }
 }
 
