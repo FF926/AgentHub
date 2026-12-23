@@ -70,13 +70,16 @@ def check(bin_path, root, offline):
             request('watch', enabled=True)
 
             def read_row(predicate):
+                row = None
                 for _ in range(190):
                     rows = request('snapshot')['sessions']
                     row = next((r for r in rows if r.get('sourceId') == 'zcode:' + sid), None)
                     if row and predicate(row):
                         return row
                     time.sleep(.04)
-                raise AssertionError('ZCode read-only history did not refresh')
+                state = None if not row else (row.get('status'), row.get('zLocalActivity'),
+                                               row.get('historyLoading'), len(row.get('history', [])))
+                raise AssertionError(f'ZCode history did not refresh, state={state}')
 
             row = read_row(lambda r: r.get('lastUser') == 'hello')
             assert not row.get('zLocalActivity') and row['readonly']
@@ -274,4 +277,6 @@ if __name__ == '__main__':
     if os.name == 'nt' and exe.suffix != '.exe':
         exe = exe.with_suffix('.exe')
     with tempfile.TemporaryDirectory(prefix='az-', dir='/tmp' if sys.platform == 'darwin' else None) as tmp:
-        check(exe, Path(tmp), args.config_only)
+        # macOS /tmp is a symlink. Match verify-extra-history's canonical
+        # profile so SQLite's read-only NOFOLLOW policy remains enforced.
+        check(exe, Path(tmp).resolve(), args.config_only)
