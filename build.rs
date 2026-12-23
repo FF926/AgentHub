@@ -67,7 +67,7 @@ fn native_support(out: &std::path::Path) {
     for (source, dest, extra) in [
         ("taskbar_probe.cpp", &obj, "/GR-"),
         ("draw/decode.cpp", &decode, "/GR-"),
-        ("glass_brush.cpp", &glass, "/EHsc /std:c++17"),
+        ("glass_brush.cpp", &glass, "/EHsc /std:c++20"),
     ] {
         commands.push_str(&format!(
             "cl /nologo /c /O2 /MD {extra} /Fo\"{}\" src/windows/{source} || exit /b 1\r\n",
