@@ -433,7 +433,7 @@ impl Reader {
                         let (newer, older) = if *current < rank {
                             (&mut v, &*old)
                         } else {
-                            (old, &v)
+                            (&mut *old, &v)
                         };
                         for (key, stamp, reset) in crate::usage::WINDOWS {
                             if older[key].as_i64().is_some_and(|n| n >= 0)
