@@ -31,7 +31,7 @@ struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
     let sourceId, sessionId: String?
     let turnId, verifiedTurn: String?
-    let liveHook: Bool?
+    let liveHook, zLocalActivity: Bool?
     let relay, replyHint, verifyError, lastUser, lastAssistant: String?
     let title, delivery, deliveryHint: String?
     let verified: Bool?
@@ -679,7 +679,8 @@ struct Snapshot: Decodable {
         // task and an observed Codex/Claude log do not require that bridge.
         if (row.agent == "ZCode" && row.sourceId?.hasPrefix("zcode:") == true) ||
             (row.agent == "Antigravity" && row.agyOrigin == "app") {
-            return online(row.agent) || (row.localZCode && watching && desktop?.zReplyInstalled == true)
+            return online(row.agent) || (row.localZCode && watching &&
+                (row.zLocalActivity == true || desktop?.zReplyInstalled == true))
         }
         return true
     }

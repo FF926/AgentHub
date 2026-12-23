@@ -45,7 +45,7 @@ use windows_sys::Win32::{
     System::{
         Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
         LibraryLoader::GetModuleHandleW,
-        Threading::CreateMutexW,
+        Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     },
     UI::{
         Controls::{
@@ -120,6 +120,8 @@ enum Cmd {
     Latest(Target),
     HistoryView(Target),
     CopyDraft(Target),
+    ZCopyBack(Target, Option<NativeLink>),
+    ZEnableReview(Target),
     ZRemote,
     DetailMenu(Target),
     Markdown(Target, bool),
@@ -274,6 +276,98 @@ unsafe fn read_text(hwnd: HWND) -> String {
     let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
+
+// A desktop fallback only raises the application. No window title matching,
+// command-line arguments, simulated keystrokes or automatic paste.
+unsafe fn zcode_window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null()
+        || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
+        || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+    {
+        return None;
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 32768];
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+    CloseHandle(process);
+    if ok == 0 {
+        return None;
+    }
+    let name = path[..len as usize].rsplit(|&c| c == b'\\' as u16).next()?;
+    String::from_utf16_lossy(name).eq_ignore_ascii_case("ZCode.exe").then_some(pid)
+}
+
+unsafe fn switch_to_zcode() -> bool {
+    type Candidate = Option<(HWND, u32)>;
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        if let Some(pid) = zcode_window_pid(hwnd) {
+            // EnumWindows is synchronous. A second window aborts the enumeration.
+            let found = &mut *(data as *mut Candidate);
+            if found.is_some() { return 0; }
+            *found = Some((hwnd, pid));
+        }
+        1
+    }
+    let mut found: Candidate = None;
+    if EnumWindows(Some(collect), &mut found as *mut Candidate as LPARAM) == 0 {
+        return false;
+    }
+    let Some((hwnd, pid)) = found else { return false };
+    if zcode_window_pid(hwnd) != Some(pid) || IsWindowEnabled(hwnd) == 0 {
+        return false;
+    }
+    if IsIconic(hwnd) != 0 && ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
+        return false;
+    }
+    SetForegroundWindow(hwnd) != 0
+}
+
+fn zcode_local_draft(row: &Value) -> bool {
+    row["agent"] == "ZCode" && local_composer(row) && row["delivery"] != "pending"
+        && !matches!(s(row, "relay"), "sending" | "queued" | "zHook")
+        && matches!(s(row, "status"), "done" | "running" | "error")
+        && !s(row, "id").is_empty()
+        && s(row, "sourceId").strip_prefix("zcode:").is_some_and(|sid| {
+            !sid.is_empty() && (s(row, "sessionId").is_empty() || row["sessionId"] == sid)
+        })
+}
+
+fn zcode_draft_matches(shown: &Value, fresh: &Value, key: &Target) -> bool {
+    if shown["demo"] == true || fresh["demo"] == true { return false; }
+    let Some(old) = resolve(shown, key) else { return false };
+    let Some(new) = resolve(fresh, key) else { return false };
+    zcode_local_draft(old) && zcode_local_draft(new) && follows_thread(old, new)
+}
+
+#[test]
+fn zcode_draft_actions_require_the_same_readonly_session() {
+    let row = json!({"id":"task", "request":"", "status":"done", "readonly":true,
+        "agent":"ZCode", "sourceId":"zcode:sess_a", "sessionId":"sess_a", "cwd":"C:/work"});
+    let key = target(&row);
+    let shown = json!({"demo":false, "sessions":[row]});
+    assert!(zcode_draft_matches(&shown, &shown, &key));
+    for (field, value) in [
+        ("readonly", json!(false)), ("request", json!("next")), ("status", json!("approval")),
+        ("status", json!("stale")), ("agent", json!("Codex")), ("cwd", json!("C:/other")),
+        ("sourceId", json!("zcode:sess_b")), ("sessionId", json!("sess_b")),
+        ("relay", json!("desktop")), ("relay", json!("zHook")), ("delivery", json!("pending")),
+    ] {
+        let mut fresh = shown.clone();
+        fresh["sessions"][0][field] = value;
+        assert!(!zcode_draft_matches(&shown, &fresh, &key), "{field}");
+    }
+    let mut demo = shown.clone();
+    demo["demo"] = json!(true);
+    assert!(!zcode_draft_matches(&shown, &demo, &key));
+    assert!(!zcode_draft_matches(&demo, &shown, &key));
+    assert!(!zcode_draft_matches(&shown, &json!({"sessions":[]}), &key));
+}
+
 unsafe fn work(pt: POINT) -> RECT {
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -1271,22 +1365,74 @@ impl App {
         self.feedback = Some(feedback);
         SetTimer(self.hwnd, COPY_ACK, 2100, None);
     }
-    unsafe fn copy_source(&mut self, text: &str, feedback: Feedback) {
+    unsafe fn copy_source(&mut self, text: &str, feedback: Feedback) -> bool {
         if document::copy(self.hwnd, text) {
             self.acknowledge(feedback);
+            true
         } else {
             self.error = "剪贴板暂不可用，请重试或手动复制。".into();
+            false
         }
     }
 
-    unsafe fn setup(&mut self, action: &str) {
-        if self.demo() || (!self.in_preferences() && !matches!(self.page, Page::Settings | Page::Connections)) {
+    fn active_zcode_draft(&self, key: &Target) -> bool {
+        self.expanded && !self.hidden && !self.demo()
+            && matches!(&self.page, Page::Detail(current) if current == key)
+            && self.bound.as_ref() == Some(&self.page)
+            && resolve(&self.snapshot, key).is_some_and(zcode_local_draft)
+    }
+
+    unsafe fn copy_back_to_zcode(&mut self, key: &Target, link: Option<NativeLink>) {
+        if !self.active_zcode_draft(key) || COMPOSING.get() { return; }
+        let text = read_text(self.input);
+        if text.trim().is_empty() {
+            self.error = "请先输入要复制的消息。".into();
+            SetFocus(self.input);
+            return;
+        }
+        let fresh = agenthub::request(json!({"op":"snapshot"}));
+        if !zcode_draft_matches(&self.snapshot, &fresh, key)
+            || resolve(&fresh, key).is_none_or(|r| r["nativeOpen"] == "pending" || native_link(r) != link)
+        {
+            self.error = "会话状态已更新，请核对后重试。草稿已保留。".into();
+            return;
+        }
+        let request = match link {
+            Some(route) => {
+                let Some(req) = navigation_request(&fresh, &route) else { return };
+                Some(req)
+            }
+            None => None,
+        };
+        if !self.copy_source(&text, Feedback::Draft) { return; }
+        self.save_draft();
+        let raised = match request {
+            Some(req) => self.operation(req),
+            None => switch_to_zcode(),
+        };
+        if raised {
+            self.fold();
+        } else if self.error.is_empty() {
+            self.error = "已复制，未能切回 ZCode。请手动选择原任务粘贴。".into();
+        }
+    }
+
+    unsafe fn setup(&mut self, action: &str, draft: Option<&Target>) {
+        if self.demo() { return; }
+        if let Some(key) = draft {
+            if action != "installZReview" || !self.active_zcode_draft(key)
+                || self.snapshot["desktop"]["zReviewInstalled"] == true
+            {
+                return;
+            }
+            self.save_draft();
+        } else if !self.in_preferences() && !matches!(self.page, Page::Settings | Page::Connections) {
             return;
         }
         let prompt=match action {
             "installAgyReview"=>"启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。",
             "removeAgyReview"=>"移除反重力问答和命令复核？将移除 AgentHub 在用户 hooks.json 和 mcp_config.json 中添加的问答接入。请重启原客户端。",
-            "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和本轮补充请求。重启 ZCode 后对新一轮生效。",
+            "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和运行中的补充消息。已打开的会话请执行 /reload 或重启 ZCode，下轮生效。",
             "removeZReview"=>"移除 ZCode 本机问答、审批和补充消息接入？未交接的补充将取消，重启 ZCode 后生效。",
             "installAgy"=>"将向 Antigravity 的本机配置添加 AgentHub 扩展，允许你向已有 App 对话发送消息。请保留当前程序路径，启用后重新启动 Antigravity App。继续吗？",
             "removeAgy"=>"将从 Antigravity 本机配置中移除 AgentHub 扩展。重启 Antigravity App 后生效。继续吗？",
@@ -1297,6 +1443,14 @@ impl App {
         };
         if !confirm(self.hwnd, prompt) {
             return;
+        }
+        if let Some(key) = draft {
+            let fresh = agenthub::request(json!({"op":"snapshot"}));
+            if !zcode_draft_matches(&self.snapshot, &fresh, key)
+                || fresh["desktop"]["zReviewInstalled"] == true
+            {
+                return;
+            }
         }
         let response = agenthub::request(json!({"op":"desktopSetup","action":action}));
         if response["ok"] != true {
@@ -1487,7 +1641,9 @@ impl App {
                     }
                 }
             }
-            Cmd::Setup(action) => self.setup(action),
+            Cmd::Setup(action) => self.setup(action, None),
+            Cmd::ZEnableReview(key) => self.setup("installZReview", Some(&key)),
+            Cmd::ZCopyBack(key, route) => self.copy_back_to_zcode(&key, route),
             Cmd::ZRemote => {
                 // ZCode pairs by account and device. No user text or IDs in the URL.
                 if !self.demo() {

@@ -749,6 +749,8 @@ private struct Detail: View {
     @ObservedObject var hub: HubState
     let key: RequestKey
     @State private var copiedDraft = false
+    @State private var confirmZHooks = false
+    @State private var zHooksRequested = false
     @State private var showIdentity = false
     @State private var agyDraft: AgyDraft?
     @State private var showEarlierTurns = false
@@ -946,27 +948,90 @@ private struct Detail: View {
         }
     }
 
-    private func zcodeDraft(_ row: Session) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !row.guidance.isEmpty {
-                Text(row.guidance).foregroundColor(.dim).font(.system(size: 12)).lineLimit(2).help(row.guidance)
+    @discardableResult
+    private func copyZDraft(_ previous: Session) -> Bool {
+        guard !hub.snapshot.demo, let row = hub.focusedConversation, row.key == key,
+              row.sameConversation(as: previous), row.localZCode, row.readonly,
+              !row.sendingDesktop, !row.zQueued, row.nativePending != true,
+              row.nativeKey == previous.nativeKey else { return false }
+        let value = draft.wrappedValue
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let board = NSPasteboard.general
+        board.clearContents()
+        copiedDraft = board.setString(value, forType: .string)
+        if !copiedDraft { hub.message = "未能复制草稿，请手动复制。" }
+        return copiedDraft
+    }
+
+    @ViewBuilder private func zcodeLinks(_ row: Session, ready: Bool) -> some View {
+        let desktop = hub.snapshot.desktop
+        let installed = desktop?.zReviewInstalled == true
+        HStack(spacing: 13) {
+            if ready {
+                Button(row.canOpenOriginal ? "复制并回到原任务 ↗" : "复制并切回 ZCode ↗") {
+                    if copyZDraft(row) { hub.returnToZCode(row) }
+                }
+                .disabled(row.nativeOpen == "pending")
+                .help("复制到剪贴板，切换后请核对原任务并粘贴发送。")
+            } else {
+                Text("本机记录 · 只读").foregroundColor(.dim)
             }
-            HStack(spacing: 14) {
-                Button("官方远控 ↗") { hub.openZCodeRemote() }
-                    .help("在 ZCode 开启远控并登录同一账号，选择电脑和原任务后粘贴。不会自动发送。")
-                if hub.snapshot.desktop?.zcodeConnected == true {
+            Spacer(minLength: 0)
+            if !installed {
+                Button(desktop?.zReviewLegacy == true ? "启用本轮补充…" : "启用免插件…") {
+                    confirmZHooks = true
+                }.disabled(hub.configuringDesktop)
+                .help("启用问答、单次审批和运行中补充。")
+            }
+            Menu {
+                if ready {
+                    Button("复制并打开官方远控…") {
+                        if copyZDraft(row) { hub.openZCodeRemote() }
+                    }
+                }
+                Button("打开官方远控…") { hub.openZCodeRemote() }
+                if desktop?.zcodeConnected == true {
                     Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
                 }
-                Button("设置接入") { hub.open(.settings) }
-            }.buttonStyle(.plain).font(.system(size: 12)).foregroundColor(.sky)
+                Button("接入设置…") { hub.open(.settings) }
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.system(size: 15))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("官方远控与接入设置")
+        }
+        .buttonStyle(.plain).font(.system(size: 12)).foregroundColor(.sky)
+    }
+
+    private func zcodeDraft(_ row: Session) -> some View {
+        let ready = !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 7) {
+            if confirmZHooks && hub.snapshot.desktop?.zReviewInstalled != true {
+                Text("启用问答、单次审批和运行中补充？将备份并更新 ~/.zcode/cli/config.json。空闲任务仍需在原端发送。")
+                    .font(.system(size: 12)).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("取消") { confirmZHooks = false }.buttonStyle(Chip())
+                    Button("启用免插件接入") {
+                        guard hub.focusedConversation?.key == key, !hub.snapshot.demo,
+                              !hub.configuringDesktop, hub.snapshot.desktop?.zReviewInstalled != true else { return }
+                        confirmZHooks = false
+                        zHooksRequested = true
+                        hub.configureDesktop("installZReview")
+                    }.buttonStyle(Chip(fg: .sky)).disabled(hub.configuringDesktop)
+                }
+            } else {
+                if zHooksRequested && (hub.configuringDesktop || !hub.setupNotice.isEmpty) {
+                    Text(hub.configuringDesktop ? "正在配置…" : hub.setupNotice)
+                        .font(.system(size: 12)).foregroundColor(.dim).lineLimit(3).help(hub.setupNotice)
+                } else if row.deliveryHint?.isEmpty == false || row.verifyError?.isEmpty == false ||
+                            hub.snapshot.desktop?.zcodeConnected == true || hub.snapshot.desktop?.zcodeInline == true {
+                    Text(row.guidance).foregroundColor(.dim).font(.system(size: 12)).lineLimit(2).help(row.guidance)
+                }
+                zcodeLinks(row, ready: ready)
+            }
             ReplyEditor(hub: hub, text: draft, label: copiedDraft ? "已复制" : "复制草稿",
-                        valid: !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                        placeholder: "写好后复制，到远控选择原任务粘贴…", busy: false) {
-                guard hub.snapshot.find(key)?.localZCode == true else { return }
-                let board = NSPasteboard.general
-                board.clearContents()
-                copiedDraft = board.setString(draft.wrappedValue, forType: .string)
-                if !copiedDraft { hub.message = "未能复制草稿，请手动复制。" }
+                        valid: ready, placeholder: "写草稿，切回 ZCode 后在原任务粘贴…", busy: false) {
+                _ = copyZDraft(row)
             }.onChange(of: draft.wrappedValue) { _ in copiedDraft = false }
         }
     }
@@ -1127,6 +1192,8 @@ private struct Detail: View {
         .onChange(of: key) { _ in
             copied = false
             copiedDraft = false
+            confirmZHooks = false
+            zHooksRequested = false
             showEarlierTurns = false
             showIdentity = false
         }
@@ -1414,7 +1481,7 @@ private struct DesktopSetup: View {
             } else {
                 reviewRow("免插件 · 问答、审批与本轮补充", desktop?.zReviewInstalled == true, "ZReview")
             }
-            Text("本轮结束时交给 ZCode。已空闲的任务可在官方远控中选择并继续。")
+            Text("本机观察可直接读取新消息。运行中补充会在本轮结束时交给 ZCode。空闲时可复制草稿并切回原端。")
                 .foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Text("即时回复扩展").fontWeight(.medium)
@@ -1462,7 +1529,7 @@ private struct DesktopSetup: View {
             question = "移除反重力 hooks.json 和 mcp_config.json 中的 AgentHub 问答和命令复核配置？重启原客户端后生效。"
             button = "确认移除"
         case "installZReview":
-            question = "启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和本轮补充请求。重启 ZCode 后对新一轮生效。"
+            question = "启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和本轮补充请求。在原任务中输入 /reload 或重启 ZCode 后生效。"
             button = "确认启用"
         case "removeZReview":
             question = "移除 ZCode 本机问答、审批和补充消息接入？未交接的补充将取消，重启 ZCode 后生效。"

@@ -430,15 +430,15 @@ pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
         || (matches!(s(row, "relay"), "desktop" | "zHook") && row["verified"] == true) {
         return true;
     }
-    // Desktop-only records require a connected host. Managed sessions and
-    // observed Codex or Claude transcripts don't require a desktop bridge.
+    // A fresh ZCode message can surface a read-only card without a hook.
+    // Cached history alone must not bring back a disconnected agent.
     let name = s(row, "agent");
     if (name == "ZCode" && s(row, "sourceId").starts_with("zcode:"))
         || (name == "Antigravity" && row["agyOrigin"] == "app")
     {
         return desktop_online(snapshot, name)
             || (name == "ZCode" && snapshot["watching"] == true
-                && snapshot["desktop"]["zReplyInstalled"] == true);
+                && (row["zLocalActivity"] == true || snapshot["desktop"]["zReplyInstalled"] == true));
     }
     true
 }
@@ -1424,6 +1424,21 @@ fn completion_requires_idle_thread() {
     assert!(stable_done(&snap,&key));
     snap["sessions"][0]["status"]=json!("running");
     assert!(!stable_done(&snap,&key));
+}
+
+#[test]
+fn zcode_passive_card_does_not_grant_reply() {
+    let snapshot = json!({"watching":true});
+    let mut row = json!({"id":"one","agent":"ZCode","sourceId":"zcode:local",
+        "status":"done","readonly":true});
+    assert!(!visible_session(&snapshot, &row));
+    row["zLocalActivity"] = json!(true);
+    assert!(visible_session(&snapshot, &row));
+    assert!(!visible_session(&json!({"watching":false}), &row));
+    assert!(!can_edit(&row));
+    assert!(submitted(&row, "draft").is_none());
+    row["status"] = json!("stale");
+    assert!(!visible_session(&snapshot, &row));
 }
 
 #[test]

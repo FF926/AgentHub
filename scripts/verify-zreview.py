@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -48,6 +49,55 @@ def check(bin_path, root, offline):
                     return rows[0]
                 time.sleep(0.04)
             raise AssertionError('ZCode state timed out for ' + str(kind))
+
+        if not offline:
+            # A clean profile can observe new local messages without installing
+            # anything. Backdated history cannot grant a write channel.
+            db_dir = cfg.parent / 'db'
+            db_dir.mkdir()
+            db = sqlite3.connect(db_dir / 'db.sqlite')
+            stack.callback(db.close)
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER)')
+            db.execute('CREATE TABLE message(id TEXT, session_id TEXT, data TEXT, time_created INTEGER, sequence INTEGER)')
+            db.execute('CREATE TABLE part(message_id TEXT, session_id TEXT, data TEXT, sequence INTEGER)')
+            old = int(time.time()) - 60
+            sid = 'sess_read.1'
+            db.execute('INSERT INTO session VALUES(?,?,?)', (sid, str(root), old))
+            db.execute('INSERT INTO message VALUES(?,?,?,?,1)', ('m1', sid, '{"role":"user"}', old))
+            db.execute('INSERT INTO part VALUES(?,?,?,0)', ('m1', sid, '{"type":"text","text":"hello"}'))
+            db.commit()
+            request('watch', enabled=True)
+
+            def read_row(predicate):
+                for _ in range(190):
+                    rows = request('snapshot')['sessions']
+                    row = next((r for r in rows if r.get('sourceId') == 'zcode:' + sid), None)
+                    if row and predicate(row):
+                        return row
+                    time.sleep(.04)
+                raise AssertionError('ZCode read-only history did not refresh')
+
+            row = read_row(lambda r: r.get('lastUser') == 'hello')
+            assert not row.get('zLocalActivity') and row['readonly']
+            request('history', id=row['id'])
+            read_row(lambda r: len(r.get('history', [])) == 1)
+            time.sleep(1.05)
+            now = int(time.time())
+            answer = json.dumps(dict(role='assistant', time=dict(completed=now), finish='stop'))
+            db.execute('INSERT INTO message VALUES(?,?,?,?,2)', ('m2', sid, answer, now))
+            db.execute('INSERT INTO part VALUES(?,?,?,0)', ('m2', sid, '{"type":"text","text":"first"}'))
+            db.commit()
+            row = read_row(lambda r: r.get('zLocalActivity') and len(r.get('history', [])) == 2)
+            assert row['readonly'] and not row.get('canReply') and row['history'][-1]['text'] == 'first'
+            # Only the part changes. Even the message clock stays constant.
+            db.execute('UPDATE part SET data=? WHERE message_id=?', ('{"type":"text","text":"final"}', 'm2'))
+            db.commit()
+            read_row(lambda r: len(r.get('history', [])) == 2 and r['history'][-1]['text'] == 'final')
+            assert json.loads(cfg.read_bytes()) == original and not list(cfg.parent.glob('*.bak'))
+            request('historyClose', id=row['id'])
+            request('watch', enabled=False)
+            print('PASS ZCode read-only WAL updates and delayed parts without hooks or plugins.')
 
         for _ in range(2):
             request('desktopSetup', action='installZReview')

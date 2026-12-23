@@ -203,9 +203,9 @@ fn state(h: &Hub, agent: &str) -> (&'static str, String) {
                 if h.desktop.z_inline {
                     "请重启 ZCode，在「扩展」确认激活并授权会话读写。"
                 } else if h.desktop.z_reply {
-                    "可在新任务运行时补充消息。空闲会话可从官方远控继续。"
+                    "免插件接入已启用。任务运行时可补充消息。"
                 } else {
-                    "启用免插件接入即可答题、审批和在运行中补充消息。"
+                    "本机记录只读。免插件接入支持答题、审批和运行中补充。"
                 }.into(),
             ),
             _ if h.desktop.installed => {

@@ -57,6 +57,7 @@ struct Hub {
     demo: HashMap<String, Entry>,
     testing: bool,
     watch: Option<Watch>,
+    watch_started: u64,
     inventory: crate::providers::Inventory,
     timeline: timeline::State,
     desktop: desktop::State,
@@ -473,6 +474,7 @@ impl Hub {
             }
             let (tx, rx) = mpsc::channel();
             let epoch = self.epoch;
+            self.watch_started = now();
             let join = thread::Builder::new()
                 .name("agenthub-observer".to_string())
                 .spawn(move || {
@@ -710,7 +712,7 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         "queue" => "本轮正常结束后在本机续聊。可在发送前取消。",
         "resume" => "在本机继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
-        _ if row["agent"] == "ZCode" => "在设置中启用免插件接入，或在官方远控中继续原任务。",
+        _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
         _ if row["agent"] == "OpenCode" => "仅支持本机活动和用量观察。",
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
@@ -838,6 +840,19 @@ impl Hub {
         Ok(continuation)
     }
 }
+// A registry entry or a folder rename can bump session.time_updated. Only a
+// real message in this observation period enables a new read-only card.
+fn zcode_activity(key: &str, delta: &Value, started: u64, at: u64) -> bool {
+    started != 0
+        && key.starts_with("zcode:")
+        && delta["agent"] == "ZCode"
+        && delta["sourceId"] == key
+        && matches!(status(delta), "running" | "done" | "error")
+        && delta["zMessageAt"]
+            .as_u64()
+            .is_some_and(|stamp| stamp > started && stamp <= at)
+}
+
 pub fn observed(key: &str, delta: Value) {
     let continuation = mutate(|h| {
         if h.watch.is_none() || h.epoch != WATCH_EPOCH.get() || key.is_empty() {
@@ -850,6 +865,7 @@ pub fn observed(key: &str, delta: Value) {
         if h.hidden_children.contains_key(key) || h.desktop.suppressed(key, &delta) {
             return None;
         }
+        let local_activity = zcode_activity(key, &delta, h.watch_started, now());
         let mut delta = h.desktop.prefer_live(key, delta);
         let id = h
             .items
@@ -888,6 +904,9 @@ pub fn observed(key: &str, delta: Value) {
         ]
         .iter()
         .any(|k| delta.get(k).is_some_and(|v| v != &before[*k]))
+            // A final text part may arrive after the status, in the same
+            // second. A live desktop session supplies its own history.
+            || (delta["zPartsChanged"] == true && delta["sessionId"].is_null())
             || ((key.starts_with("antigravity:")
                 || key.starts_with("zcode:")
                 || key.starts_with("opencode:"))
@@ -910,6 +929,9 @@ pub fn observed(key: &str, delta: Value) {
             }
         }
         merge(row, &delta, String::new(), true);
+        if key.starts_with("zcode:") {
+            row["zLocalActivity"] = json!(local_activity);
+        }
         if delta.get("sessionId").is_none() {
             row["sessionId"] = json!("");
         }
@@ -1250,6 +1272,23 @@ pub fn execute(j: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+
+    #[test]
+    fn zcode_activity_requires_a_new_message_in_this_task() {
+        let key = "zcode:task.1";
+        let mut row = json!({"agent":"ZCode","status":"done","updated":500,"sourceId":key});
+        assert!(!zcode_activity(key, &row, 490, 500));
+        for stamp in [0, 488, 490, 501] {
+            row["zMessageAt"] = json!(stamp);
+            assert!(!zcode_activity(key, &row, 490, 500));
+        }
+        row["zMessageAt"] = json!(499);
+        assert!(zcode_activity(key, &row, 490, 500));
+        assert!(!zcode_activity("zcode:other", &row, 490, 500));
+        assert!(!zcode_activity(key, &row, 0, 500));
+        row["status"] = json!("stale");
+        assert!(!zcode_activity(key, &row, 490, 500));
+    }
 
     fn observed_hub(state: &str) -> Hub {
         let mut h = Hub::default();

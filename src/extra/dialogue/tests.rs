@@ -149,13 +149,13 @@ fn zcode_semantics_and_parts_are_scoped_to_a_single_chat() {
         r#"INSERT INTO message VALUES ('m2','a','{"role":"assistant","semantics":{"kind":"assistant_response","uiVisibility":"visible"}}',2,900),('m0','a','{"role":"user","semantics":{"kind":"user_prompt","uiVisibility":"visible","origin":"real_user"}}',0,500),('m1','a','{"role":"user","semantics":{"kind":"system_reminder","uiVisibility":"hidden"}}',1,600)"#,
         r#"INSERT INTO part VALUES ('m2','a','{"type":"text","text":"结论"}',2),('m2','a','{"type":"reasoning","text":"internal"}',1),('m2','a','{"type":"text","text":"分析"}',0),('m0','a','{"type":"text","text":"请检查"}',0),('m1','a','{"type":"text","text":"internal"}',0),('m2','other','{"type":"text","text":"internal"}',3),('m2','a','{"type":"text","text":"internal","synthetic":true}',4),('m0','a','{"type":"text","metadata":{"visibility":"model-only"},"text":"internal"}',2)"#,
     ]);
-    let p = sqlite::read(&d, "a", 2).unwrap();
+    let p = sqlite::read(&d, "a", 2, true).unwrap();
     assert_eq!(p.messages.len(), 2);
     assert_eq!(p.messages[0]["text"], "请检查");
     assert_eq!(p.messages[1]["text"], "分析\n结论");
     assert!(!json!(p.messages).to_string().contains("internal"));
-    assert!(sqlite::read(&d, "a' OR '1'='1", 1).is_none());
-    assert!(sqlite::read(&d, "a", 1).unwrap().more);
+    assert!(sqlite::read(&d, "a' OR '1'='1", 1, true).is_none());
+    assert!(sqlite::read(&d, "a", 1, true).unwrap().more);
 }
 #[test]
 fn opencode_current_parts_follow_ordinals_without_migration_overlap() {
@@ -169,7 +169,7 @@ fn opencode_current_parts_follow_ordinals_without_migration_overlap() {
         r#"INSERT INTO session_message VALUES ('a2','a','{}',2,'assistant',111),('a1','a','{}',1,'user',110)"#,
         r#"INSERT INTO session_part VALUES ('a1','a','{"text":"项目"}',0,'text'),('a2','a','{"text":"二"}',2,'text'),('a2','a','{"text":"一"}',1,'text'),('a2','a','{"text":"internal"}',0,'reasoning')"#,
     ]);
-    let p = sqlite::read(&d, "a", 4).unwrap();
+    let p = sqlite::read(&d, "a", 4, false).unwrap();
     assert_eq!(p.messages.len(), 2);
     assert_eq!(p.messages[0]["text"], "项目");
     assert_eq!(p.messages[1]["text"], "一\n二");
@@ -226,4 +226,88 @@ fn opencode_card_prefers_native_title_and_current_visible_user() {
     let chats = database(&db, false);
     assert_eq!(chats["a"].title, "原生标题");
     assert_eq!(chats["a"].last_user, "我发送的内容");
+}
+
+#[test]
+fn zcode_cards_and_history_use_the_same_sequence_and_visible_records() {
+    let db = sql(&[
+        "CREATE TABLE session(id TEXT, time_updated INTEGER)",
+        "INSERT INTO session VALUES('a',1750000100000)",
+        "CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,sequence INTEGER,time_created INTEGER)",
+        "CREATE TABLE part(message_id TEXT,session_id TEXT,data TEXT,sequence INTEGER)",
+        r#"INSERT INTO message VALUES
+            ('reply','a','{"role":"assistant","time":{"completed":1750000005000},"finish":"stop"}',2,1750000004000),
+            ('a','a','{"role":"user","semantics":{"origin":"real_user"}}',1,1750000003000),
+            ('b','a','{"role":"user"}',1,1750000002000),
+            ('bad','a','not json',3,1750000006000),
+            ('meta','a','{"role":"user","metadata":{"source":"subagent_message"}}',4,1750000007000),
+            ('reminder','a','{"role":"user","anchor":{"origin":"goalContinuation"}}',5,1750000008000),
+            ('runtime','a','{"role":"user"}',6,1750000009000),
+            ('summary','a','{"role":"assistant","summary":true}',7,1750000010000),
+            ('hidden','a','{"role":"user","semantics":{"origin":"real_user","uiVisibility":"visible","kind":"user_prompt","transcriptVisibility":"hidden"}}',8,1750000011000)"#,
+        r#"INSERT INTO part VALUES
+            ('a','a','{"type":"text","text":"first"}',0),
+            ('b','a','{"type":"text","text":"two"}',2),
+            ('b','a','{"type":"text","text":"one"}',1),
+            ('b','a','{"type":"text","text":"three"}',2),
+            ('b','a','{"type":"text","text":"four"}',NULL),
+            ('reply','a','{"type":"text","text":"ok"}',0),
+            ('bad','a','{',0),
+            ('meta','a','{"type":"text","text":"internal"}',0),
+            ('reminder','a','{"type":"text","text":"internal"}',0),
+            ('runtime','a','{"type":"text","text":"internal","metadata":{"source":"background_task"}}',0),
+            ('summary','a','{"type":"text","text":"internal"}',0),
+            ('hidden','a','{"type":"text","text":"internal"}',0)"#,
+    ]);
+    let p = sqlite::read(&db, "a", 8, true).unwrap();
+    assert_eq!(p.messages.len(), 3);
+    assert_eq!(p.messages[0]["text"], "first");
+    assert_eq!(p.messages[1]["text"], "one\ntwo\nthree\nfour");
+    assert_eq!(p.messages[2]["text"], "ok");
+    let cards = database(&db, true);
+    let row = &cards["a"];
+    assert_eq!(row.title, "first");
+    assert_eq!(row.last_user, "one\ntwo\nthree\nfour");
+    assert_eq!(row.status, "done");
+    let (_, card) = row.row("ZCode", "a", 1750000101).unwrap();
+    assert_eq!(card["zMessageAt"], 1750000005);
+    assert_eq!(card["updated"], 1750000100);
+    assert!(row
+        .row("OpenCode", "a", 1750000101)
+        .unwrap()
+        .1
+        .get("zMessageAt")
+        .is_none());
+}
+
+#[test]
+fn zcode_old_and_mixed_databases_keep_real_prompts_without_timestamps_as_order() {
+    let db = sql(&[
+        "CREATE TABLE session(id TEXT, time_updated INTEGER)",
+        "INSERT INTO session VALUES('s',20000)",
+        "CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INTEGER)",
+        r#"INSERT INTO message VALUES
+            ('m1','s','{"role":"user","text":"start"}',3000),
+            ('m2','s','{"role":"assistant","text":"reply","time":{"completed":2500}}',2000),
+            ('m3','s','{"role":"user","content":"next"}',1000),
+            ('m4','s','{"role":"user","text":"<system-reminder source=\"goal-continuation\">internal"}',4000),
+            ('m5','s','{"role":"user","synthetic":true,"text":"internal"}',5000)"#,
+    ]);
+    for migrated in [false, true] {
+        if migrated {
+            db.query("ALTER TABLE message ADD COLUMN sequence INTEGER", |_| {})
+                .unwrap();
+            db.query("UPDATE message SET sequence=rowid WHERE rowid<=2", |_| {})
+                .unwrap();
+        }
+        let p = sqlite::read(&db, "s", 2, true).unwrap();
+        assert!(p.more);
+        assert_eq!(p.messages[0]["text"], "reply");
+        assert_eq!(p.messages[1]["text"], "next");
+        let cards = database(&db, true);
+        assert_eq!(cards["s"].title, "start");
+        assert_eq!(cards["s"].last_user, "next");
+        assert_eq!(cards["s"].status, "running");
+        assert_eq!(cards["s"].z_message_at, 1000);
+    }
 }

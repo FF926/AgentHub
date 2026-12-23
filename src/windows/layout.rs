@@ -1478,6 +1478,10 @@ impl App {
     fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
         let verified = can_edit(t);
         let zcode = t["agent"] == "ZCode";
+        let z_draft = !self.demo() && zcode_local_draft(t);
+        let desk = &self.snapshot["desktop"];
+        let connected = desk["zcodeConnected"] == true;
+        let installed = desk["zReviewInstalled"] == true;
         let error = if matches!(s(t, "delivery"), "rejected" | "unknown" | "handedOff") {
             s(t, "deliveryHint")
         } else {
@@ -1485,6 +1489,12 @@ impl App {
         };
         let hint = if !error.is_empty() {
             error
+        } else if z_draft && connected {
+            "此任务暂未确认可写。可重新核对，\n或切回 ZCode，选择原任务粘贴发送。"
+        } else if z_draft && !installed {
+            "免插件可答题、审批或在运行中补充。\n现在可切回 ZCode，选择原任务粘贴发送。"
+        } else if z_draft {
+            "请切回 ZCode，在原任务粘贴发送。\n已打开的会话可用 /reload 或重启，下轮可补充。"
         } else if (zcode || t["agyOrigin"] == "app") && !s(t, "replyHint").is_empty() {
             s(t, "replyHint")
         } else if zcode {
@@ -1507,6 +1517,19 @@ impl App {
             BTN,
         );
         f.fill(Area(x + 18, y + 1, W - 36, 124), 15, INPUT);
+        let mut hint_width = W - 58;
+        if z_draft {
+            let settings = Area(x + 398, y + 7, 60, 31);
+            f.center(settings, "设置", 13, SKY);
+            f.hit(settings, Cmd::Settings);
+            hint_width -= 66;
+            if connected {
+                f.button(Area(x + 310, y + 7, 82, 31),
+                    if self.feedback == Some(Feedback::Checking) { "核对中…" } else { "重新核对" },
+                    SKY, BTN, Cmd::Recheck(k.clone()));
+                hint_width -= 88;
+            }
+        }
         let mut rest = hint;
         for i in 0..2 {
             let mut units = 0;
@@ -1514,14 +1537,14 @@ impl App {
                 rest.char_indices()
                     .find_map(|(idx, c)| {
                         units += if c.is_ascii() { 1 } else { 2 };
-                        (units > 63 || c == '\n').then_some(idx)
+                        (units > (hint_width / 6).min(63) || c == '\n').then_some(idx)
                     })
                     .unwrap_or(rest.len())
             } else {
                 rest.len()
             };
             f.text(
-                Area(x + 29, y + 5 + i * 17, W - 58, 18),
+                Area(x + 29, y + 5 + i * 17, hint_width, 18),
                 &rest[..end],
                 12,
                 if error.is_empty() { FAINT } else { AMBER },
@@ -1534,7 +1557,7 @@ impl App {
         f.input = Some(Area(x + 29, y + 44, W - 58, 37));
         let row = y + 86;
         f.button(
-            Area(x + 25, row, 92, 31),
+            Area(x + 25, row, if z_draft { 76 } else { 92 }, 31),
             if self.feedback == Some(Feedback::Draft) {
                 "已复制 ✓"
             } else {
@@ -1548,33 +1571,34 @@ impl App {
             BTN,
             Cmd::CopyDraft(k.clone()),
         );
-        if zcode || (t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported") {
-            if !self.demo() {
-                let desk = &self.snapshot["desktop"];
-                if zcode {
-                    f.button(Area(x + 125, row, 97, 31), "官方远控 ↗", SKY, BTN, Cmd::ZRemote);
+        if zcode {
+            if z_draft {
+                f.button(Area(x + 109, row, 90, 31), "官方远控 ↗", SKY, BTN, Cmd::ZRemote);
+                if !installed {
+                    f.button(Area(x + 207, row, 100, 31),
+                        if desk["zReviewLegacy"] == true { "升级免插件" } else { "启用免插件" },
+                        SKY, BTN, Cmd::ZEnableReview(k.clone()));
                 }
-                if zcode && desk["zcodeConnected"] == true {
-                    f.button(
-                        Area(x + 230, row, 96, 31),
-                        if self.feedback == Some(Feedback::Checking) {
-                            "核对中…"
-                        } else {
-                            "重新核对"
-                        },
-                        SKY,
-                        BTN,
-                        Cmd::Recheck(k.clone()),
-                    );
+                let area = Area(x + 315, row, 144, 31);
+                if t["nativeOpen"] == "pending" {
+                    f.center(area, "正在打开…", 13, FAINT);
                 } else {
-                    f.button(
-                        Area(x + 230, row, 96, 31),
-                        "连接诊断",
-                        SKY,
-                        BTN,
-                        Cmd::Notice(s(desk, "diagnosis").into()),
-                    );
+                    let link = native_link(t);
+                    let label = if link.is_some() { "复制并回到原会话" } else { "复制并切回 ZCode" };
+                    f.button(area, label, BASE, MINT, Cmd::ZCopyBack(k.clone(), link));
                 }
+            }
+            return;
+        }
+        if t["agyOrigin"] == "app" && t["relay"] == "agyUnsupported" {
+            if !self.demo() {
+                f.button(
+                    Area(x + 230, row, 96, 31),
+                    "连接诊断",
+                    SKY,
+                    BTN,
+                    Cmd::Notice(s(desk, "diagnosis").into()),
+                );
                 f.button(
                     Area(x + 334, row, 120, 31),
                     "设置接入",

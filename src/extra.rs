@@ -83,12 +83,16 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
 }
+pub(crate) fn zcode_directory() -> Option<PathBuf> {
+    let home = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    child(&home, &[".zcode", "cli", "db"])
+}
 fn locations() -> Vec<(&'static str, PathBuf)> {
     let Some(home) = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
         return vec![];
     };
     let mut roots = vec![];
-    if let Some(dir) = child(&home, &[".zcode", "cli", "db"]) {
+    if let Some(dir) = zcode_directory() {
         let p = dir.join("db.sqlite");
         if plain(&p).is_some_and(|m| m.is_file()) {
             roots.push(("ZCode", p))
@@ -285,6 +289,9 @@ struct Session {
     last_user: String,
     project: String,
     time: u64,
+    // Only an authored message can establish recent ZCode conversation activity.
+    // A session rename or a usage adjustment can change `time` independently.
+    z_message_at: u64,
     tokens: u64,
     cost: Option<f64>,
     status: &'static str,
@@ -370,6 +377,9 @@ impl Session {
             "detail":"来自本机近期记录，计数可能仅覆盖部分会话。请在原客户端回复。"});
         if !self.pet_activity.is_empty() && status == self.status {
             v["petActivity"] = json!(self.pet_activity);
+        }
+        if agent == "ZCode" && self.z_message_at != 0 {
+            v["zMessageAt"] = json!(self.z_message_at);
         }
         if let Some(cost) = self.cost {
             v["costUsd"] = json!(cost);
@@ -502,16 +512,16 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
         };
         let pcols = db.columns(parts);
         let structured = pcols.contains("message_id") && pcols.contains("data");
-        let fields = dialogue::CardBatch::fields(&messages, role);
+        let (fields, visible, order) = dialogue::CardBatch::fields(&messages, role, zcode);
         let mut cards = dialogue::CardBatch::default();
         let sql = format!(
             "SELECT session_id,{role},{clock},json_extract(data,'$.finish'),
-            json_extract(data,'$.time.completed'),json_extract(data,'$.error.type'),
+            json_extract(data,'$.time.completed'),coalesce(json_extract(data,'$.error.type'),json_extract(data,'$.error.name')),
             json_extract(data,'$.tokens'),json_extract(data,'$.cost'),{fields}
             FROM (SELECT rowid AS card_row,* FROM {mt} ORDER BY rowid DESC LIMIT 512)
-            WHERE json_valid(data)"
+            WHERE json_valid(data) AND ({visible}) ORDER BY {order}"
         );
-        let mut found = HashSet::new();
+        let mut candidates = Vec::new();
         db.query(&sql, |s| {
             let id = s.text(0);
             if selected.contains(id) {
@@ -525,44 +535,51 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
                 return;
             }
             if role == "user" {
-                cards.include(s, structured);
+                cards.include(s, structured, zcode);
             }
-            if found.insert(id.to_owned()) {
-                row.time = row.time.max(sec(s.n(2))).max(sec(s.n(4)));
-                row.pet_activity = match s.text(3) {
-                    "tool-calls" | "tool_calls" | "tool_use" => "executing",
-                    "thinking" | "reasoning" => "thinking",
-                    "streaming" => "writing",
-                    "cancelled" | "canceled" | "aborted" | "interrupted" => "cancelled",
-                    "paused" => "paused",
-                    _ if role == "user" => "thinking",
-                    _ => "",
-                };
-                row.status = if matches!(row.pet_activity, "paused" | "cancelled") {
-                    "stale"
-                } else if !s.text(5).is_empty() {
-                    "error"
-                } else if role == "user"
-                    || matches!(
-                        s.text(3),
-                        "tool-calls"
-                            | "tool_calls"
-                            | "tool_use"
-                            | "thinking"
-                            | "reasoning"
-                            | "continue"
-                            | "in_progress"
-                            | "streaming"
-                    )
-                    || s.n(4) == 0
-                {
-                    "running"
-                } else if s.text(3) == "error" {
-                    "error"
-                } else {
-                    "done"
-                };
-            }
+            let pet_activity = match s.text(3) {
+                "tool-calls" | "tool_calls" | "tool_use" => "executing",
+                "thinking" | "reasoning" => "thinking",
+                "streaming" => "writing",
+                "cancelled" | "canceled" | "aborted" | "interrupted" => "cancelled",
+                "paused" => "paused",
+                _ if role == "user" => "thinking",
+                _ => "",
+            };
+            let status = if matches!(pet_activity, "paused" | "cancelled") {
+                "stale"
+            } else if !s.text(5).is_empty() {
+                "error"
+            } else if role == "user"
+                || matches!(
+                    s.text(3),
+                    "tool-calls"
+                        | "tool_calls"
+                        | "tool_use"
+                        | "thinking"
+                        | "reasoning"
+                        | "continue"
+                        | "in_progress"
+                        | "streaming"
+                )
+                || s.n(4) == 0
+            {
+                "running"
+            } else if s.text(3) == "error" {
+                "error"
+            } else {
+                "done"
+            };
+            // A user-role row may contain only runtime reminders in its parts.
+            // Wait for the shared parts pass before treating it as activity.
+            let prompt = (zcode && role == "user").then(|| (id.to_owned(), s.text(8).to_owned()));
+            candidates.push((
+                id.to_owned(),
+                prompt,
+                sec(s.n(2)).max(sec(s.n(4))),
+                status,
+                pet_activity,
+            ));
             if zcode || role != "assistant" {
                 return;
             }
@@ -581,8 +598,20 @@ fn database_rows(db: &Db, zcode: bool, hidden: &mut HashSet<String>) -> Sessions
                 row.add(tokens, s.text(7));
             }
         });
-        cards.apply(db, parts, &pcols, &mut sessions);
-        selected.extend(found);
+        let shown = cards.apply(db, parts, &pcols, &mut sessions, zcode);
+        for (id, prompt, at, status, pet_activity) in candidates {
+            if prompt.is_some_and(|key| !shown.contains(&key)) || !selected.insert(id.clone()) {
+                continue;
+            }
+            if let Some(row) = sessions.get_mut(&id) {
+                row.time = row.time.max(at);
+                row.status = status;
+                row.pet_activity = pet_activity;
+                if zcode {
+                    row.z_message_at = at;
+                }
+            }
+        }
     }
     if zcode {
         let cols = db.columns("model_usage");
@@ -746,11 +775,26 @@ thread_local! {
 }
 
 pub fn scan() -> Vec<(String, Value)> {
+    scan_sources(false)
+}
+
+pub(crate) fn scan_zcode() -> Vec<(String, Value)> {
+    scan_sources(true)
+}
+
+fn scan_sources(only_zcode: bool) -> Vec<(String, Value)> {
     let now = timestamp(SystemTime::now());
     let mut targets = Vec::new();
     let mut logs = Vec::new();
     let mut children = HashSet::new();
-    let roots = locations();
+    let roots = if only_zcode {
+        zcode_directory()
+            .map(|dir| ("ZCode", dir.join("db.sqlite")))
+            .into_iter()
+            .collect()
+    } else {
+        locations()
+    };
     for (agent, root) in roots.iter().cloned() {
         if agent != "Antigravity" {
             if let Some(st) = stamp(&root) {
@@ -782,16 +826,21 @@ pub fn scan() -> Vec<(String, Value)> {
     logs.sort_unstable_by_key(|s| std::cmp::Reverse(s.2 .1));
     targets.extend(logs.into_iter().take(12));
     CACHE.with_borrow_mut(|c| {
-        c.retain(|path, _| targets.iter().any(|r| &r.1 == path));
+        if !only_zcode {
+            c.retain(|path, _| targets.iter().any(|r| &r.1 == path));
+        }
         let mut rows = Vec::new();
         let mut hidden: HashSet<_> = children
             .into_iter()
             .map(|id| format!("antigravity:{id}"))
             .collect();
         for (agent, path, stamp, wal, id) in targets {
-            if !c
-                .get(&path)
-                .is_some_and(|v| v.stamp == stamp && v.wal == wal)
+            // A WAL frame can be overwritten without growing the file, and
+            // Windows can defer the timestamp until the writer closes it.
+            if only_zcode
+                || !c
+                    .get(&path)
+                    .is_some_and(|v| v.stamp == stamp && v.wal == wal)
             {
                 let mut child_ids = HashSet::new();
                 let data = if let Some(id) = id {

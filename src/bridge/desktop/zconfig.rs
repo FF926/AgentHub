@@ -137,9 +137,9 @@ pub(super) fn configure(on: bool) -> Result<String, String> {
         replace(&file, raw.as_deref(), Some(&bytes)).map_err(|_| BAD)?;
     }
     Ok(if on {
-        "ZCode 问答和运行中补充已配置。请开启本机观察，重启 ZCode。新回合可在本轮结束时接收一条补充。"
+        "免插件接入已启用。请开启本机观察，在 ZCode 原任务中输入 /reload 或重启 ZCode。"
     } else {
-        "已移除 AgentHub 的 ZCode 本机钩子。请重启 ZCode。已安装的插件可在 ZCode 内单独停用。"
+        "已移除 AgentHub 的 ZCode 本机钩子。请在原任务中输入 /reload 或重启 ZCode。"
     }
     .into())
 }

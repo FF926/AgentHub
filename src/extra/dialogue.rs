@@ -45,7 +45,7 @@ pub(crate) fn history(key: &str, limit: usize) -> Option<Page> {
             let (_, path) = roots
                 .iter()
                 .find(|(agent, _)| agent.eq_ignore_ascii_case(source))?;
-            sqlite::read(&Db::open(path)?, id, limit)
+            sqlite::read(&Db::open(path)?, id, limit, source == "zcode")
         }
         _ => None,
     }

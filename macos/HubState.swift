@@ -647,6 +647,32 @@ enum HUDAdjustment: String {
         _ = perform("verifyThread", ["id": key.id, "request": key.request])
     }
 
+    // A focus request never types into another app or claims delivery. Only
+    // the authenticated host can select a task. Otherwise let the user pick it.
+    func returnToZCode(_ item: Session) {
+        guard !snapshot.demo, let row = focusedConversation, row.key == item.key,
+              row.sameConversation(as: item), row.localZCode, row.readonly,
+              row.nativeKey == item.nativeKey, !row.zQueued, !row.sendingDesktop,
+              row.nativePending != true else { return }
+        if row.nativeKey?.isEmpty == false {
+            _ = openOriginal(row)
+            return
+        }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "dev.zcode.app")
+            .filter { !$0.isTerminated && $0.activationPolicy == .regular }
+        guard apps.count == 1, let app = apps.first else {
+            message = "草稿已复制。请切换到 ZCode，选择原任务后粘贴。"
+            return
+        }
+        let activated: Bool
+        if #available(macOS 14.0, *) {
+            activated = app.activate(options: [])
+        } else {
+            activated = app.activate(options: [.activateIgnoringOtherApps])
+        }
+        if !activated { message = "草稿已复制。请切换到 ZCode，在原任务中粘贴。" }
+    }
+
     // Only the official landing page. Never forward a draft, pairing token or
     // workspace in a URL; the user selects a device and task in ZCode.
     func openZCodeRemote() {

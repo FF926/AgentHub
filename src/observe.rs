@@ -528,6 +528,67 @@ fn stopped(stop: &Receiver<()>) -> bool {
     !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty))
 }
 
+// SQLite readers also touch shared memory. Watch writes to the database
+// and WAL only. No event path is ever used to open a database. An event
+// burst schedules one bounded refresh, even if tokens keep arriving.
+#[derive(Default)]
+struct ZCodeChanges {
+    due: Option<Instant>,
+}
+
+impl ZCodeChanges {
+    fn enqueue(&mut self, event: &Event, now: Instant) -> bool {
+        if self.due.is_some()
+            || matches!(event.kind, EventKind::Access(_))
+            || !event.paths.iter().any(|path| {
+                matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("db.sqlite" | "db.sqlite-wal")
+                ) && path
+                    .parent()
+                    .is_some_and(|p| p.ends_with(Path::new(".zcode/cli/db")))
+            })
+        {
+            return false;
+        }
+        self.due = Some(now + Duration::from_millis(350));
+        true
+    }
+
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|t| t <= now) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn zcode_writes_wake_once_without_extending_the_deadline() {
+    let event = |name: &str| {
+        Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(PathBuf::from(name))
+    };
+    let now = Instant::now();
+    let mut changes = ZCodeChanges::default();
+    assert!(!changes.enqueue(&event("project/db.sqlite"), now));
+    assert!(!changes.enqueue(&event(".zcode/cli/db/db.sqlite-shm"), now));
+    assert!(!changes.enqueue(
+        &Event::new(EventKind::Access(notify::event::AccessKind::Read))
+            .add_path(".zcode/cli/db/db.sqlite".into()),
+        now
+    ));
+    assert!(changes.enqueue(&event(".zcode/cli/db/db.sqlite-wal"), now));
+    let due = changes.due.unwrap();
+    assert!(!changes.enqueue(&event(".zcode/cli/db/db.sqlite"), due));
+    assert!(!changes.take_due(now));
+    assert!(changes.take_due(due));
+    assert!(!changes.take_due(due));
+    assert!(changes.enqueue(&event(".zcode/cli/db/db.sqlite"), due));
+}
+
 // Coalesce paths on the notification thread. Only the first change in one burst
 // wakes the reader; switching to a rescan bounds memory if many different files change.
 #[derive(Default)]
@@ -662,9 +723,18 @@ pub fn run(stop: Receiver<()>) {
     let owner = thread::current();
     let queue = Arc::new(Mutex::new(Batch::default()));
     let events = queue.clone();
+    let changes = Arc::new(Mutex::new(ZCodeChanges::default()));
+    let sqlite_events = changes.clone();
+    let mut zcode_root: Option<PathBuf> = None;
     let mut watcher = RecommendedWatcher::new(
         move |e: notify::Result<Event>| {
-            if events.lock().unwrap_or_else(|p| p.into_inner()).enqueue(e) {
+            let db_changed = e.as_ref().is_ok_and(|event| {
+                sqlite_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .enqueue(event, Instant::now())
+            });
+            if events.lock().unwrap_or_else(|p| p.into_inner()).enqueue(e) || db_changed {
                 owner.unpark();
             }
         },
@@ -764,14 +834,36 @@ pub fn run(stop: Receiver<()>) {
             state.emit(seconds(SystemTime::now()), bridge::observed);
             last_check = now;
         }
+        let refresh_zcode = changes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_due(now);
         if now >= extras_at {
-            let rows = crate::extra::scan();
+            if let Some(w) = &mut watcher {
+                let dir = crate::extra::zcode_directory();
+                if dir != zcode_root {
+                    if let Some(old) = zcode_root.take() {
+                        let _ = w.unwatch(&old);
+                    }
+                    zcode_root = dir.filter(|p| w.watch(p, RecursiveMode::NonRecursive).is_ok());
+                }
+            }
+        }
+        if now >= extras_at || refresh_zcode {
+            // A WAL burst must not enumerate other clients' history or
+            // postpone their normal reconciliation deadline.
+            let only_zcode = now < extras_at;
+            let rows = if only_zcode {
+                crate::extra::scan_zcode()
+            } else {
+                crate::extra::scan()
+            };
             if stopped(&stop) {
                 return;
             }
             let mut live = HashSet::new();
             let mut hidden = HashSet::new();
-            for (id, v) in rows {
+            for (id, mut v) in rows {
                 extras_live.remove(&id);
                 if v["hiddenChild"] == true {
                     if !excluded.contains(&id) {
@@ -783,21 +875,33 @@ pub fn run(stop: Receiver<()>) {
                 if v["status"] == "running" {
                     live.insert(id.clone());
                 }
+                if refresh_zcode && id.starts_with("zcode:") {
+                    v["zPartsChanged"] = serde_json::json!(true);
+                }
                 bridge::observed(&id, v);
             }
-            for id in &extras_live {
-                bridge::observed(
-                    id,
-                    serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true}),
-                );
+            if only_zcode {
+                // A writer may still hold the transaction. Only a scheduled
+                // scan can retire rows absent from this opportunistic read.
+                extras_live.extend(live);
+                excluded.extend(hidden);
+            } else {
+                for id in &extras_live {
+                    bridge::observed(
+                        id,
+                        serde_json::json!({"status":"stale","summary":"日志已移出观察范围","readonly":true}),
+                    );
+                }
+                extras_live = live;
+                excluded = hidden;
+                extras_at = Instant::now()
+                    + Duration::from_secs(if extras_live.is_empty() { 15 } else { 5 });
             }
-            extras_live = live;
-            excluded = hidden;
-            extras_at =
-                Instant::now() + Duration::from_secs(if extras_live.is_empty() { 15 } else { 5 });
         }
         let burst = queue.lock().unwrap_or_else(|p| p.into_inner()).due;
+        let db_burst = changes.lock().unwrap_or_else(|p| p.into_inner()).due;
         let wake = reconcile
+            .min(db_burst.unwrap_or(reconcile))
             .min(extras_at)
             .min(burst.unwrap_or(reconcile))
             .min(follow.wake().unwrap_or(reconcile))
