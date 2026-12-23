@@ -5,6 +5,7 @@ Run python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
 """
 import argparse
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys

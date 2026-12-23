@@ -203,6 +203,9 @@ impl Log {
         } else {
             f.take(LIMIT).read_to_end(&mut bytes).ok()?;
         }
+        if self.agent == "DeepSeek Harness" && self.path.extension()?.to_str()? == "zstd" {
+            bytes = ide::decode_harness(&bytes, LIMIT)?;
+        }
         let raw = std::str::from_utf8(&bytes)
             .ok()?
             .trim_start_matches('\u{feff}');
@@ -336,7 +339,7 @@ fn latest_session(p: &Path) -> bool {
         !entries.take(128).flatten().any(|e| {
             let file = e.file_name();
             let n = file.to_str().unwrap_or("");
-            version(n).is_some_and(|k| k > v || (k == v && n.ends_with(".zstd")))
+            version(n).is_some_and(|k| k > v || (k == v && n.ends_with(".zstd") && !name.ends_with(".zstd")))
         })
     })
 }
@@ -402,7 +405,6 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("Amp", ".local/share/amp/threads/T-*.json"),
         ("Mistral Vibe", ".vibe/logs/session/*/messages.jsonl"),
         ("Cline", ".cline/data/tasks/*/api_conversation_history.json"),
-        ("DeepSeek Harness", ".dsh/sessions/*/*/session*.jsonl"),
         ("Gemini CLI", ".gemini/tmp/*/chats/session-*.json"),
         ("Gemini CLI", ".gemini/tmp/*/chats/session-*.jsonl"),
         ("Qwen Code", ".qwen/projects/*/chats/*.jsonl"),
@@ -429,6 +431,10 @@ fn discover(home: &Path, now: u64) -> Vec<Log> {
         ("Raft", ".slock/agents/*/.builtin-sessions/*.jsonl"),
     ] {
         add(agent, home, pattern);
+    }
+    if let Some(root) = env_path("DSH_HOME").or_else(|| child(home, &[".dsh"])) {
+        add("DeepSeek Harness", &root, "sessions/*/*/session*.jsonl");
+        add("DeepSeek Harness", &root, "sessions/*/*/session*.jsonl.zstd");
     }
     if let Some(kimi) = env_path("KIMI_CODE_HOME").or_else(|| child(home, &[".kimi-code"])) {
         add("Kimi Code", &kimi, "sessions/*/*/agents/main/wire.jsonl");

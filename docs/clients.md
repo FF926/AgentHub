@@ -35,7 +35,7 @@ AgentHub 会在 PATH、常用安装目录和 `~/.opencode/bin` 查找可执行�
 | Kimi Code、Grok Build | Kimi Code CLI 与桌面端共用的 `context.jsonl` 或 `wire.jsonl`，Grok 的 `updates.jsonl` |
 | Cline、Roo Code | 经典任务文件 `api_conversation_history.json`，包括受支持编辑器的扩展存储目录 |
 | Amp、Mistral Vibe | Amp 本地 `T-*.json` 和 Vibe 旧版 `messages.jsonl`。云端专有会话及 Vibe Unified 日志不支持 |
-| DeepSeek Harness | 最新一代未压缩的完整主会话 JSONL。跳过 Zstandard 压缩文件和子会话 |
+| DeepSeek Harness | 读取最新一代主会话的 JSONL 和默认的 Zstandard 多帧日志，支持 `DSH_HOME`。只读校验通过、解压后不超过 4 MiB 的完整记录 |
 | Hermes | 默认目录和具名配置中的 `state.db`，优先读取近期主会话 |
 
 只读来源按近 7 天筛选。MiMo Code 数据库最多展示 12 条会话。文件扫描每个来源最多选 6 个文件，合计最多 32 个。Hermes 数据库另取最多 6 条会话。单个文件超过 4 MiB 时，只尝试读取兼容 JSONL 的近期片段，要求完整文件的来源会跳过。客户端没有保存记录、改变了格式或使用未识别的自定义目录时，列表可能为空。日志中的 Token 计数可能只覆盖部分消息，不能据此判断套餐余量。

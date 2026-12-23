@@ -188,6 +188,34 @@ fn vibe(chat: &mut Chat, raw: &str) {
     }
 }
 
+// A header and each appended batch are separate Zstandard frames. Bound
+// input (in Log::read), per-frame window, total output and the frame count.
+// Never surface a failed checksum or a partial frame as a completed turn.
+pub(super) fn decode_harness(mut input: &[u8], limit: u64) -> Option<Vec<u8>> {
+    use ruzstd::decoding::StreamingDecoder;
+    use std::io::Read;
+    let mut out = Vec::new();
+    for _ in 0..4096 {
+        if input.is_empty() {
+            break;
+        }
+        let before = input.len();
+        let mut frame = StreamingDecoder::new_with_max_window_size(input, 8 * 1024 * 1024).ok()?;
+        frame.by_ref().take(limit - out.len() as u64 + 1).read_to_end(&mut out).ok()?;
+        let (rest, state) = frame.into_parts();
+        if rest.len() >= before || out.len() as u64 > limit || !state.is_finished() {
+            return None;
+        }
+        if let Some(expected) = state.get_checksum_from_data() {
+            if state.get_calculated_checksum() != Some(expected) {
+                return None;
+            }
+        }
+        input = rest;
+    }
+    (input.is_empty() && !out.is_empty()).then_some(out)
+}
+
 // deepseek-ai/deepseek-harness scripts/session-fixture-layout.spec.ts and
 // packages/session/session-persistence-jsonl/README.md. Only committed
 // main-session records. A model step ending does not finish a turn.
@@ -197,6 +225,7 @@ fn harness(chat: &mut Chat, raw: &str) -> Option<()> {
     if header["type"] != "session"
         || header["delegationDepth"].as_u64().unwrap_or(0) != 0
         || !header["parentSessionId"].is_null()
+        || !header["parentSession"].is_null()
     {
         return None;
     }
@@ -297,6 +326,28 @@ mod tests {
         let chat = parse("Mistral Vibe", raw, true).unwrap();
         assert_eq!(chat.status, "running");
         assert_eq!(chat.messages.len(), 2);
+    }
+
+    #[test]
+    fn harness_reads_concatenated_frames_with_a_shared_budget() {
+        // Independent single-segment frames, each with one raw block.
+        let frame = |body: &[u8]| {
+            let mut data = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, body.len() as u8];
+            let block = ((body.len() as u32) << 3) | 1;
+            data.extend_from_slice(&block.to_le_bytes()[..3]);
+            data.extend_from_slice(body);
+            data
+        };
+        let mut both = frame(b"header\n");
+        both.extend(frame(b"rows\n"));
+        assert_eq!(decode_harness(&both, 12).unwrap(), b"header\nrows\n");
+        assert!(decode_harness(&both, 11).is_none());
+        both.pop();
+        assert!(decode_harness(&both, 12).is_none());
+        let mut bad = frame(b"payload\n");
+        bad[4] |= 4;
+        bad.extend_from_slice(&[0; 4]);
+        assert!(decode_harness(&bad, 128).is_none());
     }
 
     #[test]
