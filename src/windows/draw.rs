@@ -23,7 +23,7 @@ pub(super) const INPUT: u32 = 0x29292c;
 pub(super) const ON_COLOR: u32 = 0xffffff;
 pub(super) const ON_PRIMARY: u32 = 0x101421;
 pub(super) const OBSIDIAN: u32 = 0x0d0d0e;
-const PANEL_RADIUS: i32 = 25;
+pub(super) const PANEL_RADIUS: i32 = 25;
 
 // Native controls and the window procedure both paint on the UI thread.
 // Keep the selected palette accessible without borrowing App on reentry.
@@ -202,6 +202,7 @@ struct Mask {
     dpi: i32,
     size: (i32, i32),
     islands: [(Area, i32); 1],
+    strip_dx: i32,
     notch: bool,
     panel: Option<Area>,
     feather: Option<(Reveal, u8)>,
@@ -336,6 +337,7 @@ impl Mask {
             dpi: frame.dpi,
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
             islands,
+            strip_dx: frame.strip_dx,
             notch: frame.notch,
             panel,
             feather,
@@ -358,7 +360,8 @@ impl Mask {
             .chain(self.panel.map(|a| (a, PANEL_RADIUS)))
             .enumerate()
         {
-            let rect = area.scaled(self.dpi);
+            let mut rect = area.scaled(self.dpi);
+            if index == 0 { OffsetRect(&mut rect, self.strip_dx, 0); }
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let colors = match index {
                 0 => self.caps,
@@ -580,6 +583,7 @@ pub(super) struct Frame {
     pub width: i32,
     pub height: i32,
     pub strip: Area,
+    pub strip_dx: i32,
     pub lead_tint: Option<u32>,
     pub card_tint: Option<u32>,
     inbox: Vec<inbox::Inbox>,
@@ -612,6 +616,12 @@ impl Frame {
             ..Self::default()
         }
     }
+    pub fn strip_bounds(&self) -> RECT {
+        let mut r = self.strip.scaled(self.dpi);
+        r.left += self.strip_dx;
+        r.right += self.strip_dx;
+        r
+    }
     pub fn hit(&mut self, area: Area, c: Cmd) {
         self.hits.push((area, c))
     }
@@ -628,7 +638,7 @@ impl Frame {
         let Some(panel) = self.panel else {
             return false;
         };
-        let a = self.strip.scaled(self.dpi);
+        let a = self.strip_bounds();
         let b = panel.scaled(self.dpi);
         let overlaps = |v, a0: i32, a1: i32, b0, b1| (a0.max(b0)..a1.min(b1)).contains(&v);
         if self.strip.3 > self.strip.2 {
@@ -644,7 +654,7 @@ impl Frame {
     unsafe fn damage(&self, hwnd: HWND, area: Area) {
         RedrawWindow(
             hwnd,
-            &area.scaled(self.dpi),
+            &if area == self.strip { self.strip_bounds() } else { area.scaled(self.dpi) },
             null_mut(),
             RDW_INVALIDATE | RDW_NOCHILDREN | RDW_NOERASE,
         );
@@ -682,7 +692,12 @@ impl Frame {
         if let Some((area, cmd)) = old.hover.and_then(|idx| old.hits.get(idx)) {
             let r = area.scaled(self.dpi);
             self.hover = self.hits.iter().rposition(|(a, c)| {
-                if c != cmd {
+                // A new request may replace the same conversation in place.
+                // This exception applies only to paint. Press/release still
+                // require an exact command, including the current request.
+                let same_row = matches!((c, cmd), (Cmd::Open(a), Cmd::Open(b))
+                    if !a.id.is_empty() && a.id == b.id);
+                if c != cmd && !same_row {
                     return false;
                 }
                 let next = a.scaled(self.dpi);
@@ -819,7 +834,7 @@ impl Frame {
             }))
     }
 
-    fn islands(&self) -> [(Area, i32); 1] {
+    pub(super) fn islands(&self) -> [(Area, i32); 1] {
         [(
             self.strip,
             if self.notch {
@@ -887,7 +902,7 @@ impl Frame {
             .into_iter()
             .chain(self.visible_panel(amount).map(|a| (a, PANEL_RADIUS)))
         {
-            let r = area.scaled(d);
+            let r = if area == self.strip { self.strip_bounds() } else { area.scaled(d) };
             let diameter = px(d, (radius * 2).min(area.2).min(area.3));
             let b =
                 CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, diameter, diameter);
@@ -897,7 +912,7 @@ impl Frame {
             }
         }
         if self.notch {
-            let r = self.strip.scaled(d);
+            let r = self.strip_bounds();
             let top = CreateRectRgn(r.left, r.top, r.right, (r.top + r.bottom) / 2);
             if !top.is_null() {
                 CombineRgn(h, h, top, RGN_OR);
@@ -919,14 +934,14 @@ impl Frame {
             let [(meter, _)] = self.islands();
             let hues: Vec<_> = self.meter_hues(meter).collect();
             if self.notch {
-                let mut b = meter.scaled(d);
+                let mut b = self.strip_bounds();
                 b.top -= px(d, 16);
                 surf.round(b, px(d, 15), themed(BASE));
             } else {
-                surf.pill(meter.scaled(d), d, &hues);
+                surf.pill(self.strip_bounds(), d, &hues);
             }
             if let Some(ink) = self.lead_tint.filter(|_| self.cue.radius > 0) {
-                surf.rim(meter.scaled(d), d, self.notch, ink, self.cue);
+                surf.rim(self.strip_bounds(), d, self.notch, ink, self.cue);
             }
             if let Some(a) = self.panel {
                 let mut r = a.scaled(d);

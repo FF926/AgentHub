@@ -41,7 +41,7 @@ impl App {
                     self.expanded = show;
                     self.preview = tip;
                     let (next, frame) = self.anchored_layout(d, r);
-                    let strip = next.strip.scaled(d);
+                    let strip = next.strip_bounds();
                     if dock == Dock::Top
                         && frame.left + (strip.left + strip.right) / 2 != r.left + (r.right - r.left) / 2
                     {

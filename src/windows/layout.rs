@@ -172,7 +172,11 @@ fn options(t: &Value) -> Vec<&str> {
 
 fn panel_size(app: &App, count: usize) -> i32 {
     match &app.page {
-        Page::Tasks => panel_height(count) + if app.searching_tasks() { SEARCH_HEIGHT } else { 0 },
+        Page::Tasks => {
+            let compact_empty = count == 0 && !filtered(&app.snapshot, 0).is_empty();
+            panel_height(count.max(usize::from(compact_empty)))
+                + if app.searching_tasks() { SEARCH_HEIGHT } else { 0 }
+        }
         Page::Usage => HEAD + USAGE_ROW * (account_agents(&app.snapshot).len().max(1) as i32) + FOOT,
         Page::Settings => 534,
         Page::Appearance => 494,
@@ -192,14 +196,21 @@ fn panel_size(app: &App, count: usize) -> i32 {
     }
 }
 
-// Anchor the rendered island, not the logical host. Rounding the host and
-// the two strip edges independently can shift its centre by a whole pixel
-// as the notification width or popup zoom changes on a fractional DPI.
-fn top_host_left(work: RECT, strip: Area, dpi: i32, host_width: i32) -> i32 {
-    let pixels = strip.scaled(dpi);
-    let midpoint = work.left + (work.right - work.left) / 2;
-    let offset = pixels.left + (pixels.right - pixels.left) / 2;
-    clamp(midpoint - offset, work.left, work.right - host_width)
+// Keep the card centred independently of the strip. At 150% a 205→206
+// change moves the logical strip midpoint by one device pixel. Correct
+// the silhouette only, never reposition the list or its native controls.
+fn top_host_left(work: RECT, host_width: i32) -> i32 {
+    let middle = work.left + (work.right - work.left) / 2;
+    clamp(middle - host_width / 2, work.left, work.right - host_width)
+}
+
+fn center_strip(frame: &mut Frame, host_width: i32) {
+    let r = frame.strip.scaled(frame.dpi);
+    frame.strip_dx = host_width / 2 - (r.left + r.right) / 2;
+    // A collapsed strip may end at the last pixel of its backing bitmap.
+    if frame.strip_dx > 0 && px(frame.dpi, frame.width) < r.right + frame.strip_dx {
+        frame.width += (frame.strip_dx * 96 + frame.dpi - 1) / frame.dpi;
+    }
 }
 
 #[test]
@@ -212,8 +223,12 @@ fn top_strip_stays_centred_at_fractional_dpi_across_notifications_and_popup_zoom
                     let d = dpi * zoom / 100;
                     for extent in 53..=W {
                         let strip = Area(W / 2 - extent / 2, 0, extent, H);
-                        let x = top_host_left(work, strip, d, px(d, W));
-                        let bounds = strip.scaled(d);
+                        let mut f = Frame::with_size(d, W, H, strip, None);
+                        let host = px(d, W);
+                        let x = top_host_left(work, host);
+                        center_strip(&mut f, host);
+                        let bounds = f.strip_bounds();
+                        assert_eq!(x + host / 2, left + width / 2);
                         assert_eq!(x + (bounds.left + bounds.right) / 2, left + width / 2);
                     }
                 }
@@ -263,8 +278,11 @@ impl App {
         } else {
             W / 2
         };
-        let frame = self.compose(d, Some((center, up || self.dock == Dock::Taskbar)));
-        let x = if self.dock == Dock::Top { top_host_left(r, frame.strip, d, w) } else { x };
+        let mut frame = self.compose(d, Some((center, up || self.dock == Dock::Taskbar)));
+        let x = if self.dock == Dock::Top {
+            center_strip(&mut frame, w);
+            top_host_left(r, w)
+        } else { x };
         (
             frame,
             RECT {
@@ -691,61 +709,42 @@ impl App {
             y
         };
         if rows.is_empty() {
-            if self.task_query.as_ref().is_some_and(|q| !q.is_empty()) {
-                f.center(Area(x + 12, y + 100, W - 24, 24), "当前列表没有匹配的会话", -15, WHITE);
-                f.button(Area(x + 182, y + 138, 120, 32), "清空搜索", SKY, BTN, Cmd::ClearTaskSearch);
+            let search = self.task_query.as_ref().is_some_and(|q| !q.is_empty());
+            let first = filtered(&self.snapshot, 0).is_empty();
+            if search || !first {
+                let (message, label, action) = if search {
+                    ("当前列表没有匹配的会话", "清空搜索", Cmd::ClearTaskSearch)
+                } else {
+                    let message = match self.tab {
+                        1 => "暂无待处理事项", 2 => "暂无运行中的任务", _ => "暂无会话",
+                    };
+                    if self.scope.is_some() {
+                        (message, "全部智能体", Cmd::AllAgents)
+                    } else {
+                        (message, "全部会话", Cmd::Tab(0))
+                    }
+                };
+                let top = y + HEAD + (if first { 198 } else { ROW } - 70) / 2;
+                f.center(Area(x + 12, top, W - 24, 24), message, -15, WHITE);
+                f.button(Area(x + 182, top + 35, 120, 32), label, SKY, BTN, action);
                 return;
             }
-            let first = filtered(&self.snapshot, 0).is_empty();
             f.otter(Area(x + 211, y + 60, 62, 62));
-            f.center(
-                Area(x + 12, y + 125, W - 24, 24),
-                if first {
-                    "欢迎使用 AgentHub"
-                } else {
-                    match self.tab { 1 => "暂无待处理事项", 2 => "暂无运行中的任务", _ => "暂无会话" }
-                },
-                -16,
-                WHITE,
-            );
-            f.center(
-                Area(x + 12, y + 152, W - 24, 25),
-                if !first {
-                    ""
-                } else if self.watching() {
-                    "等待新会话"
-                } else {
-                    "开启本机观察以查看会话和用量"
-                },
-                13,
-                FAINT,
-            );
-            if first && !self.demo() {
+            f.center(Area(x + 12, y + 125, W - 24, 24), "欢迎使用 AgentHub", -16, WHITE);
+            let hint = if self.watching() { "等待新会话" } else { "开启本机观察以查看会话和用量" };
+            f.center(Area(x + 12, y + 152, W - 24, 25), hint, 13, FAINT);
+            if !self.demo() {
                 let (name, cmd) = if self.watching() {
                     ("查看接入状态", Cmd::Usage)
                 } else {
                     ("开启本机观察", Cmd::Watch)
                 };
                 f.button(Area(x + 101, y + 183, 134, 34), name, BASE, MINT, cmd);
-                f.button(
-                    Area(x + 247, y + 183, 134, 34),
-                    "新建会话",
-                    WHITE,
-                    BTN,
-                    Cmd::New,
-                );
+                f.button(Area(x + 247, y + 183, 134, 34), "新建会话", WHITE, BTN, Cmd::New);
                 if !self.watching() {
                     f.center(Area(x + 175, y + 218, 134, 28), "体验演示模式", 12, FAINT);
                     f.hit(Area(x + 175, y + 218, 134, 28), Cmd::Demo);
                 }
-            } else {
-                f.button(
-                    Area(x + 177, y + 163, 130, 35),
-                    if self.scope.is_some() { "全部智能体" } else { "全部会话" },
-                    WHITE,
-                    BTN,
-                    if self.scope.is_some() { Cmd::AllAgents } else { Cmd::Tab(0) },
-                );
             }
             return;
         }

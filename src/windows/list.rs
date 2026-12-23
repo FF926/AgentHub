@@ -33,10 +33,8 @@ impl App {
         rows.retain(|r| task_matches(r, self.scope, self.task_query.as_deref()));
         if !self.task_order.is_empty() {
             rows.sort_by_key(|t| {
-                self.task_order
-                    .get(s(t, "id"))
-                    .copied()
-                    .unwrap_or(usize::MAX)
+                // New approvals still take precedence over stable peers.
+                (queue_key(t), self.task_order.get(s(t, "id")).copied().unwrap_or(usize::MAX))
             });
         }
         rows
@@ -112,7 +110,7 @@ impl App {
             self.task_order.len(),
             self.mode() == kinetics::Mode::Auto && self.prefs.values[7]!=0,
         );
-        if !was && self.scroll.moving() && SetTimer(self.hwnd, LIST_ANIM, 16, None) == 0 {
+        if !was && self.scroll.moving() && SetTimer(self.hwnd, LIST_ANIM, 10, None) == 0 {
             self.scroll.finish();
         }
         if was && !self.scroll.moving() {
@@ -139,6 +137,16 @@ impl App {
         }
         if before != (self.scroll.first(), self.scroll.shift()) {
             self.paint_list();
+        }
+        if !self.scroll.moving() {
+            let mut pt = cursor();
+            if WindowFromPoint(pt) == self.hwnd && ScreenToClient(self.hwnd, &mut pt) != 0 {
+                VIEW.with(|v| {
+                    let mut frame = v.borrow_mut();
+                    let hit = frame.at(pt.x, pt.y);
+                    frame.set_hover(self.hwnd, hit);
+                });
+            }
         }
     }
 
@@ -263,6 +271,24 @@ impl App {
             wParam: (delta as u16 as usize) << 16,
             ..Default::default()
         };
+        // Reordered observations and refreshed request IDs must not move
+        // an unscrolled row or turn its hover highlight off and on.
+        let first = VIEW.with(|v| {
+            let mut f = v.borrow_mut();
+            let hit = f.hits.iter().rposition(|(_, c)| matches!(c, Cmd::Open(k) if k.id == "scroll-0"));
+            f.set_hover(self.hwnd, hit);
+            hit.is_some()
+        });
+        self.snapshot["sessions"].as_array_mut().unwrap().reverse();
+        self.snapshot["sessions"][8]["request"] = json!("rotated");
+        self.refresh();
+        if !first || !clip("scroll-0") || !VIEW.with(|v| {
+            let f = v.borrow();
+            matches!(f.hover.and_then(|i| f.hits.get(i)), Some((_, Cmd::Open(k)))
+                if k.id == "scroll-0" && k.request == "rotated")
+        }) {
+            return smoke_failure();
+        }
         if !self.handle(&wheel(-30)) || self.scroll.shift() != 26 || !clip("scroll-0") {
             return smoke_failure();
         }

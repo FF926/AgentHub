@@ -36,6 +36,10 @@ $dist = Join-Path $root 'dist'
 $staging = Join-Path ([IO.Path]::GetTempPath()) ('AgentHub-' + [guid]::NewGuid().ToString('N'))
 Push-Location -LiteralPath $root
 try {
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        cargo test --locked --bin agenthub windows::glass::pixels::composed_corners_and_gap_at_150_percent -- --exact --ignored --nocapture
+        if ($LASTEXITCODE -ne 0) { throw "Windows composition check failed." }
+    }
     cargo build --release --locked --bin agenthub --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
     $null = [IO.Directory]::CreateDirectory($dist)

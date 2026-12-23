@@ -1098,9 +1098,14 @@ impl App {
         if self.hidden || !self.expanded || self.page != Page::Tasks {
             self.stop_list();
             self.task_order.clear();
-        } else if self.scroll.moving() && self.mode() != kinetics::Mode::Auto {
-            KillTimer(self.hwnd, LIST_ANIM);
-            self.scroll.finish();
+        } else {
+            // Establish the order on the first visible frame, before any wheel
+            // input. Subsequent snapshots reconcile IDs without moving peers.
+            if self.task_order.is_empty() { self.remember_list(); }
+            if self.scroll.moving() && self.mode() != kinetics::Mode::Auto {
+                KillTimer(self.hwnd, LIST_ANIM);
+                self.scroll.finish();
+            }
         }
         if self.expanded && !self.hidden {
             if let Page::Detail(key) = &self.page {
@@ -3346,7 +3351,7 @@ impl App {
                     }
                     VIEW.with(|v| {
                         let mut frame = v.borrow_mut();
-                        let h = frame.at(x, y);
+                        let h = if self.scroll.moving() { None } else { frame.at(x, y) };
                         frame.set_hover(self.hwnd, h);
                     });
                 }
@@ -4109,6 +4114,8 @@ pub fn run() {
         }
         if !app.prefs.hwnd.is_null(){DestroyWindow(app.prefs.hwnd);}
         app.band.stop(app.hwnd);
+        // Release the visual targets while the UI apartment is still alive.
+        app.backdrop = glass::Backdrop::default();
         DestroyWindow(app.pet);
         DeleteObject(app.font);
         DestroyIcon(app.icon);

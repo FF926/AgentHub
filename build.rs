@@ -49,6 +49,7 @@ fn main() {
 fn native_support(out: &std::path::Path) {
     println!("cargo:rerun-if-changed=src/windows/taskbar_probe.cpp");
     println!("cargo:rerun-if-changed=src/windows/draw/decode.cpp");
+    println!("cargo:rerun-if-changed=src/windows/glass_brush.cpp");
     let vswhere = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap())
         .join(r"Microsoft Visual Studio\Installer\vswhere.exe");
     let mut cmd = Command::new("cmd");
@@ -61,8 +62,21 @@ fn native_support(out: &std::path::Path) {
     let decode = out.join("decode.obj");
     let script = out.join("probe.cmd");
     let init = setup.map(|p| format!("call \"{}\" >nul\r\n",p.display())).unwrap_or_default();
-    std::fs::write(&script,format!("{init}cl /nologo /c /O2 /MD /GR- /Fo\"{}\" src\\windows\\taskbar_probe.cpp || exit /b 1\r\ncl /nologo /c /O2 /MD /GR- /Fo\"{}\" src\\windows\\draw\\decode.cpp\r\n",obj.display(),decode.display())).unwrap();
+    let glass = out.join("glass.obj");
+    let mut commands = init;
+    for (source, dest, extra) in [
+        ("taskbar_probe.cpp", &obj, "/GR-"),
+        ("draw/decode.cpp", &decode, "/GR-"),
+        ("glass_brush.cpp", &glass, "/EHsc /std:c++17"),
+    ] {
+        commands.push_str(&format!(
+            "cl /nologo /c /O2 /MD {extra} /Fo\"{}\" src/windows/{source} || exit /b 1\r\n",
+            dest.display()
+        ));
+    }
+    std::fs::write(&script, commands).unwrap();
     assert!(cmd.args(["/D","/C"]).arg(script).status().unwrap().success());
     println!("cargo:rustc-link-arg-bin=agenthub={}",obj.display());
     println!("cargo:rustc-link-arg-bin=agenthub={}",decode.display());
+    println!("cargo:rustc-link-arg-bin=agenthub={}",glass.display());
 }

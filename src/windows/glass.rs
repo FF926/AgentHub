@@ -92,6 +92,10 @@ pub(super) fn settings_pixels(pixels: &mut [u32]) {
 }
 
 #[cfg(test)]
+#[path = "glass_pixels.rs"]
+mod pixels;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -141,7 +145,7 @@ mod tests {
                     -16000, -16000, 726, 909, null_mut(), null_mut(), GetModuleHandleW(null()), null(),
                 );
                 assert!(!h.is_null());
-                Pane { surface: h, attempted: true }
+                Pane { surface: h, attempted: true, ..Default::default() }
             };
             let pane = || {
                 let mut p = Pane::default();
@@ -183,6 +187,9 @@ mod tests {
                     });
                     bg.follow(hud);
                     check(bg.strip.surface, strip.scaled(dpi));
+                    let stable = (bg.strip.changes, bg.panel.changes);
+                    for _ in 0..12 { bg.follow(hud); }
+                    assert_eq!(stable, (bg.strip.changes, bg.panel.changes));
                     if let Some(area) = visible {
                         check(bg.panel.surface, area.scaled(dpi));
                     } else {
@@ -271,18 +278,21 @@ mod tests {
     }
 }
 
+// Only the independent, rectangular settings window uses a system frame.
+// For the HUD, an unpainted no-redirection window contains one clipped
+// composition visual. An unavailable compositor means no bottom window.
+#[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+extern "C" {
+    fn agenthub_glass_create(hwnd: HWND) -> *mut std::ffi::c_void;
+    fn agenthub_glass_clip(handle: *mut std::ffi::c_void, w: i32, h: i32, radius: i32, notch: bool) -> bool;
+    fn agenthub_glass_destroy(handle: *mut std::ffi::c_void);
+}
+
 unsafe extern "system" fn background_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(hwnd, &mut ps);
-            FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
-            EndPaint(hwnd, &ps);
-            0
-        }
         _ => DefWindowProcW(hwnd, msg, w, l)
     }
 }
@@ -291,43 +301,46 @@ unsafe extern "system" fn background_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
 struct Pane {
     surface: HWND,
     attempted: bool,
+    brush: *mut std::ffi::c_void,
+    clip: Option<(i32, i32, i32, bool)>,
+    #[cfg(test)]
+    changes: usize,
 }
 impl Pane {
-    unsafe fn create() -> HWND {
-        let name = wide("AgentHub.Material");
-        let module = GetModuleHandleW(null());
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(background_proc), hInstance: module,
-            lpszClassName: name.as_ptr(), ..Default::default()
-        });
-        // Unowned, because Win32 forces owned popups *above* their owner.
-        let panel = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-            name.as_ptr(), null(), WS_POPUP | WS_DISABLED,
-            0, 0, 1, 1, null_mut(), null_mut(), module, null()
-        );
-        if panel.is_null() { return panel; }
-        const DARK_MODE: u32 = 20;
-        let len = size_of::<i32>() as u32;
-        if DwmSetWindowAttribute(panel, DARK_MODE, &1, len) < 0
-            || !material(panel, true)
-        {
-            DestroyWindow(panel);
-            return null_mut();
-        }
-        // The HUD animates its own outline. Do not leave a second DWM
-        // transition or system border behind when a pane folds away.
-        DwmSetWindowAttribute(panel, 3, &1, len); // DWMWA_TRANSITIONS_FORCEDISABLED
-        DwmSetWindowAttribute(panel, 34, &-2, len); // DWMWA_BORDER_COLOR / NONE
-        panel
-    }
-
     unsafe fn ensure(&mut self) -> bool {
-        if !self.attempted {
-            self.attempted = true;
-            self.surface = Self::create();
+        if self.attempted { return !self.surface.is_null(); }
+        self.attempted = true;
+        #[cfg(not(all(target_env = "msvc", target_arch = "x86_64")))]
+        { false }
+        #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+        {
+            let name = wide("AgentHub.ClippedGlass");
+            let module = GetModuleHandleW(null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(background_proc), hInstance: module,
+                lpszClassName: name.as_ptr(), ..Default::default()
+            });
+            let h = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+                name.as_ptr(), null(), WS_POPUP | WS_DISABLED,
+                0, 0, 1, 1, null_mut(), null_mut(), module, null()
+            );
+            if h.is_null() { return false; }
+            let len = size_of::<i32>() as u32;
+            const HOST_BACKDROP_BRUSH: u32 = 17;
+            if DwmSetWindowAttribute(h, HOST_BACKDROP_BRUSH, &1, len) >= 0 {
+                DwmSetWindowAttribute(h, 3, &1, len);   // disable system transitions
+                DwmSetWindowAttribute(h, 34, &-2, len); // no system border
+                self.brush = agenthub_glass_create(h);
+            }
+            if self.brush.is_null() {
+                DestroyWindow(h);
+                return false;
+            }
+            self.surface = h;
+            true
         }
-        !self.surface.is_null()
     }
 
     unsafe fn hide(&self) {
@@ -336,42 +349,69 @@ impl Pane {
         }
     }
 
-    unsafe fn place(&mut self, hud: HWND, host: RECT, shape: HRGN, limit: RECT) {
-        // The HUD has a fixed maximal client area for the native editor.
-        // Even when DWM composites an entire HWND without respecting its
-        // complex region, it must not cover unused space or the gap.
-        let clip = CreateRectRgnIndirect(&limit);
-        if clip.is_null() {
+    unsafe fn place(&mut self, after: HWND, host: RECT, shape: HRGN, limit: RECT, radius: i32, notch: bool) {
+        let region = CreateRectRgnIndirect(&limit);
+        if region.is_null() {
             self.hide();
             return;
         }
         let mut r = RECT::default();
-        // Use the actual *presented* clip. During a reversed transition
-        // the logical page and the visible height can be different.
-        if CombineRgn(clip, clip, shape, RGN_AND) <= NULLREGION
-            || GetRgnBox(clip, &mut r) <= NULLREGION
-            || OffsetRgn(clip, -r.left, -r.top) <= NULLREGION
+        if CombineRgn(region, region, shape, RGN_AND) <= NULLREGION
+            || GetRgnBox(region, &mut r) <= NULLREGION
+            || OffsetRgn(region, -r.left, -r.top) <= NULLREGION
             || !self.ensure()
-            || SetWindowRgn(self.surface, clip, 1) == 0
         {
-            DeleteObject(clip);
+            DeleteObject(region);
             self.hide();
             return;
         }
-        // SetWindowRgn now owns clip. Keep the native curve in pane-local
-        // coordinates and apply the host's physical screen origin only once.
-        if SetWindowPos(
-            self.surface, hud, host.left + r.left, host.top + r.top,
-            r.right - r.left, r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
-        ) == 0 {
+        let (x, y) = (host.left + r.left, host.top + r.top);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let radius = radius.min(w / 2).min(h / 2);
+        let new_clip = (w, h, radius, notch);
+        let resized = self.clip != Some(new_clip);
+        if resized {
+            #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+            if !self.brush.is_null() && !agenthub_glass_clip(self.brush, w, h, radius, notch) {
+                DeleteObject(region);
+                self.hide();
+                return;
+            }
+            // Win32 only needs the hit region. The visual clips its own pixels.
+            if SetWindowRgn(self.surface, region, 0) == 0 {
+                DeleteObject(region);
+                self.hide();
+                return;
+            }
+            self.clip = Some(new_clip);
+        } else {
+            DeleteObject(region);
+        }
+        let old = bounds(self.surface);
+        let moved = old.left != x || old.top != y;
+        let size_changed = old.right - old.left != w || old.bottom - old.top != h;
+        let show = IsWindowVisible(self.surface) == 0;
+        let reorder = GetWindow(self.surface, GW_HWNDPREV) != after;
+        if !moved && !size_changed && !show && !reorder { return; }
+        #[cfg(test)]
+        { self.changes += 1; }
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if !moved { flags |= SWP_NOMOVE; }
+        if !size_changed { flags |= SWP_NOSIZE; }
+        if !reorder { flags |= SWP_NOZORDER; }
+        if show { flags |= SWP_SHOWWINDOW; }
+        if SetWindowPos(self.surface, after, x, y, w, h, flags) == 0 {
             self.hide();
         }
     }
 }
 impl Drop for Pane {
     fn drop(&mut self) {
-        if !self.surface.is_null() { unsafe { DestroyWindow(self.surface); } }
+        unsafe {
+            #[cfg(all(target_env = "msvc", target_arch = "x86_64"))]
+            if !self.brush.is_null() { agenthub_glass_destroy(self.brush); }
+            if !self.surface.is_null() { DestroyWindow(self.surface); }
+        }
     }
 }
 
@@ -402,25 +442,24 @@ impl Backdrop {
 
     pub(super) unsafe fn follow(&mut self, hud: HWND) {
         if self.strip.surface.is_null() { return; }
-        let (strip, panel) = VIEW.with(|v| {
-            let frame = v.borrow();
-            (frame.strip.scaled(frame.dpi), frame.visible_panel(1.).map(|p| p.scaled(frame.dpi)))
+        let (strip, panel, cap_radius, panel_radius, notch) = VIEW.with(|v| {
+            let f = v.borrow();
+            let [(_, radius)] = f.islands();
+            (f.strip_bounds(), f.visible_panel(1.).map(|p| p.scaled(f.dpi)),
+                px(f.dpi, radius), px(f.dpi, PANEL_RADIUS), f.notch)
         });
-        self.sync(hud, strip, panel);
-    }
-
-    unsafe fn sync(&mut self, hud: HWND, strip: RECT, panel: Option<RECT>) {
         if IsWindowVisible(hud) == 0 { self.hide(); return; }
         let shape = CreateRectRgn(0, 0, 0, 0);
         if shape.is_null() { self.hide(); return; }
         if GetWindowRgn(hud, shape) > NULLREGION {
             let host = bounds(hud);
+            // A fixed chain avoids swapping two topmost windows on every tick.
+            self.strip.place(hud, host, shape, strip, cap_radius, notch);
             if let Some(area) = panel {
-                self.panel.place(hud, host, shape, area);
+                self.panel.place(self.strip.surface, host, shape, area, panel_radius, false);
             } else {
                 self.panel.hide();
             }
-            self.strip.place(hud, host, shape, strip);
         } else {
             self.hide();
         }
