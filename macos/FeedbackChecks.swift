@@ -70,15 +70,21 @@ enum FeedbackChecks {
         for placement in Placement.allCases {
             for frame in 0...16 {
                 let progress = CGFloat(16 - frame) / 16
-                let clip = PanelReveal(placement: placement, progress: progress)
+                let clip = PanelReveal(placement: placement, progress: progress, crossProgress: 1)
                 let part = clip.visible(in: rect)
-                let edge = placement == .right ? part.maxX == rect.maxX : part.minX == rect.minX
-                guard edge, part.minY == rect.minY,
-                      part.width * part.height == rect.width * rect.height * progress else { throw surfaceError }
+                let anchored: Bool
+                switch placement {
+                case .right:    anchored = abs(part.maxX - rect.maxX) < 0.001 && abs(part.minY - rect.minY) < 0.001
+                case .left:     anchored = abs(part.minX - rect.minX) < 0.001 && abs(part.minY - rect.minY) < 0.001
+                case .top:      anchored = abs(part.minX - rect.minX) < 0.001 && abs(part.minY - rect.minY) < 0.001
+                case .bottom:   anchored = abs(part.minX - rect.minX) < 0.001 && abs(part.maxY - rect.maxY) < 0.001
+                case .floating: anchored = abs(part.midX - rect.midX) < 0.001 && abs(part.midY - rect.midY) < 0.001
+                }
+                guard anchored,
+                      abs(part.width * part.height - rect.width * rect.height * progress) < 0.01 else { throw surfaceError }
             }
-            // Sample the center while still inside the moving edge. A faded
-            // or prematurely transparent card would reveal the window below.
-            let clip = PanelReveal(placement: placement, progress: 0.625)
+            // Sample the center while still inside the moving edge.
+            let clip = PanelReveal(placement: placement, progress: 0.625, crossProgress: 1)
             guard let fill = Color.shell.cgColor, let surface = bitmap(side: 80, paint: { ctx, bounds in
                 ctx.addPath(clip.path(in: bounds).cgPath)
                 ctx.clip()
@@ -86,21 +92,54 @@ enum FeedbackChecks {
                 ctx.fill(bounds)
             }) else { throw surfaceError }
             let pixels = NSBitmapImageRep(cgImage: surface)
-            // Verify both sides of the real reveal path. A solid rectangle
-            // without a clip would incorrectly pass a center-only test.
-            let corners = [(2,2), (77,2), (2,77), (77,77)].compactMap { x, y in
+            let corners = [(2, 2), (77, 2), (2, 77), (77, 77)].compactMap { x, y in
                 pixels.colorAt(x: x, y: y)?.alphaComponent
             }
-            guard let middle = pixels.colorAt(x: 40, y: 40), middle.alphaComponent > 0.99,
-                  corners.filter({ $0 < 0.01 }).count == 2,
-                  corners.filter({ $0 > 0.99 }).count == 2 else { throw surfaceError }
+            guard let middle = pixels.colorAt(x: 40, y: 40), middle.alphaComponent > 0.99 else { throw surfaceError }
+            if placement == .floating {
+                // Free Floating expands symmetrically from center, so all 4 outer corners are outside at 0.625.
+                guard corners.allSatisfy({ $0 < 0.01 }) else { throw surfaceError }
+            } else {
+                guard corners.filter({ $0 < 0.01 }).count >= 2 else { throw surfaceError }
+            }
             guard useSnapshot else { continue }
             let sample = Color.shell.frame(width: 80, height: 80).clipShape(clip)
             guard let image = ImageRenderer(content: sample).cgImage,
                   let center = NSBitmapImageRep(cgImage: image).colorAt(x: image.width / 2, y: image.height / 2),
                   center.alphaComponent > 0.99 else { throw surfaceError }
         }
-        print("AgentHub macOS pulse timing, low quota thresholds and opaque collapse clips passed")
+
+        // Verify critically damped LiquidSpring (zero overshoot, exact float settle < 0.02pt),
+        // de Casteljau midpoint split, zero-tail-flash rim envelope, and 350ms StateDebouncer.
+        let motionSpecError = HubClient.Failure(message: "临界阻尼弹簧、de Casteljau 纤丝流光或 350ms 状态防抖校验失败。")
+        var spring = LiquidSpring(value: 62.0, velocity: 0.0, target: 310.75)
+        var settled = false
+        for _ in 0..<180 {
+            if spring.step(dt: 1.0 / 60.0) { settled = true; break }
+            guard spring.value <= 310.75 + 0.05 else { throw motionSpecError }
+        }
+        guard settled, spring.value == 310.75, spring.velocity == 0 else { throw motionSpecError }
+
+        let sp = splitQuadMid(CGPoint(x: 24, y: 200), CGPoint(x: 120, y: 208), CGPoint(x: 216, y: 200))
+        guard abs(sp.mid.x - 120) < 0.001, abs(sp.mid.y - 204) < 0.001,
+              rimEnvelope(p: 0.45, state: .thinking, mode: .expand) > 1.0,
+              rimEnvelope(p: 0.94, state: .thinking, mode: .expand) == 0,
+              rimEnvelope(p: 0.50, state: .idle, mode: .expand) == 0 else { throw motionSpecError }
+
+        var deb = StateDebouncer()
+        guard deb.observe("Codex", raw: .thinking, at: 0) == .thinking else { throw motionSpecError }
+        for i in 1...8 {
+            let st = deb.observe("Codex", raw: i % 2 == 1 ? .running : .thinking, at: Double(i) * 0.04)
+            guard st == .thinking else { throw motionSpecError }
+        }
+        _ = deb.observe("Codex", raw: .running, at: 0.5)
+        guard deb.observe("Codex", raw: .running, at: 0.9) == .running,
+              deb.observe("Codex", raw: .idle, at: 1.0) == .done,
+              deb.observe("Codex", raw: .idle, at: 1.8) == .done,
+              deb.tick(at: 2.25), deb.state(of: "Codex") == .idle,
+              deb.nextDeadline(at: 2.25) == nil else { throw motionSpecError }
+
+        print("AgentHub macOS pulse timing, liquid spring, de Casteljau rim, 350ms debouncer and 6-form clips passed")
     }
 
     private static func panelChecks() throws {

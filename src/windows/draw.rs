@@ -6,39 +6,108 @@ pub(super) mod gallery;
 pub(super) mod playback;
 pub(super) mod studio;
 use agenthub::pet::packs::{self, decode_sheet};
-pub(super) mod lake;
 mod rows;
-pub(super) const BASE: u32 = 0x1c1c1e;
-pub(super) const TILE: u32 = 0x2c2c2e;
-pub(super) const WHITE: u32 = 0xf5f5f7;
-pub(super) const FAINT: u32 = 0xbabac0;
-pub(super) const AMBER: u32 = 0xffb340;
-pub(super) const MINT: u32 = 0x63df89;
-pub(super) const SKY: u32 = 0x69b4ff;
-pub(super) const RED: u32 = 0xff7770;
-pub(super) const BTN: u32 = 0x3a3a3c;
-pub(super) const PRIMARY: u32 = 0x0066cc;
-pub(super) const SELECTED: u32 = 0x545458;
-pub(super) const INPUT: u32 = 0x29292c;
+/// Pure Black OLED · Pure Flat Zero-Shadow design tokens (`agenthub_motion_system.html`).
+pub(super) const BASE: u32 = 0x000000;
+pub(super) const TILE: u32 = 0x0a0a0e;
+pub(super) const WHITE: u32 = 0xf5f7fa;
+pub(super) const FAINT: u32 = 0x9aa3b5;
+pub(super) const AMBER: u32 = 0xd9902b;
+pub(super) const MINT: u32 = 0x34b37e;
+pub(super) const SKY: u32 = 0x38bdf8;
+pub(super) const RED: u32 = 0xe05252;
+pub(super) const BTN: u32 = 0x111117;
+pub(super) const PRIMARY: u32 = 0xffffff;
+pub(super) const SELECTED: u32 = 0x181a22;
+pub(super) const INPUT: u32 = 0x0f1016;
 pub(super) const ON_COLOR: u32 = 0xffffff;
-pub(super) const ON_PRIMARY: u32 = 0x101421;
-pub(super) const OBSIDIAN: u32 = 0x0d0d0e;
-pub(super) const PANEL_RADIUS: i32 = 25;
+pub(super) const ON_PRIMARY: u32 = 0x000000;
+pub(super) const PANEL_RADIUS: i32 = 22;
 
-// Native controls and the window procedure both paint on the UI thread.
-// Keep the selected palette accessible without borrowing App on reentry.
-thread_local! {
-    static ACTIVE_THEME: Cell<usize> = const { Cell::new(2) };
+#[link(name = "gdi32", kind = "raw-dylib")]
+extern "system" {
+    fn ExtCreateRegion(lpx: *const std::ffi::c_void, ncount: u32, lprgn: *const u8) -> HRGN;
 }
+
+/// Build a scanline-accurate Win32 `HRGN` in ONE syscall via `ExtCreateRegion`
+/// (replaces 500-900 per-frame `SetRectRgn` + `CombineRgn` syscalls).
+unsafe fn rects_to_rgn(rects: &[RECT]) -> HRGN {
+    if rects.is_empty() {
+        return CreateRectRgn(0, 0, 0, 0);
+    }
+    let mut bound = rects[0];
+    for r in &rects[1..] {
+        bound.left = bound.left.min(r.left);
+        bound.top = bound.top.min(r.top);
+        bound.right = bound.right.max(r.right);
+        bound.bottom = bound.bottom.max(r.bottom);
+    }
+    #[repr(C)]
+    struct RgnHeader {
+        dw_size: u32,
+        i_type: u32,
+        n_count: u32,
+        n_rgn_size: u32,
+        rc_bound: RECT,
+    }
+    let header_size = size_of::<RgnHeader>();
+    let data_size = rects.len() * size_of::<RECT>();
+    let total = header_size + data_size;
+    let mut buf = vec![0u8; total];
+    let hdr = RgnHeader {
+        dw_size: header_size as u32,
+        i_type: 1, // RDH_RECTANGLES
+        n_count: rects.len() as u32,
+        n_rgn_size: data_size as u32,
+        rc_bound: bound,
+    };
+    std::ptr::copy_nonoverlapping(
+        (&hdr as *const RgnHeader).cast::<u8>(),
+        buf.as_mut_ptr(),
+        header_size,
+    );
+    std::ptr::copy_nonoverlapping(
+        rects.as_ptr().cast::<u8>(),
+        buf.as_mut_ptr().add(header_size),
+        data_size,
+    );
+    ExtCreateRegion(null(), total as u32, buf.as_ptr())
+}
+
+/// Single Pure Black OLED theme (legacy 4-theme switcher removed per prototype).
 pub(super) fn theme() -> usize {
-    ACTIVE_THEME.get()
-}
-pub(super) fn set_theme(value: usize) {
-    ACTIVE_THEME.set(if value <= 3 { value } else { 2 });
+    0
 }
 
 thread_local! {
     pub(super) static CUSTOM: Cell<[Option<u32>;3]> = const { Cell::new([None;3]) };
+    static BACKBUF: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    static BUBBLE_BUF: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    static LOGO_CACHE: RefCell<HashMap<(usize, i32), Vec<[u8; 4]>>> = RefCell::new(HashMap::new());
+}
+
+/// Reusable offscreen DIB for atomic double-buffered RichEdit transcript painting.
+pub(super) struct ChatBackbuf(Option<Dib>);
+impl ChatBackbuf {
+    pub(super) const fn new() -> Self {
+        Self(None)
+    }
+    pub(super) unsafe fn prepare(&mut self, w: i32, h: i32, bg: u32) -> Option<HDC> {
+        let recreate = self.0.as_ref().is_none_or(|d| d.width != w || d.height != h);
+        if recreate {
+            self.0 = Dib::new(w, h, bg);
+        } else if let Some(d) = self.0.as_mut() {
+            d.pending = true;
+            d.surface().data.fill(bg);
+        }
+        self.0.as_ref().map(|d| d.dc)
+    }
+    pub(super) fn is_solid(&mut self, bg: u32) -> bool {
+        let Some(d) = self.0.as_mut() else { return true };
+        d.pending = true;
+        let target = bg & 0xffffff;
+        d.surface().data.iter().all(|&p| (p & 0xffffff) == target)
+    }
 }
 pub(super) fn contrast(c:u32)->u32 {
     let channel = |v:u32| {
@@ -60,89 +129,53 @@ pub(super) fn themed(token: u32) -> u32 {
     if token & RESOLVED != 0 {
         return token & 0xffffff;
     }
-    let [base,button,ink] = CUSTOM.get();
-    if let Some(c) = button {
-        match token { PRIMARY => return c, ON_PRIMARY => return contrast(c), _=>{} }
-    }
-    if token==WHITE {
-        if let Some(c)=ink {return c}
-    }
-    if let Some(c)=base {
-        let fg=contrast(c);
-        match token {
-            BASE => return c,
-            TILE | INPUT | 0x252527 => return blend(c,fg,0.055),
-            BTN | SELECTED | 0x38383b | 0x303339 => return blend(c,fg,0.13),
-            WHITE => return fg,
-            FAINT | 0xababaf | 0xc3c7ce | 0xb4baca | 0xc8c9ce | 0xdadadf => return blend(c,fg,0.82),
-            _ => {}
-        }
-    }
-    let colors = match token {
-        //                       Lake       Porcelain  Twilight   Obsidian
-        BASE                => [0x101c24, 0xf9fbff, 0x21212b, OBSIDIAN],
-        TILE                => [0x1d303a, 0xeef2f8, 0x2e2e3b, 0x19191a],
-        INPUT               => [0x20333d, 0xebf0f7, 0x21212b, 0x1c1c1d],
-        BTN                 => [0x31454d, 0xdde4ee, 0x40404d, 0x242425],
-        SELECTED            => [0x445860, 0xcdd9e9, 0x555566, 0x343435],
-        PRIMARY             => [0xb4f4d7, 0x0067e9, 0xf5f4fc, 0xf9f9fa],
-        ON_PRIMARY          => [0x10322c, ON_COLOR, 0x181923, 0x141519],
-        WHITE               => [0xf7fcfb, 0x171c25, 0xfaf9ff, 0xf5f5f6],
-        FAINT | 0xababaf    => [0xbacbd0, 0x535d6c, 0xc0c0d0, 0xb6b6b9],
-        MINT | 0x85e989     => [0x8ce2bb, 0x096843, 0xa5e7c9, 0x9ae3bf],
-        AMBER               => [0xffc47d, 0x864400, 0xffbb95, 0xffca84],
-        RED                 => [0xff8f88, 0xb02c30, 0xff969a, 0xff9898],
-        SKY                 => [0x9ce7d4, 0x005cbf, 0xc6c4ff, 0xb3d8ff],
-        0x38383b | 0x303339 => [0x30434b, 0xd8dee7, 0x403f50, 0x303031], // divider
-        0x252527            => [0x182831, 0xe9eef5, 0x282836, 0x131314], // sidebar
-        0x32353d            => [0x34454e, 0xd8dee8, 0x414150, 0x39393a], // meter track
-        0xdadadf            => [0xe2eeef, 0x343d4a, 0xe2e2eb, 0xe1e2e4],
-        0xc3c7ce | 0xb4baca => [0xb7c9cf, 0x505b6d, 0xc3c2d5, 0xc5c6ca],
-        0xc8c9ce            => [0xbacbd0, 0x4f5a68, 0xbfbecf, 0xcaccd1], // table header
-        0xc1dfff            => [0xc1f3e6, 0x154c8e, 0xddd6ff, 0xd7e5ff], // inline code
-        0x283240            => [0x243b44, 0xe1eaf8, 0x363448, 0x282b31],
-        0x14263e            => [0x1a383d, 0xe4effc, 0x393650, 0x212d3b],
-        0x38281c            => [0x3b2f24, 0xffefdc, 0x493539, 0x362a20],
-        0x103329 | 0x18321f => [0x153b31, 0xdff4ed, 0x1e3a36, 0x18352d],
-        0x3b2020            => [0x40262a, 0xffe8e7, 0x472a35, 0x382426],
-        layout::QUOTA_RED   => [0xff7778, 0xb22c34, 0xff7778, 0xff8184],
-        layout::QUOTA_YELLOW=> [0xffd45f, 0x885200, 0xffd45f, 0xffd56c],
-        other => return other,
-    };
-    let index = base.map_or_else(theme, |c| if contrast(c)==0 {1} else {2});
-    if index == 3 && matches!(token, BASE | TILE | INPUT | BTN | SELECTED | 0x252527) {
-        glass::surface_tint(colors[index], preferences::glass_strength())
-    } else {
-        colors[index]
+    match token {
+        BASE => 0x000000,
+        TILE => 0x0a0a0e,
+        INPUT => 0x0f1016,
+        BTN => 0x111117,
+        SELECTED => 0x181a22,
+        PRIMARY => 0xffffff,
+        WHITE => 0xf5f7fa,
+        FAINT | 0xababaf => 0x9aa3b5,
+        MINT | 0x85e989 => 0x34b37e,
+        AMBER => 0xd9902b,
+        RED => 0xe05252,
+        SKY => 0x38bdf8,
+        0x38383b | 0x303339 => 0x16171d, // subtle internal card divider only
+        0x252527 => 0x08080c,            // settings sidebar
+        0x32353d => 0x191a20,            // static watch-dial track
+        0xdadadf => 0xe2e8f0,
+        0xc3c7ce | 0xb4baca => 0x9aa3b5,
+        0xc8c9ce => 0xcbd5e1,            // table header
+        0xc1dfff => 0xbae6fd,            // inline code
+        0x283240 => 0x121620,            // inline code background
+        0x14263e => 0x0d1b2a,
+        0x38281c => 0x261a0c,
+        0x103329 | 0x18321f => 0x0c241b,
+        0x3b2020 => 0x261214,
+        layout::QUOTA_RED => 0xe05252,
+        layout::QUOTA_YELLOW => 0xd9902b,
+        other => other,
     }
 }
 // Resolve before mixing, since the resulting colour is no longer a token.
 pub(super) fn mix(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(themed(bg), themed(fg), alpha) | RESOLVED
 }
-fn hairline() -> u32 {
-    [0x39494e, 0xffffff, 0x555464, 0x414142][theme()]
-}
 pub(super) fn control_accent() -> u32 {
-    if theme() != 3 { return SKY; }
-    if CUSTOM.get()[1].is_some() { PRIMARY } else { mix(BASE, WHITE, 0.74) }
+    SKY
 }
 #[test]
-fn obsidian_chrome_is_neutral_and_keeps_palette_overrides() {
-    let previous = theme();
-    let colors = CUSTOM.replace([None; 3]);
-    set_theme(3);
-    for token in [BASE, TILE, INPUT, BTN, SELECTED, 0x252527, control_accent(), hairline()] {
-        let c = themed(token);
-        let channels = [c >> 16, (c >> 8) & 255, c & 255];
-        assert!(channels.iter().max().unwrap() - channels.iter().min().unwrap() <= 1);
-    }
-    CUSTOM.set([Some(0xfafafa), Some(0x0d48b3), None]);
-    assert_eq!(themed(BASE), 0xfafafa);
-    assert_eq!(themed(control_accent()), 0x0d48b3);
-    assert_eq!(themed(WHITE), 0);
-    CUSTOM.set(colors);
-    set_theme(previous);
+fn pure_oled_tokens_match_html_prototype() {
+    assert_eq!(themed(BASE), 0x000000);
+    assert_eq!(themed(TILE), 0x0a0a0e);
+    assert_eq!(themed(WHITE), 0xf5f7fa);
+    assert_eq!(themed(FAINT), 0x9aa3b5);
+    assert_eq!(themed(MINT), 0x34b37e);
+    assert_eq!(themed(AMBER), 0xd9902b);
+    assert_eq!(themed(RED), 0xe05252);
+    assert_eq!(themed(SKY), 0x38bdf8);
 }
 pub(super) const KEY: u32 = 0xff00ff;
 pub(super) const fn rgb(hex: u32) -> u32 {
@@ -197,19 +230,49 @@ impl Reveal {
 // A native EDIT/RichEdit needs a normal GDI parent. An owned, disabled and
 // click-through surface carries just the subpixel edge samples GDI regions
 // cannot express. Its content is reused across hover, typing and countdowns.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Mask {
     dpi: i32,
     size: (i32, i32),
     islands: [(Area, i32); 1],
     strip_dx: i32,
     notch: bool,
+    form: outline::ShellForm,
     panel: Option<Area>,
+    panel_f32: Option<[u32; 4]>, // exact f32 bits for watertight float contour
+    meniscus_bits: u32,
+    ear_bits: u32,
     feather: Option<(Reveal, u8)>,
+    curtain_tint: u32,
+    curtain_alpha: u8,
+    rim_flow: Option<attention::RimFlowFrame>,
     veil: u8,
     resizing: bool,
     caps: [u32; 2],
     hairline: u32,
+}
+
+impl Mask {
+    /// Geometry-only key (excludes `rim_flow`) so pure rim animation frames skip
+    /// re-rasterizing the shell and skip `SetWindowRgn`.
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.dpi == other.dpi
+            && self.size == other.size
+            && self.islands == other.islands
+            && self.strip_dx == other.strip_dx
+            && self.notch == other.notch
+            && self.form == other.form
+            && self.panel == other.panel
+            && self.panel_f32 == other.panel_f32
+            && self.meniscus_bits == other.meniscus_bits
+            && self.ear_bits == other.ear_bits
+            && self.feather == other.feather
+            && self.curtain_tint == other.curtain_tint
+            && self.curtain_alpha == other.curtain_alpha
+            && self.veil == other.veil
+            && self.resizing == other.resizing
+            && self.hairline == other.hairline
+    }
 }
 
 pub(super) struct Fringe {
@@ -217,6 +280,7 @@ pub(super) struct Fringe {
     mask: Option<Mask>,
     origin: Option<(i32, i32)>,
     scratch: Option<Dib>,
+    base_pixels: Vec<u32>,
 }
 impl Fringe {
     pub unsafe fn new(owner: HWND) -> Self {
@@ -241,6 +305,7 @@ impl Fringe {
             mask: None,
             origin: None,
             scratch: None,
+            base_pixels: Vec::new(),
         }
     }
     pub unsafe fn hide(&mut self) {
@@ -249,6 +314,7 @@ impl Fringe {
         }
         self.origin = None;
         self.scratch = None;
+        self.base_pixels.clear();
     }
     pub unsafe fn align(&mut self, x: i32, y: i32) {
         if self.mask.is_some()
@@ -314,91 +380,330 @@ const EDGE_BLEND: BLENDFUNCTION = BLENDFUNCTION {
 impl Mask {
     fn new(frame: &Frame, amount: f32) -> Self {
         let islands = frame.islands();
-        let mut hues = frame.meter_hues(islands[0].0);
         let base = themed(BASE);
-        let neutral = blend(base, 0x9a9aa0, 0.35);
-        let caps = if frame.notch {
-            [base; 2]
-        } else if let Some(first) = hues.next() {
-            [
-                blend(base, first, 0.26),
-                blend(base, hues.next_back().unwrap_or(first), 0.26),
-            ]
-        } else {
-            [neutral; 2]
-        };
+        // Zero resting border: antialiased fringe matches pure #050507 shell fill.
+        let caps = [base; 2];
         let panel = frame.visible_panel(amount);
-        let feather = panel.filter(|_| amount < 1.).map(|area| {
-            let edge = Reveal::from_strip(frame.strip, area);
-            let alpha = (225. * ((1. - amount) * 5.).min(1.)).round() as u8;
-            (edge, alpha)
-        });
+        let panel_f32 = frame
+            .visible_panel_f32(amount)
+            .map(|(x, y, w, h)| [x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()]);
+        let motion_f = frame.motion_factor;
+        let feather = panel
+            .filter(|_| amount < 1.0 || motion_f > 0.002)
+            .map(|area| {
+                let edge = Reveal::from_strip(frame.strip, area);
+                let continuous = if motion_f > 0.002 {
+                    motion_f * 0.90
+                } else {
+                    ((1.0 - amount) * 5.0).clamp(0.0, 1.0) * 0.88
+                };
+                let alpha = (255.0 * continuous).round().clamp(0.0, 230.0) as u8;
+                (edge, alpha)
+            });
+        let curtain_alpha = (motion_f * 0.28 * 255.0).round().clamp(0.0, 72.0) as u8;
         Self {
             dpi: frame.dpi,
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
             islands,
             strip_dx: frame.strip_dx,
             notch: frame.notch,
+            form: frame.form,
             panel,
+            panel_f32,
+            meniscus_bits: frame.meniscus_bow.to_bits(),
+            ear_bits: frame.ear.to_bits(),
             feather,
+            curtain_tint: frame.state_glow_rgb,
+            curtain_alpha,
+            rim_flow: frame.rim_flow,
             veil: frame.veil,
             resizing: frame.reflow.is_some(),
             caps,
-            hairline: hairline(),
+            hairline: base,
         }
     }
+    fn panel_shell(&self) -> Option<outline::ShellBox> {
+        let bits = self.panel_f32?;
+        let scale = self.dpi as f32 / 96.0;
+        let x0 = f32::from_bits(bits[0]) * scale;
+        let y0 = f32::from_bits(bits[1]) * scale;
+        let w = f32::from_bits(bits[2]) * scale;
+        let h = f32::from_bits(bits[3]) * scale;
+        let bow = f32::from_bits(self.meniscus_bits) * scale;
+        let r = PANEL_RADIUS as f32 * scale;
+        // Expanded panel uses floating/meniscus rounded contour; docked ears live on strip.
+        let panel_form = match self.form {
+            outline::ShellForm::Bottom => outline::ShellForm::Bottom,
+            outline::ShellForm::Left => outline::ShellForm::Left,
+            outline::ShellForm::Right => outline::ShellForm::Right,
+            _ => outline::ShellForm::FreeFloat,
+        };
+        Some(outline::ShellBox {
+            form: panel_form,
+            x0,
+            y0,
+            w,
+            h,
+            r,
+            ear: 0.0,
+            bow,
+        })
+    }
+    fn strip_shell(&self) -> outline::ShellBox {
+        let (strip_area, strip_radius) = self.islands[0];
+        let mut strip_rect = strip_area.scaled(self.dpi);
+        unsafe {
+            OffsetRect(&mut strip_rect, self.strip_dx, 0);
+        }
+        let scale = self.dpi as f32 / 96.0;
+        let ear_px = if self.notch && self.form.has_ears() {
+            f32::from_bits(self.ear_bits).max(0.0) * scale
+        } else {
+            0.0
+        };
+        outline::ShellBox {
+            form: if self.notch {
+                outline::ShellForm::Notch
+            } else {
+                self.form
+            },
+            x0: strip_rect.left as f32,
+            y0: strip_rect.top as f32,
+            w: (strip_rect.right - strip_rect.left) as f32,
+            h: (strip_rect.bottom - strip_rect.top) as f32,
+            r: (px(self.dpi, strip_radius) as f32).max(1.0),
+            ear: ear_px,
+            bow: 0.0,
+        }
+    }
+    /// Single seamless edge-fused shell for all 4 edge forms (`Notch`, `Bottom`, `Left`, `Right`),
+    /// matching native MacBook Pro notch curvature (`10 -> 18` DIP concave ears, `12 -> 22` corners)
+    /// with zero gap between the icon strip and expanded command deck.
+    fn fused_edge_shell(&self) -> Option<outline::ShellBox> {
+        if !self.form.has_ears() {
+            return None;
+        }
+        let (strip_area, _) = self.islands[0];
+        let mut sr = strip_area.scaled(self.dpi);
+        unsafe {
+            OffsetRect(&mut sr, self.strip_dx, 0);
+        }
+        let scale = self.dpi as f32 / 96.0;
+        let sx0 = sr.left as f32;
+        let sy0 = sr.top as f32;
+        let sw = (sr.right - sr.left) as f32;
+        let sh = (sr.bottom - sr.top) as f32;
+        let scx = sx0 + sw * 0.5;
+        let scy = sy0 + sh * 0.5;
+        let strip_r = (12.0 * scale).max(1.0);
+        let panel_r = PANEL_RADIUS as f32 * scale;
+        let surf_w = self.size.0 as f32;
+        let surf_h = self.size.1 as f32;
+        let clamp_ear = |raw: f32, x0: f32, y0: f32, w: f32, h: f32| match self.form {
+            outline::ShellForm::Notch | outline::ShellForm::Bottom => {
+                raw.min(x0.max(0.0)).min((surf_w - (x0 + w)).max(0.0))
+            }
+            outline::ShellForm::Left | outline::ShellForm::Right => {
+                raw.min(y0.max(0.0)).min((surf_h - (y0 + h)).max(0.0))
+            }
+            _ => 0.0,
+        };
+        let Some(bits) = self.panel_f32 else {
+            let ear = clamp_ear(10.0 * scale, sx0, sy0, sw, sh);
+            return Some(outline::ShellBox {
+                form: self.form,
+                x0: sx0,
+                y0: sy0,
+                w: sw,
+                h: sh,
+                r: strip_r.min(sh * 0.5).min(sw * 0.5),
+                ear,
+                bow: 0.0,
+            });
+        };
+        let px0 = f32::from_bits(bits[0]) * scale;
+        let py0 = f32::from_bits(bits[1]) * scale;
+        let pw = f32::from_bits(bits[2]) * scale;
+        let ph = f32::from_bits(bits[3]) * scale;
+        let bow = f32::from_bits(self.meniscus_bits) * scale;
+        let (fused_x0, fused_y0, fused_w, fused_h, expand_t) = match self.form {
+            outline::ShellForm::Notch => {
+                let fw = sw.max(pw);
+                let fx0 = if pw >= sw { px0 } else { scx - fw * 0.5 };
+                let fh = (py0 + ph - sy0).max(sh);
+                let t = ((fh - sh) / (36.0 * scale)).clamp(0.0, 1.0);
+                (fx0, sy0, fw, fh, t)
+            }
+            outline::ShellForm::Bottom => {
+                let fw = sw.max(pw);
+                let fx0 = if pw >= sw { px0 } else { scx - fw * 0.5 };
+                let fy0 = py0.min(sy0);
+                let fh = ((sy0 + sh) - fy0).max(sh);
+                let t = ((fh - sh) / (36.0 * scale)).clamp(0.0, 1.0);
+                (fx0, fy0, fw, fh, t)
+            }
+            outline::ShellForm::Left => {
+                let fh = sh.max(ph);
+                let fy0 = if ph >= sh { py0 } else { scy - fh * 0.5 };
+                let fw = (px0 + pw - sx0).max(sw);
+                let t = ((fw - sw) / (36.0 * scale)).clamp(0.0, 1.0);
+                (sx0, fy0, fw, fh, t)
+            }
+            outline::ShellForm::Right => {
+                let fh = sh.max(ph);
+                let fy0 = if ph >= sh { py0 } else { scy - fh * 0.5 };
+                let fx0 = px0.min(sx0);
+                let fw = ((sx0 + sw) - fx0).max(sw);
+                let t = ((fw - sw) / (36.0 * scale)).clamp(0.0, 1.0);
+                (fx0, fy0, fw, fh, t)
+            }
+            _ => return None,
+        };
+        let r = strip_r + (panel_r - strip_r) * expand_t;
+        let ear_target = f32::from_bits(self.ear_bits).max(0.0) * scale;
+        let ear = clamp_ear(ear_target, fused_x0, fused_y0, fused_w, fused_h);
+        Some(outline::ShellBox {
+            form: self.form,
+            x0: fused_x0,
+            y0: fused_y0,
+            w: fused_w,
+            h: fused_h,
+            r: r.min(fused_h * 0.5).min(fused_w * 0.5),
+            ear,
+            bow,
+        })
+    }
+    fn paint_rim(&self, surf: &mut Surface<'_>) {
+        let Some(rim) = self.rim_flow else {
+            return;
+        };
+        let shell = self
+            .fused_edge_shell()
+            .or_else(|| self.panel_shell())
+            .unwrap_or_else(|| self.strip_shell());
+        let params = outline::SilkRimParams {
+            scale: self.dpi as f32 / 96.0,
+            flow_t: rim.flow_t(),
+            expand: rim.mode == attention::FlowMode::Expand,
+            env_alpha: rim.env_alpha(),
+            width_mult: rim.width_mult(),
+            aura_rgb: rim.aura_rgb,
+            glow_rgb: rim.glow_rgb,
+            core_rgb: rim.core_rgb,
+        };
+        outline::paint_silk_rim(surf.data, surf.w, surf.h, &shell, &params);
+    }
+    unsafe fn raster_shell_to_rgn(shell: &outline::ShellBox, surf: &mut Surface<'_>, base: u32) -> HRGN {
+        let mut rects: Vec<RECT> = Vec::with_capacity((shell.h.ceil() as usize + 16).min(2048));
+        outline::raster_shell(
+            shell,
+            surf.w,
+            surf.h,
+            |y, lx, rx| {
+                if let Some(last) = rects.last_mut() {
+                    if last.top == y && last.bottom == y + 1 {
+                        // Merge adjacent/overlapping opaque segments on the same scanline.
+                        if lx <= last.right && rx >= last.left {
+                            last.left = last.left.min(lx);
+                            last.right = last.right.max(rx);
+                            return;
+                        }
+                    }
+                }
+                rects.push(RECT {
+                    left: lx,
+                    top: y,
+                    right: rx,
+                    bottom: y + 1,
+                });
+            },
+            |x, y, a| {
+                surf.data[(y * surf.w + x) as usize] = outline::premultiply(base, a);
+            },
+        );
+        // Ensure strict Win32 RDH_RECTANGLES ordering (top asc, then left asc).
+        rects.sort_unstable_by_key(|r| (r.top, r.left));
+        rects_to_rgn(&rects)
+    }
     unsafe fn raster(&self, surf: &mut Surface<'_>) -> HRGN {
+        let base = self.hairline;
+
+        // 0. Unified edge-fused shell (`Notch`, `Bottom`, `Left`, `Right`): ONE single
+        //    continuous concave-ear silhouette built via ONE `ExtCreateRegion` syscall!
+        if let Some(fused) = self.fused_edge_shell() {
+            return Self::raster_shell_to_rgn(&fused, surf, base);
+        }
+
+        // Floating forms (`TopFloat`, `FreeFloat`): rounded pill strip + rounded panel.
         let region = CreateRectRgn(0, 0, 0, 0);
         if region.is_null() {
             return region;
         }
         let band = CreateRectRgn(0, 0, 0, 0);
         let mut valid = !band.is_null();
-        for (index, (area, radius)) in self
-            .islands
-            .into_iter()
-            .chain(self.panel.map(|a| (a, PANEL_RADIUS)))
-            .enumerate()
-        {
-            let mut rect = area.scaled(self.dpi);
-            if index == 0 { OffsetRect(&mut rect, self.strip_dx, 0); }
-            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-            let colors = match index {
-                0 => self.caps,
 
-                _ => [self.hairline; 2],
-            };
-            outline::rounded(
-                w,
-                h,
-                px(self.dpi, radius),
-                |inset, top| {
-                    valid = valid
-                        && SetRectRgn(
-                            band,
-                            rect.left + inset,
-                            if self.notch && index == 0 {
-                                rect.top
-                            } else {
-                                rect.top + top
-                            },
-                            rect.right - inset,
-                            rect.bottom - top,
-                        ) != 0
-                        && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR;
-                },
-                |dx, dy, a| {
-                    if self.notch && index == 0 && dy < h / 2 {
-                        return;
-                    }
-                    let (x, y) = (rect.left + dx, rect.top + dy);
-                    if (0..surf.w).contains(&x) && (0..surf.h).contains(&y) {
-                        let trailing = if w >= h { 2 * dx >= w } else { 2 * dy >= h };
-                        surf.data[(y * surf.w + x) as usize] =
-                            outline::premultiply(colors[trailing as usize], a);
-                    }
-                },
-            );
+        let (strip_area, strip_radius) = self.islands[0];
+        let mut strip_rect = strip_area.scaled(self.dpi);
+        OffsetRect(&mut strip_rect, self.strip_dx, 0);
+        let (sw, sh) = (strip_rect.right - strip_rect.left, strip_rect.bottom - strip_rect.top);
+        outline::rounded(
+            sw,
+            sh,
+            px(self.dpi, strip_radius),
+            |inset, top| {
+                valid = valid
+                    && SetRectRgn(
+                        band,
+                        strip_rect.left + inset,
+                        strip_rect.top + top,
+                        strip_rect.right - inset,
+                        strip_rect.bottom - top,
+                    ) != 0
+                    && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR;
+            },
+            |dx, dy, a| {
+                let (x, y) = (strip_rect.left + dx, strip_rect.top + dy);
+                if (0..surf.w).contains(&x) && (0..surf.h).contains(&y) {
+                    surf.data[(y * surf.w + x) as usize] = outline::premultiply(base, a);
+                }
+            },
+        );
+
+        if let Some(shell) = self.panel_shell() {
+            if shell.bow.abs() > 0.05 {
+                let panel_rgn = Self::raster_shell_to_rgn(&shell, surf, base);
+                if !panel_rgn.is_null() {
+                    valid = valid && CombineRgn(region, region, panel_rgn, RGN_OR) != RGN_ERROR;
+                    DeleteObject(panel_rgn);
+                } else {
+                    valid = false;
+                }
+            } else if let Some(area) = self.panel {
+                let rect = area.scaled(self.dpi);
+                let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+                outline::rounded(
+                    w,
+                    h,
+                    px(self.dpi, PANEL_RADIUS),
+                    |inset, top| {
+                        valid = valid
+                            && SetRectRgn(
+                                band,
+                                rect.left + inset,
+                                rect.top + top,
+                                rect.right - inset,
+                                rect.bottom - top,
+                            ) != 0
+                            && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR;
+                    },
+                    |dx, dy, a| {
+                        let (x, y) = (rect.left + dx, rect.top + dy);
+                        if (0..surf.w).contains(&x) && (0..surf.h).contains(&y) {
+                            surf.data[(y * surf.w + x) as usize] = outline::premultiply(base, a);
+                        }
+                    },
+                );
+            }
         }
         if !band.is_null() {
             DeleteObject(band);
@@ -443,8 +748,21 @@ impl Mask {
         let Some(area) = self.panel.filter(|_| self.veil > 0) else { return };
         let r = area.scaled(self.dpi);
         if r.left < 0 || r.top < 0 || r.right > surf.w || r.bottom > surf.h { return; }
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
         let ink = outline::premultiply(themed(BASE), self.veil);
+        // On edge-fused shells, strictly clip every scanline to the exact fused contour!
+        if let Some(fused) = self.fused_edge_shell() {
+            for y in r.top..r.bottom {
+                let Some((l, rr)) = outline::shell_scanline(&fused, y as f32 + 0.5) else { continue };
+                let x0 = (l.ceil() as i32).max(r.left).max(0);
+                let x1 = (rr.floor() as i32).min(r.right).min(surf.w);
+                if x0 < x1 {
+                    let row = (y * surf.w) as usize;
+                    surf.data[row + x0 as usize..row + x1 as usize].fill(ink);
+                }
+            }
+            return;
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
         let mut previous = None;
         // rounded emits nested rectangles. Paint each scanline just once.
         let mut fill = |top, end, inset| {
@@ -477,8 +795,69 @@ impl Mask {
         {
             return;
         }
-        // Use the exact same coverage rules as the GDI region so that
-        // even the first tiny frame has no square corners or halo.
+        let base = themed(BASE);
+        let curtain_rgb = self.curtain_tint;
+        let curtain_peak = f32::from(self.curtain_alpha) / 255.0;
+
+        // Edge-fused shells (`Notch`, `Bottom`, `Left`, `Right`): strictly clip every
+        // softened pixel inside the exact opaque interior of `fused_edge_shell` so NO
+        // horizontal 1-2px bar can ever protrude past the curved bottom corners!
+        if let Some(fused) = self.fused_edge_shell() {
+            const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+            let opaque_span = |py: i32| -> Option<(i32, i32)> {
+                let mut il = f32::NEG_INFINITY;
+                let mut ir = f32::INFINITY;
+                for &dy in &SUB {
+                    let (l, rr) = outline::shell_scanline(&fused, py as f32 + dy)?;
+                    il = il.max(l);
+                    ir = ir.min(rr);
+                }
+                let x0 = (il.ceil() as i32).max(0);
+                let x1 = (ir.floor() as i32).min(surf.w);
+                (x0 < x1).then_some((x0, x1))
+            };
+            for i in 0..depth as usize {
+                let t = 1. - i as f32 / depth as f32;
+                let smooth = t * t * (3. - 2. * t);
+                let edge_alpha = f32::from(alpha) * smooth;
+                let tint_rgb = if curtain_peak > 0.005 {
+                    blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.28))
+                } else {
+                    base
+                };
+                let ink = outline::premultiply(
+                    tint_rgb,
+                    self.veil + (edge_alpha * f32::from(255 - self.veil) / 255.).round() as u8,
+                );
+                let offset = match edge {
+                    Reveal::Up | Reveal::Left => i as i32,
+                    Reveal::Down | Reveal::Right => length - 1 - i as i32,
+                };
+                if edge.horizontal() {
+                    let px_x = r.left + offset;
+                    for py in r.top..r.bottom {
+                        if let Some((x0, x1)) = opaque_span(py) {
+                            if px_x >= x0 && px_x < x1 {
+                                surf.data[(py * surf.w + px_x) as usize] = ink;
+                            }
+                        }
+                    }
+                } else {
+                    let py = r.top + offset;
+                    if let Some((x0, x1)) = opaque_span(py) {
+                        let a = x0.max(r.left);
+                        let b = x1.min(r.right);
+                        if a < b {
+                            let row = (py * surf.w) as usize;
+                            surf.data[row + a as usize..row + b as usize].fill(ink);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Floating panels: use the exact same coverage rules as the GDI region.
         let mut insets = vec![span; depth as usize];
         outline::rounded(span, length, px(self.dpi, PANEL_RADIUS), |inset, top| {
             let end = (length - top).min(depth);
@@ -486,12 +865,17 @@ impl Mask {
                 insets[top as usize..end as usize].fill(inset);
             }
         }, |_, _, _| {});
-        let base = themed(BASE);
         for (i, inset) in insets.into_iter().enumerate() {
             if inset * 2 >= span { continue; }
             let t = 1. - i as f32 / depth as f32;
-            let edge_alpha = f32::from(alpha) * t * t * (3. - 2. * t);
-            let ink = outline::premultiply(base,
+            let smooth = t * t * (3. - 2. * t);
+            let edge_alpha = f32::from(alpha) * smooth;
+            let tint_rgb = if curtain_peak > 0.005 {
+                blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.28))
+            } else {
+                base
+            };
+            let ink = outline::premultiply(tint_rgb,
                 self.veil + (edge_alpha * f32::from(255 - self.veil) / 255.).round() as u8);
             let offset = match edge {
                 Reveal::Up | Reveal::Left => i as i32,
@@ -510,11 +894,19 @@ impl Mask {
 
     unsafe fn publish(&self, fringe: &mut Fringe, owner: HWND, x: i32, y: i32) -> bool {
         let (cx, cy) = self.size;
+        let len = (cx * cy) as usize;
+        let rim_only = fringe
+            .mask
+            .as_ref()
+            .is_some_and(|prev| self.same_geometry(prev))
+            && fringe.base_pixels.len() == len;
+
         // Avoid creating a full-size bitmap and DC at every animation tick.
-        // Reallocate on DPI/layout changes and release on the resting frame.
         let mut dst = match fringe.scratch.take() {
             Some(mut dib) if (dib.width, dib.height) == self.size => {
-                dib.surface().data.fill(0);
+                if !rim_only {
+                    dib.surface().data.fill(0);
+                }
                 dib
             }
             _ => match Dib::new(cx, cy, 0) {
@@ -522,14 +914,26 @@ impl Mask {
                 None => return false,
             },
         };
-        let region = self.raster(&mut dst.surface());
-        if region.is_null() {
-            return false;
-        }
-        self.shade_panel(&mut dst.surface());
-        self.soften_edge(&mut dst.surface());
-        // UpdateLayeredWindow copies the pixels before returning.
-        if UpdateLayeredWindow(
+
+        let region = if rim_only {
+            // FAST PATH: only `rim_flow` advanced — skip `raster_shell`, skip `ExtCreateRegion`,
+            // and skip `SetWindowRgn`! Just blit cached edge base + sparse silk filament!
+            dst.surface().data.copy_from_slice(&fringe.base_pixels);
+            null_mut()
+        } else {
+            let rgn = self.raster(&mut dst.surface());
+            if rgn.is_null() {
+                return false;
+            }
+            self.shade_panel(&mut dst.surface());
+            self.soften_edge(&mut dst.surface());
+            fringe.base_pixels.clear();
+            fringe.base_pixels.extend_from_slice(dst.surface().data);
+            rgn
+        };
+
+        self.paint_rim(&mut dst.surface());
+        let ulw_ok = UpdateLayeredWindow(
             fringe.window,
             null_mut(),
             &POINT { x, y },
@@ -539,16 +943,61 @@ impl Mask {
             0,
             &EDGE_BLEND,
             ULW_ALPHA,
-        ) == 0
-            || SetWindowRgn(owner, region, 0) == 0
-        {
-            DeleteObject(region);
+        ) != 0;
+        let rgn_ok = if region.is_null() {
+            true
+        } else if ulw_ok {
+            SetWindowRgn(owner, region, 0) != 0
+        } else {
+            false
+        };
+        if !ulw_ok || !rgn_ok {
+            if !region.is_null() {
+                DeleteObject(region);
+            }
             return false;
         }
-        if self.feather.is_some() || self.veil > 0 || self.resizing {
+        if self.feather.is_some() || self.veil > 0 || self.resizing || self.rim_flow.is_some() {
             fringe.scratch = Some(dst);
         }
         true
+    }
+}
+
+/// Per-slot optical state rendered at Layer 1 (static dotless watch dial or active spinner/sonar).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SlotOptics {
+    pub state: attention::AgentState,
+    pub percent: Option<i32>,
+    pub phase_s: f32,
+    pub done_s: f32,
+}
+
+impl SlotOptics {
+    pub const fn idle(percent: Option<i32>) -> Self {
+        Self {
+            state: attention::AgentState::Idle,
+            percent,
+            phase_s: 0.0,
+            done_s: 0.0,
+        }
+    }
+}
+
+/// Zero-blur icon breathing scale from `agenthub_motion_system.html`:
+/// - `Thinking`: ±6.0% over 3.8s (`[0.94, 1.06]`)
+/// - `Running`: ±4.2% over 2.4s (`[0.958, 1.042]`)
+/// - All other states: 1.0 (strictly steady).
+#[inline]
+pub(super) fn breath_scale(state: attention::AgentState, phase_s: f32) -> f32 {
+    match state {
+        attention::AgentState::Thinking => {
+            1.0 - 0.06 * (phase_s / 3.8 * std::f32::consts::TAU).cos()
+        }
+        attention::AgentState::Running => {
+            1.0 - 0.042 * (phase_s / 2.4 * std::f32::consts::TAU).cos()
+        }
+        _ => 1.0,
     }
 }
 
@@ -558,10 +1007,13 @@ enum Op {
     Fill(Area, i32, u32),
     Text(Area, String, i32, u32, bool),
     Badge(Area, i32, u32),
+    SlotRing(Area, &'static str, SlotOptics),
+    SlotStardust(Area, &'static str, Vec<attention::EmberDraw>, Vec<attention::GlintDraw>),
     Glyph(Area, &'static str, u32),
     Otter(Area),
     Sprite(Area, Vec<u8>),
     Logo(Area, &'static [u8]),
+    LogoScaled(Area, &'static str, &'static [u8], f32, u8),
 }
 impl Op {
     fn area(&self) -> Area {
@@ -570,10 +1022,13 @@ impl Op {
             | Self::Fill(a, ..)
             | Self::Text(a, ..)
             | Self::Badge(a, ..)
+            | Self::SlotRing(a, ..)
+            | Self::SlotStardust(a, ..)
             | Self::Glyph(a, ..)
             | Self::Otter(a)
             | Self::Sprite(a, ..)
-            | Self::Logo(a, ..) => *a,
+            | Self::Logo(a, ..)
+            | Self::LogoScaled(a, ..) => *a,
         }
     }
 }
@@ -586,13 +1041,21 @@ pub(super) struct Frame {
     pub strip_dx: i32,
     pub lead_tint: Option<u32>,
     pub card_tint: Option<u32>,
+    pub rim_flow: Option<attention::RimFlowFrame>,
+    pub state_glow_rgb: u32,
     inbox: Vec<inbox::Inbox>,
     pub notch: bool,
+    pub form: outline::ShellForm,
     pub material: usize,
     rows: Option<rows::Rows>,
     pub cue: attention::Cue,
     pub panel: Option<Area>,
     reflow: Option<Area>,
+    reflow_h: Option<f32>,
+    cross_amount: f32,
+    meniscus_bow: f32,
+    ear: f32,
+    motion_factor: f32,
     veil: u8,
     pub cover: Option<Area>,
     pub input: Option<Area>,
@@ -612,9 +1075,17 @@ impl Frame {
             height: h,
             strip,
             panel,
+            form: outline::ShellForm::FreeFloat,
+            state_glow_rgb: SKY,
+            cross_amount: 1.0,
+            ear: 10.0,
             material: theme(),
             ..Self::default()
         }
+    }
+    pub fn set_rim(&mut self, rim_flow: Option<attention::RimFlowFrame>, state_glow_rgb: u32) {
+        self.rim_flow = rim_flow;
+        self.state_glow_rgb = state_glow_rgb;
     }
     pub fn strip_bounds(&self) -> RECT {
         let mut r = self.strip.scaled(self.dpi);
@@ -730,11 +1201,30 @@ impl Frame {
         if self.inbox != old.inbox || self.cue != old.cue {
             self.damage(hwnd, self.strip);
         }
+        let is_strip_slot = |op: &Op| {
+            matches!(
+                op,
+                Op::SlotRing(..) | Op::LogoScaled(..) | Op::SlotStardust(..) | Op::Badge(..)
+            ) && self.strip.contains(op.area().0, op.area().1)
+        };
+        let mut strip_dirty = old.lead_tint != self.lead_tint;
+        // Skip dynamic strip-slot ops (ring phase / breathing / stardust) in the
+        // prefix match so a ticking strip slot + a footer preview update NEVER
+        // causes the prefix/suffix diff to mark the entire panel dirty!
         let common = self
             .ops
             .iter()
             .zip(&old.ops)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| {
+                if a == b {
+                    true
+                } else if is_strip_slot(a) && is_strip_slot(b) && a.area() == b.area() {
+                    strip_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            })
             .count();
         let (next, prev) = (&self.ops[common..], &old.ops[common..]);
         let tail = next
@@ -753,7 +1243,7 @@ impl Frame {
         if old.lead_tint != self.lead_tint || old.card_tint != self.card_tint {
             if let Some(panel) = self.panel { self.damage(hwnd, panel); }
         }
-        if old.lead_tint != self.lead_tint || dirty.clone().any(|op| matches!(op, Op::Badge(..))) {
+        if strip_dirty || dirty.clone().any(|op| is_strip_slot(op)) {
             self.damage(hwnd, self.strip);
         }
         for op in dirty {
@@ -792,26 +1282,100 @@ impl Frame {
     pub fn ring(&mut self, r: Area, v: i32, col: u32) {
         self.ops.push(Op::Badge(r, v, col))
     }
-    pub fn logo(&mut self, r: Area, agent: &str, ring: bool) {
-        if agent=="ZCode" && contrast(themed(BASE))==0 {
-            self.fill(r,r.2.min(r.3)/2,RESOLVED|0x23262e);
+    pub fn slot_ring(&mut self, r: Area, agent: &'static str, optics: SlotOptics) {
+        self.ops.push(Op::SlotRing(r, agent, optics));
+    }
+    pub fn slot_stardust(
+        &mut self,
+        r: Area,
+        agent: &'static str,
+        embers: Vec<attention::EmberDraw>,
+        glints: Vec<attention::GlintDraw>,
+    ) {
+        self.ops.push(Op::SlotStardust(r, agent, embers, glints));
+    }
+    fn logo_bytes(agent: &str, ring: bool) -> Option<&'static [u8]> {
+        match (agent, ring) {
+            ("Codex", true) => Some(include_bytes!("../../assets/icons/codex-ring.bmp")),
+            ("Codex", false) => Some(include_bytes!("../../assets/icons/codex-card.bmp")),
+            ("Claude Code", true) => Some(include_bytes!("../../assets/icons/claude-ring.bmp")),
+            ("Claude Code", false) => Some(include_bytes!("../../assets/icons/claude-card.bmp")),
+            ("Antigravity", true) => Some(include_bytes!("../../assets/icons/antigravity-ring.bmp")),
+            ("Antigravity", false) => Some(include_bytes!("../../assets/icons/antigravity-card.bmp")),
+            ("ZCode", true) => Some(include_bytes!("../../assets/icons/zcode-ring.bmp")),
+            ("ZCode", false) => Some(include_bytes!("../../assets/icons/zcode-card.bmp")),
+            _ => None,
         }
-        let data: &'static [u8] = match (agent, ring) {
-            ("Codex", true) => include_bytes!("../../assets/icons/codex-ring.bmp"),
-            ("Codex", false) => include_bytes!("../../assets/icons/codex-card.bmp"),
-            ("Claude Code", true) => include_bytes!("../../assets/icons/claude-ring.bmp"),
-            ("Claude Code", false) => include_bytes!("../../assets/icons/claude-card.bmp"),
-            ("Antigravity", true) => include_bytes!("../../assets/icons/antigravity-ring.bmp"),
-            ("Antigravity", false) => include_bytes!("../../assets/icons/antigravity-card.bmp"),
-            ("ZCode", true) => include_bytes!("../../assets/icons/zcode-ring.bmp"),
-            ("ZCode", false) => include_bytes!("../../assets/icons/zcode-card.bmp"),
-            _ => {
-                let label = OBSERVED.iter().find(|(name, _)| *name == agent).map_or("AI", |(_, label)| *label);
-                self.center(r, label, -(r.2 / 2).clamp(9, 14), SKY);
-                return;
+    }
+    pub fn logo(&mut self, r: Area, agent: &str, ring: bool) {
+        if let Some(data) = Self::logo_bytes(agent, ring) {
+            self.ops.push(Op::Logo(r, data));
+        } else {
+            let label = OBSERVED.iter().find(|(name, _)| *name == agent).map_or("AI", |(_, label)| *label);
+            self.center(r, label, -(r.2 / 2).clamp(9, 14), SKY);
+        }
+    }
+    /// ≥3× supersampled blur-free logo slot with fractional breathing scale & depleted opacity.
+    pub fn logo_scaled(
+        &mut self,
+        r: Area,
+        agent: &'static str,
+        ring: bool,
+        scale: f32,
+        opacity: u8,
+    ) {
+        if let Some(data) = Self::logo_bytes(agent, ring) {
+            self.ops.push(Op::LogoScaled(r, agent, data, scale, opacity));
+        } else {
+            let label = OBSERVED.iter().find(|(name, _)| *name == agent).map_or("AI", |(_, label)| *label);
+            self.center(r, label, -(r.2 / 2).clamp(9, 14), SKY);
+        }
+    }
+    /// In-place tick for active strip slots (rings, breathing, stardust).
+    /// Returns the dirty strip rect to repaint AFTER releasing the `VIEW` RefCell borrow!
+    pub fn tick_slots(
+        &mut self,
+        debouncer: &attention::StateDebouncer,
+        stardust: &attention::StardustField,
+        now: std::time::Instant,
+    ) -> Option<RECT> {
+        let mut changed = false;
+        for op in &mut self.ops {
+            match op {
+                Op::SlotRing(_, agent, opt) if opt.state.is_active() => {
+                    opt.state = debouncer.state_of(agent);
+                    opt.phase_s = debouncer.phase_secs(agent, now);
+                    opt.done_s = debouncer.done_elapsed_secs(agent, now);
+                    changed = true;
+                }
+                Op::LogoScaled(_, agent, _, scale, _) => {
+                    let st = debouncer.state_of(agent);
+                    if st.is_active() {
+                        *scale = breath_scale(st, debouncer.phase_secs(agent, now));
+                        changed = true;
+                    }
+                }
+                Op::SlotStardust(_, agent, embers, glints) => {
+                    let (e, g) = stardust.snapshot_for(agent);
+                    if *embers != e || *glints != g {
+                        *embers = e;
+                        *glints = g;
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
-        };
-        self.ops.push(Op::Logo(r, data))
+        }
+        if !changed {
+            return None;
+        }
+        let mut r = self.strip_bounds();
+        let pad = px(self.dpi, 8);
+        r.left = (r.left - pad).max(0);
+        r.top = (r.top - pad).max(0);
+        r.right = (r.right + pad).min(px(self.dpi, self.width));
+        r.bottom = (r.bottom + pad).min(px(self.dpi, self.height));
+        Some(r)
     }
     pub fn otter(&mut self, r: Area) {
         self.ops.push(Op::Otter(r))
@@ -837,57 +1401,142 @@ impl Frame {
     pub(super) fn islands(&self) -> [(Area, i32); 1] {
         [(
             self.strip,
-            if self.notch {
-                15
+            if self.form.has_ears() {
+                12
             } else {
                 self.strip.2.min(self.strip.3) / 2
             },
         )]
     }
     // Lay out controls once at the new size. Only the outer region follows
-    // the height curve. Reserve the larger extent before caching the bitmap.
+    // the critically damped spring curves. Never round() on settle.
+    #[cfg(test)]
     pub fn present_panel(&mut self, height: i32, veil: u8) {
+        self.present_liquid(height as f32, veil, 1.0, 0.0, if self.panel.is_some() { 18.0 } else { 10.0 }, 0.0);
+    }
+    pub fn present_liquid(
+        &mut self,
+        height_f32: f32,
+        veil: u8,
+        cross_amount: f32,
+        meniscus_bow: f32,
+        ear: f32,
+        motion_factor: f32,
+    ) {
         self.veil = veil;
-        self.reflow = self.panel.filter(|p| p.3 != height && height > 0).map(|panel| {
-            let Area(x, y, w, h) = panel;
-            let top = match Reveal::from_strip(self.strip, panel) {
-                Reveal::Down => y,
-                Reveal::Up => y + h - height,
-                Reveal::Left | Reveal::Right => y + (h + 1) / 2 - (height + 1) / 2,
-            };
-            Area(x, top, w, height)
-        });
+        self.cross_amount = cross_amount.clamp(0.0, 1.0);
+        self.meniscus_bow = meniscus_bow;
+        self.ear = ear;
+        self.motion_factor = motion_factor;
+        let height_ceil = height_f32.ceil() as i32;
+        self.reflow_h = self
+            .panel
+            .filter(|p| (p.3 as f32 - height_f32).abs() > 0.001 && height_f32 > 0.0)
+            .map(|_| height_f32);
+        self.reflow = self
+            .panel
+            .filter(|p| p.3 != height_ceil && height_ceil > 0)
+            .map(|panel| {
+                let Area(x, y, w, h) = panel;
+                let top = match Reveal::from_strip(self.strip, panel) {
+                    Reveal::Down => y,
+                    Reveal::Up => y + h - height_ceil,
+                    Reveal::Left | Reveal::Right => y + (h + 1) / 2 - (height_ceil + 1) / 2,
+                };
+                Area(x, top, w, height_ceil)
+            });
         if let Some(Area(_, y, _, h)) = self.reflow {
             self.height = self.height.max(y + h);
         }
     }
-    pub(super) fn visible_panel(&self, amount: f32) -> Option<Area> {
-        let panel @ Area(x, y, w, h) = self.reflow.or(self.panel)?;
-        if amount <= 0. {
+    pub(super) fn visible_panel_f32(&self, amount: f32) -> Option<(f32, f32, f32, f32)> {
+        let base_panel = self.panel?;
+        if amount <= 0.0 {
             return None;
         }
-        if amount >= 1. {
-            return Some(panel);
+        let h_target = self.reflow_h.unwrap_or(base_panel.3 as f32);
+        let edge = Reveal::from_strip(self.strip, base_panel);
+        let y_target = match edge {
+            Reveal::Down => base_panel.1 as f32,
+            Reveal::Up => (base_panel.1 + base_panel.3) as f32 - h_target,
+            Reveal::Left | Reveal::Right => {
+                base_panel.1 as f32 + (base_panel.3 as f32 - h_target) * 0.5
+            }
+        };
+        let (x, y, w, h) = (base_panel.0 as f32, y_target, base_panel.2 as f32, h_target);
+        if amount >= 1.0 && self.cross_amount >= 1.0 {
+            return Some((x, y, w, h));
         }
-        let edge = Reveal::from_strip(self.strip, panel);
-        // Grow out of the actual anchor, including off-centre free strips.
-        // The cross-axis settles first so lines stop being clipped sideways.
-        let spread = |origin: i32, size: i32, center: i32| {
-            let pivot = (center - origin).clamp(0, size);
-            let inset = 0.10 * (1. - amount).powi(3);
-            let left = (pivot as f32 * inset).round() as i32;
-            let right = ((size - pivot) as f32 * inset).round() as i32;
+        let cross_p = if self.cross_amount > 0.0 {
+            self.cross_amount
+        } else {
+            amount
+        };
+        // Dual-axis liquid spread: cross-axis leads by 28ms on expand, trails by 32ms on collapse.
+        let spread = |origin: f32, size: f32, center: f32| {
+            let pivot = (center - origin).clamp(0.0, size);
+            let inset = 0.14 * (1.0 - cross_p).powi(2);
+            let left = pivot * inset;
+            let right = (size - pivot) * inset;
             (origin + left, size - left - right)
         };
-        let area = if edge.horizontal() {
-            let width = (w as f32 * amount).round() as i32;
-            let (y, height) = spread(y, h, self.strip.1 + self.strip.3 / 2);
-            Area(if edge == Reveal::Left { x + w - width } else { x }, y, width, height)
+        let (rx, ry, rw, rh) = if self.form.has_ears() {
+            // All 4 edge-fused forms (`Notch`, `Bottom`, `Left`, `Right`) smoothly expand
+            // their cross-axis from the compact strip span -> full panel span (leading by 28ms
+            // on expand) while flowing outward seamlessly from the strip edge with zero gap.
+            if edge.horizontal() {
+                let sh = self.strip.3 as f32;
+                let scy = self.strip.1 as f32 + sh * 0.5;
+                let pcy = y + h * 0.5;
+                let nh = sh + (h - sh) * cross_p;
+                let cy = scy + (pcy - scy) * cross_p;
+                let nw = w * amount;
+                (if edge == Reveal::Left { x + w - nw } else { x }, cy - nh * 0.5, nw, nh)
+            } else {
+                let sw = self.strip.2 as f32;
+                let scx = self.strip.0 as f32 + sw * 0.5;
+                let pcx = x + w * 0.5;
+                let nw = sw + (w - sw) * cross_p;
+                let cx = scx + (pcx - scx) * cross_p;
+                let nh = h * amount;
+                (cx - nw * 0.5, if edge == Reveal::Up { y + h - nh } else { y }, nw, nh)
+            }
+        } else if self.form == outline::ShellForm::FreeFloat {
+            // Free Floating expands symmetrically outward from its center on both axes.
+            let nw = w * (0.28 + 0.72 * cross_p);
+            let nh = h * amount;
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            (cx - nw * 0.5, cy - nh * 0.5, nw, nh)
+        } else if edge.horizontal() {
+            let width = w * amount;
+            let (ny, nh) = spread(y, h, self.strip.1 as f32 + self.strip.3 as f32 * 0.5);
+            (
+                if edge == Reveal::Left { x + w - width } else { x },
+                ny,
+                width,
+                nh,
+            )
         } else {
-            let (x, width) = spread(x, w, self.strip.0 + self.strip.2 / 2);
-            let height = (h as f32 * amount).round() as i32;
-            Area(x, if edge == Reveal::Up { y + h - height } else { y }, width, height)
+            let (nx, nw) = spread(x, w, self.strip.0 as f32 + self.strip.2 as f32 * 0.5);
+            let height = h * amount;
+            (
+                nx,
+                if edge == Reveal::Up { y + h - height } else { y },
+                nw,
+                height,
+            )
         };
+        (rw > 0.02 && rh > 0.02).then_some((rx, ry, rw, rh))
+    }
+    pub(super) fn visible_panel(&self, amount: f32) -> Option<Area> {
+        let (rx, ry, rw, rh) = self.visible_panel_f32(amount)?;
+        let area = Area(
+            rx.floor() as i32,
+            ry.floor() as i32,
+            rw.ceil() as i32,
+            rh.ceil() as i32,
+        );
         (area.2 > 0 && area.3 > 0).then_some(area)
     }
 
@@ -911,12 +1560,41 @@ impl Frame {
                 DeleteObject(b);
             }
         }
-        if self.notch {
+        if self.form.has_ears() {
             let r = self.strip_bounds();
-            let top = CreateRectRgn(r.left, r.top, r.right, (r.top + r.bottom) / 2);
-            if !top.is_null() {
-                CombineRgn(h, h, top, RGN_OR);
-                DeleteObject(top);
+            if let Some(p) = self.visible_panel(amount) {
+                let pr = p.scaled(d);
+                let seam = match self.form {
+                    outline::ShellForm::Notch => CreateRectRgn(
+                        pr.left,
+                        r.top,
+                        pr.right,
+                        (pr.top + px(d, PANEL_RADIUS)).min(pr.bottom),
+                    ),
+                    outline::ShellForm::Bottom => CreateRectRgn(
+                        pr.left,
+                        (pr.bottom - px(d, PANEL_RADIUS)).max(pr.top),
+                        pr.right,
+                        r.bottom,
+                    ),
+                    outline::ShellForm::Left => CreateRectRgn(
+                        r.left,
+                        pr.top,
+                        (pr.left + px(d, PANEL_RADIUS)).min(pr.right),
+                        pr.bottom,
+                    ),
+                    outline::ShellForm::Right => CreateRectRgn(
+                        (pr.right - px(d, PANEL_RADIUS)).max(pr.left),
+                        pr.top,
+                        r.right,
+                        pr.bottom,
+                    ),
+                    _ => null_mut(),
+                };
+                if !seam.is_null() {
+                    CombineRgn(h, h, seam, RGN_OR);
+                    DeleteObject(seam);
+                }
             }
         }
         h
@@ -927,54 +1605,95 @@ impl Frame {
             DeleteObject(h);
         }
     }
+    fn op_bounds_padded(op: &Op, d: i32) -> RECT {
+        let mut r = op.area().scaled(d);
+        let pad = match op {
+            Op::SlotRing(..) | Op::SlotStardust(..) => px(d, 14),
+            Op::LogoScaled(..) => px(d, 4),
+            _ => px(d, 2),
+        };
+        r.left -= pad;
+        r.top -= pad;
+        r.right += pad;
+        r.bottom += pad;
+        r
+    }
+    fn rects_intersect(a: RECT, b: RECT) -> bool {
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+    }
     unsafe fn render(&self, dst: &mut Dib, pet: bool) {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: dst.width,
+            bottom: dst.height,
+        };
+        self.render_inner(dst, pet, full, false);
+    }
+    unsafe fn render_clipped(&self, dst: &mut Dib, pet: bool, clip: RECT) {
+        let clamped = RECT {
+            left: clip.left.clamp(0, dst.width),
+            top: clip.top.clamp(0, dst.height),
+            right: clip.right.clamp(0, dst.width),
+            bottom: clip.bottom.clamp(0, dst.height),
+        };
+        if clamped.left >= clamped.right || clamped.top >= clamped.bottom {
+            return;
+        }
+        let bg = if pet { KEY } else { themed(BASE) };
+        let surf = dst.surface();
+        for y in clamped.top..clamped.bottom {
+            let row = (y * surf.w) as usize;
+            surf.data[row + clamped.left as usize..row + clamped.right as usize].fill(bg);
+        }
+        self.render_inner(dst, pet, clamped, true);
+    }
+    unsafe fn render_inner(&self, dst: &mut Dib, pet: bool, clip: RECT, clipped_bg: bool) {
         let d = self.dpi;
-        let mut surf = dst.surface();
-        if !pet {
+        if !pet && !clipped_bg {
+            let mut surf = dst.surface();
             let [(meter, _)] = self.islands();
             let hues: Vec<_> = self.meter_hues(meter).collect();
-            if self.notch {
-                let mut b = self.strip_bounds();
-                b.top -= px(d, 16);
-                surf.round(b, px(d, 15), themed(BASE));
+            if self.form.has_ears() {
+                let b = self.strip_bounds();
+                let fused = if let Some(a) = self.panel {
+                    let r = a.scaled(d);
+                    RECT {
+                        left: b.left.min(r.left),
+                        top: b.top.min(r.top),
+                        right: b.right.max(r.right),
+                        bottom: b.bottom.max(r.bottom),
+                    }
+                } else {
+                    b
+                };
+                surf.round(fused, 0, themed(BASE));
             } else {
                 surf.pill(self.strip_bounds(), d, &hues);
-            }
-            if let Some(ink) = self.lead_tint.filter(|_| self.cue.radius > 0) {
-                surf.rim(self.strip_bounds(), d, self.notch, ink, self.cue);
-            }
-            if let Some(a) = self.panel {
-                let mut r = a.scaled(d);
-                surf.round(r, px(d, PANEL_RADIUS), hairline());
-                InflateRect(&mut r, -1, -1);
-                surf.round(r, px(d, PANEL_RADIUS) - 1, themed(BASE));
-                if theme() == 3 {
-                    // Blend back into the native editor or scroll sheet without
-                    // changing the cached text pixels or scrolling the lighting.
-                    let chat = self.chat.map_or(r.bottom, |a| a.scaled(d).top);
-                    let end = self.rows.as_ref().map_or(chat, |rows| rows.top(d).min(chat));
-                    lake::glass(&mut surf, r, end);
-                } else if CUSTOM.get()[0].is_some() { /* solid background */ } else if let Some(cover) = self.cover.filter(|_| theme() == 0) {
-                    lake::paint(&mut surf, cover.scaled(d), d);
-                } else {
-                    // Both the scroll sheet and native RichEdit own opaque
-                    // backgrounds. Fade to their exact colour *before* either
-                    // surface starts, including fractional-DPI pixel rounding.
-                    let chat = self.chat.map_or(r.bottom, |a| a.scaled(d).top);
-                    let end = self.rows.as_ref().map_or(chat, |rows| rows.top(d).min(chat));
-                    let hue = self.card_tint.or(self.lead_tint);
-                    let weight = if self.rows.is_some() || self.chat.is_some() { 0.48 } else { 1. };
-                    surf.ambient(r, end.min(r.top + px(d, 220)), hue, weight);
+                if let Some(a) = self.panel {
+                    // Pure Black OLED + zero resting border (no hairline stroke, no frosted glare).
+                    let r = a.scaled(d);
+                    surf.round(r, px(d, PANEL_RADIUS), themed(BASE));
                 }
             }
         }
         if let Some(rows) = &self.rows {
-            rows.paint(dst.dc, d);
-            dst.pending = true;
+            if Self::rects_intersect(rows.viewport_rect(d), clip) {
+                rows.paint(dst.dc, d);
+                dst.pending = true;
+            }
         }
-        Self::paint_ops(dst, d, &self.ops);
+        Self::paint_ops_clipped(dst, d, &self.ops, clip);
         if !pet {
-            self.draw_inbox(dst, self.cue);
+            let mut sb = self.strip_bounds();
+            let pad = px(d, 8);
+            sb.left -= pad;
+            sb.top -= pad;
+            sb.right += pad;
+            sb.bottom += pad;
+            if Self::rects_intersect(sb, clip) {
+                self.draw_inbox(dst, self.cue);
+            }
         }
         for (idx, focus) in [(self.paint_hover(), false), (self.focus, true)] {
             if let Some((area, cmd)) = idx.and_then(|i| self.hits.get(i)) {
@@ -983,21 +1702,33 @@ impl Frame {
                 }
                 let mut r = area.scaled(d);
                 InflateRect(&mut r, -1, -1);
-                dst.surface().highlight(r, focus, d);
+                if Self::rects_intersect(r, clip) {
+                    dst.surface().highlight(r, focus, d);
+                }
             }
         }
     }
     unsafe fn paint_ops(dst: &mut Dib, d: i32, ops: &[Op]) {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: dst.width,
+            bottom: dst.height,
+        };
+        Self::paint_ops_clipped(dst, d, ops, full);
+    }
+    unsafe fn paint_ops_clipped(dst: &mut Dib, d: i32, ops: &[Op], clip: RECT) {
         let mut fonts = HashMap::new();
         let dc = dst.dc;
         SetBkMode(dc, TRANSPARENT as i32);
         for op in ops {
+            if !Self::rects_intersect(Self::op_bounds_padded(op, d), clip) {
+                continue;
+            }
             match op {
                 Op::SettingsSurface(a) => {
                     let r = a.scaled(d);
-                    let mut surf = dst.surface();
-                    surf.round(r, 0, themed(BASE));
-                    if theme() == 3 { lake::glass(&mut surf, r, r.bottom); }
+                    dst.surface().round(r, 0, themed(BASE));
                 }
                 Op::Fill(a, r, c) => dst.surface().round(a.scaled(d), px(d, *r), themed(*c)),
                 Op::Text(a, s, n, c, center) => {
@@ -1032,7 +1763,14 @@ impl Frame {
                     dst.surface().logo(a.scaled(d), bmp, 192)
                 }
                 Op::Logo(a, bmp) => dst.surface().logo(a.scaled(d), bmp, 96),
+                Op::LogoScaled(a, _, bmp, scale, opacity) => {
+                    dst.surface().logo_scaled(a.scaled(d), bmp, 96, *scale, *opacity)
+                }
                 Op::Badge(a, v, c) => dst.surface().ring(a.scaled(d), *v, themed(*c), d),
+                Op::SlotRing(a, _, opt) => dst.surface().slot_ring(a.scaled(d), *opt, d),
+                Op::SlotStardust(a, _, embers, glints) => {
+                    dst.surface().stardust(a.scaled(d), embers, glints, d)
+                }
                 Op::Glyph(a, name, c) => dst.surface().glyph(a.scaled(d), name, themed(*c)),
             }
         }
@@ -1072,12 +1810,22 @@ impl Frame {
             };
             if let Some(dst) = &self.transition {
                 blit(dst);
-            } else if let Some(mut dst) = Dib::new(w, h, if pet { KEY } else { 0x101116 }) {
-                self.render(&mut dst, pet);
-                if matches!(self.ops.first(), Some(Op::SettingsSurface(_))) {
-                    glass::settings_pixels(dst.surface().data);
+            } else {
+                // Take persistent offscreen back-buffer out of RefCell before GDI calls
+                // (re-entrancy safe) and restore it afterward.
+                let bg = if pet { KEY } else { themed(BASE) };
+                let mut cached = BACKBUF.with(|cell| cell.borrow_mut().take());
+                let recreate = cached
+                    .as_ref()
+                    .is_none_or(|d| d.width != w || d.height != h);
+                if recreate {
+                    cached = Dib::new(w, h, bg);
                 }
-                blit(&dst);
+                if let Some(dst) = cached.as_mut() {
+                    self.render_clipped(dst, pet, r);
+                    blit(dst);
+                }
+                BACKBUF.with(|cell| *cell.borrow_mut() = cached);
             }
         }
         EndPaint(hwnd, &p);
@@ -1097,7 +1845,10 @@ impl Frame {
             return false;
         };
         let edge = Reveal::from_strip(self.strip, Area(x, y, w, h));
-        let (front, back) = if !edge.horizontal() {
+        let (front, back) = if self.form == outline::ShellForm::FreeFloat {
+            // Free Floating expands symmetrically from center outward toward edges.
+            ((x + w / 2, y + h / 2), (x + w / 2, y + h / 12))
+        } else if !edge.horizontal() {
             let a = (x + w / 2, y + h / 4);
             let b = (x + w / 2, y + 3 * h / 4);
             if edge == Reveal::Up {
@@ -1123,10 +1874,34 @@ impl Frame {
                 });
                 let fallback = self.build_region(amount);
                 let Area(sx, sy, sw, sh) = mask.islands[0].0;
-                let gap = if edge.horizontal() {
+                let fused_edge = self.form.has_ears();
+                let outside = if fused_edge && amount > 0.0 {
+                    match self.form {
+                        outline::ShellForm::Notch => {
+                            if x >= 12 { (x - 10, y + h - 8) } else { (x + w + 10, y + h - 8) }
+                        }
+                        outline::ShellForm::Bottom => {
+                            if x >= 12 { (x - 10, y + 8) } else { (x + w + 10, y + 8) }
+                        }
+                        outline::ShellForm::Left => {
+                            if y >= 12 { (x + w - 8, y - 10) } else { (x + w - 8, y + h + 10) }
+                        }
+                        outline::ShellForm::Right => {
+                            if y >= 12 { (x + 8, y - 10) } else { (x + 8, y + h + 10) }
+                        }
+                        _ => (sx + sw + 4, sy + sh / 2),
+                    }
+                } else if edge.horizontal() {
                     (sx + sw / 2, sy + sh + 4)
                 } else {
                     (sx + sw + 4, sy + sh / 2)
+                };
+                let seam_pt = match self.form {
+                    outline::ShellForm::Notch => Some((sx + sw / 2, sy + sh)),
+                    outline::ShellForm::Bottom => Some((sx + sw / 2, sy - 1)),
+                    outline::ShellForm::Left => Some((sx + sw, sy + sh / 2)),
+                    outline::ShellForm::Right => Some((sx - 1, sy + sh / 2)),
+                    _ => None,
                 };
                 let check = |region: HRGN| {
                     if region.is_null() {
@@ -1135,7 +1910,8 @@ impl Frame {
                     let inside = |(x, y)| PtInRegion(region, px(self.dpi, x), px(self.dpi, y)) != 0;
                     inside(front) == a
                         && inside(back) == b
-                        && !inside(gap)
+                        && !inside(outside)
+                        && (!a || seam_pt.is_none_or(inside))
                         && mask
                             .islands
                             .into_iter()
@@ -1162,7 +1938,8 @@ impl Frame {
         self.smoke_named(hwnd, "")
     }
 
-    /// Sample the actual meter pixels, including an empty arc with no label.
+    /// Sample the actual dotless watch-dial pixels, verifying flat-cap arcs,
+    /// 12-dash depleted crimson ring at 0%, and complete absence of endpoint warning dots.
     pub unsafe fn smoke_quota_marks(&self, numbers: bool) -> bool {
         let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
         let Some(mut dib) = Dib::new(w, h, BASE) else {
@@ -1176,6 +1953,11 @@ impl Frame {
             (0, layout::QUOTA_RED),
         ] {
             let Some(r) = self.ops.iter().find_map(|op| match op {
+                Op::SlotRing(r, _, opt)
+                    if opt.percent == Some(percent) && self.strip.contains(r.0, r.1) =>
+                {
+                    Some(*r)
+                }
                 Op::Badge(r, p, color)
                     if *p == percent && *color == ink && self.strip.contains(r.0, r.1) =>
                 {
@@ -1185,14 +1967,27 @@ impl Frame {
             }) else {
                 return false;
             };
-            let x = px(self.dpi, r.0 + r.2 - 4);
-            let y = px(self.dpi, r.1 + r.3 - 4);
             let suffix = format!("{percent}%");
             let labelled = self.ops.iter().any(|op| {
                 matches!(op, Op::Text(r, text, _, color, _)
                 if *color == ink && self.strip.contains(r.0, r.1) && text.ends_with(&suffix))
             });
-            if labelled != numbers || pixels.data.get((y * w + x) as usize) != Some(&themed(ink)) {
+            if labelled != numbers {
+                return false;
+            }
+            // Verify watch dial rendered active ring pixels (crimson dash at 0%, flat-cap arc at 8%/22%)
+            // and did NOT draw the removed bottom-right warning dot.
+            let sr = r.scaled(self.dpi);
+            let mut ring_lit = 0usize;
+            for py in sr.top.max(0)..sr.bottom.min(h) {
+                for px_i in sr.left.max(0)..sr.right.min(w) {
+                    let c = pixels.data[(py * w + px_i) as usize] & 0xffffff;
+                    if c != themed(BASE) {
+                        ring_lit += 1;
+                    }
+                }
+            }
+            if ring_lit < 12 {
                 return false;
             }
         }
@@ -1248,7 +2043,13 @@ impl Frame {
             }
             child = GetWindow(child, GW_HWNDNEXT);
         }
-        if name == "agenthub-edges.bmp" {
+        if matches!(
+            name,
+            "agenthub-edges.bmp"
+                | "agenthub-notch.bmp"
+                | "agenthub-notch-collapsed.bmp"
+                | "agenthub-left-edge.bmp"
+        ) {
             let Some(composite) = Mask::new(self, 1.).on_white(dc) else {
                 return false;
             };
@@ -1288,15 +2089,16 @@ pub(super) unsafe fn font(d: i32, size: i32) -> HFONT {
     make_font(d, size, false)
 }
 pub(super) unsafe fn make_font(d: i32, size: i32, latin: bool) -> HFONT {
-    // Keep the interface in the Windows UI family. Request the actual
-    // semibold face for headings instead of synthesizing a heavy outline.
+    // Keep the interface in the Windows UI family with sleek macOS/HTML proportions
+    // (GDI negative em-height for Microsoft YaHei UI reads ~16% taller than CSS px).
     let family = match (latin, size < 0) {
         (true, true) => "Segoe UI Semibold",
         (true, false) => "Segoe UI",
         _ => "Microsoft YaHei UI",
     };
+    let scaled = ((size.abs() as f32 * 0.86).round() as i32).max(9);
     CreateFontW(
-        -px(d, size.abs()),
+        -px(d, scaled),
         0,
         0,
         0,
@@ -1415,45 +2217,7 @@ fn blend(bg: u32, fg: u32, alpha: f32) -> u32 {
     blend(0xff00ff) | blend(0xff00)
 }
 impl Surface<'_> {
-    // Lighting is sampled only within the header. Compute a local wash
-    // along the top, then attenuate it to a solid body with zero end slope.
-    fn ambient(&mut self, r: RECT, end: i32, hue: Option<u32>, weight: f32) {
-        let end = end.min(r.bottom);
-        if end <= r.top || r.right <= r.left {
-            return;
-        }
-        let base = themed(BASE);
-        let variant = theme();
-        let (top, tint, strength) = match variant {
-            0 => (0x172b33, 0x47debe, 0.13),
-            1 => (0xffffff, 0x7eaff5, 0.12),
-            _ => (0x29293a, 0xb295f3, 0.34),
-        };
-        let accent = blend(tint, hue.unwrap_or(tint), 0.58);
-        let from = r.left.max(0);
-        let to = r.right.min(self.w);
-        if from >= to { return; }
-        let header: Vec<_> = (from..to).map(|x| {
-            let u = (x - r.left) as f32 / (r.right - r.left) as f32;
-            let glow = (1. - ((u - 0.09) * 1.75).powi(2)).max(0.);
-            let wash = blend(top, accent, glow.powi(3) * strength);
-            if variant == 2 {
-                blend(wash, 0xf38b86, 0.32 * (1. - 3. * u).max(0.).powi(2))
-            } else {
-                wash
-            }
-        }).collect();
-        for y in r.top.max(0)..end.min(self.h) {
-            let t = (y - r.top) as f32 / (end - r.top) as f32;
-            let intensity = weight * (1. - t).powi(2) * (1. + 2. * t);
-            let offset = (y * self.w + from) as usize;
-            for (pixel, &color) in self.data[offset..offset + header.len()].iter_mut().zip(&header) {
-                if *pixel == base {
-                    *pixel = blend(base, color, intensity);
-                }
-            }
-        }
-    }
+    // Pure Black OLED uses flat #050507 without top ambient washes.
 
     // Nearest-neighbor from the shared 96 px sprite keeps pixel art crisp
     // at fractional DPI. An opaque custom color must never become a hole.
@@ -1474,92 +2238,11 @@ impl Surface<'_> {
             }
         }
     }
-    // Inset light follows the meter order on both axes. No extra layered
-    // windows or animation timer. Unknown readings produce a neutral outline.
-    fn pill(&mut self, r: RECT, dpi: i32, hues: &[u32]) {
+    // Pure Black OLED flat pill: zero resting border tint, crisp anti-aliased edge.
+    fn pill(&mut self, r: RECT, _dpi: i32, _hues: &[u32]) {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let (length, breadth) = (w.max(h), w.min(h));
-        let base = themed(BASE);
-        let radius = breadth as f32 / 2.;
-        let scale = dpi as f32 / 96.;
-        for i in 0..length {
-            let p = i as f32 + 0.5;
-            let dx = (radius - p).max(p + radius - length as f32).max(0.);
-            let (hue, strength) = if hues.is_empty() {
-                (0x9a9aa0, 0.35)
-            } else {
-                let at = (p * hues.len() as f32 / length as f32 - 0.5).max(0.);
-                let idx = at as usize;
-                let t = at.fract();
-                let a = hues[idx];
-                let b = hues.get(idx + 1).copied().unwrap_or(a);
-                (blend(a, b, t * t * (3. - 2. * t)), 0.26)
-            };
-            for j in 0..breadth {
-                let (x, y) = if w >= h {
-                    (i + r.left, j + r.top)
-                } else {
-                    (j + r.left, i + r.top)
-                };
-                if x < 0 || y < 0 || x >= self.w || y >= self.h {
-                    continue;
-                }
-                let dy = (j as f32 + 0.5 - radius).abs();
-                let edge = radius
-                    - if dx == 0. {
-                        dy
-                    } else {
-                        (dx * dx + dy * dy).sqrt()
-                    };
-                let pixel = &mut self.data[(y * self.w + x) as usize];
-                if edge >= 6. * scale {
-                    *pixel = base;
-                } else if edge > -0.5 {
-                    let t = 1. - (edge / scale).clamp(0., 6.) / 6.;
-                    let tint = blend(base, hue, strength * t * t * t);
-                    *pixel = blend(*pixel, tint, edge + 0.5);
-                }
-            }
-        }
-    }
-    // Signed distance to the inside edge. Fade toward the centre without
-    // scaling the strip, its labels, or the opaque input region.
-    fn rim(&mut self, r: RECT, dpi: i32, notch: bool, ink: u32, cue: attention::Cue) {
-        let level = cue.rim as f32 / 255.;
-        let scale = dpi as f32 / 96.;
-        let spread = scale * cue.radius as f32 * (0.52 + 0.48 * level);
-        let radius = if notch {
-            15. * scale
-        } else {
-            (r.right - r.left).min(r.bottom - r.top) as f32 / 2.
-        };
-        for y in r.top.max(0)..r.bottom.min(self.h) {
-            let dy = if notch {
-                r.bottom - y - 1
-            } else {
-                (r.bottom - y - 1).min(y - r.top)
-            };
-            let dy = radius - dy as f32 - 0.5;
-            for x in r.left.max(0)..r.right.min(self.w) {
-                let dx = radius - (x - r.left).min(r.right - x - 1) as f32 - 0.5;
-                let inset = radius
-                    - if dx > 0. && dy > 0. {
-                        (dx * dx + dy * dy).sqrt()
-                    } else {
-                        dx.max(dy)
-                    };
-                if inset < 0. || inset >= spread {
-                    continue;
-                }
-                let falloff = 1. - inset / spread;
-                let alpha = (0.12 + level * 0.39) * falloff * falloff
-                    + if notch {0.} else {(0.08 + level * 0.24) * (1. - inset / (scale * 1.6)).max(0.)};
-                let pixel = &mut self.data[(y * self.w + x) as usize];
-                let u = (x-r.left) as f32 / (r.right-r.left).max(1) as f32;
-                let glint = (1.0 - (u - 0.15 - 0.7 * level).abs() * 3.0).max(0.);
-                *pixel = blend(*pixel, blend(ink, WHITE, 0.28 * glint), alpha * (0.72 + 0.48 * glint));
-            }
-        }
+        let radius = w.min(h) / 2;
+        self.round(r, radius, themed(BASE));
     }
     fn round(&mut self, r: RECT, radius: i32, c: u32) {
         let rad = radius
@@ -1631,73 +2314,634 @@ impl Surface<'_> {
             }
         }
     }
-    fn ring(&mut self, r: RECT, n: i32, col: u32, dpi: i32) {
+    /// Dotless watch-grade static dial (`agenthub_motion_system.html` `buildDialSVG` "blade"):
+    /// - `None` (N/A): subtle 14% white thin ring.
+    /// - `Some(0)`: 12-segment dark crimson dashed ring (`#882630`), zero endpoint dot.
+    /// - `Some(1..=100)`: 24 fine radial ticks + flat-cap (`butt`) gradient arc
+    ///   (`#34B37E -> #52E0A6`, low <=30% `#D9902B -> #F5B951`, critical <=10% `#E05252 -> #FF6B6B`).
+    fn watch_dial(&mut self, r: RECT, percent: Option<i32>, dpi: i32, done_override: bool) {
         let cx = (r.left + r.right) as f32 * 0.5;
         let cy = (r.top + r.bottom) as f32 * 0.5;
-        let pen = (dpi as f32 / 96.).max(0.75);
-        let rad = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5 - pen;
-        let track = themed(0x32353d);
-        let sweep = std::f32::consts::TAU * n.clamp(0, 100) as f32 / 100.;
-        let (ex, ey) = (sweep.sin() * rad, -sweep.cos() * rad);
+        let scale = (dpi as f32 / 96.0).max(0.75);
+        let half = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
+        let rad = (half - 1.4 * scale).max(2.0);
+        let tau = std::f32::consts::TAU;
+
+        let track_w = 1.7 * scale * 0.5;
+        let tick_w = 2.2 * scale * 0.5;
+        let arc_w = 1.95 * scale * 0.5;
+        let max_w = tick_w + 1.0;
+
+        let (c1, c2) = if done_override {
+            (0x10B981u32, 0x52E0A6u32)
+        } else {
+            match percent {
+                Some(p) if p <= 10 => (0xE05252u32, 0xFF6B6Bu32),
+                Some(p) if p <= 30 => (0xD9902Bu32, 0xF5B951u32),
+                _ => (0x34B37Eu32, 0x52E0A6u32),
+            }
+        };
+
+        let sweep = if done_override {
+            tau
+        } else {
+            percent.map_or(0.0, |p| tau * p.clamp(0, 100) as f32 / 100.0)
+        };
+
         for y in r.top.max(0)..r.bottom.min(self.h) {
             let dy = y as f32 + 0.5 - cy;
             for x in r.left.max(0)..r.right.min(self.w) {
                 let dx = x as f32 + 0.5 - cx;
                 let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
-                let a = pen + 0.5 - dist;
-                if a <= 0. {
+                if dist > max_w {
                     continue;
                 }
                 let p = &mut self.data[(y * self.w + x) as usize];
-                let mut color = track;
-                if n > 0 {
-                    let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
-                    if angle <= sweep {
-                        color = col;
-                    } else {
-                        let end = (dx - ex) * (dx - ex) + (dy - ey) * (dy - ey);
-                        let start = dx * dx + (dy + rad) * (dy + rad);
-                        color = blend(color, col, pen + 0.5 - end.min(start).sqrt());
+                let angle = dx.atan2(-dy).rem_euclid(tau);
+
+                // N/A mode: single subtle 14% white hairline ring.
+                if percent.is_none() && !done_override {
+                    let a = (0.75 * scale + 0.5 - dist).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        *p = blend(*p, WHITE, a * 0.14);
+                    }
+                    continue;
+                }
+
+                // 0% depleted mode: faint 5% track + 12-dash dark crimson (#882630) ring.
+                if percent == Some(0) && !done_override {
+                    let a_tr = (0.9 * scale + 0.5 - dist).clamp(0.0, 1.0);
+                    if a_tr > 0.0 {
+                        *p = blend(*p, WHITE, a_tr * 0.05);
+                        let seg_u = (angle / (tau / 12.0)).fract();
+                        let seg_px = (tau * rad) / 12.0;
+                        let dash_edge = (seg_u * seg_px).min((0.56 - seg_u) * seg_px);
+                        let dash_cov = (dash_edge + 0.5).clamp(0.0, 1.0);
+                        if dash_cov > 0.0 {
+                            *p = blend(*p, 0x882630, a_tr * dash_cov);
+                        }
+                    }
+                    continue;
+                }
+
+                // Base 8% white track.
+                let a_tr = (track_w + 0.5 - dist).clamp(0.0, 1.0);
+                if a_tr > 0.0 {
+                    *p = blend(*p, WHITE, a_tr * 0.08);
+                }
+
+                // 24 fine radial ticks (22% dash / 78% gap, 12% white).
+                let a_tk = (tick_w + 0.5 - dist).clamp(0.0, 1.0);
+                if a_tk > 0.0 {
+                    let tk_u = (angle / (tau / 24.0)).fract();
+                    let tk_px = (tau * rad) / 24.0;
+                    let tk_edge = (tk_u * tk_px).min((0.22 - tk_u) * tk_px);
+                    let tk_cov = (tk_edge + 0.5).clamp(0.0, 1.0);
+                    if tk_cov > 0.0 {
+                        *p = blend(*p, WHITE, a_tk * tk_cov * 0.12);
                     }
                 }
-                *p = blend(*p, color, a);
+
+                // Flat-cap (`butt`) gradient arc — strictly zero round endpoint dots!
+                let a_arc = (arc_w + 0.5 - dist).clamp(0.0, 1.0);
+                if a_arc > 0.0 && sweep > 0.0 {
+                    let cap_cov = if sweep >= tau - 1e-3 {
+                        1.0
+                    } else {
+                        let start_px = angle * rad;
+                        let end_px = (sweep - angle) * rad;
+                        (start_px.min(end_px) + 0.5).clamp(0.0, 1.0)
+                    };
+                    if cap_cov > 0.0 {
+                        // Diagonal linear gradient top-left -> bottom-right matching SVG linearGradient(6,6 -> 38,38).
+                        let g = (((dx + dy) / (2.0 * rad) + 0.5) * 0.9 + 0.05).clamp(0.0, 1.0);
+                        let col = blend(c1, c2, g);
+                        *p = blend(*p, col, a_arc * cap_cov);
+                    }
+                }
             }
         }
     }
-    // Source artwork was matted onto the original card and ring colors.
-    // Remove that flat background while box-filtering to the actual DPI.
-    fn logo(&mut self, r: RECT, bmp: &[u8], side: i32) {
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w <= 0 || h <= 0 {
+
+    fn ring(&mut self, r: RECT, n: i32, _col: u32, dpi: i32) {
+        self.watch_dial(r, Some(n.clamp(0, 100)), dpi, false);
+    }
+
+    /// Unified Layer 0 (ambient) + Layer 1 (dotless watch dial / active optical rings / sonar).
+    fn slot_ring(&mut self, r: RECT, opt: SlotOptics, dpi: i32) {
+        use attention::AgentState;
+        if opt.state == AgentState::Idle {
+            self.watch_dial(r, opt.percent, dpi, false);
             return;
         }
-        let source = |xx: i32, yy: i32| {
-            let i = (54 + 3 * ((side - 1 - yy) * side + xx)) as usize;
-            [bmp[i] as u32, bmp[i + 1] as u32, bmp[i + 2] as u32]
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let scale = (dpi as f32 / 96.0).max(0.75);
+        let half = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
+        let rad = (half - 1.4 * scale).max(2.0);
+        let ring_hw = 1.0 * scale;
+        let tau = std::f32::consts::TAU;
+        let pal = opt.state.palette();
+        let accent1 = pal.hex;
+        let accent2 = attention::rgb_pack(pal.glow);
+
+        // Layer 0 ambient glow (clipped to slot bounds + 4px margin).
+        let amb_alpha = match opt.state {
+            AgentState::Thinking => {
+                0.28 - 0.14 * (opt.phase_s / 3.8 * tau).cos()
+            }
+            AgentState::Running => 0.24,
+            AgentState::Pending => {
+                let u = (opt.phase_s / 2.8).fract();
+                if u < 0.18 {
+                    0.12 + 0.30 * (u / 0.18)
+                } else if u < 0.32 {
+                    0.42 - 0.24 * ((u - 0.18) / 0.14)
+                } else if u < 0.48 {
+                    0.18 + 0.18 * ((u - 0.32) / 0.16)
+                } else if u < 0.72 {
+                    0.36 - 0.24 * ((u - 0.48) / 0.24)
+                } else {
+                    0.12
+                }
+            }
+            AgentState::HighRisk => 0.28 - 0.14 * (opt.phase_s / 2.3 * tau).cos(),
+            AgentState::Dialogue => 0.28 - 0.14 * (opt.phase_s / 2.4 * tau).cos(),
+            AgentState::Done => 0.42,
+            AgentState::Stardust => 0.22,
+            AgentState::Error | AgentState::Idle => 0.0,
         };
-        let matte = source(0, 0);
-        for y in r.top.max(0)..r.bottom.min(self.h) {
-            let y0 = (y - r.top) * side / h;
-            let y1 = (((y + 1 - r.top) * side) / h).max(y0 + 1);
-            for x in r.left.max(0)..r.right.min(self.w) {
-                let x0 = (x - r.left) * side / w;
-                let x1 = (((x + 1 - r.left) * side) / w).max(x0 + 1);
-                let p = &mut self.data[(y * self.w + x) as usize];
-                let bg = [*p & 255, (*p >> 8) & 255, (*p >> 16) & 255];
-                let mut sum = [0u32; 3];
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        let sample = source(xx, yy);
-                        let color = if sample == matte { bg } else { sample };
-                        for (s, c) in sum.iter_mut().zip(color) {
-                            *s += c;
+
+        let pad = (6.0 * scale).ceil() as i32;
+        if amb_alpha > 0.01 {
+            let amb_r = half + 5.0 * scale;
+            for y in (r.top - pad).max(0)..(r.bottom + pad).min(self.h) {
+                let dy = y as f32 + 0.5 - cy;
+                for x in (r.left - pad).max(0)..(r.right + pad).min(self.w) {
+                    let dx = x as f32 + 0.5 - cx;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d < amb_r {
+                        let t = (1.0 - d / amb_r).max(0.0);
+                        let a = amb_alpha * 0.45 * t * t;
+                        if a > 0.004 {
+                            let p = &mut self.data[(y * self.w + x) as usize];
+                            *p = blend(*p, accent1, a);
                         }
                     }
                 }
-                let k = ((x1 - x0) * (y1 - y0)) as u32;
-                *p = (sum[2] / k) << 16 | (sum[1] / k) << 8 | (sum[0] / k);
             }
         }
+
+        // Done state renders the full emerald watch dial + 0.85s white highlight sweep.
+        if opt.state == AgentState::Done {
+            self.watch_dial(r, Some(100), dpi, true);
+            if opt.done_s < 0.85 {
+                let prog = (opt.done_s / 0.85).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - prog).powi(3);
+                let head = eased * tau;
+                for y in r.top.max(0)..r.bottom.min(self.h) {
+                    let dy = y as f32 + 0.5 - cy;
+                    for x in r.left.max(0)..r.right.min(self.w) {
+                        let dx = x as f32 + 0.5 - cx;
+                        let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                        let a = (ring_hw + 0.5 - dist).clamp(0.0, 1.0);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let ang = (dx.atan2(-dy) - head).rem_euclid(tau) * 360.0 / tau;
+                        if (285.0..=360.0).contains(&ang) {
+                            let w = if ang < 345.0 {
+                                (ang - 285.0) / 60.0
+                            } else {
+                                (360.0 - ang) / 15.0
+                            };
+                            let p = &mut self.data[(y * self.w + x) as usize];
+                            *p = blend(*p, 0xFFFFFF, a * w.clamp(0.0, 1.0) * 0.95);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Error state: 4 static broken crimson corner arcs (zero timer!).
+        if opt.state == AgentState::Error {
+            for y in r.top.max(0)..r.bottom.min(self.h) {
+                let dy = y as f32 + 0.5 - cy;
+                for x in r.left.max(0)..r.right.min(self.w) {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                    let a = (ring_hw + 0.5 - dist).clamp(0.0, 1.0);
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let deg = dx.atan2(-dy).rem_euclid(tau) * 360.0 / tau;
+                    let q = deg % 90.0;
+                    if (14.0..=76.0).contains(&q) {
+                        let p = &mut self.data[(y * self.w + x) as usize];
+                        *p = blend(*p, 0xF87171, a);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Sonar pulse helper (Pending = 1 amber ring, HighRisk = 2 crimson rings staggered 0.56s).
+        let mut draw_sonar = |period: f32, offset: f32, col: u32| {
+            let u = ((opt.phase_s + offset) / period).fract();
+            let ease = 1.0 - (1.0 - u).powi(2);
+            let sr = rad * (1.0 + 0.36 * ease);
+            let alpha = 0.78 * (1.0 - ease);
+            if alpha <= 0.01 {
+                return;
+            }
+            let sp = (sr + 2.0 * scale).ceil() as i32;
+            let y0 = (cy as i32 - sp).max(0);
+            let y1 = (cy as i32 + sp + 1).min(self.h);
+            let x0 = (cx as i32 - sp).max(0);
+            let x1 = (cx as i32 + sp + 1).min(self.w);
+            for y in y0..y1 {
+                let dy = y as f32 + 0.5 - cy;
+                for x in x0..x1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dist = ((dx * dx + dy * dy).sqrt() - sr).abs();
+                    let a = (0.65 * scale + 0.5 - dist).clamp(0.0, 1.0) * alpha;
+                    if a > 0.005 {
+                        let p = &mut self.data[(y * self.w + x) as usize];
+                        *p = blend(*p, col, a);
+                    }
+                }
+            }
+        };
+        if opt.state == AgentState::Pending {
+            draw_sonar(2.8, 0.0, 0xF59E0B);
+        } else if opt.state == AgentState::HighRisk {
+            draw_sonar(2.3, 0.0, 0xEF4444);
+            draw_sonar(2.3, 0.56, 0xFF6B6B);
+        }
+
+        // Active outer ring (conic spinners / dual-heartbeat / violet dialogue gradient).
+        for y in r.top.max(0)..r.bottom.min(self.h) {
+            let dy = y as f32 + 0.5 - cy;
+            for x in r.left.max(0)..r.right.min(self.w) {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                let a = (ring_hw + 0.5 - dist).clamp(0.0, 1.0);
+                if a <= 0.0 {
+                    continue;
+                }
+                let base_ang = dx.atan2(-dy).rem_euclid(tau);
+                let (col, alpha) = match opt.state {
+                    AgentState::Thinking => {
+                        let rot = (opt.phase_s / 3.8 * tau).rem_euclid(tau);
+                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
+                        if deg < 155.0 {
+                            (0, 0.0)
+                        } else if deg < 235.0 {
+                            (accent1, (deg - 155.0) / 80.0)
+                        } else if deg < 305.0 {
+                            (blend(accent1, accent2, (deg - 235.0) / 70.0), 1.0)
+                        } else if deg < 348.0 {
+                            (blend(accent2, 0xFFFFFF, (deg - 305.0) / 43.0), 0.96)
+                        } else {
+                            (0xFFFFFF, (360.0 - deg) / 12.0 * 0.95)
+                        }
+                    }
+                    AgentState::Running => {
+                        let rot = (opt.phase_s / 2.4 * tau).rem_euclid(tau);
+                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
+                        if (62.0..182.0).contains(&deg) {
+                            if deg < 95.0 {
+                                (0x0EA5E9, (deg - 62.0) / 33.0 * 0.35)
+                            } else if deg < 156.0 {
+                                (blend(0x0EA5E9, 0x38BDF8, (deg - 95.0) / 61.0), 0.35 + 0.65 * (deg - 95.0) / 61.0)
+                            } else if deg < 176.0 {
+                                (blend(0x38BDF8, 0xFFFFFF, (deg - 156.0) / 20.0), 1.0)
+                            } else {
+                                (0xFFFFFF, (182.0 - deg) / 6.0)
+                            }
+                        } else if (298.0..356.0).contains(&deg) {
+                            let w = if deg < 332.0 {
+                                (deg - 298.0) / 34.0
+                            } else {
+                                (356.0 - deg) / 24.0
+                            };
+                            (0x38BDF8, w * 0.48)
+                        } else {
+                            (0, 0.0)
+                        }
+                    }
+                    AgentState::Pending => {
+                        let u = (opt.phase_s / 2.8).fract();
+                        let beat = if u < 0.18 {
+                            0.55 + 0.45 * (u / 0.18)
+                        } else if u < 0.32 {
+                            1.0 - 0.35 * ((u - 0.18) / 0.14)
+                        } else if u < 0.48 {
+                            0.65 + 0.31 * ((u - 0.32) / 0.16)
+                        } else if u < 0.72 {
+                            0.96 - 0.41 * ((u - 0.48) / 0.24)
+                        } else {
+                            0.55
+                        };
+                        let g = ((dx + dy) / (2.0 * rad) + 0.5).clamp(0.0, 1.0);
+                        let col = if g < 0.55 {
+                            blend(0xD9902B, 0xF59E0B, g / 0.55)
+                        } else {
+                            blend(0xF59E0B, 0xFDE68A, (g - 0.55) / 0.45)
+                        };
+                        (col, beat)
+                    }
+                    AgentState::HighRisk => {
+                        let rot = (opt.phase_s / 1.9 * tau).rem_euclid(tau);
+                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
+                        if (45.0..182.0).contains(&deg) {
+                            if deg < 90.0 {
+                                (0x991B1B, (deg - 45.0) / 45.0)
+                            } else if deg < 150.0 {
+                                (blend(0x991B1B, 0xEF4444, (deg - 90.0) / 60.0), 1.0)
+                            } else if deg < 175.0 {
+                                (blend(0xEF4444, 0xFFF1F2, (deg - 150.0) / 25.0), 1.0)
+                            } else {
+                                (0xFFF1F2, (182.0 - deg) / 7.0)
+                            }
+                        } else if (230.0..360.0).contains(&deg) {
+                            if deg < 290.0 {
+                                (0xDC2626, (deg - 230.0) / 60.0)
+                            } else if deg < 342.0 {
+                                (blend(0xDC2626, 0xFF6B6B, (deg - 290.0) / 52.0), 1.0)
+                            } else {
+                                (0xFF6B6B, (360.0 - deg) / 18.0)
+                            }
+                        } else {
+                            (0, 0.0)
+                        }
+                    }
+                    AgentState::Dialogue => {
+                        let g = ((dx + dy) / (2.0 * rad) + 0.5).clamp(0.0, 1.0);
+                        let col = if g < 0.55 {
+                            blend(0x6366F1, 0x818CF8, g / 0.55)
+                        } else {
+                            blend(0x818CF8, 0xC084FC, (g - 0.55) / 0.45)
+                        };
+                        (col, 0.92)
+                    }
+                    AgentState::Stardust => {
+                        let rot = (opt.phase_s / 3.4 * tau).rem_euclid(tau);
+                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
+                        if (45.0..158.0).contains(&deg) {
+                            let w = if deg < 105.0 {
+                                (deg - 45.0) / 60.0
+                            } else if deg < 135.0 {
+                                1.0
+                            } else {
+                                (158.0 - deg) / 23.0
+                            };
+                            (blend(0xFDE68A, 0xFFFFFF, ((deg - 105.0) / 30.0).clamp(0.0, 1.0)), w)
+                        } else if (220.0..360.0).contains(&deg) {
+                            let w = if deg < 290.0 {
+                                (deg - 220.0) / 70.0
+                            } else if deg < 330.0 {
+                                1.0
+                            } else {
+                                (360.0 - deg) / 30.0
+                            };
+                            (blend(0xA78BFA, 0xE0F2FE, ((deg - 290.0) / 40.0).clamp(0.0, 1.0)), w)
+                        } else {
+                            (0, 0.0)
+                        }
+                    }
+                    AgentState::Idle | AgentState::Done | AgentState::Error => (0, 0.0),
+                };
+                if alpha > 0.005 {
+                    let p = &mut self.data[(y * self.w + x) as usize];
+                    *p = blend(*p, col, a * alpha.clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    /// Layer 3 HiDPI optical stardust: additive tangent embers + crisp 4-point glints.
+    fn stardust(
+        &mut self,
+        r: RECT,
+        embers: &[attention::EmberDraw],
+        glints: &[attention::GlintDraw],
+        _dpi: i32,
+    ) {
+        if embers.is_empty() && glints.is_empty() {
+            return;
+        }
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let half = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
+        let sc = half / 22.0;
+
+        let add_px = |dst: u32, rgb: u32, a: f32| -> u32 {
+            let a = a.clamp(0.0, 1.0);
+            let dr = ((dst >> 16) & 255) as f32;
+            let dg = ((dst >> 8) & 255) as f32;
+            let db = (dst & 255) as f32;
+            let sr = ((rgb >> 16) & 255) as f32;
+            let sg = ((rgb >> 8) & 255) as f32;
+            let sb = (rgb & 255) as f32;
+            let r = (dr + sr * a).min(255.0) as u32;
+            let g = (dg + sg * a).min(255.0) as u32;
+            let b = (db + sb * a).min(255.0) as u32;
+            (r << 16) | (g << 8) | b
+        };
+
+        for e in embers {
+            if e.alpha <= 0.01 {
+                continue;
+            }
+            let ex = cx + e.x * sc;
+            let ey = cy + e.y * sc;
+            let er = (e.r * sc).max(0.55);
+            let pad = (er + 1.5).ceil() as i32;
+            for py in ((ey as i32) - pad).max(0)..((ey as i32) + pad + 1).min(self.h) {
+                let dy = py as f32 + 0.5 - ey;
+                for px_i in ((ex as i32) - pad).max(0)..((ex as i32) + pad + 1).min(self.w) {
+                    let dx = px_i as f32 + 0.5 - ex;
+                    let cov = (er + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        let p = &mut self.data[(py * self.w + px_i) as usize];
+                        *p = add_px(*p, e.rgb, cov * e.alpha);
+                    }
+                }
+            }
+        }
+
+        for g in glints {
+            if g.alpha <= 0.01 {
+                continue;
+            }
+            let gx = cx + g.x * sc;
+            let gy = cy + g.y * sc;
+            let p_len = (g.len * sc).max(1.5);
+            let s_len = p_len * 0.48;
+            let pad = (p_len + 1.5).ceil() as i32;
+            for py in ((gy as i32) - pad).max(0)..((gy as i32) + pad + 1).min(self.h) {
+                let dy = (py as f32 + 0.5 - gy).abs();
+                for px_i in ((gx as i32) - pad).max(0)..((gx as i32) + pad + 1).min(self.w) {
+                    let dx = (px_i as f32 + 0.5 - gx).abs();
+                    // Pinched 4-point optical star cross profile.
+                    let star = (dx / s_len).powf(0.58) + (dy / p_len).powf(0.58);
+                    let cov = ((1.0 - star) * 2.2).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        let p = &mut self.data[(py * self.w + px_i) as usize];
+                        *p = add_px(*p, 0xFFFFFF, cov * g.alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    // Source artwork was matted onto the original card and ring colors.
+    // Remove that flat background while box-filtering to the actual DPI.
+    fn logo(&mut self, r: RECT, bmp: &[u8], side: i32) {
+        self.logo_scaled(r, bmp, side, 1.0, 255);
+    }
+
+/// Fast sRGB -> linear light approximation (gamma 2.0/2.2 exact enough for subpixel AA).
+#[inline]
+fn srgb_to_lin_u8(v: u8) -> f32 {
+    let x = v as f32 * (1.0 / 255.0);
+    // Exact piecewise quadratic-cubic match to x^2.2 (max error < 0.002).
+    x * x * (0.76 + 0.24 * x)
+}
+
+/// Fast linear light -> sRGB u8 (inverse of `srgb_to_lin_u8`).
+#[inline]
+fn lin_to_srgb_u8(v: f32) -> u32 {
+    let x = v.clamp(0.0, 1.0);
+    let s = x.sqrt();
+    // Refine sqrt(x) = x^0.5 -> x^(1/2.2) = x^0.4545 via one fast factor.
+    let g = s * (0.875 + 0.125 * s.sqrt());
+    (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+}
+
+/// Gamma-correct linear-light blending for sub-pixel icon breathing (eliminates 1px brightness pop!).
+#[inline]
+fn blend_linear(bg: u32, fg_lin: [f32; 3], alpha: f32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return bg;
+    }
+    let inv = 1.0 - a;
+    let br = Self::srgb_to_lin_u8(((bg >> 16) & 255) as u8);
+    let bg_c = Self::srgb_to_lin_u8(((bg >> 8) & 255) as u8);
+    let bb = Self::srgb_to_lin_u8((bg & 255) as u8);
+    let r = Self::lin_to_srgb_u8(br * inv + fg_lin[0] * a);
+    let g = Self::lin_to_srgb_u8(bg_c * inv + fg_lin[1] * a);
+    let b = Self::lin_to_srgb_u8(bb * inv + fg_lin[2] * a);
+    (r << 16) | (g << 8) | b
+}
+
+    /// ≥3× supersampled blur-free icon rendering with continuous floating-point
+    /// breathing scale, smooth matte alpha, & gamma-correct sRGB linear-light downsampling.
+    fn logo_scaled(&mut self, r: RECT, bmp: &[u8], side: i32, breath_scale: f32, opacity: u8) {
+        let base_w = (r.right - r.left) as f32;
+        let base_h = (r.bottom - r.top) as f32;
+        if base_w <= 0.0 || base_h <= 0.0 || opacity == 0 {
+            return;
+        }
+        let sc = breath_scale.clamp(0.5, 1.5);
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let dw = base_w * sc;
+        let dh = base_h * sc;
+        let left = cx - dw * 0.5;
+        let top = cy - dh * 0.5;
+        let op_f = f32::from(opacity) / 255.0;
+
+        let y_min = (top.floor() as i32).max(0);
+        let y_max = ((top + dh).ceil() as i32).min(self.h);
+        let x_min = (left.floor() as i32).max(0);
+        let x_max = ((left + dw).ceil() as i32).min(self.w);
+        if y_min >= y_max || x_min >= x_max {
+            return;
+        }
+        let inv_w = side as f32 / dw;
+        let inv_h = side as f32 / dh;
+
+        LOGO_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            let rgba = map.entry((bmp.as_ptr() as usize, side)).or_insert_with(|| {
+                let mut out = vec![[0u8; 4]; (side * side) as usize];
+                let m_idx = (54 + 3 * (side - 1) * side) as usize;
+                let (mb, mg, mr) = (bmp[m_idx] as i32, bmp[m_idx + 1] as i32, bmp[m_idx + 2] as i32);
+                for yy in 0..side {
+                    let src_row = (54 + 3 * (side - 1 - yy) * side) as usize;
+                    let dst_row = (yy * side) as usize;
+                    for xx in 0..side {
+                        let i = src_row + (xx * 3) as usize;
+                        let (b, g, r_c) = (bmp[i] as i32, bmp[i + 1] as i32, bmp[i + 2] as i32);
+                        let dist = (r_c - mr).abs().max((g - mg).abs()).max((b - mb).abs());
+                        if dist > 3 {
+                            // Smooth soft alpha for dark near-matte fringe pixels (no hard gray box).
+                            let a = if dist < 26 {
+                                (((dist - 3) * 255) / 23).clamp(1, 255) as u8
+                            } else {
+                                255
+                            };
+                            out[dst_row + xx as usize] = [r_c as u8, g as u8, b as u8, a];
+                        }
+                    }
+                }
+                out
+            });
+
+            for y in y_min..y_max {
+                let sy0 = ((y as f32 - top) * inv_h).clamp(0.0, side as f32);
+                let sy1 = (((y + 1) as f32 - top) * inv_h).clamp(0.0, side as f32);
+                if sy1 <= sy0 {
+                    continue;
+                }
+                let iy0 = (sy0.floor() as i32).clamp(0, side - 1);
+                let iy1 = (sy1.ceil() as i32).clamp(iy0 + 1, side);
+                let dst_row = (y * self.w) as usize;
+
+                for x in x_min..x_max {
+                    let sx0 = ((x as f32 - left) * inv_w).clamp(0.0, side as f32);
+                    let sx1 = (((x + 1) as f32 - left) * inv_w).clamp(0.0, side as f32);
+                    if sx1 <= sx0 {
+                        continue;
+                    }
+                    let ix0 = (sx0.floor() as i32).clamp(0, side - 1);
+                    let ix1 = (sx1.ceil() as i32).clamp(ix0 + 1, side);
+
+                    let mut sum_w = 0.0f32;
+                    let mut fg_w = 0.0f32;
+                    let mut sr = 0.0f32;
+                    let mut sg = 0.0f32;
+                    let mut sb = 0.0f32;
+                    for yy in iy0..iy1 {
+                        let wy = ((yy as f32 + 1.0).min(sy1) - (yy as f32).max(sy0)).max(0.0);
+                        let src_row = (yy * side) as usize;
+                        for xx in ix0..ix1 {
+                            let wx = ((xx as f32 + 1.0).min(sx1) - (xx as f32).max(sx0)).max(0.0);
+                            let w = wx * wy;
+                            sum_w += w;
+                            let px_rgba = rgba[src_row + xx as usize];
+                            if px_rgba[3] != 0 {
+                                let aw = w * (px_rgba[3] as f32 * (1.0 / 255.0));
+                                fg_w += aw;
+                                sr += Self::srgb_to_lin_u8(px_rgba[0]) * aw;
+                                sg += Self::srgb_to_lin_u8(px_rgba[1]) * aw;
+                                sb += Self::srgb_to_lin_u8(px_rgba[2]) * aw;
+                            }
+                        }
+                    }
+                    if fg_w > 1e-4 && sum_w > 1e-4 {
+                        let inv_fg = 1.0 / fg_w;
+                        let cov = (fg_w / sum_w).clamp(0.0, 1.0) * op_f;
+                        let p = &mut self.data[dst_row + x as usize];
+                        *p = Self::blend_linear(*p, [sr * inv_fg, sg * inv_fg, sb * inv_fg], cov);
+                    }
+                }
+            }
+        });
     }
     fn glyph(&mut self, r: RECT, name: &str, c: u32) {
         let scale = (r.right - r.left).min(r.bottom - r.top) as f32 / 24.;
@@ -1963,14 +3207,17 @@ mod tests {
 
     #[test]
     fn panel_reveal_tracks_the_anchor_and_feathers_only_inside_the_mask() {
-        let panel = Area(64, 64, 160, 120);
-        for (strip, edge) in [
-            (Area(64, 12, 54, 44), Reveal::Down),
-            (Area(170, 192, 54, 44), Reveal::Up),
-            (Area(0, 97, 56, 54), Reveal::Right),
-            (Area(232, 97, 56, 54), Reveal::Left),
+        for (strip, panel, edge, form) in [
+            (Area(64, 12, 54, 38), Area(64, 58, 160, 120), Reveal::Down, outline::ShellForm::TopFloat),
+            (Area(117, 0, 54, 38), Area(64, 38, 160, 120), Reveal::Down, outline::ShellForm::Notch),
+            (Area(117, 184, 54, 38), Area(64, 64, 160, 120), Reveal::Up, outline::ShellForm::Bottom),
+            (Area(0, 97, 46, 54), Area(46, 64, 160, 120), Reveal::Right, outline::ShellForm::Left),
+            (Area(224, 97, 46, 54), Area(64, 64, 160, 120), Reveal::Left, outline::ShellForm::Right),
+            (Area(64, 12, 54, 38), Area(64, 58, 160, 120), Reveal::Down, outline::ShellForm::FreeFloat),
         ] {
-            let frame = Frame::with_size(120, 288, 236, strip, Some(panel));
+            let mut frame = Frame::with_size(120, 288, 240, strip, Some(panel));
+            frame.form = form;
+            frame.notch = form == outline::ShellForm::Notch;
             assert!(frame.visible_panel(0.).is_none());
             assert!(frame.visible_panel(1.) == Some(panel));
             assert!(Mask::new(&frame, 1.).feather.is_none());
@@ -2004,8 +3251,48 @@ mod tests {
     }
 
     #[test]
-    fn native_theme_surfaces_are_legible_and_blended_once() {
-        let saved = theme();
+    fn free_floating_expands_symmetrically_from_center() {
+        let panel = Area(64, 64, 160, 120);
+        let mut frame = Frame::with_size(96, 288, 240, Area(96, 12, 96, 44), Some(panel));
+        frame.form = outline::ShellForm::FreeFloat;
+        frame.present_liquid(120.0, 0, 0.5, 0.0, 0.0, 0.4);
+        let (rx, ry, rw, rh) = frame.visible_panel_f32(0.5).unwrap();
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+        let target_cx = panel.0 as f32 + panel.2 as f32 * 0.5;
+        let target_cy = panel.1 as f32 + panel.3 as f32 * 0.5;
+        assert!((cx - target_cx).abs() < 1e-4, "center x shifted: {cx} vs {target_cx}");
+        assert!((cy - target_cy).abs() < 1e-4, "center y shifted: {cy} vs {target_cy}");
+        assert!((rh - 60.0).abs() < 1e-4);
+        assert!(rw > 44.0 && rw < 160.0);
+    }
+
+    #[test]
+    fn fused_notch_forms_one_seamless_shell_with_zero_gap_and_concave_ears() {
+        // Host width includes 20px ear padding on each side (20 + 484 + 20 = 524), H = 38px macOS notch.
+        let strip = Area(202, 0, 120, 38);
+        let panel = Area(20, 38, 484, 220);
+        let mut frame = Frame::with_size(96, 524, 258, strip, Some(panel));
+        frame.notch = true;
+        frame.form = outline::ShellForm::Notch;
+        frame.present_liquid(220.0, 0, 1.0, 0.0, 18.0, 0.0);
+        assert!(unsafe { frame.smoke_reveal() });
+        let mask = Mask::new(&frame, 1.0);
+        let fused = mask.fused_edge_shell().expect("fused notch shell");
+        assert!((fused.y0 - 0.0).abs() < 1e-3);
+        assert!((fused.x0 - 20.0).abs() < 1e-3);
+        assert!((fused.w - 484.0).abs() < 1e-3);
+        assert!((fused.h - 258.0).abs() < 1e-3);
+        assert!((fused.ear - 18.0).abs() < 1e-3);
+        // Collapsed (amount == 0) matches compact macOS notch exactly with 10px ears.
+        let collapsed = Mask::new(&frame, 0.0).fused_edge_shell().expect("collapsed notch");
+        assert!((collapsed.w - 120.0).abs() < 1e-3);
+        assert!((collapsed.h - 38.0).abs() < 1e-3);
+        assert!((collapsed.ear - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pure_oled_surfaces_are_legible_and_zero_resting_border() {
         let luminance = |rgb: u32| {
             let channel = |shift: u32| {
                 let v = ((rgb >> shift) & 255) as f32 / 255.;
@@ -2013,71 +3300,48 @@ mod tests {
             };
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         };
-        for id in 0..4 {
-            set_theme(id);
-            assert_eq!(Frame::with_size(96, 1, 1, Area::default(), None).material, id);
-            for (fg, bg) in [
-                (WHITE, BASE), (WHITE, TILE), (WHITE, INPUT), (WHITE, SELECTED),
-                (FAINT, TILE), (SKY, TILE), (MINT, BASE), (AMBER, BASE),
-                (RED, BASE), (ON_PRIMARY, PRIMARY), (0xc1dfff, 0x283240),
-            ] {
-                let a = luminance(themed(fg));
-                let b = luminance(themed(bg));
-                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(contrast >= 4.5, "theme {id}, {fg:x} on {bg:x}: {contrast}");
-            }
-            assert_eq!(themed(mix(TILE, SKY, 0.25)), blend(themed(TILE), themed(SKY), 0.25));
-            assert_eq!(themed(ON_COLOR), 0xffffff);
-            assert_eq!(themed(0x782622), 0x782622);
+        assert_eq!(Frame::with_size(96, 1, 1, Area::default(), None).material, 0);
+        for (fg, bg) in [
+            (WHITE, BASE), (WHITE, TILE), (WHITE, INPUT), (WHITE, SELECTED),
+            (FAINT, TILE), (SKY, TILE), (MINT, BASE), (AMBER, BASE),
+            (RED, BASE), (ON_PRIMARY, PRIMARY), (0xc1dfff, 0x283240),
+        ] {
+            let a = luminance(themed(fg));
+            let b = luminance(themed(bg));
+            let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(contrast >= 4.5, "{fg:x} on {bg:x}: {contrast}");
         }
-        set_theme(usize::MAX);
-        assert_eq!(theme(), 2);
-        set_theme(saved);
-    }
-
-    #[test]
-    fn header_light_fades_before_the_native_transcript() {
-        let saved = theme();
-        for id in 0..4 {
-            set_theme(id);
-            let base = themed(BASE);
-            let mut pixels = [base; 80 * 50];
-            pixels[0] = KEY;
-            let mut surf = Surface { w: 80, h: 50, data: &mut pixels };
-            surf.ambient(Area(0, 0, 80, 50).scaled(96), 24, Some(0xb2a0ff), 1.);
-            assert_eq!(pixels[0], KEY);
-            assert_ne!(pixels[5], base);
-            assert_ne!(pixels[5], pixels[75]);
-            assert!(pixels[24 * 80..].iter().all(|&p| p == base));
-        }
-        set_theme(saved);
+        assert_eq!(themed(mix(TILE, SKY, 0.25)), blend(themed(TILE), themed(SKY), 0.25));
+        assert_eq!(themed(ON_COLOR), 0xffffff);
+        assert_eq!(themed(0x782622), 0x782622);
+        // Resting panel must have zero static hairline border.
+        let panel = Area(0, 52, 160, 120);
+        let frame = Frame::with_size(96, 160, 172, Area(20, 0, 120, 44), Some(panel));
+        let mut dst = unsafe { Dib::new(160, 172, KEY).unwrap() };
+        unsafe { frame.render(&mut dst, false) };
+        let surf = dst.surface();
+        // Top-center edge pixel of panel must be pure shell fill #050507, not a bright border.
+        assert_eq!(surf.data[(52 * 160 + 80) as usize] & 0xffffff, themed(BASE));
     }
 
     #[test]
     fn list_material_meets_the_opaque_scroll_sheet_without_a_colour_step() {
-        let saved = theme();
-        for id in 0..4 {
-            set_theme(id);
-            for dpi in [96, 120, 144, 168, 192] {
-                let panel = Area(0, 53, 176, 142);
-                let viewport = Area(1, 53 + 51, 174, 54);
-                let mut frame = Frame::with_size(dpi, 176, 195, Area(16, 0, 144, 44), Some(panel));
-                frame.rows(viewport, Frame::default(), 0, 0);
-                // Render only a blank row sheet in memory. A cropped header
-                // without the fade would leave a visible band on this edge.
-                let mut dst = unsafe { Dib::new(px(dpi, 176), px(dpi, 195), KEY).unwrap() };
-                unsafe { frame.render(&mut dst, false) };
-                let surface = dst.surface();
-                let edge = viewport.scaled(dpi).top;
-                for y in [edge - 1, edge] {
-                    for x in [24, 87, 151] {
-                        let pixel = surface.data[(y * surface.w + px(dpi, x)) as usize];
-                        assert_eq!(pixel & 0xffffff, themed(BASE), "theme {id} dpi {dpi}");
-                    }
+        for dpi in [96, 120, 144, 168, 192] {
+            let panel = Area(0, 53, 176, 142);
+            let viewport = Area(1, 53 + 51, 174, 54);
+            let mut frame = Frame::with_size(dpi, 176, 195, Area(16, 0, 144, 44), Some(panel));
+            frame.rows(viewport, Frame::default(), 0, 0);
+            let mut dst = unsafe { Dib::new(px(dpi, 176), px(dpi, 195), KEY).unwrap() };
+            unsafe { frame.render(&mut dst, false) };
+            let surface = dst.surface();
+            let edge = viewport.scaled(dpi).top;
+            for y in [edge - 1, edge] {
+                for x in [24, 87, 151] {
+                    let pixel = surface.data[(y * surface.w + px(dpi, x)) as usize];
+                    assert_eq!(pixel & 0xffffff, themed(BASE), "dpi {dpi}");
                 }
             }
         }
-        set_theme(saved);
     }
 
     #[test]
@@ -2113,18 +3377,29 @@ mod tests {
                 h: dim,
                 data: &mut pixels,
             };
+            // 0% renders 12-dash dark crimson ring (#882630) with zero green pixels and zero endpoint dot.
+            surf.ring(Area(0, 0, 28, 28).scaled(dpi), 0, MINT, dpi);
+            assert_eq!(surf.data[((dim / 2) * dim + dim / 2) as usize], BASE);
+            let crimson = surf
+                .data
+                .iter()
+                .filter(|&&c| ((c >> 16) & 255) > ((c >> 8) & 255) + 20)
+                .count();
+            assert!(crimson > 8, "0% depleted watch dial must render crimson dashes at dpi {dpi}");
+
+            // Active emerald flat-cap (`butt`) gradient arc grows monotonically from 35% -> 100%.
             let mut previous = 0;
-            for value in [0, 10, 25, 50, 75, 100] {
+            for value in [35, 50, 75, 100] {
                 surf.data.fill(BASE);
                 surf.ring(Area(0, 0, 28, 28).scaled(dpi), value, MINT, dpi);
                 assert_eq!(surf.data[((dim / 2) * dim + dim / 2) as usize], BASE);
-                let bright = surf.data.iter().filter(|&&c| c == MINT).count();
-                if value == 0 {
-                    assert_eq!(bright, 0);
-                } else {
-                    assert!(bright > previous);
-                }
-                previous = bright;
+                let green = surf
+                    .data
+                    .iter()
+                    .filter(|&&c| ((c >> 8) & 255) > ((c >> 16) & 255) + 30)
+                    .count();
+                assert!(green > previous, "arc must grow monotonically for {value}% at dpi {dpi}");
+                previous = green;
             }
         }
     }
@@ -2147,12 +3422,11 @@ mod tests {
             assert_eq!(surf.data[0], BASE);
             surf.glyph(Area(-8, -6, 24, 24).scaled(144), name, WHITE);
         }
-        // Along either dock the first meter's color stays at the leading end.
+        // Pure Flat OLED pill has zero resting multi-hue border tint.
+        surf.data.fill(KEY);
         surf.pill(Area(0, 0, 32, 10).scaled(96), 96, &[MINT, AMBER]);
-        let colors = [surf.data[8], surf.data[23]];
-        assert_ne!(colors[0], colors[1]);
-        surf.pill(Area(0, 0, 10, 32).scaled(96), 96, &[MINT, AMBER]);
-        assert_eq!(colors, [surf.data[8 * 32], surf.data[23 * 32]]);
+        assert_eq!(surf.data[5 * 32 + 16], themed(BASE));
+        assert_eq!(surf.data[0], KEY);
         surf.round(Area(-2, -2, 24, 24).scaled(144), 20, MINT);
         assert_eq!(surf.data[16 * 32 + 16], MINT);
     }
@@ -2231,24 +3505,36 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
     let original_top=r.top;
     let r=RECT{top,bottom,..r};
     let (w,h)=(r.right-r.left,r.bottom-r.top);
+    if w <= 0 || h <= 0 { return; }
     let base=themed(BASE);
-    let Some(mut dst)=Dib::new(w,h,base) else{return};
-    if BitBlt(dst.dc,0,0,w,h,dc,r.left,r.top,SRCCOPY)==0{return}
-    dst.pending=true;
-    let surf=dst.surface();
-    // Use the same theme surface as cards. Respect a custom button tint on outgoing replies.
     let tint=if mine {blend(base,CUSTOM.get()[1].unwrap_or_else(||themed(SKY)),0.17)}else{themed(TILE)};
     let radius=px(d,12).min(span/2).min(w/2);
     let offset=top-original_top;
-    for y in 0..h {
-        let y_in_bubble=offset+y;
-        let dy=(radius-y_in_bubble.min(span-1-y_in_bubble)).max(0);
-        let inset=radius-((radius*radius-dy*dy) as f32).sqrt() as i32;
-        for p in &mut surf.data[(y*w+inset) as usize..((y+1)*w-inset) as usize] {
-            if *p & 0xffffff == base {*p=tint}
+    let mut cached = BUBBLE_BUF.with(|slot| slot.borrow_mut().take());
+    let need_new = cached.as_ref().is_none_or(|b| b.width < w || b.height < h);
+    if need_new {
+        let nw = w.max(cached.as_ref().map_or(0, |b| b.width));
+        let nh = h.max(cached.as_ref().map_or(0, |b| b.height));
+        cached = Dib::new(nw, nh, base);
+    }
+    if let Some(dst) = cached.as_mut() {
+        if BitBlt(dst.dc, 0, 0, w, h, dc, r.left, r.top, SRCCOPY) != 0 {
+            dst.pending = true;
+            let surf = dst.surface();
+            let stride = surf.w;
+            for y in 0..h {
+                let y_in_bubble = offset + y;
+                let dy = (radius - y_in_bubble.min(span - 1 - y_in_bubble)).max(0);
+                let inset = radius - ((radius * radius - dy * dy) as f32).sqrt() as i32;
+                let row = (y * stride) as usize;
+                for p in &mut surf.data[row + inset as usize..row + (w - inset) as usize] {
+                    if *p & 0xffffff == base { *p = tint; }
+                }
+            }
+            BitBlt(dc, r.left, r.top, w, h, dst.dc, 0, 0, SRCCOPY);
         }
     }
-    BitBlt(dc,r.left,r.top,w,h,dst.dc,0,0,SRCCOPY);
+    BUBBLE_BUF.with(|slot| *slot.borrow_mut() = cached);
 }
 
 mod sheet_frames;

@@ -146,7 +146,7 @@ struct SessionWheel {
         panel = host
         host.listScroll = self
         view.scrollerStyle = .overlay
-        view.scrollerKnobStyle = hub?.theme == .porcelain ? .dark : .light
+        view.scrollerKnobStyle = .light
         view.drawsBackground = false
         view.contentView.drawsBackground = false
         view.verticalScroller?.controlSize = .mini
@@ -173,7 +173,7 @@ struct SessionWheel {
         self.hub = hub
         self.order = order
         attach()
-        scroll?.scrollerKnobStyle = hub.theme == .porcelain ? .dark : .light
+        scroll?.scrollerKnobStyle = .light
         if !enabled || !SessionWheel.advanced || MotionPolicy.current(hub.snapshot.pet) != .normal { stopWheel() }
         let old = ids
         ids = next

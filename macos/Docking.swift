@@ -145,12 +145,51 @@ struct HUDLayout: Equatable {
                            y: snap(area.midY - h / 2, scale), width: w, height: h)
         return Self(bar: bar, card: popup)
     }
+
+    static func bottom(in area: CGRect, anchorX: CGFloat, size: CGSize,
+                       card: CGSize?, scale: CGFloat) -> Self {
+        func origin(_ center: CGFloat, _ width: CGFloat) -> CGFloat {
+            max(area.minX, min(snap(center - width / 2, scale), area.maxX - width))
+        }
+        let width = snap(size.width, scale), height = snap(size.height, scale)
+        let bar = CGRect(x: origin(anchorX, width), y: snap(area.minY, scale), width: width, height: height)
+        guard let card else { return Self(bar: bar, card: nil) }
+        let w = snap(card.width, scale), h = snap(card.height, scale)
+        let popup = CGRect(x: origin(anchorX, w), y: min(area.maxY - h, bar.maxY + 4), width: w, height: h)
+        return Self(bar: bar, card: popup)
+    }
+
+    /// Free Floating non-edge anchor: clamps safely inside screen margins and positions
+    /// expanded card symmetrically around the anchor center.
+    static func freeFloating(in area: CGRect, center: CGPoint, size: CGSize,
+                             card: CGSize?, scale: CGFloat) -> Self {
+        let safe = area.insetBy(dx: min(16, area.width * 0.1), dy: min(16, area.height * 0.1))
+        func clampX(_ cx: CGFloat, _ w: CGFloat) -> CGFloat {
+            max(safe.minX, min(snap(cx - w / 2, scale), safe.maxX - w))
+        }
+        let bw = snap(size.width, scale), bh = snap(size.height, scale)
+        let cx = max(safe.minX + bw / 2, min(safe.maxX - bw / 2, center.x))
+        let cy = max(safe.minY + bh / 2, min(safe.maxY - bh / 2, center.y))
+        guard let card else {
+            let bar = CGRect(x: clampX(cx, bw), y: snap(cy - bh / 2, scale), width: bw, height: bh)
+            return Self(bar: bar, card: nil)
+        }
+        let cw = snap(card.width, scale), ch = snap(card.height, scale)
+        let totalH = bh + 4 + ch
+        let topY = min(safe.maxY, max(safe.minY + totalH, snap(cy + totalH / 2, scale)))
+        let bar = CGRect(x: clampX(cx, bw), y: topY - bh, width: bw, height: bh)
+        let popup = CGRect(x: clampX(cx, cw), y: bar.minY - 4 - ch, width: cw, height: ch)
+        return Self(bar: bar, card: popup)
+    }
 }
 
 enum EdgeDock {
     static func snap(cursor: CGPoint, in area: CGRect) -> Placement {
-        let distances: [(Placement,CGFloat)] = [
-            (.left,cursor.x - area.minX),(.right,area.maxX - cursor.x),(.top,area.maxY - cursor.y)
+        let distances: [(Placement, CGFloat)] = [
+            (.left, cursor.x - area.minX),
+            (.right, area.maxX - cursor.x),
+            (.top, area.maxY - cursor.y),
+            (.bottom, cursor.y - area.minY),
         ]
         guard let (side, distance) = distances.min(by: { $0.1 < $1.1 }),
               distance <= 42 else { return .floating }
@@ -162,22 +201,14 @@ enum EdgeDock {
     }
 }
 
-/// Flush upper lip with rounded shoulders and a continuous black center.
+/// Concave top-notch silhouette matching native MacBook Pro hardware notch curvature.
 struct TopSilhouette: Shape {
+    var earR: CGFloat = 10
+    var cornerR: CGFloat = 12
     func path(in r: CGRect) -> Path {
-        var path = Path()
-        let lip: CGFloat = 7, radius: CGFloat = 16
-        path.move(to: CGPoint(x:r.minX,y:r.minY))
-        path.addLine(to: CGPoint(x:r.maxX,y:r.minY))
-        path.addQuadCurve(to: CGPoint(x:r.maxX-lip,y:r.minY+lip), control: CGPoint(x:r.maxX-lip,y:r.minY))
-        path.addLine(to: CGPoint(x:r.maxX-lip,y:r.maxY-radius))
-        path.addQuadCurve(to: CGPoint(x:r.maxX-lip-radius,y:r.maxY),control: CGPoint(x:r.maxX-lip,y:r.maxY))
-        path.addLine(to: CGPoint(x:r.minX+lip+radius,y:r.maxY))
-        path.addQuadCurve(to: CGPoint(x:r.minX+lip,y:r.maxY-radius),control: CGPoint(x:r.minX+lip,y:r.maxY))
-        path.addLine(to: CGPoint(x:r.minX+lip,y:r.minY+lip))
-        path.addQuadCurve(to: CGPoint(x:r.minX,y:r.minY),control: CGPoint(x:r.minX+lip,y:r.minY))
-        path.closeSubpath()
-        return path
+        let inset = min(earR, r.width * 0.15)
+        let body = CGRect(x: r.minX + inset, y: r.minY, width: max(0, r.width - 2 * inset), height: r.height)
+        return FluidShellShape(form: .notch, earR: inset, cornerR: min(cornerR, r.height * 0.55), meniscusBow: 0).path(in: body)
     }
 }
 
@@ -260,14 +291,10 @@ struct NotchStrip: View {
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
-        // Keep a physical camera cutout continuous, even in the light theme.
-        .background {
-            if band.gap > 4 { Color.black.clipShape(TopSilhouette()) }
-            else { HubBarSurface(theme: hub.theme).clipShape(TopSilhouette()) }
-        }
-        .foregroundColor(band.gap > 4 ? Color.white : hub.theme.ink)
-        .environment(\.colorScheme, band.gap > 4 ? .dark : hub.theme.scheme)
-        .overlay(IslandRim(hub: hub, shape: TopSilhouette()))
+        .background(Color(rgb: 0x050507).clipShape(TopSilhouette()))
+        .foregroundColor(Color(rgb: 0xF5F7FA))
+        .environment(\.colorScheme, .dark)
+        .overlay(IslandRim(hub: hub, shell: FluidShellShape(form: .notch, earR: 10, cornerR: 12, meniscusBow: 0)))
         .contentShape(TopSilhouette())
     }
 }
@@ -355,9 +382,17 @@ enum DockChecks {
                       EdgeDock.snap(cursor: CGPoint(x:left.minX+20,y:left.midY),in:safe) == .left,
                       EdgeDock.snap(cursor: CGPoint(x:right.maxX-20,y:right.midY),in:safe) == .right,
                       EdgeDock.snap(cursor: CGPoint(x:safe.midX,y:screen.maxY),in:safe) == .top,
+                      EdgeDock.snap(cursor: CGPoint(x:safe.midX,y:safe.minY+10),in:safe) == .bottom,
                       EdgeDock.snap(cursor: CGPoint(x:safe.midX,y:safe.midY),in:safe) == .floating
                 else { throw fail }
             }
+            let bot = HUDLayout.bottom(in: safe, anchorX: safe.midX, size: CGSize(width: 151, height: 52),
+                                       card: CGSize(width: 480, height: 320), scale: 2)
+            let free = HUDLayout.freeFloating(in: safe, center: CGPoint(x: safe.midX, y: safe.midY),
+                                              size: CGSize(width: 151, height: 52),
+                                              card: CGSize(width: 480, height: 320), scale: 2)
+            guard safe.contains(bot.frame), bot.card?.minY == bot.bar.maxY + 4,
+                  safe.contains(free.frame), free.card != nil else { throw fail }
         }
 
         let strip = hub.strip

@@ -39,21 +39,40 @@ struct NoticePulse: Equatable {
     }
 }
 
+/// Layer 4 unclipped bottom-right badge: `2pt` `#050507` cutout border, `STATE_PALETTE`
+/// fill, and strictly zero drop shadow.
 struct MeterBadge: View {
     let count: Int
     let waiting, numbers: Bool
     let pulse: NoticePulse?
+    var state: AgentVisualState? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var paletteColors: (bg: Color, fg: Color) {
+        let effective = state ?? (waiting ? .pending : .done)
+        switch effective {
+        case .highRisk: return (Color(rgb: 0xEF4444), .white)
+        case .pending:  return (Color(rgb: 0xF59E0B), Color(rgb: 0x120A00))
+        case .thinking: return (Color(rgb: 0x6E8BFF), .white)
+        case .running:  return (Color(rgb: 0x38BDF8), Color(rgb: 0x05263A))
+        case .dialogue: return (Color(rgb: 0xA78BFA), .white)
+        case .done:     return (Color(rgb: 0x10B981), .white)
+        case .error:    return (Color(rgb: 0xF87171), Color(rgb: 0x1C0606))
+        case .stardust: return (Color(rgb: 0xC4B5FD), Color(rgb: 0x1E1B4B))
+        case .idle:     return (waiting ? Color(rgb: 0xF59E0B) : Color(rgb: 0x10B981),
+                                waiting ? Color(rgb: 0x120A00) : .white)
+        }
+    }
+
     private func symbol(_ sample: NoticePulse.Sample) -> some View {
-        let tint: Color = waiting ? .honey : .running
-        return Text(numbers ? (count > 99 ? "99+" : String(count)) : "")
-            .font(.system(size: 9, weight: .bold)).monospacedDigit()
-            .foregroundColor(Color.onAccent).padding(.horizontal, numbers ? 3 : 0)
-            .frame(minWidth: numbers ? 13 : 7, minHeight: numbers ? 13 : 7)
-            .background(tint, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.onAccent, lineWidth: 0.75))
-            .shadow(color: tint.opacity(sample.glow), radius: 4)
+        let colors = paletteColors
+        let label = !numbers ? "" : (state == .highRisk && count <= 1 ? "!" : (count > 99 ? "99+" : String(count)))
+        return Text(label)
+            .font(.system(size: 9, weight: .heavy, design: .monospaced)).monospacedDigit()
+            .foregroundColor(colors.fg).padding(.horizontal, numbers ? 3.5 : 0)
+            .frame(minWidth: numbers ? 16 : 11, minHeight: numbers ? 16 : 11)
+            .background(colors.bg, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color(rgb: 0x050507), lineWidth: 2))
             .offset(y: -min(sample.lift, 2)).allowsHitTesting(false)
     }
     var body: some View {
@@ -96,16 +115,14 @@ struct DisplayChoices: View {
                     if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
                 }), options: Placement.allCases.map { ($0, $0.rawValue) }, theme: hub.theme,
                    symbols: ["rectangle.topthird.inset.filled", "arrow.up.and.down.and.arrow.left.and.right",
-                             "rectangle.lefthalf.inset.filled", "rectangle.righthalf.inset.filled"])
-                    .help("拖动图标到屏幕边缘可自动吸附。顶部灵动岛为摄像头预留空间。")
+                             "rectangle.lefthalf.inset.filled", "rectangle.righthalf.inset.filled",
+                             "rectangle.bottomthird.inset.filled"])
+                    .help("拖动图标到屏幕边缘可自动吸附。支持刘海、顶部悬浮、自由悬浮、左右及底部停靠。")
                 SettingSegments(title: "顶部外形", selection: field("notch"),
                                 options: [(0, "胶囊"), (1, "刘海")], theme: hub.theme,
                                 symbols: ["capsule.fill", "rectangle.tophalf.inset.filled"])
                 picker("呼吸效果", "breath_when", ["关闭", "待处理", "运行中", "两者"])
                 Divider()
-                SettingSwitch(title: "显示额度告警点", isOn: Binding(
-                    get: { hub.option("dots") == 1 }, set: { field("dots").wrappedValue = $0 ? 1 : 0 }
-                ))
                 SettingSwitch(title: "在 Dock 显示 AgentHub", isOn: Binding(
                     get: { hub.showInDock }, set: { hub.setDockVisible($0) }
                 )).help("关闭后仍可点击菜单栏中的水獭图标。")
@@ -267,11 +284,9 @@ struct NoticeView: View {
                 }
                 .padding(.leading, 14).padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))
-                    .environment(\.materialAlpha, hub.theme == .obsidian ? cardAlpha : 1))
+                .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent)))
                 .clipShape(surface)
-                .overlay(surface.strokeBorder(color.opacity(0.34), lineWidth: 1))
-                .environment(\.colorScheme, hub.theme.scheme)
+                .environment(\.colorScheme, .dark)
                 .onHover { hovering = $0 }
                 .task(id: hovering) {
                     guard !hovering else { return }

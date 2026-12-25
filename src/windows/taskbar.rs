@@ -42,11 +42,61 @@ fn preference() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(root).join("AgentHub").join("dock-v1"))
 }
 
+fn free_anchor_path() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(root).join("AgentHub").join("free-anchor-v1"))
+}
+
+/// Clamp a Free Floating anchor point strictly inside the monitor's safe work-area margins.
+pub(super) fn clamp_free_anchor(pt: POINT, wa: RECT, margin: i32) -> POINT {
+    let mx = margin.max(0).min(((wa.right - wa.left) / 4).max(0));
+    let my = margin.max(0).min(((wa.bottom - wa.top) / 4).max(0));
+    POINT {
+        x: clamp(pt.x, wa.left + mx, wa.right - mx),
+        y: clamp(pt.y, wa.top + my, wa.bottom - my),
+    }
+}
+
+pub(super) fn restore_free_anchor(smoke: bool, wa: RECT) -> POINT {
+    let default = POINT {
+        x: (wa.left + wa.right) / 2,
+        y: wa.top + 36,
+    };
+    if smoke {
+        return default;
+    }
+    let Some(raw) = free_anchor_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return default;
+    };
+    let mut parts = raw.trim().split(',');
+    let (Some(x), Some(y)) = (
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+    ) else {
+        return default;
+    };
+    clamp_free_anchor(POINT { x, y }, wa, 16)
+}
+
+pub(super) fn persist_free_anchor(pt: POINT, smoke: bool) {
+    if smoke {
+        return;
+    }
+    let Some(path) = free_anchor_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&path, format!("{},{}", pt.x, pt.y)));
+    }
+}
+
 pub(super) fn restore(smoke: bool) -> Dock {
     if smoke { return Dock::Free; }
     match preference().and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
         Some("free") => Dock::Free,
         Some("top") => Dock::Top,
+        Some("bottom") => Dock::Bottom,
         Some("left") => Dock::Left,
         Some("right") => Dock::Right,
         _ => Dock::Taskbar,
@@ -60,6 +110,7 @@ pub(super) fn persist(mode: Dock, smoke: bool) {
         Dock::Taskbar => "taskbar",
         Dock::Free => "free",
         Dock::Top => "top",
+        Dock::Bottom => "bottom",
         Dock::Left => "left",
         Dock::Right => "right",
     };
@@ -426,5 +477,16 @@ mod tests {
         assert_eq!(fit(6,1100,96,&mut [(0,940)]),Some((940,MIN_WIDTH)));
         assert_eq!(fit(6,1100,144,&mut [(0,900)]),None);
         assert_eq!(fit(-1600,-150,144,&mut [(-1600,-1270),(-950,-150)]),Some((-1270,COMPACT)));
+    }
+
+    #[test]
+    fn free_anchor_clamps_strictly_inside_safe_screen_margins() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let tl = clamp_free_anchor(POINT { x: -200, y: -50 }, wa, 16);
+        assert_eq!((tl.x, tl.y), (16, 16));
+        let br = clamp_free_anchor(POINT { x: 2500, y: 1200 }, wa, 16);
+        assert_eq!((br.x, br.y), (1904, 1024));
+        let mid = clamp_free_anchor(POINT { x: 960, y: 520 }, wa, 16);
+        assert_eq!((mid.x, mid.y), (960, 520));
     }
 }

@@ -23,7 +23,6 @@ mod preferences;
 const LOST_FOCUS:u32=WM_APP+118;
 const DRAFT_REFLOW:u32=WM_APP+119;
 const TASK_SEARCH_CHANGED: u32 = WM_APP + 150;
-const THEME_ITEM:usize=0x3400;
 mod scroll;
 mod sliders;
 use sliders::Slider;
@@ -72,6 +71,8 @@ const AUTO_CLOSE: usize = 41;
 const PET_ANIM: usize = 42;
 const INBOX_ANIM: usize = 58;
 const LIST_ANIM: usize = 59;
+const SLOT_ANIM: usize = 60;
+const STATE_DEBOUNCE: usize = 61;
 const PANEL_ANIM: usize = 45;
 const COPY_ACK: usize = 43;
 const PROMPT_TICK: usize = 57;
@@ -91,6 +92,7 @@ enum Dock {
     Taskbar,
     Free,
     Top,
+    Bottom,
     Left,
     Right,
 }
@@ -465,7 +467,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let view = if pet { &PET_VIEW } else { &VIEW };
-            view.with(|v| v.borrow().paint(hwnd, pet));
+            view.with(|v| {
+                if let Ok(frame) = v.try_borrow() {
+                    frame.paint(hwnd, pet);
+                }
+            });
             0
         }
         WM_COMMAND if !pet && w & 0xffff == 14 && (w >> 16) == 0x0300 && l != 0 => {
@@ -1122,6 +1128,7 @@ impl App {
         self.arm_prompt();
         self.draw_pet(false);
         self.reconcile_attention();
+        self.sync_slots();
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
         let scale=if self.expanded {i32::from(self.prefs.values[4])}else{100};
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)
@@ -1814,20 +1821,6 @@ impl App {
             }
             Cmd::Display => self.page(Page::Display),
             Cmd::Slider(_) => return, // Handled before ordinary press/click dispatch.
-            Cmd::Preference("palette", index) => {
-                self.edit_palette(index);
-                return;
-            }
-            Cmd::Preference("photo", action) => {
-                if action <= 1 && (self.in_preferences() || self.page == Page::Display) {
-                    self.change_photo(action == 1);
-                }
-                return;
-            }
-            Cmd::Preference("theme", index) => {
-                self.choose_theme(index);
-                return;
-            }
             Cmd::DetailMenu(key) => {
                 if self.page == Page::Detail(key.clone()) && resolve(&self.snapshot,&key).is_some() {
                     let commands = self.detail_actions(&key);
@@ -1839,7 +1832,6 @@ impl App {
                             return;
                         }
                     }
-                    Self::append_themes(menu);
                     self.run_menu(menu,commands);
                 }
                 return;
@@ -2152,24 +2144,19 @@ impl App {
         self.present_alert(before, false, event);
     }
 
-    fn check_display_controls(&self, dpi: i32, style: usize) -> bool {
+    fn check_display_controls(&self, dpi: i32) -> bool {
         let frame = self.layout(dpi);
         let choices = frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Preference(..)));
         let expected = [
-            ("theme", preferences::THEMES.len()),
-            ("photo", usize::from(matches!(style, 0 | 3))),
-            ("palette", 5), ("notch", 2), ("breath_when", 4),
+            ("notch", 2), ("breath_when", 4),
             ("character", 5), ("action", 4),
         ];
-        let dots = Cmd::Preference("dots", usize::from(self.option("dots") != 1));
-        let Some((row, _)) = choices.clone().find(|(_, c)| *c == dots) else { return false };
-        // Both the label and thumb of the single switch must toggle the saved value.
+        // Pure OLED dotless watch-dial removes the legacy "dots" switch;
+        // verify the remaining preference switches and sliders are hit-testable.
         let hit = |x, y, cmd: &Cmd| frame.at(px(dpi, x), px(dpi, y))
             .is_some_and(|i| &frame.hits[i].1 == cmd);
-        hit(row.0 + 28, row.1 + row.3 / 2, &dots)
-            && hit(row.0 + row.2 - 28, row.1 + row.3 / 2, &dots)
-            && frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == 4
-            && choices.clone().count() == 1 + expected.iter().map(|(_, n)| n).sum::<usize>()
+        frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == 4
+            && choices.clone().count() == expected.iter().map(|(_, n)| n).sum::<usize>()
             && expected.into_iter().all(|(key, count)| (0..count).all(|i|
                 choices.clone().any(|(_, c)| *c == Cmd::Preference(key, i))))
             && choices.into_iter().all(|(a, c)| hit(a.0 + a.2 / 2, a.1 + a.3 / 2, c))
@@ -2181,20 +2168,8 @@ impl App {
             return smoke_failure();
         }
         self.act(Cmd::Display);
-        let initial = draw::theme();
-        for style in 0..preferences::THEMES.len() {
-          draw::set_theme(style);
-          for dpi in [96, 120, 144, 192] {
-            if !self.check_display_controls(dpi, style) {
-                return smoke_failure();
-            }
-          }
-        }
-        draw::set_theme(initial);
-        let dots = self.option("dots");
-        for next in [usize::from(dots != 1), dots] {
-            self.act(Cmd::Preference("dots", next));
-            if self.option("dots") != next || !self.check_display_controls(96, initial) {
+        for dpi in [96, 120, 144, 192] {
+            if !self.check_display_controls(dpi) {
                 return smoke_failure();
             }
         }
@@ -2205,9 +2180,7 @@ impl App {
             }
         }
         self.prefs.tab=1;
-        draw::set_theme(3);
         if !self.preferences_frame(96).smoke_named(self.hwnd,"agenthub-themes.bmp") {return smoke_failure();}
-        draw::set_theme(initial);
         self.prefs.tab=0;
         self.act(Cmd::Settings);
         if !self
@@ -2644,7 +2617,6 @@ impl App {
     // two equal project names, a hidden draft, readback, and a single approval.
     unsafe fn smoke_actions(&mut self) -> bool {
         if !self.demo()
-            || !draw::lake::smoke()
             || !self.smoke_pet()
             || !self.smoke_notifications()
             || !self.smoke_zcode_notice()
@@ -2652,6 +2624,10 @@ impl App {
         {
             return crate::windows::smoke_failure();
         }
+        // Regression test: live slot_tick() with synchronous RDW_UPDATENOW must NEVER
+        // panic with RefCell double-borrow on VIEW!
+        self.slot_tick();
+        self.slot_tick();
         let find = |status: &str| {
             sessions(&self.snapshot)
                 .iter()
@@ -2669,27 +2645,83 @@ impl App {
         {
             return crate::windows::smoke_failure();
         }
-        // Validate input-free, nonactivating hover previews on each docking edge.
+        // Validate input-free, nonactivating hover previews on each docking edge,
+        // plus fused Top Notch (collapsed & expanded) and Left Edge silhouettes.
         let old_dock = self.dock;
+        {
+            self.dock = Dock::Top;
+            self.expanded = false;
+            self.preview = None;
+            let collapsed_notch = self.layout(144);
+            if !collapsed_notch.notch
+                || !collapsed_notch.smoke_named(self.hwnd, "agenthub-notch-collapsed.bmp")
+            {
+                return smoke_failure();
+            }
+            self.expanded = true;
+            self.page = Page::Tasks;
+            let mut notch_frame = self.layout(144);
+            notch_frame.present_liquid(
+                notch_frame.panel.map_or(0.0, |p| p.3 as f32),
+                0,
+                1.0,
+                0.0,
+                18.0,
+                0.0,
+            );
+            if !notch_frame.notch
+                || !notch_frame.smoke_named(self.hwnd, "agenthub-notch.bmp")
+            {
+                return smoke_failure();
+            }
+            self.dock = Dock::Left;
+            let mut left_frame = self.layout(144);
+            left_frame.present_liquid(
+                left_frame.panel.map_or(0.0, |p| p.3 as f32),
+                0,
+                1.0,
+                0.0,
+                18.0,
+                0.0,
+            );
+            if left_frame.form != outline::ShellForm::Left
+                || !left_frame.smoke_named(self.hwnd, "agenthub-left-edge.bmp")
+            {
+                return smoke_failure();
+            }
+            self.expanded = false;
+        }
         self.preview = Some("Codex");
-        for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
+        for dock in [Dock::Free, Dock::Top, Dock::Bottom, Dock::Left, Dock::Right] {
             self.dock = dock;
             let tip = self.layout(144);
             let Some(a) = tip.panel else {
                 return smoke_failure();
             };
-            let gap = if tip.strip.3 > tip.strip.2 {
-                POINT {
-                    x: px(144, tip.strip.0.max(a.0) - 4),
-                    y: px(144, a.1 + a.3 / 2),
+            let gap_ok = if tip.form.has_ears() {
+                // All 4 edge-fused shells have zero gap between strip and panel.
+                match tip.form {
+                    outline::ShellForm::Notch => a.1 == tip.strip.1 + tip.strip.3,
+                    outline::ShellForm::Bottom => a.1 + a.3 == tip.strip.1,
+                    outline::ShellForm::Left => a.0 == tip.strip.0 + tip.strip.2,
+                    outline::ShellForm::Right => a.0 + a.2 == tip.strip.0,
+                    _ => false,
                 }
             } else {
-                POINT {
-                    x: px(144, a.0 + a.2 / 2),
-                    y: px(144, a.1 - 4),
-                }
+                let gap = if tip.strip.3 > tip.strip.2 {
+                    POINT {
+                        x: px(144, tip.strip.0.max(a.0) - 4),
+                        y: px(144, a.1 + a.3 / 2),
+                    }
+                } else {
+                    POINT {
+                        x: px(144, a.0 + a.2 / 2),
+                        y: px(144, a.1 - 4),
+                    }
+                };
+                tip.crossing(gap)
             };
-            if !tip.crossing(gap)
+            if !gap_ok
                 || tip.input.is_some()
                 || tip.detail.is_some()
                 || tip.hits.iter().any(|(a, _)| {
@@ -2851,31 +2883,21 @@ impl App {
             }
         }
         let active = self.page.clone();
-        // Selection and top scroll anchor must survive changes to the width,
-        // including the transition to a two-column layout.
-        SendMessageW(self.chat.hwnd, EM_SETSEL, 0, 1);
-        self.chat.scroll(-1024);
-        for index in 0..preferences::THEMES.len() {
-            self.act(Cmd::Preference("theme",index));
-            let mut selection = [0u32; 2];
-            SendMessageW(self.chat.hwnd, windows_sys::Win32::UI::Controls::EM_GETSEL,
-                selection.as_mut_ptr() as usize, selection.as_mut_ptr().add(1) as isize);
-            if self.chat.first()!=0 || selection!=[0,1] || self.page!=active
-                || read_text(self.input)!=example { return smoke_failure(); }
-        }
         self.chat.bottom();
         self.dock = Dock::Taskbar;
-        for (index, name) in ["lake","porcelain","twilight","obsidian"].iter().enumerate() {
-            self.act(Cmd::Preference("theme",index));
-            if draw::theme()!=index || self.page!=active || read_text(self.input)!=example
-                || read_fixture(self.chat.hwnd)!=formatted
-                || !VIEW.with(|v| {
-                    let f = v.borrow();
-                    f.material==index && f.cover.is_some()==(index==0)
-                        && f.smoke_named(self.hwnd,&format!("agenthub-{name}.bmp"))
-                }) { return smoke_failure(); }
+        self.refresh();
+        if self.page != active
+            || read_text(self.input) != example
+            || read_fixture(self.chat.hwnd) != formatted
+            || !VIEW.with(|v| {
+                let f = v.borrow();
+                f.material == 0
+                    && f.cover.is_none()
+                    && f.smoke_named(self.hwnd, "agenthub-obsidian.bmp")
+            })
+        {
+            return smoke_failure();
         }
-        self.act(Cmd::Preference("theme", 2));
         self.dock = old_dock;
         self.refresh();
         if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
@@ -3075,6 +3097,7 @@ impl App {
                 ),
                 ("自由悬浮", Cmd::Dock(Dock::Free)),
                 ("顶部吸附", Cmd::Dock(Dock::Top)),
+                ("底部停靠", Cmd::Dock(Dock::Bottom)),
                 ("左侧停靠", Cmd::Dock(Dock::Left)),
                 ("右侧停靠", Cmd::Dock(Dock::Right)),
                 ("最小化到托盘", Cmd::Hide),
@@ -3090,24 +3113,9 @@ impl App {
                 return None;
             }
         }
-        Self::append_themes(menu);
         Some((menu, commands))
     }
 
-    unsafe fn append_themes(menu: HMENU) {
-        let sub=CreatePopupMenu();
-        if sub.is_null() {return;}
-        for (index,label) in preferences::THEMES.iter().enumerate() {
-            let flags=if index==draw::theme() {MF_STRING|MF_CHECKED} else {MF_STRING};
-            if AppendMenuW(sub, flags, THEME_ITEM+index, wide(label).as_ptr())==0 {
-                DestroyMenu(sub);
-                return;
-            }
-        }
-        if AppendMenuW(menu,MF_POPUP,sub as usize,wide("主题").as_ptr())==0 {
-            DestroyMenu(sub);
-        }
-    }
     unsafe fn popup(&mut self, on_panel: bool) {
         let context = if on_panel && self.expanded && !self.hidden {
             let mut p = cursor();
@@ -3145,9 +3153,7 @@ impl App {
         // Otherwise the next notification-area menu can close immediately.
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if (THEME_ITEM..THEME_ITEM+preferences::THEMES.len()).contains(&(i as usize)) {
-            self.act(Cmd::Preference("theme",i as usize-THEME_ITEM));
-        } else if i > 0 {
+        if i > 0 {
             if let Some((_, cmd)) = commands.get(i as usize - 1) {
                 self.act(cmd.clone());
             }
@@ -3285,20 +3291,48 @@ impl App {
                         .unwrap_or(Cmd::Toggle)
                 } else if let Some(c) = hit() {
                     c
+                } else if self.dock == Dock::Free && VIEW.with(|view| {
+                    let f = view.borrow();
+                    f.dpi > 0 && f.panel.is_some_and(|p| {
+                        Area(p.0, p.1, p.2, 50).contains(x * 96 / f.dpi, y * 96 / f.dpi)
+                    })
+                }) {
+                    // Empty space in expanded header bar starts a Free Floating drag without clicking anything.
+                    Cmd::Toggle
                 } else {
                     return true;
                 };
+                let draggable = pet
+                    || VIEW.with(|view| {
+                        let f = view.borrow();
+                        if f.dpi <= 0 {
+                            return false;
+                        }
+                        let lx = x * 96 / f.dpi;
+                        let ly = y * 96 / f.dpi;
+                        if f.strip.contains(lx, ly) {
+                            return true;
+                        }
+                        // Free Floating also supports dragging by the expanded command deck header
+                        // (top 50 DIPs of the panel) without hijacking interactive controls.
+                        self.dock == Dock::Free
+                            && f.panel.is_some_and(|p| Area(p.0, p.1, p.2, 50).contains(lx, ly))
+                            && matches!(c, Cmd::Toggle)
+                    });
+                let drag_only = !pet && hit().is_none() && self.dock == Dock::Free && VIEW.with(|view| {
+                    let f = view.borrow();
+                    f.dpi > 0 && f.panel.is_some_and(|p| {
+                        Area(p.0, p.1, p.2, 50).contains(x * 96 / f.dpi, y * 96 / f.dpi)
+                    })
+                });
+                let _ = drag_only;
                 self.focused = None;
                 self.press = Some(Press {
                     point: cursor(),
                     origin: bounds(m.hwnd),
                     cmd: c,
                     drag: false,
-                    draggable: pet
-                        || VIEW.with(|view| {
-                            let f = view.borrow();
-                            f.dpi > 0 && f.strip.contains(x * 96 / f.dpi, y * 96 / f.dpi)
-                        }),
+                    draggable,
                     hwnd: m.hwnd,
                 });
                 SetCapture(m.hwnd);
@@ -3312,21 +3346,35 @@ impl App {
                     let at = cursor();
                     let dx = at.x - p.point.x;
                     let dy = at.y - p.point.y;
-                    if p.draggable && (dx.abs() + dy.abs() >= px(self.dpi, 5) || p.drag) {
+                    // Exact 5px Euclidean click/drag anti-mistouch threshold (`Math.hypot(dx, dy) >= 5`).
+                    let thresh = px(self.dpi, 5) as f32;
+                    let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                    if p.draggable && (dist >= thresh || p.drag) {
                         p.drag = true;
+                        let wa = work(at);
+                        let win_w = p.origin.right - p.origin.left;
+                        let margin = px(self.dpi, 8);
+                        let nx = clamp(
+                            p.origin.left + dx,
+                            wa.left - win_w / 2 + margin,
+                            wa.right - win_w / 2 - margin,
+                        );
+                        let ny = clamp(
+                            p.origin.top + dy,
+                            wa.top,
+                            (wa.bottom - px(self.dpi, 44)).max(wa.top),
+                        );
                         SetWindowPos(
                             m.hwnd,
                             HWND_TOPMOST,
-                            p.origin.left + dx,
-                            p.origin.top + dy,
+                            nx,
+                            ny,
                             0,
                             0,
                             SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                         if !pet {
-                            self.motion
-                                .fringe
-                                .align(p.origin.left + dx, p.origin.top + dy);
+                            self.motion.fringe.align(nx, ny);
                             self.backdrop.follow(self.hwnd);
                         }
                     }
@@ -3378,18 +3426,21 @@ impl App {
                             y: pos.top,
                         };
                     } else {
-                        // Preserve the actual strip anchor when dragging from a
-                        // bottom, side, or horizontally clamped layout.
-                        self.position = VIEW.with(|view| {
+                        // Preserve the actual strip anchor clamped inside safe screen margins.
+                        let raw_anchor = VIEW.with(|view| {
                             let f = view.borrow();
-                            let r = f.strip.scaled(f.dpi);
+                            let sr = f.strip.scaled(f.dpi);
                             POINT {
-                                x: pos.left + (r.left + r.right) / 2,
-                                y: pos.top + r.top,
+                                x: pos.left + (sr.left + sr.right) / 2,
+                                y: pos.top + sr.top,
                             }
                         });
+                        let margin = px(self.dpi, 16);
+                        self.position = taskbar::clamp_free_anchor(raw_anchor, r, margin);
                         self.dock = if at.y <= r.top + 24 {
                             Dock::Top
+                        } else if at.y >= r.bottom - 24 {
+                            Dock::Bottom
                         } else if at.x <= r.left + 24 {
                             Dock::Left
                         } else if at.x >= r.right - 24 {
@@ -3398,6 +3449,9 @@ impl App {
                             Dock::Free
                         };
                         taskbar::persist(self.dock, self.prefs.smoke);
+                        if self.dock == Dock::Free {
+                            taskbar::persist_free_anchor(self.position, self.prefs.smoke);
+                        }
                     }
                     self.preview = None;
                     self.refresh();
@@ -3805,6 +3859,8 @@ impl App {
                 self.list_tick(std::time::Instant::now())
             }
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == INBOX_ANIM => self.inbox_tick(),
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == SLOT_ANIM => self.slot_tick(),
+            WM_TIMER if m.hwnd == self.hwnd && m.wParam == STATE_DEBOUNCE => self.debounce_tick(),
             WM_TIMER if m.hwnd == self.hwnd && m.wParam == PET_ANIM => {
                 self.draw_pet(true);
             }
@@ -3928,14 +3984,15 @@ unsafe fn create(smoke: bool) -> Option<App> {
             null(),
         )
     };
-    let hwnd = popup("AgentHub", WS_EX_COMPOSITED);
+    // Pure Flat opaque double-buffered GDI host (no WS_EX_COMPOSITED/WS_EX_LAYERED DWM flicker).
+    let hwnd = popup("AgentHub", 0);
     let pet = popup("AgentHub 桌面宠物", WS_EX_LAYERED | WS_EX_NOACTIVATE);
     if hwnd.is_null() || pet.is_null() {
         return None;
     }
-    // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE on Windows 11.
-    let no_border:i32 = -2;
-    preferences::DwmSetWindowAttribute(hwnd,34,&no_border,size_of::<i32>() as u32);
+    // Pure Flat Zero Shadow: disable Win11 DWM shadow, non-client border, and frosted backdrop.
+    glass::disable_window_shadow(hwnd);
+    glass::disable_window_shadow(pet);
     SetWindowLongPtrW(pet, GWLP_USERDATA, 1);
     SetLayeredWindowAttributes(pet, rgb(KEY), 0, LWA_COLORKEY);
     let edit = |extra: i32, id: usize| {
@@ -4030,10 +4087,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         attention: attention::Animation::default(),
         hidden: false,
         press: None,
-        position: POINT {
-            x: (wa.left + wa.right) / 2,
-            y: wa.top + 36,
-        },
+        position: taskbar::restore_free_anchor(smoke, wa),
         pet_pos: POINT {
             x: wa.right - 180,
             y: wa.bottom - 198,

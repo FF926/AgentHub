@@ -136,7 +136,6 @@ impl<'a> Prompt<'a> {
             f.hit(area, Cmd::NextPrompt(key.clone()));
         }
         tool(f, x + 441, top, "down", WHITE, Cmd::Fold);
-        rule(f, x, y + 47);
 
         // Keep identifiers and paths available on demand. A known deadline
         // always gets its own space, even when the question header is long.

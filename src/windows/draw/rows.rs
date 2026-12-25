@@ -20,6 +20,9 @@ impl Rows {
     pub(super) fn top(&self, dpi: i32) -> i32 {
         self.viewport.scaled(dpi).top
     }
+    pub(super) fn viewport_rect(&self, dpi: i32) -> RECT {
+        self.viewport.scaled(dpi)
+    }
 
     fn visible(&self) -> impl Iterator<Item = (Area, Cmd)> + '_ {
         let Area(x, y, _, h) = self.viewport;

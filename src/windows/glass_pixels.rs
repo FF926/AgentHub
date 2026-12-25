@@ -2,7 +2,7 @@
 //! two-colour fixture. Never capture a desktop image or log pixel values.
 use super::*;
 
-#[link(name = "dwmapi")]
+#[link(name = "dwmapi", kind = "raw-dylib")]
 extern "system" {
     fn DwmFlush() -> i32;
 }

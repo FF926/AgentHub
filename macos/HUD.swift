@@ -7,26 +7,17 @@ extension Color {
         self.init(.sRGB, red: Double((value >> 16) & 255) / 255,
                   green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255, opacity: 1)
     }
-    static let shell = Color(rgb: 0x1c1c1e)
-    // Semantic inks resolve against the panel’s chosen color scheme, not the
-    // desktop wallpaper or the last window that happened to be frontmost.
-    private static func pair(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-            return NSColor(srgbRed: CGFloat((value >> 16) & 255) / 255,
-                           green: CGFloat((value >> 8) & 255) / 255,
-                           blue: CGFloat(value & 255) / 255, alpha: 1)
-        })
-    }
-    static let card = Color.primary.opacity(0.065)
-    static let dim = pair(light: 0x505866, dark: 0xc2c6cf)
-    static let sky = pair(light: 0x005dbd, dark: 0x8ecaff)
-    static let honey = pair(light: 0x975300, dark: 0xffc27d)
-    static let running = pair(light: 0x067055, dark: 0x75e3bc)
-    static let coral = pair(light: 0xaf2537, dark: 0xff9089)
-    static let onAccent = pair(light: 0xffffff, dark: 0x08131c)
-    static let quotaCritical = pair(light: 0xbe1f3d, dark: 0xff7881)
-    static let quotaLow = pair(light: 0x8b5000, dark: 0xffd45f)
+    /// Pure Black OLED + Pure Flat design tokens (`agenthub_motion_system.html`).
+    static let shell = Color(rgb: 0x050507)
+    static let card = Color(rgb: 0x0A0A0E)
+    static let dim = Color(rgb: 0x9AA3B5)
+    static let sky = Color(rgb: 0x38BDF8)
+    static let honey = Color(rgb: 0xF59E0B)
+    static let running = Color(rgb: 0x34B37E)
+    static let coral = Color(rgb: 0xE05252)
+    static let onAccent = Color(rgb: 0x050507)
+    static let quotaCritical = Color(rgb: 0xE05252)
+    static let quotaLow = Color(rgb: 0xD9902B)
 }
 
 // Only the chrome uses a short, plain-text rendering. Never change the
@@ -125,36 +116,277 @@ func readingTint(_ reading: QuotaReading?) -> Color {
     }
 }
 
-private struct Ring: View {
-    @Environment(\.colorScheme) private var scheme
-    let showDots: Bool
-    let item: AgentInfo
+/// Dotless static watch-grade quota dial (`idle`, 100% static zero timer):
+/// - N/A: subtle 14% white thin ring
+/// - 0% depleted: 12-dash dark crimson (`#882630`) ring, zero endpoint dot
+/// - 1..100%: 24 radial ticks + flat-cap (`butt`) gradient arc, zero endpoint dot
+private struct WatchDialRing: View {
+    let percent: Int?
+    var doneOverride = false
+
+    private var gradient: LinearGradient {
+        let colors: [Color]
+        if doneOverride {
+            colors = [Color(rgb: 0x10B981), Color(rgb: 0x52E0A6)]
+        } else if let p = percent, p <= 10 {
+            colors = [Color(rgb: 0xE05252), Color(rgb: 0xFF6B6B)]
+        } else if let p = percent, p <= 30 {
+            colors = [Color(rgb: 0xD9902B), Color(rgb: 0xF5B951)]
+        } else {
+            colors = [Color(rgb: 0x34B37E), Color(rgb: 0x52E0A6)]
+        }
+        return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
     var body: some View {
-        let reading = item.leading
-        let tint = readingTint(reading)
+        let r: CGFloat = 12.0
+        let circ = 2 * CGFloat.pi * r
         return ZStack {
-            if let value = reading?.percent {
-                Circle().stroke(Color.primary.opacity(0.16), lineWidth: 1.75)
-                if value > 0 {
-                    Circle().trim(from: 0, to: CGFloat(value) / 100)
-                        .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+            if percent == nil && !doneOverride {
+                Circle().stroke(Color.white.opacity(0.14), lineWidth: 1.4)
+            } else if percent == 0 && !doneOverride {
+                let seg = circ / 12
+                Circle().stroke(Color.white.opacity(0.05), lineWidth: 1.7)
+                Circle().stroke(Color(rgb: 0x882630),
+                                style: StrokeStyle(lineWidth: 1.7, lineCap: .butt, dash: [seg * 0.56, seg * 0.44]))
+                    .rotationEffect(.degrees(-90))
+            } else {
+                let tick = circ / 24
+                let frac = doneOverride ? 1.0 : CGFloat(max(0, min(100, percent ?? 0))) / 100
+                Circle().stroke(Color.white.opacity(0.08), lineWidth: 1.6)
+                Circle().stroke(Color.white.opacity(0.12),
+                                style: StrokeStyle(lineWidth: 2.1, lineCap: .butt, dash: [tick * 0.22, tick * 0.78]))
+                    .rotationEffect(.degrees(-90))
+                Circle().trim(from: 0, to: frac)
+                    .stroke(gradient, style: StrokeStyle(lineWidth: 1.9, lineCap: .butt))
+                    .rotationEffect(.degrees(-90))
+            }
+        }
+    }
+}
+
+/// Active-only HiDPI optical stardust (`Canvas` + `.plusLighter` blend).
+/// Completely skipped in `idle` and `error` (zero CPU/GPU wakeups).
+private struct StardustOverlay: View {
+    let state: AgentVisualState
+    let elapsed: Double
+
+    var body: some View {
+        Canvas { ctx, size in
+            let pal = state.palette.sd
+            guard !pal.isEmpty else { return }
+            let cx = size.width * 0.5, cy = size.height * 0.5
+            let ringR: CGFloat = 12.2
+            let period: Double
+            switch state {
+            case .thinking: period = 3.8
+            case .running: period = 2.4
+            case .pending: period = 2.8
+            case .highRisk: period = 1.9
+            case .dialogue: period = 2.4
+            default: period = 3.4
+            }
+            ctx.blendMode = .plusLighter
+            // Deterministic tangent embers emitted along active spinner tip (7/s, life 0.85..1.15s).
+            let slotIndex = Int(floor(elapsed * 7.0))
+            for k in max(0, slotIndex - 8)...slotIndex {
+                let birth = Double(k) / 7.0
+                let life = 0.78 + Double((k &* 37) % 10) * 0.04
+                let age = elapsed - birth
+                guard age >= 0 && age < life else { continue }
+                let seed = Double((k &* 131) % 997) / 997.0
+                let ea = state == .pending
+                    ? (-Double.pi / 2 + (seed - 0.5) * 2.0)
+                    : ((birth / period) * 2 * Double.pi - Double.pi / 2)
+                let vx = -sin(ea) * 3.4 + cos(ea) * 1.7
+                let vy = cos(ea) * 3.4 + sin(ea) * 1.7
+                let px = cx + CGFloat(cos(ea)) * ringR + CGFloat(vx * age)
+                let py = cy + CGFloat(sin(ea)) * ringR + CGFloat(vy * age)
+                let er = CGFloat(0.45 + seed * 0.45)
+                let alpha = sin((age / life) * Double.pi) * 0.85
+                let col = Color(rgb: pal[abs(k) % pal.count]).opacity(alpha)
+                ctx.fill(Path(ellipseIn: CGRect(x: px - er, y: py - er, width: er * 2, height: er * 2)), with: .color(col))
+            }
+            // Up to 2 crisp four-point optical glints (life 2.0s).
+            for slot in 0..<2 {
+                let offset = Double(slot) * 1.13
+                let cycle = floor((elapsed + offset) / 2.2)
+                let age = (elapsed + offset) - cycle * 2.2
+                guard age >= 0 && age < 2.0 else { continue }
+                let ga = fmod(cycle * 2.39996 + Double(slot) * 3.1, 2 * Double.pi)
+                let gx = cx + CGFloat(cos(ga)) * ringR * 1.04
+                let gy = cy + CGFloat(sin(ga)) * ringR * 1.04
+                let a = sin((age / 2.0) * Double.pi)
+                let p = CGFloat(2.6 * (0.65 + 0.35 * a))
+                let s = p * 0.48
+                let w: CGFloat = 0.35
+                var star = Path()
+                star.move(to: CGPoint(x: gx, y: gy - p))
+                star.addQuadCurve(to: CGPoint(x: gx + s, y: gy), control: CGPoint(x: gx + w, y: gy - w))
+                star.addQuadCurve(to: CGPoint(x: gx, y: gy + p), control: CGPoint(x: gx + w, y: gy + w))
+                star.addQuadCurve(to: CGPoint(x: gx - s, y: gy), control: CGPoint(x: gx - w, y: gy + w))
+                star.addQuadCurve(to: CGPoint(x: gx, y: gy - p), control: CGPoint(x: gx - w, y: gy - w))
+                star.closeSubpath()
+                ctx.fill(star, with: .color(Color.white.opacity(a * 0.92)))
+            }
+        }
+        .frame(width: 40, height: 40)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Unified 4-layer icon slot (`Layer 0` ambient + `Layer 1` dotless watch dial / active rings +
+/// `Layer 2` 3× blur-free breathing icon + `Layer 3` active-only stardust).
+/// Zero inner circle, zero square backing tile, zero endpoint dots, zero timer in `idle` / `error`.
+private struct Ring: View {
+    let item: AgentInfo
+    let state: AgentVisualState
+    let phaseStart: TimeInterval
+    let doneStart: TimeInterval
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func breathScale(elapsed: Double) -> CGFloat {
+        switch state {
+        case .thinking: return CGFloat(1.0 - 0.06 * cos(elapsed / 3.8 * 2 * Double.pi))
+        case .running:  return CGFloat(1.0015 - 0.0285 * cos(elapsed / 2.4 * 2 * Double.pi))
+        default:        return 1.0
+        }
+    }
+
+    @ViewBuilder private func errorArcs() -> some View {
+        ZStack {
+            ForEach(0..<4, id: \.self) { q in
+                Circle().trim(from: 0.04, to: 0.21)
+                    .stroke(Color(rgb: 0xF87171), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                    .rotationEffect(.degrees(Double(q) * 90 - 90))
+            }
+        }
+    }
+
+    @ViewBuilder private func activeLayer(elapsed: Double, doneElapsed: Double) -> some View {
+        let spec = state.palette
+        ZStack {
+            // Layer 1 sonar pulses (`pending` = 1 amber, `high-risk` = 2 crimson staggered 0.56s).
+            if state == .pending {
+                let u = (elapsed / 2.8).truncatingRemainder(dividingBy: 1.0)
+                let ease = 1 - pow(1 - u, 2)
+                Circle().stroke(Color(rgb: 0xF59E0B), lineWidth: 1.1)
+                    .scaleEffect(1.0 + 0.36 * ease).opacity(0.78 * (1 - ease))
+            } else if state == .highRisk {
+                ForEach([0.0, 0.56], id: \.self) { stagger in
+                    let u = ((elapsed + stagger) / 2.3).truncatingRemainder(dividingBy: 1.0)
+                    let ease = 1 - pow(1 - u, 2)
+                    Circle().stroke(stagger == 0 ? Color(rgb: 0xEF4444) : Color(rgb: 0xFF6B6B), lineWidth: 1.1)
+                        .scaleEffect(1.0 + 0.36 * ease).opacity(0.78 * (1 - ease))
                 }
             }
-            AgentLogo(agent: item.agent, side: 16)
-                .background { if scheme == .light && item.agent.lowercased().contains("zcode") {
-                    Circle().fill(Color.black.opacity(0.88)).frame(width:21,height:21)
-                } }
+
+            switch state {
+            case .thinking:
+                Circle().stroke(AngularGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .clear, location: 0.43),
+                        .init(color: Color(rgb: 0x6E8BFF), location: 0.65),
+                        .init(color: Color(rgb: 0x38BDF8), location: 0.85),
+                        .init(color: Color.white.opacity(0.95), location: 0.96),
+                        .init(color: .clear, location: 1.0),
+                    ], center: .center), lineWidth: 2.0)
+                    .rotationEffect(.degrees((elapsed / 3.8) * 360 - 90))
+            case .running:
+                Circle().stroke(AngularGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .clear, location: 0.17),
+                        .init(color: Color(rgb: 0x0EA5E9).opacity(0.35), location: 0.26),
+                        .init(color: Color(rgb: 0x38BDF8), location: 0.43),
+                        .init(color: .white, location: 0.49),
+                        .init(color: .clear, location: 0.51),
+                        .init(color: .clear, location: 0.83),
+                        .init(color: Color(rgb: 0x38BDF8).opacity(0.48), location: 0.92),
+                        .init(color: .clear, location: 0.99),
+                    ], center: .center), lineWidth: 2.0)
+                    .rotationEffect(.degrees((elapsed / 2.4) * 360 - 90))
+            case .pending:
+                let u = (elapsed / 2.8).truncatingRemainder(dividingBy: 1.0)
+                let beat: Double = u < 0.18 ? 0.55 + 0.45 * (u / 0.18)
+                    : u < 0.32 ? 1.0 - 0.35 * ((u - 0.18) / 0.14)
+                    : u < 0.48 ? 0.65 + 0.31 * ((u - 0.32) / 0.16)
+                    : u < 0.72 ? 0.96 - 0.41 * ((u - 0.48) / 0.24) : 0.55
+                Circle().stroke(LinearGradient(colors: [Color(rgb: 0xD9902B), Color(rgb: 0xF59E0B), Color(rgb: 0xFDE68A)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2.0)
+                    .opacity(beat)
+            case .highRisk:
+                Circle().stroke(AngularGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .clear, location: 0.125),
+                        .init(color: Color(rgb: 0x991B1B), location: 0.25),
+                        .init(color: Color(rgb: 0xEF4444), location: 0.42),
+                        .init(color: Color(rgb: 0xFFF1F2), location: 0.486),
+                        .init(color: .clear, location: 0.505),
+                        .init(color: .clear, location: 0.64),
+                        .init(color: Color(rgb: 0xDC2626), location: 0.805),
+                        .init(color: Color(rgb: 0xFF6B6B), location: 0.95),
+                        .init(color: .clear, location: 1.0),
+                    ], center: .center), lineWidth: 2.0)
+                    .rotationEffect(.degrees((elapsed / 1.9) * 360 - 90))
+            case .dialogue:
+                Circle().stroke(LinearGradient(colors: [Color(rgb: 0x6366F1), Color(rgb: 0x818CF8), Color(rgb: 0xC084FC)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2.0)
+                    .opacity(0.92)
+            case .done:
+                WatchDialRing(percent: 100, doneOverride: true)
+                if doneElapsed < 0.85 {
+                    let p = min(1.0, max(0.0, doneElapsed / 0.85))
+                    let eased = 1.0 - pow(1.0 - p, 3)
+                    Circle().stroke(AngularGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .clear, location: 0.79),
+                            .init(color: Color.white.opacity(0.95), location: 0.96),
+                            .init(color: .clear, location: 1.0),
+                        ], center: .center), lineWidth: 2.0)
+                        .rotationEffect(.degrees(eased * 360 - 90))
+                }
+            case .stardust:
+                Circle().stroke(AngularGradient(
+                    colors: [.clear, Color(rgb: 0xFDE68A), .white, .clear, Color(rgb: 0xA78BFA), .clear],
+                    center: .center), lineWidth: 2.0)
+                    .rotationEffect(.degrees((elapsed / 3.4) * 360 - 90))
+            case .idle, .error:
+                EmptyView()
+            }
+
+            AgentLogo(agent: item.agent, side: 16, breathScale: breathScale(elapsed: elapsed), iconOpacity: 1.0)
+            StardustOverlay(state: state, elapsed: elapsed)
         }
-        .frame(width: 26, height: 26)
-        .overlay(alignment: .bottomTrailing) {
-            // A real 0% has no arc. Keep the warning visible even with the
-            // numbers hidden, without inventing remaining progress.
-            if showDots, let reading, reading.level != .regular {
-                Circle().fill(tint).frame(width: 8, height: 8)
-                    .overlay(Circle().strokeBorder(Color.onAccent, lineWidth: 1))
+        .background(Circle().fill(RadialGradient(colors: [spec.color.opacity(0.28), .clear],
+                                                 center: .center, startRadius: 0, endRadius: 18)).frame(width: 34, height: 34))
+    }
+
+    var body: some View {
+        let reading = item.leading
+        let depleted = state == .idle && reading?.percent == 0
+        return Group {
+            if state.isActive && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    activeLayer(elapsed: max(0, now - phaseStart), doneElapsed: max(0, now - doneStart))
+                }
+            } else {
+                // Idle / Error / Reduced Motion: 100% static, zero timers, zero CPU/GPU wakeups!
+                ZStack {
+                    if state == .error {
+                        errorArcs()
+                    } else {
+                        WatchDialRing(percent: reading?.percent)
+                    }
+                    AgentLogo(agent: item.agent, side: 16, breathScale: 1.0, iconOpacity: depleted ? 0.45 : 1.0)
+                }
             }
         }
+        .frame(width: 26, height: 26)
         .accessibilityHidden(true)
     }
 }
@@ -169,14 +401,20 @@ struct Quota: View {
         hub.openList(item.agent)
     }
     var body: some View {
+        let slotState = hub.stateFor(item.agent)
         Button(action: openQuota) {
             HStack(spacing: width < 73 ? 3 : 6) {
-                Ring(showDots: hub.option("dots") == 1,item: item)
-                    .overlay(alignment: .topTrailing) {
+                Ring(item: item, state: slotState,
+                     phaseStart: hub.phaseStartFor(item.agent),
+                     doneStart: hub.doneStartFor(item.agent))
+                    // Layer 4 unclipped bottom-right badge with 2pt #050507 cutout border.
+                    .overlay(alignment: .bottomTrailing) {
                         let info = hub.countFor(item.agent)
                         if info.0 > 0 {
-                            MeterBadge(count: info.0, waiting: info.1, numbers: hub.snapshot.options.showCounts, pulse: hub.cueFor(item.agent))
-                                .offset(x: 5, y: -2)
+                            let badgeState: AgentVisualState = slotState != .idle ? slotState : (info.1 ? .pending : .done)
+                            MeterBadge(count: info.0, waiting: info.1, numbers: hub.snapshot.options.showCounts,
+                                       pulse: hub.cueFor(item.agent), state: badgeState)
+                                .offset(x: 3, y: 3)
                         }
                     }
                 if width >= 52, hub.snapshot.options.showUsage, let value = item.stripValue {
@@ -186,7 +424,7 @@ struct Quota: View {
                 }
             }
             .frame(width: width, height: 32)
-            .background(hover ? Color.primary.opacity(0.11) : .clear, in: Capsule())
+            .background(hover ? Color.white.opacity(0.08) : .clear, in: Capsule())
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -224,7 +462,6 @@ private struct Peek: View {
         .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
         .minimumScaleFactor(0.8).padding(.horizontal, 13).frame(height: 30)
         .background(HubBarSurface(theme: theme).clipShape(Capsule()))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10)))
         .allowsHitTesting(false)
     }
 }
@@ -235,11 +472,9 @@ struct Bar: View {
     let vertical: Bool
     var closingPage: Page? = nil
     private var focused: Session? {
-        // Retain the measured label and slots through the final close frame.
         if let closingPage, case .detail(let key) = closingPage { return hub.snapshot.find(key) }
         return hub.focusedConversation
     }
-    @Environment(\.accessibilityReduceTransparency) private var opaque
     @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
         if let activity = metrics.activity {
             IslandChip(hub: hub, activity: activity, vertical: vertical)
@@ -252,9 +487,9 @@ struct Bar: View {
         }
     }
     private func strip(_ metrics: StripMetrics) -> some View {
-        let accent = metrics.activity?.accent ?? .sky
-        let lit = metrics.activity != nil || hub.stripGlow
-        let background = RoundedRectangle(cornerRadius: vertical ? 19 : 21, style: .continuous)
+        let form = ShellForm.from(placement: hub.placement, hasNotch: false)
+        let shell = FluidShellShape(form: form, earR: form.hasEars ? 16 : 0,
+                                    cornerR: vertical ? 19 : 22, meniscusBow: 0)
         return Group {
             if vertical {
                 VStack(spacing: 8) {
@@ -268,16 +503,14 @@ struct Bar: View {
                 .padding(.horizontal, 10).frame(height: 39)
             }
         }
-        .background(HubBarSurface(theme: hub.theme).clipShape(background))
-        .overlay(IslandRim(hub: hub, shape: background))
-        .overlay(background.strokeBorder(lit ? accent.opacity(0.23) : Color.primary.opacity(0.14),
-                                         lineWidth: 0.85))
-        .shadow(color: lit && !opaque ? accent.opacity(0.15) : .clear, radius: 5, y: 1)
+        // Pure Black OLED + Pure Flat zero shadow + zero resting border (silk rim active only in transit).
+        .background(HubBarSurface(theme: hub.theme).clipShape(shell))
+        .overlay(IslandRim(hub: hub, shell: shell))
     }
     /// A single focused conversation takes precedence over the quota strip.
     /// Collapsing restores all provider shortcuts without changing settings.
     private func focusedStrip(_ item: Session) -> some View {
-        let title = hub.theme == .porcelain ? item.agent : item.panelTitle
+        let title = item.panelTitle
         return HStack(spacing: 10) {
             AgentLogo(agent: item.agent, side: 20)
             Text(title).font(.system(size: 14, weight: .medium))
@@ -289,7 +522,6 @@ struct Bar: View {
         .frame(maxWidth: min(330, hub.panelWidth - 12), minHeight: 38)
         .fixedSize(horizontal: false, vertical: true)
         .background(HubBarSurface(theme: hub.theme).clipShape(Capsule()))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
         .overlay(DragSurface(click: { hub.collapse() }, moved: { hub.moveHUD(false) }))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title + "，" + item.statusTitle))
@@ -802,7 +1034,6 @@ private struct Detail: View {
             Button("会话信息…") { showIdentity = true }
             historyActions(row)
             Divider()
-            ThemeMenu(hub: hub)
             PanelCommands(hub: hub)
         } label: {
             Image(systemName: copied ? "checkmark" : "ellipsis")
@@ -810,7 +1041,7 @@ private struct Detail: View {
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help(copied ? "已复制" : "会话操作、主题与设置").accessibilityLabel("更多操作")
+        .help(copied ? "已复制" : "会话操作与设置").accessibilityLabel("更多操作")
         .popover(isPresented: $showIdentity) { metadata(row) }
     }
 
@@ -1623,50 +1854,39 @@ struct SettingsPane: View {
 
     private func tab(_ i: Int) -> some View {
         let selected = section == i
-        let glass = hub.theme == .obsidian
-        let custom = Palette.read(hub.theme, "button") != nil
-        let fill = custom ? hub.theme.send : (glass ? Color.primary.opacity(0.11) : Color.blue)
-        let ink = custom ? hub.theme.buttonInk : (glass ? Color.primary : Color.white)
+        let fill = Color.white.opacity(0.12)
+        let ink = Color(rgb: 0xF5F7FA)
         return Button { section = i } label: {
             HStack(spacing: 9) {
-                if glass {
-                    Image(systemName: icons[i]).font(.system(size: 15))
-                        .frame(width: 25, height: 25).opacity(selected ? 1 : 0.70)
-                } else {
-                    Image(systemName: icons[i]).foregroundColor(.white).frame(width: 25, height: 25)
-                        .background([Color.indigo,.red,.orange,.blue][i], in: RoundedRectangle(cornerRadius: 6))
-                }
+                Image(systemName: icons[i]).font(.system(size: 15))
+                    .frame(width: 25, height: 25).opacity(selected ? 1 : 0.70)
                 Text(names[i]).fontWeight(selected ? .semibold : .regular)
                 Spacer()
             }
-            .foregroundColor(selected ? ink : hub.theme.ink)
+            .foregroundColor(selected ? ink : hub.theme.secondaryInk)
             .padding(7).contentShape(Rectangle())
             .background(selected ? fill : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     var body: some View {
-        let glass = hub.theme == .obsidian
         HStack(spacing: 0) {
             VStack(spacing: 5) {
                 ForEach(names.indices, id: \.self) { i in tab(i) }
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 22).frame(width: 172)
-            .background(Color.primary.opacity(glass ? 0.016 : 0.035).ignoresSafeArea())
-            Divider().ignoresSafeArea()
+            .background(Color(rgb: 0x08080C).ignoresSafeArea())
             VStack(alignment: .leading,spacing: 14) {
                 Text(names[section]).font(.title2.bold())
-                if glass { Divider() }
                 Preferences(section: section, hub: hub).id(section)
                 if !hub.message.isEmpty { Text(hub.message).foregroundColor(.orange) }
             }.padding(20).frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .topLeading)
         }.frame(minWidth: 680,minHeight: 420)
-        .background(HubSurface(theme: hub.theme)
-            .environment(\.materialAlpha, glass ? cardAlpha : 1).ignoresSafeArea())
-        .environment(\.hubButton, glass ? hub.theme.controlTint : nil)
-        .tint(glass ? hub.theme.controlTint : Color.accentColor)
-        .foregroundColor(hub.theme.ink).environment(\.colorScheme, hub.theme.scheme)
+        .background(HubSurface(theme: hub.theme).ignoresSafeArea())
+        .environment(\.hubButton, hub.theme.controlTint)
+        .tint(hub.theme.controlTint)
+        .foregroundColor(hub.theme.ink).environment(\.colorScheme, .dark)
     }
 }
 
@@ -1708,8 +1928,6 @@ private struct Preferences: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 if section <= 0 {
-                    ThemeChoices(hub: hub)
-                    PaletteControls(hub: hub)
                     VStack(alignment: .leading, spacing: 11) {
                         PopupControls(hub: hub)
                         DisplayChoices(hub: hub, section: 4)
@@ -1814,18 +2032,6 @@ private struct StartView: View {
 }
 
 @MainActor
-private struct ThemeMenu: View {
-    @ObservedObject var hub: HubState
-    var body: some View {
-        Menu("界面主题") {
-            Picker("界面主题", selection: Binding(get: { hub.theme }, set: { hub.chooseTheme($0) })) {
-                ForEach(HubTheme.allCases) { theme in Text(theme.name).tag(theme) }
-            }.pickerStyle(.inline)
-        }
-    }
-}
-
-@MainActor
 private struct PanelCommands: View {
     @ObservedObject var hub: HubState
     var body: some View {
@@ -1869,11 +2075,11 @@ private struct SessionFilters: View {
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(hub.theme == .porcelain ? 0.08 : 0.14))
+                        .fill(Color.white.opacity(0.14))
                         .matchedGeometryEffect(id: "selectedFilter", in: selection)
-                } else if hovered == value || hub.theme == .obsidian {
+                } else {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(hovered == value ? 0.10 : 0.062))
+                        .fill(Color.white.opacity(hovered == value ? 0.10 : 0.05))
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1888,7 +2094,7 @@ private struct SessionFilters: View {
 
     var body: some View {
         let rows = hub.scopedRows
-        return HStack(spacing: hub.theme == .obsidian ? 5 : 2) {
+        return HStack(spacing: 5) {
             tab("待处理", value: 1, count: rows.filter { $0.pending }.count)
             tab("运行中", value: 2, count: rows.filter { $0.status == "running" }.count)
             tab("全部", value: 0, count: rows.count)
@@ -1968,16 +2174,21 @@ private struct Cards: View {
                 Tool(system: "plus", text: "新建会话") { hub.open(.start) }
             }
             Menu {
-                ThemeMenu(hub: hub)
                 PanelCommands(hub: hub)
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
                     .frame(width: 28, height: 28).contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel("主题与更多操作").help("主题与更多操作")
+            .accessibilityLabel("更多操作").help("更多操作")
             Tool(system: "chevron.up", text: "收起悬浮窗") { hub.collapse() }
-        }.padding(.horizontal, 2).padding(.top, 4).frame(height: 47)
+        }
+        .padding(.horizontal, 2).padding(.top, 4).frame(height: 47)
+        .background {
+            if hub.placement == .floating {
+                DragSurface(click: {}, moved: { hub.moveHUD(false) })
+            }
+        }
     }
 
     @ViewBuilder private var bodyPage: some View {
@@ -2035,12 +2246,12 @@ private struct Cards: View {
     }
     var body: some View {
         let notice = message
-        let surface = RoundedRectangle(cornerRadius: hub.theme == .obsidian ? 28 : 24, style: .continuous)
+        let form = ShellForm.from(placement: hub.placement, hasNotch: false)
+        let surface = FluidShellShape(form: form, earR: 0, cornerR: 24, meniscusBow: 0)
         return VStack(spacing: 0) {
             if displayFooter {
-                header.overlay(alignment: .bottom) {
-                    if hub.theme == .obsidian { Rectangle().fill(Color.primary.opacity(0.13)).frame(height: 0.5) }
-                }
+                // Clean negative space between header and content: zero top header divider line.
+                header
             }
             if !notice.isEmpty {
                 HStack {
@@ -2055,26 +2266,16 @@ private struct Cards: View {
             if page == .list && hub.searching { SessionSearch(hub: hub) }
             bodyPage.frame(maxWidth: .infinity, maxHeight: .infinity)
             if displayFooter {
-                footer.overlay(alignment: .top) {
-                    if hub.theme == .obsidian { Rectangle().fill(Color.primary.opacity(0.10)).frame(height: 0.5) }
-                }
+                footer
             }
         }
         .padding(.horizontal, displayFooter ? 12 : 15)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Pure Black OLED + Pure Flat zero shadow + zero resting shell border.
         .background {
-            HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent, coverHeight: 54)
+            HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent)
         }
         .clipShape(surface, style: FillStyle(antialiased: true))
-        .overlay {
-            if hub.theme == .obsidian {
-                surface.strokeBorder(LinearGradient(colors: [Color.primary.opacity(0.29),
-                    Color.primary.opacity(0.13), Color.primary.opacity(0.20)],
-                    startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
-            } else {
-                surface.strokeBorder(Color.primary.opacity(0.115), lineWidth: 1)
-            }
-        }
     }
 }
 
@@ -2116,7 +2317,7 @@ struct HUD: View {
             .environment(\.materialAlpha, cardAlpha)
             .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement,
                                         size: CGSize(width: hub.panelWidth, height: hub.cardHeight),
-                                        glide: motion.glide))
+                                        glide: motion.glide, rimController: hub.rimController))
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)
@@ -2150,6 +2351,11 @@ struct HUD: View {
                 bar
                 if hub.placement == .left { attached }
             }
+        } else if hub.placement == .bottom {
+            VStack(spacing: 4) {
+                attached
+                bar
+            }
         } else {
             VStack(spacing: 4) {
                 bar
@@ -2161,9 +2367,9 @@ struct HUD: View {
     var body: some View {
         surface
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: motion.layout != nil ? .topLeading : .top)
-        .environment(\.hubButton, Palette.read(hub.theme,"button").map { Color(nsColor:$0) })
+        .environment(\.hubButton, hub.theme.send)
         .font(.system(size: 13)).foregroundColor(hub.theme.ink)
-        .environment(\.colorScheme, hub.theme.scheme)
+        .environment(\.colorScheme, .dark)
         .contentShape(HUDHitRegion(layout: motion.layout, expanded: hub.expanded))
         .onHover { if hub.expanded { hub.hover($0) } }
         .onChange(of: advancedMotion) { _ in hub.layout() }

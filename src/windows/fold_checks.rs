@@ -22,6 +22,7 @@ impl App {
             (Dock::Left, -2550, -100),
             (Dock::Right, -25, -100),
             (Dock::Top, -1000, -1250),
+            (Dock::Bottom, -1000, 75),
         ] {
             self.position = POINT { x, y };
             self.dock = dock;
@@ -42,7 +43,7 @@ impl App {
                     self.preview = tip;
                     let (next, frame) = self.anchored_layout(d, r);
                     let strip = next.strip_bounds();
-                    if dock == Dock::Top
+                    if matches!(dock, Dock::Top | Dock::Bottom)
                         && frame.left + (strip.left + strip.right) / 2 != r.left + (r.right - r.left) / 2
                     {
                         return smoke_failure();

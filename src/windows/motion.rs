@@ -17,6 +17,11 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 
 pub(super) struct Motion {
     pub panel: Panel,
+    pub rim: attention::RimFlowEngine,
+    pub debouncer: attention::StateDebouncer,
+    pub stardust: attention::StardustField,
+    slot_timer: bool,
+    debounce_timer: bool,
     page: Option<(std::mem::Discriminant<Page>, u8, Option<&'static str>, String)>,
     pub(super) fringe: Fringe,
     pub system_reduced: bool,
@@ -44,6 +49,11 @@ impl Motion {
     pub unsafe fn new(hwnd: HWND, smoke: bool) -> Self {
         let mut state = Self {
             panel: Panel::new(),
+            rim: attention::RimFlowEngine::new(),
+            debouncer: attention::StateDebouncer::default(),
+            stardust: attention::StardustField::default(),
+            slot_timer: false,
+            debounce_timer: false,
             page: None,
             fringe: Fringe::new(hwnd),
             system_reduced: false,
@@ -133,6 +143,30 @@ impl App {
         let now = Instant::now();
         let open = self.expanded && !self.hidden;
         let animate = self.prefs.values[7]!=0 && !self.hidden && !self.motion.smoke && self.mode() == Mode::Auto;
+        let open_detail = match &self.page {
+            Page::Detail(k) if open => resolve(&self.snapshot, k),
+            _ => None,
+        };
+        let target_state = attention::snapshot_agent_state(&self.snapshot, open_detail);
+        let prev_open = self.motion.panel.open;
+        let prev_state = self.motion.rim.state();
+        let was_active = self.motion.panel.moving() || self.motion.rim.is_active();
+        let state_changed = target_state != prev_state;
+        self.motion
+            .rim
+            .set_state(target_state, animate && state_changed && prev_open == open, now);
+        if animate && prev_open != open {
+            self.motion.rim.trigger(
+                if open {
+                    attention::FlowMode::Expand
+                } else {
+                    attention::FlowMode::Collapse
+                },
+                now,
+            );
+        } else if !animate {
+            self.motion.rim.stop();
+        }
         let panel = &mut self.motion.panel;
         let moving = panel.moving();
         panel.target(now, open, animate);
@@ -145,41 +179,74 @@ impl App {
             };
             let page = (std::mem::discriminant(&self.page), self.tab, self.scope, id);
             let switched = self.motion.page.as_ref().is_some_and(|prev| *prev != page);
+            let height_changed = panel.height() > 0 && (panel.height() - area.3).abs() > 2;
             self.motion.page = Some(page);
             panel.layout(now, area.3, switched, animate);
+            if animate && (switched || height_changed) && prev_open == open {
+                self.motion.rim.trigger_refit(now);
+            }
         }
+        let now_active = self.motion.panel.moving() || self.motion.rim.is_active();
         // 16 ms can round up to two 15.6 ms system ticks. Request the
         // default Win32 minimum without changing global timer resolution.
-        if panel.moving() && !moving && SetTimer(self.hwnd, PANEL_ANIM, 10, None) == 0 {
-            panel.target(now, open, false);
+        if now_active && !was_active && SetTimer(self.hwnd, PANEL_ANIM, 10, None) == 0 {
+            self.motion.panel.target(now, open, false);
+            self.motion.rim.stop();
             if let Some(area) = frame.panel.filter(|_| open) {
-                panel.layout(now, area.3, false, false);
+                self.motion.panel.layout(now, area.3, false, false);
             }
         }
         // Only the timer presents closing frames. Snapshot refreshes must
         // not advance this clip behind the compositor's back.
-        if panel.moving() && !open {
+        if self.motion.panel.moving() && !open {
             VIEW.with(|v| v.borrow_mut().cache_transition(true));
             return None;
         }
-        let amount = panel.position(now);
-        if open { frame.present_panel(panel.height(), panel.veil()); }
-        if moving && !panel.moving() {
+        let amount = self.motion.panel.position(now);
+        let rim_frame = self.motion.rim.step(now);
+        let glow_rgb = self.motion.rim.current_glow_rgb();
+        frame.set_rim(rim_frame, glow_rgb);
+        if open {
+            frame.present_liquid(
+                self.motion.panel.height_f32(),
+                self.motion.panel.veil(),
+                self.motion.panel.cross_amount(),
+                self.motion.panel.meniscus_bow(),
+                self.motion.panel.ear_radius(),
+                self.motion.panel.motion_factor(),
+            );
+        }
+        let still_active = self.motion.panel.moving() || self.motion.rim.is_active();
+        if was_active && !still_active {
             KillTimer(self.hwnd, PANEL_ANIM);
         }
         // Tooltips are independent of the expandable panel.
-        Some((if open { amount } else { 1. }, moving || panel.moving()))
+        Some((if open { amount } else { 1. }, moving || self.motion.panel.moving()))
     }
 
     pub(super) unsafe fn panel_tick(&mut self) {
-        let panel = &mut self.motion.panel;
-        if !panel.moving() {
+        let now = Instant::now();
+        let panel_was_moving = self.motion.panel.moving();
+        let rim_was_active = self.motion.rim.is_active();
+        if !panel_was_moving && !rim_was_active {
             return;
         }
-        let amount = panel.position(Instant::now());
-        if !panel.moving() {
+        let amount = if panel_was_moving {
+            self.motion.panel.position(now)
+        } else if self.motion.panel.open {
+            1.0
+        } else {
+            0.0
+        };
+        let rim_frame = self.motion.rim.step(now);
+        let glow_rgb = self.motion.rim.current_glow_rgb();
+        let panel_moving = self.motion.panel.moving();
+        let rim_active = self.motion.rim.is_active();
+        let panel_open = self.motion.panel.open;
+
+        if !panel_moving && !rim_active {
             KillTimer(self.hwnd, PANEL_ANIM);
-            if !panel.open {
+            if !panel_open && panel_was_moving {
                 self.refresh();
                 return;
             }
@@ -189,42 +256,168 @@ impl App {
         // on every animation tick. The owner has no non-client borders.
         // Folding only removes pixels. No client invalidation or region
         // subtraction is necessary until the final compact layout arrives.
-        let prev = if panel.open { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
-        let next = if panel.open { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
+        let need_panel_redraw = panel_was_moving && panel_open;
+        let prev = if need_panel_redraw { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
+        let next = if need_panel_redraw { CreateRectRgn(0, 0, 0, 0) } else { null_mut() };
         let known =
             !prev.is_null() && !next.is_null() && GetWindowRgn(self.hwnd, prev) != RGN_ERROR;
         let pos = bounds(self.hwnd);
         VIEW.with(|v| {
-            v.borrow_mut().present_panel(panel.height(), panel.veil());
+            let mut f = v.borrow_mut();
+            f.set_rim(rim_frame, glow_rgb);
+            if panel_was_moving {
+                f.present_liquid(
+                    self.motion.panel.height_f32(),
+                    self.motion.panel.veil(),
+                    self.motion.panel.cross_amount(),
+                    self.motion.panel.meniscus_bow(),
+                    self.motion.panel.ear_radius(),
+                    self.motion.panel.motion_factor(),
+                );
+            }
+            drop(f);
             self.motion
                 .fringe
                 .present(&v.borrow(), self.hwnd, amount, pos.left, pos.top)
         });
         self.motion.fringe.show();
         self.backdrop.follow(self.hwnd);
-        if !panel.open {
+        if !panel_open {
+            if !panel_moving && panel_was_moving {
+                // Panel finished collapsing while rim finished or is still settling.
+                if !rim_active {
+                    self.refresh();
+                }
+            }
             return;
         }
-        if known
-            && GetWindowRgn(self.hwnd, next) != RGN_ERROR
-            && CombineRgn(next, next, prev, RGN_DIFF) != RGN_ERROR
-        {
-            RedrawWindow(
-                self.hwnd,
-                null(),
-                next,
-                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
-            );
-        } else {
-            redraw_panel(self.hwnd);
+        if need_panel_redraw {
+            if known
+                && GetWindowRgn(self.hwnd, next) != RGN_ERROR
+                && CombineRgn(next, next, prev, RGN_DIFF) != RGN_ERROR
+            {
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    next,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+                );
+            } else {
+                redraw_panel(self.hwnd);
+            }
         }
         for region in [prev, next] {
             if !region.is_null() {
                 DeleteObject(region);
             }
         }
-        if !panel.moving() {
+        if !panel_moving {
             VIEW.with(|v| v.borrow_mut().cache_transition(false));
+        }
+    }
+
+    /// Observe all agent slot states through the 350ms debouncer & `running -> done (1.2s) -> idle`
+    /// handoff loop. Strictly kills `SLOT_ANIM` and clears stardust when all slots are `Idle`/`Error`.
+    pub(super) unsafe fn sync_slots(&mut self) {
+        let now = Instant::now();
+        let unix_now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs();
+        let visible = strip_agents(&self.snapshot, unix_now);
+        let mut active_pairs: Vec<(&'static str, attention::AgentState)> = Vec::with_capacity(visible.len());
+        for agent in visible {
+            let raw = attention::agent_raw_state(&self.snapshot, agent);
+            let displayed = self.motion.debouncer.observe(agent, raw, now);
+            active_pairs.push((agent, displayed));
+        }
+
+        // One-shot debounce / 1.2s Done-hold wakeup timer (strictly 0 when settled).
+        if let Some(ms) = self.motion.debouncer.next_deadline(now) {
+            if !self.motion.smoke && SetTimer(self.hwnd, STATE_DEBOUNCE, ms, None) != 0 {
+                self.motion.debounce_timer = true;
+            }
+        } else if self.motion.debounce_timer {
+            KillTimer(self.hwnd, STATE_DEBOUNCE);
+            self.motion.debounce_timer = false;
+        }
+
+        // Active-only slot optical loop (10ms -> true 64fps on Win32 15.6ms tick; 24ms in Eco).
+        // Zero CPU/GPU wakeups when all slots are Idle/Error or Reduced motion is active.
+        let mode = self.mode();
+        let need_anim = !self.hidden
+            && !self.motion.smoke
+            && mode != Mode::Reduced
+            && active_pairs.iter().any(|(_, st)| st.is_active());
+        if need_anim {
+            self.motion.stardust.step(&active_pairs, now);
+            let interval = if mode == Mode::Eco { 24 } else { 10 };
+            if !self.motion.slot_timer && SetTimer(self.hwnd, SLOT_ANIM, interval, None) != 0 {
+                self.motion.slot_timer = true;
+            }
+        } else {
+            self.motion.stardust.clear();
+            if self.motion.slot_timer {
+                KillTimer(self.hwnd, SLOT_ANIM);
+                self.motion.slot_timer = false;
+            }
+        }
+    }
+
+    pub(super) unsafe fn debounce_tick(&mut self) {
+        let now = Instant::now();
+        KillTimer(self.hwnd, STATE_DEBOUNCE);
+        self.motion.debounce_timer = false;
+        let changed = self.motion.debouncer.tick(now);
+        if let Some(ms) = self.motion.debouncer.next_deadline(now) {
+            if SetTimer(self.hwnd, STATE_DEBOUNCE, ms, None) != 0 {
+                self.motion.debounce_timer = true;
+            }
+        }
+        if changed {
+            self.refresh();
+        }
+    }
+
+    pub(super) unsafe fn slot_tick(&mut self) {
+        let now = Instant::now();
+        if self.motion.debouncer.tick(now) {
+            self.refresh();
+            return;
+        }
+        let unix_now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs();
+        let visible = strip_agents(&self.snapshot, unix_now);
+        let pairs: Vec<(&'static str, attention::AgentState)> = visible
+            .into_iter()
+            .map(|a| (a, self.motion.debouncer.state_of(a)))
+            .collect();
+        let active = !self.hidden
+            && self.mode() != Mode::Reduced
+            && self.motion.stardust.step(&pairs, now);
+        if !active {
+            if self.motion.slot_timer {
+                KillTimer(self.hwnd, SLOT_ANIM);
+                self.motion.slot_timer = false;
+            }
+            return;
+        }
+        let dirty = VIEW.with(|v| {
+            v.borrow_mut().tick_slots(
+                &self.motion.debouncer,
+                &self.motion.stardust,
+                now,
+            )
+        });
+        if let Some(r) = dirty {
+            RedrawWindow(
+                self.hwnd,
+                &r,
+                null_mut(),
+                RDW_INVALIDATE | RDW_NOCHILDREN | RDW_NOERASE | RDW_UPDATENOW,
+            );
         }
     }
 

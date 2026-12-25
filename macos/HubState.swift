@@ -2,8 +2,119 @@ import AppKit
 import SwiftUI
 
 enum Placement: String, CaseIterable {
-    case top = "顶部", floating = "自由", left = "左侧", right = "右侧"
+    case top = "顶部", floating = "自由", left = "左侧", right = "右侧", bottom = "底部"
     var vertical: Bool { self == .left || self == .right }
+}
+
+/// 350ms state debouncer filtering `Thinking ⇄ Running` flicker while passing urgent
+/// states immediately and preserving the `Running/Thinking -> Done (1.2s) -> Idle` loop.
+struct StateDebouncer {
+    static let debounceWindow: TimeInterval = 0.350
+    static let doneHoldWindow: TimeInterval = 1.200
+
+    struct Slot {
+        var displayed: AgentVisualState
+        var pending: (state: AgentVisualState, since: TimeInterval)?
+        var doneSince: TimeInterval?
+        var phaseStart: TimeInterval
+    }
+
+    private var slots: [String: Slot] = [:]
+
+    private static func isFlickerPair(_ a: AgentVisualState, _ b: AgentVisualState) -> Bool {
+        (a == .thinking && b == .running) || (a == .running && b == .thinking)
+    }
+
+    @discardableResult
+    mutating func observe(_ agent: String, raw: AgentVisualState, at now: TimeInterval) -> AgentVisualState {
+        var entry = slots[agent] ?? Slot(displayed: raw, pending: nil,
+                                         doneSince: raw == .done ? now : nil, phaseStart: now)
+        if entry.displayed == .done, let since = entry.doneSince,
+           (raw == .idle || raw == .done), now - since >= Self.doneHoldWindow {
+            entry.displayed = .idle
+            entry.doneSince = nil
+            entry.pending = nil
+            slots[agent] = entry
+            return .idle
+        }
+        if raw == entry.displayed {
+            entry.pending = nil
+            slots[agent] = entry
+            return entry.displayed
+        }
+        if (entry.displayed == .running || entry.displayed == .thinking) && (raw == .done || raw == .idle) {
+            entry.displayed = .done
+            entry.doneSince = now
+            entry.pending = nil
+            entry.phaseStart = now
+            slots[agent] = entry
+            return .done
+        }
+        if entry.displayed == .done && raw == .idle {
+            if entry.doneSince == nil { entry.doneSince = now }
+            slots[agent] = entry
+            return .done
+        }
+        if Self.isFlickerPair(entry.displayed, raw) {
+            if let p = entry.pending, p.state == raw {
+                if now - p.since >= Self.debounceWindow {
+                    entry.displayed = raw
+                    entry.pending = nil
+                    entry.phaseStart = now
+                }
+            } else {
+                entry.pending = (raw, now)
+            }
+            slots[agent] = entry
+            return entry.displayed
+        }
+        entry.displayed = raw
+        entry.pending = nil
+        entry.doneSince = raw == .done ? now : nil
+        entry.phaseStart = now
+        slots[agent] = entry
+        return entry.displayed
+    }
+
+    mutating func tick(at now: TimeInterval) -> Bool {
+        var changed = false
+        for key in slots.keys {
+            guard var slot = slots[key] else { continue }
+            if let p = slot.pending, now - p.since >= Self.debounceWindow {
+                slot.displayed = p.state
+                slot.pending = nil
+                slot.phaseStart = now
+                changed = true
+            }
+            if slot.displayed == .done, let since = slot.doneSince, now - since >= Self.doneHoldWindow {
+                slot.displayed = .idle
+                slot.doneSince = nil
+                changed = true
+            }
+            slots[key] = slot
+        }
+        return changed
+    }
+
+    func nextDeadline(at now: TimeInterval) -> TimeInterval? {
+        var best: TimeInterval?
+        for slot in slots.values {
+            if let p = slot.pending {
+                let rem = max(0.016, Self.debounceWindow - (now - p.since))
+                best = best.map { min($0, rem) } ?? rem
+            }
+            if slot.displayed == .done, let since = slot.doneSince {
+                let rem = max(0.016, Self.doneHoldWindow - (now - since))
+                best = best.map { min($0, rem) } ?? rem
+            }
+        }
+        return best
+    }
+
+    func state(of agent: String) -> AgentVisualState { slots[agent]?.displayed ?? .idle }
+    func phaseStart(of agent: String) -> TimeInterval { slots[agent]?.phaseStart ?? 0 }
+    func doneStart(of agent: String) -> TimeInterval { slots[agent]?.doneSince ?? 0 }
+    var anyActive: Bool { slots.values.contains { $0.displayed.isActive } }
 }
 
 enum Page: Equatable {
@@ -49,17 +160,68 @@ enum HUDAdjustment: String {
 
 @MainActor final class HubState: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
-    @Published private(set) var theme = HubTheme.saved()
+    @Published private(set) var theme: HubTheme = .oled
+    let rimController = RimFlowController()
+    @Published private(set) var slotStates: [String: AgentVisualState] = [:]
+    private var debouncer = StateDebouncer()
+    private var debounceWork: DispatchWorkItem?
+
     func chooseTheme(_ choice: HubTheme, persist: Bool = true) {
-        if persist { UserDefaults.standard.set(choice.rawValue, forKey: HubTheme.storageKey) }
-        guard theme != choice else { return }
-        theme = choice
+        if persist { UserDefaults.standard.set(HubTheme.oled.rawValue, forKey: HubTheme.storageKey) }
+        guard theme != .oled else { return }
+        theme = .oled
         layout()
+    }
+    func stateFor(_ agent: String) -> AgentVisualState { slotStates[agent] ?? .idle }
+    func phaseStartFor(_ agent: String) -> TimeInterval { debouncer.phaseStart(of: agent) }
+    func doneStartFor(_ agent: String) -> TimeInterval { debouncer.doneStart(of: agent) }
+    var foregroundVisualState: AgentVisualState {
+        if let row = focusedConversation {
+            let st = AgentVisualState.from(session: row)
+            if st != .idle { return st }
+        }
+        if let act = strip.activity { return act.phase.visualState }
+        return snapshot.sessions.map(AgentVisualState.from(session:))
+            .max(by: { $0.priority < $1.priority }) ?? .idle
+    }
+    private func syncOpticalStates(pulseOnChange: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var nextStates: [String: AgentVisualState] = [:]
+        let names = Set(snapshot.stripAgents.map(\.agent) + snapshot.sessions.map(\.agent))
+        for agent in names {
+            let raw = snapshot.sessions.filter { $0.agent == agent }
+                .map(AgentVisualState.from(session:))
+                .max(by: { $0.priority < $1.priority }) ?? .idle
+            nextStates[agent] = debouncer.observe(agent, raw: raw, at: now)
+        }
+        if slotStates != nextStates { slotStates = nextStates }
+        debounceWork?.cancel()
+        debounceWork = nil
+        if let delay = debouncer.nextDeadline(at: now) {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if self.debouncer.tick(at: ProcessInfo.processInfo.systemUptime) {
+                    self.syncOpticalStates(pulseOnChange: false)
+                }
+            }
+            debounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        let allowRim = rimMotionAllowed && !muted && !panelAsleep
+        rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange && allowRim, animated: allowRim)
     }
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false {
-        didSet { if expanded && pulse?.sustained == true { stopPulse() } }
+        didSet {
+            if expanded && pulse?.sustained == true { stopPulse() }
+            if expanded != oldValue {
+                let allowRim = rimMotionAllowed && !muted && !panelAsleep
+                rimController.setState(foregroundVisualState, pulseFlow: false, animated: allowRim)
+                if allowRim { rimController.trigger(expanded ? .expand : .collapse) }
+                else { rimController.stop() }
+            }
+        }
     }
     @Published var rimMotionAllowed = false
     @Published var panelAsleep = false {
@@ -433,6 +595,7 @@ enum HUDAdjustment: String {
         let follow = followPrompt(previous: prior, next: next)
         if let pet = next.pet { CompanionSheet.syncCharacter(pet.display?["character"] ?? 0) }
         snapshot = next
+        syncOpticalStates(pulseOnChange: continuous && !next.demo)
         if !continuous || muted || panelAsleep { settling.removeAll() }
         else { settling = settling.filter { confirmed($0.value) != nil } }
         if !next.options.banner, compact != nil { compact = nil }

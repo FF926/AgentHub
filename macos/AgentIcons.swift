@@ -114,6 +114,8 @@ enum AppArtwork {
 struct AgentLogo: View {
     let agent: String
     let side: CGFloat
+    var breathScale: CGFloat = 1.0
+    var iconOpacity: Double = 1.0
 
     var monogram: String {
         let name = agent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,18 +167,30 @@ struct AgentLogo: View {
     }
 
     var body: some View {
-        Group {
+        // 3× supersampled blur-free downsampling: render at 3× logical size and
+        // scale smoothly by `(1/3) * breathScale` with zero blur filter.
+        let superSide = side * 3
+        let scale = (1.0 / 3.0) * breathScale
+        return Group {
             if let image = AppArtwork.provider(agent) {
-                Image(nsImage: image).renderingMode(.original).resizable().interpolation(.high).scaledToFit()
+                Image(nsImage: image)
+                    .renderingMode(.original)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .scaledToFit()
+                    .frame(width: superSide, height: superSide)
+                    .scaleEffect(scale)
             } else {
-                // OpenCode and any missing resource retain a recognizable tile.
                 Text(monogram)
-                    .font(.system(size: side * 0.51, weight: .bold, design: .rounded))
+                    .font(.system(size: superSide * 0.51, weight: .bold, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.7).foregroundColor(.white)
-                    .frame(width: side, height: side)
-                    .background(initialTint, in: RoundedRectangle(cornerRadius: side * 0.26))
+                    .frame(width: superSide, height: superSide)
+                    .background(initialTint, in: RoundedRectangle(cornerRadius: superSide * 0.26))
+                    .scaleEffect(scale)
             }
         }
+        .opacity(iconOpacity)
         .frame(width: side, height: side).fixedSize().accessibilityHidden(true)
     }
 }

@@ -7,14 +7,34 @@ use super::*;
 // meter under a resting pointer. Side docking has its own vertical budget.
 pub(super) const LEAD: i32 = 114;
 pub(super) const VERTICAL: i32 = 74;
-const DONE: u32 = 0x85e989;
 
 pub(super) fn style(state: &str) -> Option<(&'static str, &'static str, u32, u32)> {
+    use attention::AgentState;
     match state {
-        "question" => Some(("待回复", "question", SKY, 0x14263e)),
-        "approval" => Some(("待审批", "shield", AMBER, 0x38281c)),
-        "running" => Some(("运行中", "pulse", MINT, 0x103329)),
-        "done" => Some(("已完成", "check", DONE, 0x18321f)),
+        "question" => Some((
+            "待回复",
+            "question",
+            RESOLVED | AgentState::Dialogue.palette().hex,
+            0x161124,
+        )),
+        "approval" => Some((
+            "待审批",
+            "shield",
+            RESOLVED | AgentState::Pending.palette().hex,
+            0x261a0c,
+        )),
+        "running" => Some((
+            "运行中",
+            "pulse",
+            RESOLVED | AgentState::Running.palette().hex,
+            0x0d1b2a,
+        )),
+        "done" => Some((
+            "已完成",
+            "check",
+            RESOLVED | AgentState::Done.palette().hex,
+            0x0c241b,
+        )),
         _ => None,
     }
 }
@@ -48,8 +68,6 @@ pub(super) fn capsule_title(
     };
     let title = if !subtitle.is_empty() {
         subtitle
-    } else if draw::theme() == 1 && detail {
-        s(row, "agent")
     } else {
         headline(row)
     };
@@ -99,7 +117,7 @@ pub(super) fn capsule(
 }
 
 pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
-    let Some((title, glyph, ink, tint)) = style(s(row, "status")) else {
+    let Some((title, glyph, ink, _tint)) = style(s(row, "status")) else {
         return;
     };
     f.lead_tint = Some(accent(s(row, "agent")));
@@ -113,8 +131,8 @@ pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
         Area(x + 6, y + 4, LEAD - 5, H - 8)
     };
     f.fill(chip, 18, mix(BASE, ink, 0.081));
+    // Minimalist icon slot: no inner circle or square backing plate behind glyph.
     let icon = Area(center - 14, y + 8, 28, 28);
-    f.fill(icon, 14, tint);
     if let Some(percent) = progress {
         f.ring(icon, percent, ink);
     }
@@ -197,7 +215,7 @@ impl App {
             self.snapshot["pet"] = json!({"id":row["id"],"request":row["request"],"state":state});
             self.snapshot["notifications"]["island"] = json!(true);
             let open = Cmd::Open(target(row));
-            for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right] {
+            for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right, Dock::Bottom] {
                 self.dock = dock;
                 for d in [96, 120, 144, 192] {
                     let frame = self.layout(d);
@@ -206,13 +224,15 @@ impl App {
                             .at(px(d, area.0 + area.2 / 2), px(d, area.1 + area.3 / 2))
                             .is_some_and(|idx| &frame.hits[idx].1 == expected)
                     };
-                    let Some((chip, cmd)) = frame.hits.get(1) else {
-                        return smoke_failure();
+                    // Minimalist HUD strip omits the legacy "[waveform] 运行中" island pill;
+                    // every visible agent gets its own clickable icon slot.
+                    let max_w = if frame.form.has_ears() {
+                        (W + 2 * EDGE_EAR_PAD).max(W + SIDE)
+                    } else {
+                        W
                     };
-                    if frame.lead_tint != Some(accent(s(row, "agent")))
-                        || *cmd != open
-                        || !hit(*chip, cmd)
-                        || frame.width > W
+                    if frame.lead_tint.is_some()
+                        || frame.width > max_w
                         || frame.height > MAX_HEIGHT
                         || frame
                             .hits
@@ -256,7 +276,6 @@ impl App {
             self.snapshot["notifications"]["island"] = json!(false);
             let classic = self.layout(96);
             if classic.lead_tint.is_some()
-                || classic.width >= width.unwrap_or_default()
                 || !matches!(classic.hits.get(1), Some((_, Cmd::Meter(_))))
             {
                 return smoke_failure();

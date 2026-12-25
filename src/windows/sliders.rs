@@ -108,6 +108,9 @@ impl Slider {
             .map_or_else(|| self.value(app), |d| d.value)
     }
     pub(super) fn alpha(self, app: &App) -> u8 {
+        if matches!(self, Self::Strip | Self::Panel) {
+            return 255;
+        }
         ((u16::from(self.preview(app)) * 255 + 50) / 100) as u8
     }
     fn at(self, track: Area, dpi: i32, x: i32) -> u8 {
@@ -249,7 +252,7 @@ impl App {
             _ => return,
         };
         for &(slot, value) in slots {
-            if slot != 5 || draw::theme() == 3 { self.prefs.values[slot] = value; }
+            if slot != 5 { self.prefs.values[slot] = value; }
         }
         if self.prefs.tab == 2 { self.dismiss_at = None; }
         self.apply_sliders(true);
@@ -295,16 +298,14 @@ impl App {
             self.paint_settings();
             return;
         }
-        if let Slider::Channel(index, shift) = s {
-            let mut colors = draw::CUSTOM.get();
-            let base = themed([BASE, PRIMARY, WHITE][index]);
-            colors[index] = Some((base & !(255 << shift)) | (u32::from(value) << shift));
-            self.save_palette(colors);
-        } else {
-            self.prefs.values[s.slot()] = value;
-            if s == Slider::Dismiss { self.dismiss_at = None; }
-            self.apply_sliders(s == Slider::Glass);
+        if matches!(s, Slider::Channel(..)) {
+            return;
         }
+        self.prefs.values[s.slot()] = value;
+        if s == Slider::Dismiss {
+            self.dismiss_at = None;
+        }
+        self.apply_sliders(s == Slider::Glass);
     }
     pub(super) unsafe fn slider_message(&mut self, m: &MSG, settings: bool) -> bool {
         let x = m.lParam as i16 as i32;

@@ -115,74 +115,34 @@ impl App {
     }
 
     pub(super) fn display_preferences(&self, f: &mut Frame, x: i32, y: i32) {
-        let selected = draw::theme();
-        let pictures = matches!(selected, 0 | 3);
-        let top = y + 58;
-        let panel = Area(x + 16, top, W - 32, if pictures { 88 } else { 52 });
-        f.fill(panel, 12, TILE);
-
-        // All four swatches share the same hit box at every display scale.
-        for (i, label) in preferences::THEMES.iter().enumerate() {
-            let left = x + 30 + 106 * i as i32;
-            let area = Area(left, top + 8, 106, 36);
-            let active = selected == i;
-            if active { f.fill(area, 9, mix(TILE, draw::control_accent(), 0.17)); }
-            let (ink, check) = [
-                (0x31776d, 0xf3fff9),
-                (0xfafcff, 0x1c3553),
-                (0x78639d, 0xfdf9ff),
-                (draw::OBSIDIAN, 0xfcfcfe),
-            ][i];
-            f.fill(Area(left + 21, top + 15, 22, 22), 11, mix(TILE, FAINT, 0.54));
-            f.fill(Area(left + 22, top + 16, 20, 20), 10, ink);
-            if active { f.glyph(Area(left + 24, top + 18, 16, 16), "check", check); }
-            f.text(Area(left + 51, top + 8, 51, 36), *label, if active { -14 } else { 14 }, WHITE);
-            f.hit(area, Cmd::Preference("theme", i));
-        }
-        if pictures {
-            let custom = draw::lake::custom(selected);
-            let name = if selected == 3 { "毛玻璃背景" } else { "会话封面" };
-            f.text(Area(x + 30, top + 46, 178, 36), name, 14, WHITE);
-            if custom {
-                let clear = Area(x + 242, top + 49, 98, 30);
-                f.center(clear, "恢复默认", 13, SKY);
-                f.hit(clear, Cmd::Preference("photo", 1));
-            }
-            f.button(Area(x + 350, top + 49, 104, 30),
-                if custom { "更换图片…" } else { "选择图片…" }, SKY, BTN, Cmd::Preference("photo", 0));
-        }
-
-        let fields: [(&str, &'static str, &[&str]); 9] = [
+        let fields: [(&str, &'static str, &[&str]); 8] = [
             ("顶部样式", "notch", &["胶囊", "刘海"]),
             ("呼吸效果", "breath_when", &["关闭", "待处理", "运行中", "两者"]),
             ("光晕大小", "breath_size", &[]),
-            ("显示额度告警点", "dots", &[]),
             ("悬停展开", "enter", &[]),
             ("移出收起", "leave", &[]),
             ("完成后收起", "dismiss", &[]),
             ("桌宠角色", "character", &["水獭", "大肥鱼", "小码", "橘团", "双星"]),
             ("桌宠动作", "action", &["跟随任务", "打字", "巡视", "忙碌"]),
         ];
-        let height = if pictures { 35 } else { 38 };
-        let mut top = panel.1 + panel.3;
-        for (i,label) in ["背景…","按钮…","文字…","自动黑白","恢复配色"].iter().enumerate() {
-            f.button(Area(x+18+89*i as i32,top+5,85,29),*label,WHITE,BTN,Cmd::Preference("palette",i));
-        }
-        top += 36;
+        let height = 40;
+        let mut top = y + 52;
         let settings = f.width == preferences::WIDTH;
-        if let Some(index)=self.prefs.color_editor.filter(|_| settings) {
-            self.color_sliders(f,x,top+10,index);
-            return;
-        }
         for (i, (name, key, labels)) in fields.into_iter().enumerate() {
             // The independent settings window has a separate popup page.
             // Its compact HUD fallback still needs the three timing controls.
-            let strip = if settings && (4..7).contains(&i) {
-                Some(Slider::STRIP[i - 4])
-            } else { None };
-            if matches!(i, 0 | 4 | 7) {
+            let strip = if settings && (3..6).contains(&i) {
+                Some(Slider::STRIP[i - 3])
+            } else {
+                None
+            };
+            if matches!(i, 0 | 3 | 6) {
                 top += 10;
-                let group = match i { 0 => 4, 4 => 3, _ => 2 };
+                let group = match i {
+                    0 => 3,
+                    3 => 3,
+                    _ => 2,
+                };
                 f.fill(Area(x + 16, top, W - 32, height * group), 12, TILE);
             } else {
                 f.fill(Area(x + 30, top, W - 60, 1), 0, mix(TILE, FAINT, 0.16));
@@ -194,7 +154,6 @@ impl App {
             } else {
                 match key {
                     "breath_size" => Slider::Halo.paint(self, f, row),
-                    "dots" => toggle(f, row, self.option(key) == 1, |j| Cmd::Preference(key, j)),
                     "enter" => Slider::Enter.paint(self, f, row),
                     "leave" => Slider::Leave.paint(self, f, row),
                     "dismiss" => Slider::Dismiss.paint(self, f, row),

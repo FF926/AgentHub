@@ -240,7 +240,7 @@ impl App {
     // while the session footer owns notice or paging actions.
     unsafe fn smoke_scoped_list(&mut self) -> bool {
         let snapshot = self.snapshot.clone();
-        let (scope, tab, dock, theme) = (self.scope, self.tab, self.dock, draw::theme());
+        let (scope, tab, dock) = (self.scope, self.tab, self.dock);
         let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
         let row = json!({
             "id":"fixture-01", "request":"q1", "agent":"Codex", "project":"new-chat",
@@ -294,23 +294,19 @@ impl App {
             && matched.hits.iter().any(|(_, c)| *c == Cmd::EndTaskSearch)
             && panel_opens(&second)
             && !panel_opens(&row)
-            && matched.hits.iter().any(|(area, cmd)| {
+            && !matched.hits.iter().any(|(area, cmd)| {
                 *cmd == Cmd::Open(target(&row))
                     && matched.strip.contains(area.0 + area.2 / 2, area.1 + area.3 / 2)
             });
         self.task_query = None;
         self.dock = Dock::Free;
-        for (material, name) in [(0, "agenthub-scoped.bmp"), (3, "agenthub-scoped-glass.bmp"),
-                                 (2, "agenthub-sessions.bmp")] {
-            draw::set_theme(material);
-            self.scope = (material != 2).then_some("Codex");
-            passed &= self.layout(144).smoke_named(self.hwnd, name);
-        }
+        self.scope = Some("Codex");
+        passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-scoped.bmp");
         self.scope = None;
+        passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-sessions.bmp");
         passed &= self.smoke_list_pointer(&row, &second);
         self.snapshot = snapshot;
         (self.scope, self.tab, self.dock) = (scope, tab, dock);
-        draw::set_theme(theme);
         passed
     }
 

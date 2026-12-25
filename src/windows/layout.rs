@@ -40,15 +40,6 @@ fn reading_color(value: Option<Reading>) -> u32 {
         (_, None) => FAINT,
     }
 }
-
-// At 0% the arc is empty. Keep the warning visible even with numbers hidden
-// without drawing a misleading sliver of progress.
-fn quota_dot(f: &mut Frame, Area(x, y, w, h): Area, value: Option<Reading>) {
-    if value.and_then(Reading::warning).is_some() {
-        f.fill(Area(x + w - 9, y + h - 9, 10, 10), 5, BASE);
-        f.fill(Area(x + w - 7, y + h - 7, 6, 6), 3, reading_color(value));
-    }
-}
 fn until(reset: u64, now: u64) -> String {
     if reset == 0 {
         return "重置未知".into();
@@ -92,8 +83,9 @@ fn age(t: &Value) -> String {
 }
 
 const W: i32 = 484;
-const SIDE: i32 = 56;
-const H: i32 = 44;
+const EDGE_EAR_PAD: i32 = 20;
+const SIDE: i32 = 46;
+const H: i32 = 38;
 const HEAD: i32 = 50;
 const SEARCH_HEIGHT: i32 = 42;
 const ROW: i32 = TASK_ROW_HEIGHT;
@@ -247,8 +239,26 @@ impl App {
     /// Only the actual islands and visible portion of the panel accept input.
     pub(super) fn anchored_layout(&self, d: i32, r: RECT) -> (Frame, RECT) {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
-        let w = px(d, if side { MAX_WIDTH } else { W });
-        let h = px(d, if side { PANEL_MAX } else { MAX_HEIGHT });
+        let fused_horiz = (self.dock == Dock::Top && self.option("notch") == 1)
+            || self.dock == Dock::Bottom;
+        let w = px(
+            d,
+            if side {
+                W + SIDE
+            } else if fused_horiz {
+                W + 2 * EDGE_EAR_PAD
+            } else {
+                W
+            },
+        );
+        let h = px(
+            d,
+            if side {
+                PANEL_MAX + 2 * EDGE_EAR_PAD
+            } else {
+                MAX_HEIGHT
+            },
+        );
         if let Some(slot) = self.band.slot.filter(|_|self.dock==Dock::Taskbar) {
             let left = clamp(slot.x, r.left, r.right-w);
             let top = slot.y-px(d,MAX_HEIGHT-H);
@@ -258,28 +268,38 @@ impl App {
         }
         // Use the other side of the anchor if a free-floating strip was
         // dragged to the bottom of the work area. Never cover the taskbar.
-        let up = self.dock == Dock::Free
-            && self.position.y + h > r.bottom
-            && self.position.y + px(d, H) / 2 > (r.top + r.bottom) / 2;
+        let up = self.dock == Dock::Bottom
+            || self.dock == Dock::Taskbar
+            || (self.dock == Dock::Free
+                && self.position.y + h > r.bottom
+                && self.position.y + px(d, H) / 2 > (r.top + r.bottom) / 2);
+        let top_float_pad = if self.dock == Dock::Top && self.option("notch") == 0 {
+            px(d, 12).min((r.bottom - r.top - h).max(0))
+        } else {
+            0
+        };
         let (x, y) = match self.dock {
             Dock::Free => (
                 self.position.x - w / 2,
                 self.position.y - if up { px(d, MAX_HEIGHT - H) } else { 0 },
             ),
             Dock::Taskbar => (r.left + px(d, 12), r.bottom - h - px(d, 6)),
-            Dock::Top => (r.left, r.top), // aligned to the actual strip after layout
-            Dock::Left => (r.left + 8, (r.top + r.bottom - h) / 2),
-            Dock::Right => (r.right - w - 8, (r.top + r.bottom - h) / 2),
+            Dock::Top => (r.left, r.top + top_float_pad),
+            Dock::Bottom => (r.left, r.bottom - h),
+            Dock::Left => (r.left, (r.top + r.bottom - h) / 2),
+            Dock::Right => (r.right - w, (r.top + r.bottom - h) / 2),
         };
         let x = clamp(x, r.left, r.right - w);
         let y = clamp(y, r.top, r.bottom - h);
         let center = if self.dock == Dock::Free {
             (clamp(self.position.x - x, 0, w) * 96 + d / 2) / d
+        } else if fused_horiz {
+            EDGE_EAR_PAD + W / 2
         } else {
             W / 2
         };
-        let mut frame = self.compose(d, Some((center, up || self.dock == Dock::Taskbar)));
-        let x = if self.dock == Dock::Top {
+        let mut frame = self.compose(d, Some((center, up)));
+        let x = if matches!(self.dock, Dock::Top | Dock::Bottom) {
             center_strip(&mut frame, w);
             top_host_left(r, w)
         } else { x };
@@ -316,7 +336,12 @@ impl App {
             .unwrap_or_default()
             .as_secs();
         let active = strip_agents(&self.snapshot, now);
-        let live = island_row(&self.snapshot);
+        let capsule = self.dock == Dock::Taskbar;
+        let fused_notch = self.dock == Dock::Top && self.option("notch") == 1 && !capsule;
+        let fused_bottom = self.dock == Dock::Bottom && !capsule;
+        // Never show the legacy "[waveform] 运行中" island pill in the HUD strip;
+        // active agents show their state directly via their icon ring, breathing, stardust & badge.
+        let live = if capsule { island_row(&self.snapshot) } else { None };
         let lead = match (live.is_some(), side) {
             (false, _) => 0,
             (true, true) => island::VERTICAL,
@@ -351,15 +376,18 @@ impl App {
         let empty_strip = slots.is_empty() && live.is_none();
         let extent = lead
             + if side {
-                16 + slots
+                12 + slots
                     .iter()
-                    .map(|v| if v.1.is_empty() { 38 } else { 55 })
+                    .map(|v| if v.1.is_empty() { 34 } else { 50 })
                     .sum::<i32>()
             } else {
-                14 + slots.iter().map(|v| 39 + v.3).sum::<i32>()
+                12 + slots.iter().map(|v| 34 + v.3).sum::<i32>()
             };
-        let extent = if empty_strip { 54 } else { extent };
-        let capsule = self.dock == Dock::Taskbar;
+        let extent = if empty_strip {
+            if side { 46 } else { 44 }
+        } else {
+            extent
+        };
         // Keep the taskbar title paired with the conversation being read.
         let selected = match &self.page {
             Page::Detail(k) if capsule && open => resolve(&self.snapshot, k),
@@ -380,29 +408,78 @@ impl App {
         } else {
             tooltip.map(|_| (TIP, H))
         };
-        let (strip, panel) = if side {
+        let (strip, panel, canvas_w, canvas_h) = if side {
+            // Fused Left/Right Edge Dock: zero gap between vertical icon rail and expanded deck,
+            // with EDGE_EAR_PAD reserved above and below for top/bottom concave ears at screen edge!
             let right = self.dock == Dock::Right;
             let (w, h) = card.unwrap_or_default();
-            let span = if anchor.is_some() {
+            let pad = EDGE_EAR_PAD;
+            let body_h = if anchor.is_some() {
                 PANEL_MAX
             } else {
                 h.max(extent)
             };
-            let x = match (right, anchor.is_some(), card) {
-                (true, true, _) => W + GAP,
-                (true, false, Some(_)) => w + GAP,
+            let total_h = body_h + 2 * pad;
+            let cy = total_h / 2;
+            let strip_x = match (right, anchor.is_some(), card) {
+                (true, true, _) => W,
+                (true, false, Some(_)) => w,
                 _ => 0,
             };
-            let strip = Area(x, (span - extent) / 2, SIDE, extent);
+            let strip = Area(
+                strip_x,
+                clamp(cy - extent / 2, pad, pad + body_h - extent),
+                SIDE,
+                extent,
+            );
             let panel = card.map(|(w, h)| {
                 Area(
-                    if right { x - GAP - w } else { SIDE + GAP },
-                    (span - h) / 2,
+                    if right { strip_x - w } else { SIDE },
+                    clamp(cy - h / 2, pad, pad + body_h - h),
                     w,
                     h,
                 )
             });
-            (strip, panel)
+            (strip, panel, 0, total_h)
+        } else if fused_notch || fused_bottom {
+            // Fused Top Notch / Bottom Dock: reserve ear margins on both sides and place panel
+            // directly adjacent to strip (GAP = 0) inside ONE seamless edge-fused shell.
+            let pad = EDGE_EAR_PAD;
+            let body_w = if anchor.is_some() {
+                W
+            } else {
+                card.map_or(extent, |(w, _)| w.max(extent))
+            };
+            let width = body_w + 2 * pad;
+            let center = width / 2;
+            if fused_bottom {
+                let total_h = if anchor.is_some() {
+                    MAX_HEIGHT
+                } else {
+                    H + card.map_or(0, |(_, h)| h)
+                };
+                let strip = Area(
+                    clamp(center - extent / 2, pad, pad + body_w - extent),
+                    total_h - H,
+                    extent,
+                    H,
+                );
+                let panel = card.map(|(w, h)| {
+                    Area(clamp(center - w / 2, pad, pad + body_w - w), strip.1 - h, w, h)
+                });
+                (strip, panel, width, total_h)
+            } else {
+                let strip = Area(
+                    clamp(center - extent / 2, pad, pad + body_w - extent),
+                    0,
+                    extent,
+                    H,
+                );
+                let panel = card.map(|(w, h)| {
+                    Area(clamp(center - w / 2, pad, pad + body_w - w), H, w, h)
+                });
+                (strip, panel, width, 0)
+            }
         } else {
             let width = if anchor.is_some() {
                 W
@@ -417,14 +494,26 @@ impl App {
             let strip = Area(start, if up { MAX_HEIGHT - H } else { 0 }, extent, H);
             let panel =
                 card.map(|(w, h)| Area(x(w), if up { strip.1 - GAP - h } else { H + GAP }, w, h));
-            (strip, panel)
+            (strip, panel, 0, 0)
         };
         // The backing bitmap only needs the painted extent. In particular a
         // folded top strip does not allocate a panel-sized DIB on each tick.
-        let width = (strip.0 + strip.2).max(panel.map_or(0, |p| p.0 + p.2));
-        let height = (strip.1 + strip.3).max(panel.map_or(0, |p| p.1 + p.3));
+        let width = canvas_w
+            .max(strip.0 + strip.2)
+            .max(panel.map_or(0, |p| p.0 + p.2));
+        let height = canvas_h
+            .max(strip.1 + strip.3)
+            .max(panel.map_or(0, |p| p.1 + p.3));
         let mut f = Frame::with_size(d, width, height, strip, panel);
-        f.notch = self.dock == Dock::Top && self.option("notch") == 1;
+        f.notch = fused_notch;
+        f.form = match self.dock {
+            Dock::Top if f.notch => outline::ShellForm::Notch,
+            Dock::Top | Dock::Taskbar => outline::ShellForm::TopFloat,
+            Dock::Bottom => outline::ShellForm::Bottom,
+            Dock::Left => outline::ShellForm::Left,
+            Dock::Right => outline::ShellForm::Right,
+            Dock::Free => outline::ShellForm::FreeFloat,
+        };
         if let Some(label) = title {
             f.hit(strip, if selected.is_some() { Cmd::Fold } else { Cmd::Toggle });
             island::capsule(&mut f, target, counts, label, wait, selected.is_some());
@@ -434,65 +523,101 @@ impl App {
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);
             }
-            let mut pos = lead + if side { strip.1 + 8 } else { strip.0 + 7 };
+            let mut pos = lead + if side { strip.1 + 6 } else { strip.0 + 6 };
+            let tick_now = std::time::Instant::now();
             for (name, label, p, span) in slots {
                 let color = reading_color(p);
                 let (x, y) = if side {
-                    (strip.0 + 14, pos + 4)
+                    (strip.0 + (SIDE - 26) / 2, pos + 4)
                 } else {
-                    (pos + 5, strip.1 + 8)
+                    (pos + 4, strip.1 + (H - 26) / 2)
                 };
-                if matches!(p, Some(Reading::Amount(_))) {
-                    f.logo(Area(x + 2, y + 2, 24, 24), name, false);
+                let slot_state = self.motion.debouncer.state_of(name);
+                let phase_s = self.motion.debouncer.phase_secs(name, tick_now);
+                let done_s = self.motion.debouncer.done_elapsed_secs(name, tick_now);
+                let percent = match p {
+                    Some(Reading::Percent(pct)) => Some(pct),
+                    Some(Reading::Amount(_)) => None,
+                    None => None,
+                };
+                // Layer 0 + 1: dotless watch dial (idle) or state-synced active optical ring (26x26 matching macOS).
+                if !matches!(p, Some(Reading::Amount(_))) || slot_state.is_active() || slot_state == attention::AgentState::Error {
+                    f.slot_ring(
+                        Area(x, y, 26, 26),
+                        name,
+                        SlotOptics {
+                            state: slot_state,
+                            percent,
+                            phase_s,
+                            done_s,
+                        },
+                    );
+                }
+                // Layer 2: ≥3× supersampled gamma-correct blur-free logo breathing (0.45 opacity when 0% depleted in idle).
+                let breath = if self.mode() == kinetics::Mode::Reduced {
+                    1.0
                 } else {
-                    let percent = if let Some(Reading::Percent(p)) = p {
-                        p
-                    } else {
-                        0
-                    };
-                    f.ring(Area(x, y, 28, 28), percent, if color == WHITE { SKY } else { color });
-                    f.logo(Area(x + 5, y + 5, 18, 18), name, true);
+                    breath_scale(slot_state, phase_s)
+                };
+                let opacity = if slot_state == attention::AgentState::Idle && percent == Some(0) {
+                    115
+                } else {
+                    255
+                };
+                if matches!(p, Some(Reading::Amount(_))) && !slot_state.is_active() {
+                    f.logo_scaled(Area(x + 2, y + 2, 22, 22), name, false, breath, opacity);
+                } else {
+                    f.logo_scaled(Area(x + 4, y + 4, 18, 18), name, true, breath, opacity);
                 }
-                if self.option("dots") == 1 {
-                    quota_dot(&mut f, Area(x, y, 28, 28), p);
+                // Layer 3: HiDPI optical stardust (active states only; zero work in Idle/Error).
+                if slot_state.is_active() {
+                    let (embers, glints) = self.motion.stardust.snapshot_for(name);
+                    f.slot_stardust(Area(x, y, 26, 26), name, embers, glints);
                 }
+                // Layer 4: unclipped bottom-right badge with 2px #000000 cutout border (zero shadow).
+                // Zero endpoint dots, zero inner backing plates, zero bottom selection bar.
                 let (count, waiting) = self.alerts.agent_badge(&self.snapshot, name);
                 if count > 0 {
-                    f.inbox(
-                        Area(x, y, 28, 28),
+                    let badge_state = if slot_state != attention::AgentState::Idle {
+                        slot_state
+                    } else if waiting {
+                        attention::AgentState::Pending
+                    } else {
+                        attention::AgentState::Done
+                    };
+                    f.inbox_state(
+                        Area(x, y, 26, 26),
                         count,
                         waiting,
+                        badge_state,
                         show_badge(&self.snapshot),
                     );
                 }
-                if open && self.page == Page::Tasks && self.scope == Some(name) {
-                    f.fill(Area(x + 7, y + 30, 14, 2), 1, MINT);
-                }
                 if side {
-                    let dy = if label.is_empty() { 38 } else { 55 };
+                    let dy = if label.is_empty() { 34 } else { 50 };
                     if !label.is_empty() {
-                        let size = if label.len() > 9 { -10 } else { -12 };
+                        let size = if label.len() > 9 { -10 } else { -11 };
                         f.center(
-                            Area(strip.0 + 2, pos + 34, SIDE - 4, 17),
+                            Area(strip.0 + 2, pos + 31, SIDE - 4, 16),
                             label,
                             size,
                             color,
                         );
                     }
-                    f.hit(Area(strip.0 + 5, pos, 46, dy), Cmd::Meter(name));
+                    f.hit(Area(strip.0 + 4, pos, SIDE - 8, dy), Cmd::Meter(name));
                     pos += dy;
                 } else {
                     if !label.is_empty() {
-                        let area = Area(x + 31, strip.1, span, H);
+                        let area = Area(x + 28, strip.1, span, H);
                         if live.is_some() {
                             island::caption(&mut f, area, &label, color);
                         } else {
-                            let size = if label.len() >= 7 { -12 } else { -13 };
+                            let size = if label.len() >= 7 { -11 } else { -12 };
                             f.center(area, label, size, color);
                         }
                     }
-                    f.hit(Area(pos + 1, strip.1 + 5, 37 + span, 34), Cmd::Meter(name));
-                    pos += 39 + span;
+                    f.hit(Area(pos + 1, strip.1 + 3, 32 + span, H - 6), Cmd::Meter(name));
+                    pos += 34 + span;
                 }
             }
         }
@@ -503,9 +628,6 @@ impl App {
             self.preview_quota(&mut f, x, y, name, now);
             f.hit(Area(x + 11, y + 5, TIP - 22, H - 10), Cmd::Usage);
             return f;
-        }
-        if draw::theme()==0 && matches!(self.page, Page::Tasks | Page::Detail(_)) && prompt.is_none() {
-            f.cover=Some(Area(x,y,W,DETAIL_HEAD));
         }
         if let Some(prompt) = prompt {
             prompt.draw(self, &mut f, x, y);
@@ -612,19 +734,15 @@ impl App {
     fn header(&self, f: &mut Frame, x: i32, y: i32, counts: [usize; 3]) {
         let top = y + 9;
         if self.page == Page::Tasks {
-            // Keep the tab hit targets fixed when switching scope or material.
-            if draw::theme() == 3 {
-                f.fill(Area(x + 14, top + 38, W - 28, 1), 0, draw::mix(BASE, WHITE, 0.13));
-            }
+            // Pure Black OLED: clean negative space below header (no luminous divider bar).
             let mut left = x + 14;
             for (i, label, width) in [(1, "待处理", 82), (2, "运行中", 82), (0, "全部", 70)] {
                 let a = Area(left, top, width, 32);
                 let selected = self.tab == i as u8;
-                if draw::theme() == 3 {
-                    let tint = if selected { 0.15 } else { 0.065 };
-                    f.fill(Area(left + 2, top + 2, width - 4, 28), 10, draw::mix(BASE, WHITE, tint));
-                } else if selected {
-                    f.fill(Area(left + 1, top + 1, width - 2, 30), 12, draw::mix(BASE, WHITE, 0.13));
+                if selected {
+                    f.fill(Area(left + 2, top + 2, width - 4, 28), 10, SELECTED);
+                } else {
+                    f.fill(Area(left + 2, top + 2, width - 4, 28), 10, TILE);
                 }
                 let color = if selected { WHITE } else if i == 1 && counts[i] > 0 { AMBER } else { FAINT };
                 let caption = match counts[i] {
@@ -687,9 +805,6 @@ impl App {
             Cmd::Pin,
         );
         tool(f, x + 441, top, "down", FAINT, Cmd::Fold);
-        if self.page != Page::Tasks {
-            rule(f, x, y + HEAD - 1);
-        }
     }
 
     fn tasks(&self, f: &mut Frame, x: i32, y: i32, rows: &[&Value]) {
@@ -875,14 +990,14 @@ impl App {
                 f.logo(Area(x + 20, top + 15, 24, 24), agent, false);
             } else {
                 let value = remaining(v, use_weekly, now);
-                f.ring(
+                f.slot_ring(
                     Area(x + 19, top + 14, 26, 26),
-                    value.unwrap_or(0),
-                    reading_color(p),
+                    agent,
+                    SlotOptics::idle(value),
                 );
-                f.logo(Area(x + 24, top + 19, 16, 16), agent, true);
+                let opacity = if value == Some(0) { 115 } else { 255 };
+                f.logo_scaled(Area(x + 24, top + 19, 16, 16), agent, true, 1.0, opacity);
             }
-            quota_dot(f, Area(x + 19, top + 14, 26, 26), p);
             f.text(Area(x + 55, top + 7, 103, 22), agent, -14, WHITE);
             if !self.demo() { f.text(Area(x + 55, top + 29, 88, 20), state, 12, ink); }
             let amount = cost.as_deref().unwrap_or("—");
@@ -1058,10 +1173,19 @@ impl App {
         }
         f.fill(Area(x + 30, y + 98, 424, 32), 8, BASE);
         for (i, (label, dock)) in [
-            ("任务栏", Dock::Taskbar), ("顶部", Dock::Top), ("左侧", Dock::Left),
-            ("右侧", Dock::Right), ("自由", Dock::Free),
-        ].into_iter().enumerate() {
-            let a = Area(x + 32 + i as i32 * 84, y + 100, 84, 28);
+            ("任务栏", Dock::Taskbar),
+            ("顶部", Dock::Top),
+            ("底部", Dock::Bottom),
+            ("左侧", Dock::Left),
+            ("右侧", Dock::Right),
+            ("自由", Dock::Free),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = x + 32 + 420 * i as i32 / 6;
+            let end = x + 32 + 420 * (i as i32 + 1) / 6;
+            let a = Area(start, y + 100, end - start, 28);
             if self.dock == dock { f.fill(a, 7, SELECTED); }
             f.center(a, label, 13, if self.dock == dock { WHITE } else { FAINT });
             f.hit(a, Cmd::Dock(dock));
@@ -2016,10 +2140,10 @@ impl App {
                         f.fill(Area(204,y,424,1),0,mix(TILE,FAINT,0.12));
                     }
                     f.text(Area(204,y,110,50),label,14,WHITE);
-                    if control==Slider::Glass && draw::theme()!=3 {
-                        f.text(Area(320,y,300,50),"仅黑曜 · 在「外观与交互」中切换主题",13,FAINT);
+                    if control == Slider::Glass {
+                        f.text(Area(320, y, 300, 50), "纯黑 OLED 直出（已关闭毛玻璃泛白）", 12, FAINT);
                     } else {
-                        control.paint(self,&mut f,Area(190,y,452,50));
+                        control.paint(self, &mut f, Area(190, y, 452, 50));
                     }
                 }
                 f.text(Area(191,419,220,24),"聊天与动效",-13,FAINT);

@@ -307,8 +307,12 @@ struct InteractionCard: View {
         let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             header
+                .background {
+                    if hub.placement == .floating {
+                        DragSurface(click: {}, moved: { hub.moveHUD(false) })
+                    }
+                }
             contents
-            Divider()
             let notice = hub.message.isEmpty ? (row.nativeHint ?? "") : hub.message
             if !notice.isEmpty {
                 Text(notice).font(.system(size: 12)).foregroundColor(.honey)
@@ -319,7 +323,6 @@ struct InteractionCard: View {
         .padding(.horizontal, 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(shape)
-        .overlay(shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
         .simultaneousGesture(TapGesture().onEnded {
             if hub.expanded && hub.page == .interaction(key) { hub.activateEditor() }
         })

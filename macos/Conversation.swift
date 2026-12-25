@@ -8,16 +8,10 @@ private extension HubTheme {
         NSColor(ink)
     }
     var transcriptSecondary: NSColor {
-        NSColor(ink).withAlphaComponent(0.78)
+        NSColor(secondaryInk)
     }
     var transcriptLink: NSColor {
-        if customBase != nil { return NSColor(ink) }
-        switch self {
-        case .lake: return NSColor(srgbRed: 0.57, green: 0.95, blue: 0.85, alpha: 1)
-        case .porcelain: return NSColor(srgbRed: 0.02, green: 0.32, blue: 0.78, alpha: 1)
-        case .dusk: return NSColor(srgbRed: 0.82, green: 0.78, blue: 1, alpha: 1)
-        case .obsidian: return NSColor(srgbRed: 0.64, green: 0.82, blue: 1, alpha: 1)
-        }
+        NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 1) // #38BDF8
     }
 }
 
@@ -246,7 +240,7 @@ struct ConversationText: NSViewRepresentable {
     let rows: [HistoryMessage]
     let jump: Int
     var source = false
-    var theme: HubTheme = .dusk
+    var theme: HubTheme = .oled
     var motionAllowed = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -355,7 +349,7 @@ struct ConversationText: NSViewRepresentable {
         private var jump: Int?
         private var generation = 0
         private var source = false
-        private var theme: HubTheme = .dusk
+        private var theme: HubTheme = .oled
 
         // The standard copy item retains the user's current selection. This
         // additional item always copies the entire original message as text.
@@ -656,7 +650,7 @@ struct ConversationText: NSViewRepresentable {
 
         private var lastInk: NSColor?
         func display(_ scroll: NSScrollView, agent: String, rows: [HistoryMessage], jump: Int,
-                     source: Bool = false, theme: HubTheme = .dusk) {
+                     source: Bool = false, theme: HubTheme = .oled) {
             if self.jump != jump || currentAgent != agent { opened.removeAll() }
             else if rows.count > allRows.count && !allRows.isEmpty && rows.suffix(allRows.count).elementsEqual(allRows) {
                 opened = Set(opened.map { $0 + rows.count - allRows.count })
@@ -727,7 +721,7 @@ struct ConversationText: NSViewRepresentable {
                     layout.footer.removeAll()
                     layout.hintColor=theme.transcriptSecondary
                     layout.steps=steps
-                    layout.userTint=Palette.read(theme,"button") ?? NSColor.controlAccentColor
+                    layout.userTint=NSColor(theme.controlTint)
                     for (i,row) in rows.enumerated() where !row.role.hasPrefix("fold-") {
                         if !steps.contains(i) {layout.headers.insert(i)}
                         layout.footer[i]=(collapsed[i],row.at>0 ? row.displayTime : nil)

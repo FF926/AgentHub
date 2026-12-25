@@ -60,3 +60,132 @@ fn soft_edges_have_no_opaque_matte_or_color_leak() {
     assert_eq!(outline::premultiply(0xff8040, 128), 0x80804020);
     assert_eq!(outline::premultiply(0xff8040, 255), 0xffff8040);
 }
+
+#[test]
+fn watertight_shell_raster_matches_for_all_six_forms_with_meniscus() {
+    use outline::{raster_shell, split_quad_mid, ShellBox, ShellForm};
+
+    // Verify exact de Casteljau midpoint split lies strictly on the quadratic curve at t=0.5.
+    let sp = split_quad_mid((24.0, 200.0), (120.0, 208.0), (216.0, 200.0));
+    assert!((sp.mid.0 - 120.0).abs() < 1e-4);
+    assert!((sp.mid.1 - 204.0).abs() < 1e-4);
+    assert!((sp.m0.0 - 72.0).abs() < 1e-4 && (sp.m0.1 - 204.0).abs() < 1e-4);
+    assert!((sp.m1.0 - 168.0).abs() < 1e-4 && (sp.m1.1 - 204.0).abs() < 1e-4);
+
+    for form in [
+        ShellForm::Notch,
+        ShellForm::TopFloat,
+        ShellForm::FreeFloat,
+        ShellForm::Left,
+        ShellForm::Right,
+        ShellForm::Bottom,
+    ] {
+        let shell = ShellBox {
+            form,
+            x0: 32.0,
+            y0: 32.0,
+            w: 180.0,
+            h: 120.0,
+            r: 24.0,
+            ear: if form.has_ears() { 20.0 } else { 0.0 },
+            bow: 6.0,
+        };
+        let (sw, sh) = (260, 200);
+        let mut solid = vec![false; (sw * sh) as usize];
+        let mut aa = vec![0u8; (sw * sh) as usize];
+        raster_shell(
+            &shell,
+            sw,
+            sh,
+            |y, x0, x1| {
+                for x in x0..x1 {
+                    solid[(y * sw + x) as usize] = true;
+                }
+            },
+            |x, y, a| {
+                aa[(y * sw + x) as usize] = a;
+            },
+        );
+        for i in 0..solid.len() {
+            assert!(!(solid[i] && aa[i] != 0), "AA pixel must not overlap solid HRGN for {form:?}");
+        }
+        // Center must be solid; boundary must have anti-aliased fractional samples.
+        assert!(solid[(92 * sw + 122) as usize], "center missing for {form:?}");
+        assert!(aa.iter().any(|&a| (1..=254).contains(&a)), "no AA edge for {form:?}");
+    }
+}
+
+#[test]
+fn de_casteljau_silk_rim_paths_meet_symmetrically_and_fade_to_zero_before_settle() {
+    use outline::{paint_silk_rim, rim_half_paths, ShellBox, ShellForm, SilkRimParams};
+
+    for form in [
+        ShellForm::Notch,
+        ShellForm::TopFloat,
+        ShellForm::FreeFloat,
+        ShellForm::Left,
+        ShellForm::Right,
+        ShellForm::Bottom,
+    ] {
+        let shell = ShellBox {
+            form,
+            x0: 28.0,
+            y0: 28.0,
+            w: 180.0,
+            h: 120.0,
+            r: 24.0,
+            ear: if form.has_ears() { 20.0 } else { 0.0 },
+            bow: 7.5,
+        };
+        let (a, b) = rim_half_paths(&shell);
+        assert!((a.total_len() - b.total_len()).abs() < 0.5, "asymmetric path len for {form:?}");
+        // Both halves start at the exact anchor midpoint and meet at the exact de Casteljau midpoint.
+        let a0 = a.points.first().unwrap();
+        let b0 = b.points.first().unwrap();
+        assert!((a0.0 - b0.0).abs() < 1e-4 && (a0.1 - b0.1).abs() < 1e-4);
+        let ae = a.points.last().unwrap();
+        let be = b.points.last().unwrap();
+        assert!((ae.0 - be.0).abs() < 1e-3 && (ae.1 - be.1).abs() < 1e-3);
+
+        // Mid-transition paints luminous 3-layer filament; p>=0.94 paints strictly zero pixels.
+        let (sw, sh) = (240, 180);
+        let mut mid_buf = vec![0u32; (sw * sh) as usize];
+        paint_silk_rim(
+            &mut mid_buf,
+            sw,
+            sh,
+            &shell,
+            &SilkRimParams {
+                scale: 1.0,
+                flow_t: 0.45,
+                expand: true,
+                env_alpha: 1.35,
+                width_mult: 1.0,
+                aura_rgb: 0x6E8BFF,
+                glow_rgb: 0x38BDF8,
+                core_rgb: 0xE0F2FE,
+            },
+        );
+        let lit = mid_buf.iter().filter(|&&p| (p >> 24) > 0).count();
+        assert!(lit > 40, "expected silk filament pixels for {form:?}, got {lit}");
+
+        let mut end_buf = vec![0u32; (sw * sh) as usize];
+        paint_silk_rim(
+            &mut end_buf,
+            sw,
+            sh,
+            &shell,
+            &SilkRimParams {
+                scale: 1.0,
+                flow_t: 0.94,
+                expand: true,
+                env_alpha: 1.35,
+                width_mult: 1.0,
+                aura_rgb: 0x6E8BFF,
+                glow_rgb: 0x38BDF8,
+                core_rgb: 0xE0F2FE,
+            },
+        );
+        assert!(end_buf.iter().all(|&p| p == 0), "tail flash leaked at p=0.94 for {form:?}");
+    }
+}

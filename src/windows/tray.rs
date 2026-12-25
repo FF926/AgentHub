@@ -65,14 +65,8 @@ impl App {
                     return crate::windows::smoke_failure();
                 };
                 let count = GetMenuItemCount(menu);
-                let sub = GetSubMenu(menu, count-1);
-                let themes = preferences::THEMES.len() as i32;
-                let ok = !sub.is_null()
-                    && themes > 0
-                    && GetMenuItemCount(sub) == themes
-                    && (0..themes).all(|i| GetMenuItemID(sub, i) as usize == THEME_ITEM + i as usize);
                 DestroyMenu(menu);
-                if !ok || count != entries.len() as i32 + 1
+                if count != entries.len() as i32
                     || !entries.iter().any(|(_, c)| *c == Cmd::AllAgents)
                 {
                     return crate::windows::smoke_failure();

@@ -767,17 +767,16 @@ private func signalChange() { changes.add(data: 1) }
         }
     }
 
-    /// Same inert fixture in each style. Capture only the presentation in
-    /// memory, never the desktop or a real user's conversation.
+    /// Verify Pure Black OLED single theme, zero window shadow, active thread and draft continuity.
     private func checkThemes(_ key: RequestKey, in panel: FloatingPanel) throws {
         try ThemePictures.smokeCheck()
-        let fail = HubClient.Failure(message: "主题切换、会话草稿或湖光资源异常。")
-        guard hub.snapshot.demo, hub.page == .detail(key), HubTheme.scenery?.isValid == true else { throw fail }
-        let previous = hub.snapshot, original = hub.theme
+        let fail = HubClient.Failure(message: "纯黑 OLED 主题、无阴影壳体或会话草稿校验异常。")
+        guard hub.snapshot.demo, hub.page == .detail(key),
+              HubTheme.allCases == [.oled], !panel.hasShadow else { throw fail }
+        let previous = hub.snapshot
         let priorSize = NSSize(width: hub.panelWidth, height: hub.cardHeight)
         let priorDraft = hub.drafts[key]
         defer {
-            hub.chooseTheme(original, persist: false)
             hub.panelWidth = priorSize.width
             hub.cardHeight = priorSize.height
             hub.receive(previous, alert: false)
@@ -819,141 +818,46 @@ private func signalChange() { changes.add(data: 1) }
         let host = HUDHost(rootView: HUD(hub: hub))
         host.usePanelGeometry()
         panel.contentView = host
-        for theme in HubTheme.allCases {
-            hub.chooseTheme(theme, persist: false)
-            hub.panelWidth = min(610, theme.detailWidth)
-            hub.cardHeight = theme.detailHeight(width: hub.panelWidth, session: row)
-            panel.appearance = NSAppearance(named: theme == .porcelain ? .aqua : .darkAqua)
-            panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
-            host.layoutSubtreeIfNeeded()
-            guard host.bounds.width == hub.panelWidth, hub.theme == theme, hub.expanded,
-                  hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
-            guard FeedbackChecks.useSnapshot,
-                  let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { continue }
-            // TextKit finishes anchoring on the next main queue turn.
+        let theme = HubTheme.oled
+        hub.chooseTheme(theme, persist: false)
+        hub.panelWidth = min(610, theme.detailWidth)
+        hub.cardHeight = theme.detailHeight(width: hub.panelWidth, session: row)
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
+        host.layoutSubtreeIfNeeded()
+        guard host.bounds.width == hub.panelWidth, hub.theme == .oled, hub.expanded,
+              hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
+        if FeedbackChecks.useSnapshot,
+           let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.09))
             host.layoutSubtreeIfNeeded()
-            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
-            host.cacheDisplay(in: host.bounds, to: rep)
-            let path = URL(fileURLWithPath: file).deletingLastPathComponent()
-                .appendingPathComponent("agenthub-mac-theme-\(theme.rawValue).png")
-            if let bytes = rep.representation(using: .png, properties: [:]) {
-                try? bytes.write(to: path, options: .atomic)
-            }
-            if theme == .obsidian, ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
-                try checkGlassSettings(in: panel, directory: path.deletingLastPathComponent())
+            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                let path = URL(fileURLWithPath: file).deletingLastPathComponent()
+                    .appendingPathComponent("agenthub-mac-oled.png")
+                if let bytes = rep.representation(using: .png, properties: [:]) {
+                    try? bytes.write(to: path, options: .atomic)
+                }
             }
         }
-        print("AgentHub macOS four themes, custom pictures, bundled cover, active thread and draft continuity passed")
+        print("AgentHub macOS Pure Black OLED single theme, zero shadow and draft continuity passed")
     }
 
-    /// Exercise the actual SwiftUI surface and preference binding in a
-    /// private suite. Neither the user's settings nor their desktop is read.
+    /// Verify Pure Black OLED disables system frosted glass blur and window shadows.
     private func checkGlass() throws {
-        let fail = HubClient.Failure(message: "毛玻璃半径、透明度或混合强度异常。")
-        let curve = (0...100).map { GlassTuning(strength: Double($0) / 50) }
-        guard curve[0].tintAlpha(0.88) == 0.88, curve[0].radius == 0,
-              abs(curve[1].tintAlpha(0.88) - 0.88) < 0.002,
-              curve[50].tintAlpha(0.88) == curve[99].tintAlpha(0.88),
-              (1...100).allSatisfy({ curve[$0].radius > curve[$0 - 1].radius }),
-              hub_material_radius(CALayer(), 10) < 0 else { throw fail }
-        guard FeedbackChecks.useSnapshot else { return }
-        let suite = "AgentHub.glass.\(UUID().uuidString)"
-        guard let prefs = UserDefaults(suiteName: suite) else { throw fail }
-        defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.set(0.0, forKey: "glassStrength")
-        let window = FloatingPanel(name: "AgentHub Glass Check")
-        let surface = HubSurface(theme: .obsidian)
-            .environment(\.materialAlpha, 0.88)
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .defaultAppStorage(prefs)
-        let host = HUDHost(rootView: surface)
-        host.usePanelGeometry()
-        window.contentView = host
-        window.setContentSize(NSSize(width: 478, height: 340))
+        let fail = HubClient.Failure(message: "Pure Black OLED 零阴影与零毛玻璃校验异常。")
+        let window = FloatingPanel(name: "AgentHub OLED Check")
         defer { window.close() }
-        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
-            window.orderFrontRegardless()
-        }
-        func glass(_ parent: NSView) -> AdjustableGlass? {
-            if let effect = parent as? AdjustableGlass { return effect }
-            for child in parent.subviews {
-                if let view = glass(child) { return view }
-            }
-            return nil
-        }
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        for percent in [0, 1, 50, 99, 1, 0] {
-            let settings = curve[percent]
-            prefs.set(Double(percent) / 50, forKey: "glassStrength")
-            let off = percent == 0 || reduced
-            let deadline = Date(timeIntervalSinceNow: 0.6)
-            repeat {
-                host.layoutSubtreeIfNeeded()
-                window.displayIfNeeded()
-                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
-                if off ? glass(host) == nil : glass(host)?.tuning == settings { break }
-            } while Date() < deadline
-            if off {
-                guard glass(host) == nil else { throw fail }
-                print("AgentHub glass \(percent)% native layer off, reduced transparency \(reduced)")
-                continue
-            }
-            guard let view = glass(host), view.tuning == settings, view.bounds.width > 400,
-                  view.bounds.height > 300 else { throw fail }
-            view.refreshRadius()
-            if let actual = view.appliedRadius {
-                guard abs(actual - settings.radius) < 0.001 else { throw fail }
-                print("AgentHub glass \(percent)% native radius \(actual)")
-            } else {
-                guard abs(Double(view.alphaValue) - settings.fraction) < 0.001 else { throw fail }
-                print("AgentHub glass \(percent)% material blend \(view.alphaValue)")
-            }
-        }
-    }
-
-    /// Render the actual controls against a neutral backing in CI. AppKit's
-    /// live window-server blur isn't captured by cacheDisplay.
-    private func checkGlassSettings(in panel: FloatingPanel, directory: URL) throws {
-        let fail = HubClient.Failure(message: "黑曜设置预览未能生成。")
-        let suite = "AgentHub.preview.\(UUID().uuidString)"
-        guard let prefs = UserDefaults(suiteName: suite) else { throw fail }
-        defer { prefs.removePersistentDomain(forName: suite) }
-        prefs.set(0.88, forKey: "cardAlpha")
-        prefs.set(1.26, forKey: "glassStrength")
-        prefs.set(1.05, forKey: "popupScale")
-        let original = panel.contentView
-        defer { panel.contentView = original }
-        let settings = SettingsPane(hub: hub).defaultAppStorage(prefs).background(Color(rgb: 0x202020))
-        let host = NSHostingView(rootView: settings)
-        host.sizingOptions = []
-        panel.contentView = host
-        panel.setContentSize(NSSize(width: 790, height: 610))
-        host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.10))
-        host.layoutSubtreeIfNeeded()
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
-        host.cacheDisplay(in: host.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else { throw fail }
-        try png.write(to: directory.appendingPathComponent("agenthub-mac-theme-settings.png"), options: .atomic)
-        // The strip card is normally below the fold. Also exercise its layout
-        // at the minimum settings width, including the new segment controls.
-        let strip = StripControls(hub: hub).frame(width: 448).padding(16)
-            .background(hub.theme.backdrop).foregroundColor(hub.theme.ink)
-            .environment(\.colorScheme, hub.theme.scheme).environment(\.hubButton, hub.theme.controlTint)
-            .tint(hub.theme.controlTint).defaultAppStorage(prefs)
-        let compact = NSHostingView(rootView: strip)
-        let size = compact.fittingSize
-        guard size.width == 480, size.height > 250, size.height < 550 else { throw fail }
-        compact.sizingOptions = []
-        panel.contentView = compact
-        panel.setContentSize(size)
-        compact.layoutSubtreeIfNeeded()
-        guard let card = compact.bitmapImageRepForCachingDisplay(in: compact.bounds) else { throw fail }
-        compact.cacheDisplay(in: compact.bounds, to: card)
-        guard let preview = card.representation(using: .png, properties: [:]) else { throw fail }
-        try preview.write(to: directory.appendingPathComponent("agenthub-mac-theme-strip.png"), options: .atomic)
-        print("AgentHub macOS Obsidian settings preview 105% / 88% / 63% passed")
+        guard !window.hasShadow, hub_material_radius(CALayer(), 10) < 0,
+              AgentVisualState.thinking.palette.hex == 0x6E8BFF,
+              AgentVisualState.running.palette.hex == 0x38BDF8,
+              AgentVisualState.pending.palette.hex == 0xF59E0B,
+              AgentVisualState.highRisk.palette.hex == 0xEF4444,
+              AgentVisualState.dialogue.palette.hex == 0xA78BFA,
+              AgentVisualState.done.palette.hex == 0x10B981,
+              AgentVisualState.error.palette.hex == 0xF87171,
+              AgentVisualState.idle.palette.sd.isEmpty else { throw fail }
+        print("AgentHub macOS Pure Flat zero-shadow, no-blur and STATE_PALETTE checks passed")
     }
 
     /// Uses only the in-memory demo. No hooks, model network, user logs or server.

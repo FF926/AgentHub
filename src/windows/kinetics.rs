@@ -1,8 +1,31 @@
 //! Motion is sampled from monotonic time. A delayed WM_TIMER
 //! skips missed frames instead of queuing redraws or extending the animation.
+//!
+//! Shell expansion/collapse uses a dual-axis critically damped spring engine
+//! ported directly from `agenthub_motion_system.html` (`LiquidEngine`):
+//! - stiffness = 175.0, damping = 1.00 (zero overshoot, zero tail jitter)
+//! - dual-axis stagger: expand cross-axis leads by 28ms, collapse main-axis leads by 32ms
+//! - velocity-gated meniscus bow curvature smoothly decays to 0.0
+//! - settle threshold < 0.02px, locking directly to floating-point targets (no round())
 use std::time::Instant;
 
 pub(crate) const SLEEP_AFTER_MS: u128 = 45_000;
+
+/// Benchmark physical constants from `agenthub_motion_system.html`.
+pub const STIFFNESS: f32 = 175.0;
+pub const DAMPING_RATIO: f32 = 1.00;
+pub const MENISCUS_MULT: f32 = 0.90;
+pub const LEAD_EXPAND_MS: f64 = 28.0;
+pub const LEAD_COLLAPSE_MS: f64 = 32.0;
+pub const SETTLE_POS_EPS: f32 = 0.02;
+pub const SETTLE_VEL_EPS: f32 = 0.08;
+pub const MAX_DT_SECS: f32 = 0.032;
+
+#[inline]
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -58,7 +81,8 @@ impl PetClock {
     }
 
     pub fn elapsed_ms(&self, now: Instant) -> u128 {
-        self.started.map_or(0, |t| now.saturating_duration_since(t).as_millis())
+        self.started
+            .map_or(0, |t| now.saturating_duration_since(t).as_millis())
     }
 
     /// (pose, frame, milliseconds to next change). None means no wakeup.
@@ -109,111 +133,573 @@ impl HoverExit {
     }
 }
 
-// A display-time cubic curve, with the timeline on its x axis. The tray
-// unroll and tab timings follow Magpie's public panel interaction design.
-// Solve x(t) with bounded Newton steps; never advance by a frame count.
-fn glide(time: f64, content: bool) -> f64 {
-    if time <= 0. || time >= 1. { return time.clamp(0., 1.); }
-    let (x1, x2, y1) = if content { (0.25, 0.10, 0.30) } else { (0.23, 0.32, 1.) };
-    let (a, b, c) = (1. + 3. * (x1 - x2), 3. * (x2 - 2. * x1), 3. * x1);
-    let mut t = time;
-    for _ in 0..7 {
-        let error = t * (c + t * (b + t * a)) - time;
-        if error.abs() < 1e-8 { break; }
-        t = (t - error / (c + t * (2. * b + t * 3. * a))).clamp(0., 1.);
-    }
-    let u = 1. - t;
-    t * (3. * y1 * u * u + t * (3. * u + t))
+/// Floating-point bounding box + ear/corner targets for `LiquidSpring`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidTarget {
+    pub x0: f32,
+    pub y0: f32,
+    pub w: f32,
+    pub h: f32,
+    pub ear: f32,
+    pub r: f32,
 }
 
-struct Track {
-    value: f32,
-    end: f32,
-    flight: Option<(Instant, f32, f64)>,
+impl Default for LiquidTarget {
+    fn default() -> Self {
+        Self {
+            x0: 0.0,
+            y0: 0.0,
+            w: 0.0,
+            h: 0.0,
+            ear: 0.0,
+            r: 22.0,
+        }
+    }
 }
 
-impl Track {
-    fn at(value: f32) -> Self {
-        Self { value, end: value, flight: None }
-    }
+/// Snapshot of a settled or in-flight shell frame (exact floats, never rounded on settle).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidState {
+    pub x0: f32,
+    pub y0: f32,
+    pub w: f32,
+    pub h: f32,
+    pub ear: f32,
+    pub r: f32,
+    pub meniscus_bow: f32,
+    pub v_leading: f32,
+    pub motion_factor: f32,
+    pub content_opacity: f32,
+}
 
-    fn aim(&mut self, now: Instant, end: f32, ms: f64) {
-        // An update may arrive before the previous timer paints. The last
-        // presented value is the only safe starting point for a reversal.
-        if ms <= 0. || self.value == end {
-            *self = Self::at(end);
-        } else if self.end != end {
-            self.flight = Some((now, self.value, ms));
-            self.end = end;
+/// Critically damped dual-axis liquid spring engine (`stiffness = 175`, `damping = 1.00`).
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct LiquidSpring {
+    pub x0: f32,
+    pub vx0: f32,
+    pub tx0: f32,
+    pub y0: f32,
+    pub vy0: f32,
+    pub ty0: f32,
+    pub w: f32,
+    pub vw: f32,
+    pub tw: f32,
+    pub h: f32,
+    pub vh: f32,
+    pub th: f32,
+    pub ear: f32,
+    pub vear: f32,
+    pub tear: f32,
+    pub r: f32,
+    pub tr: f32,
+    pub v_leading: f32,
+    pub expanded: bool,
+    pub vertical: bool,
+    pub active: bool,
+    lead_release_at: Option<Instant>,
+    deferred: Option<LiquidTarget>,
+    compact_main: f32,
+    expanded_main: f32,
+    last_tick: Option<Instant>,
+}
+
+#[allow(dead_code)]
+impl LiquidSpring {
+    pub fn snap(target: LiquidTarget, expanded: bool, vertical: bool) -> Self {
+        let main = if vertical { target.w } else { target.h };
+        Self {
+            x0: target.x0,
+            vx0: 0.0,
+            tx0: target.x0,
+            y0: target.y0,
+            vy0: 0.0,
+            ty0: target.y0,
+            w: target.w,
+            vw: 0.0,
+            tw: target.w,
+            h: target.h,
+            vh: 0.0,
+            th: target.h,
+            ear: target.ear,
+            vear: 0.0,
+            tear: target.ear,
+            r: target.r,
+            tr: target.r,
+            v_leading: 0.0,
+            expanded,
+            vertical,
+            active: false,
+            lead_release_at: None,
+            deferred: None,
+            compact_main: if expanded { 62.0 } else { main.max(1.0) },
+            expanded_main: if expanded { main.max(62.0) } else { 310.0 },
+            last_tick: None,
         }
     }
 
-    fn sample(&mut self, now: Instant, content: bool) {
-        let Some((start, origin, ms)) = self.flight else { return };
-        let elapsed = now.saturating_duration_since(start).as_secs_f64() * 1000.;
-        if elapsed >= ms {
-            *self = Self::at(self.end);
+    pub fn is_moving(&self) -> bool {
+        self.active || self.deferred.is_some()
+    }
+
+    pub fn snap_to(&mut self, target: LiquidTarget, expanded: bool, vertical: bool) {
+        *self = Self::snap(target, expanded, vertical);
+    }
+
+    /// Retarget with dual-axis stagger:
+    /// - Expanding: cross-axis (width for horizontal, height for vertical) leads by 28ms.
+    /// - Collapsing: main-axis (height for horizontal, width for vertical) leads by 32ms.
+    pub fn aim(
+        &mut self,
+        now: Instant,
+        target: LiquidTarget,
+        expanded: bool,
+        vertical: bool,
+        animate: bool,
+    ) {
+        self.vertical = vertical;
+        if expanded {
+            self.expanded_main = if vertical { target.w } else { target.h };
         } else {
-            self.value = (origin as f64 + f64::from(self.end - origin) * glide(elapsed / ms, content)) as f32;
+            self.compact_main = if vertical { target.w } else { target.h };
         }
+        if !animate {
+            self.snap_to(target, expanded, vertical);
+            return;
+        }
+        let mode_changed = self.expanded != expanded;
+        self.expanded = expanded;
+        if !mode_changed {
+            // Live height/position refit without restarting dual-axis lead.
+            if let Some(pending) = &mut self.deferred {
+                *pending = target;
+            } else {
+                self.tx0 = target.x0;
+                self.ty0 = target.y0;
+                self.tw = target.w;
+                self.th = target.h;
+                self.tear = target.ear;
+                self.tr = target.r;
+            }
+            if !self.is_settled() {
+                self.active = true;
+                self.last_tick.get_or_insert(now);
+            }
+            return;
+        }
+
+        let lead_ms = if expanded {
+            LEAD_EXPAND_MS
+        } else {
+            LEAD_COLLAPSE_MS
+        };
+        if expanded {
+            if vertical {
+                self.ty0 = target.y0;
+                self.th = target.h;
+                self.tear = target.ear;
+                self.tr = target.r;
+            } else {
+                self.tx0 = target.x0;
+                self.tw = target.w;
+                self.tear = target.ear;
+                self.tr = target.r;
+            }
+        } else if vertical {
+            self.tx0 = target.x0;
+            self.tw = target.w;
+            self.tr = target.r;
+        } else {
+            self.ty0 = target.y0;
+            self.th = target.h;
+            self.tr = target.r;
+        }
+        self.deferred = Some(target);
+        self.lead_release_at = Some(now + std::time::Duration::from_secs_f64(lead_ms / 1000.0));
+        self.active = true;
+        self.last_tick = Some(now);
+    }
+
+    pub fn max_error(&self) -> f32 {
+        let final_t = self.deferred.unwrap_or(LiquidTarget {
+            x0: self.tx0,
+            y0: self.ty0,
+            w: self.tw,
+            h: self.th,
+            ear: self.tear,
+            r: self.tr,
+        });
+        (final_t.x0 - self.x0)
+            .abs()
+            .max((final_t.y0 - self.y0).abs())
+            .max((final_t.w - self.w).abs())
+            .max((final_t.h - self.h).abs())
+            .max((final_t.ear - self.ear).abs())
+    }
+
+    fn is_settled(&self) -> bool {
+        self.deferred.is_none()
+            && (self.tx0 - self.x0).abs() < SETTLE_POS_EPS
+            && (self.ty0 - self.y0).abs() < SETTLE_POS_EPS
+            && (self.tw - self.w).abs() < SETTLE_POS_EPS
+            && (self.th - self.h).abs() < SETTLE_POS_EPS
+            && (self.tear - self.ear).abs() < SETTLE_POS_EPS
+            && self.vx0.abs() < SETTLE_VEL_EPS
+            && self.vy0.abs() < SETTLE_VEL_EPS
+            && self.vw.abs() < SETTLE_VEL_EPS
+            && self.vh.abs() < SETTLE_VEL_EPS
+            && self.vear.abs() < SETTLE_VEL_EPS
+    }
+
+    pub fn meniscus_bow(&self) -> f32 {
+        let speed_mag = self.v_leading.abs();
+        let bow_gate = smoothstep(8.0, 70.0, speed_mag);
+        let mut raw = (self.v_leading * 0.015 * MENISCUS_MULT * bow_gate).clamp(-4.0, 9.0);
+        if DAMPING_RATIO >= 0.96 && self.expanded && raw < 0.0 {
+            raw = 0.0;
+        }
+        raw
+    }
+
+    pub fn step(&mut self, now: Instant) -> LiquidState {
+        if let Some(release_at) = self.lead_release_at {
+            if now >= release_at {
+                if let Some(target) = self.deferred.take() {
+                    self.tx0 = target.x0;
+                    self.ty0 = target.y0;
+                    self.tw = target.w;
+                    self.th = target.h;
+                    self.tear = target.ear;
+                    self.tr = target.r;
+                }
+                self.lead_release_at = None;
+            }
+        }
+        if self.active {
+            let prev = self.last_tick.replace(now).unwrap_or(now);
+            let dt = now
+                .saturating_duration_since(prev)
+                .as_secs_f32()
+                .min(MAX_DT_SECS);
+            if dt > 0.0 {
+                let sub = 2;
+                let hdt = dt / sub as f32;
+                let boost = if self.expanded { 1.0 } else { 1.15 };
+                let kx = STIFFNESS * boost;
+                let ky = STIFFNESS * 0.90 * boost;
+                let dx = 2.0 * DAMPING_RATIO * kx.sqrt();
+                let dy = 2.0 * DAMPING_RATIO * ky.sqrt();
+
+                for _ in 0..sub {
+                    self.vx0 += (-kx * (self.x0 - self.tx0) - dx * self.vx0) * hdt;
+                    self.x0 += self.vx0 * hdt;
+                    self.vy0 += (-ky * (self.y0 - self.ty0) - dy * self.vy0) * hdt;
+                    self.y0 += self.vy0 * hdt;
+                    self.vw += (-kx * (self.w - self.tw) - dx * self.vw) * hdt;
+                    self.w += self.vw * hdt;
+                    self.vh += (-ky * (self.h - self.th) - dy * self.vh) * hdt;
+                    self.h += self.vh * hdt;
+                    self.vear += (-kx * (self.ear - self.tear) - dx * self.vear) * hdt;
+                    self.ear += self.vear * hdt;
+                    self.r += (self.tr - self.r) * (hdt * 16.0).min(1.0);
+                }
+                self.v_leading = if self.vertical { self.vw } else { self.vh };
+            }
+
+            if self.is_settled() {
+                // Lock to exact floating-point targets; NEVER round() on settle frame.
+                self.x0 = self.tx0;
+                self.y0 = self.ty0;
+                self.w = self.tw;
+                self.h = self.th;
+                self.ear = self.tear;
+                self.r = self.tr;
+                self.vx0 = 0.0;
+                self.vy0 = 0.0;
+                self.vw = 0.0;
+                self.vh = 0.0;
+                self.vear = 0.0;
+                self.v_leading = 0.0;
+                self.active = false;
+                self.last_tick = None;
+            }
+        }
+        self.state()
+    }
+
+    pub fn state(&self) -> LiquidState {
+        let cur_main = if self.vertical { self.w } else { self.h };
+        let span = (self.expanded_main - self.compact_main).abs().max(80.0);
+        let exp_p = ((cur_main - self.compact_main) / span).clamp(0.0, 1.0);
+        let speed_mag = self.v_leading.abs();
+        let motion_factor =
+            (smoothstep(0.0, 160.0, speed_mag) * (1.0 - (exp_p - 0.5).abs() * 1.15)).clamp(0.0, 1.0);
+        // Expanding: quick cascade fade-in; collapsing: reverse siphon fade-out.
+        let content_opacity = if self.expanded {
+            (exp_p * 2.0).clamp(0.0, 1.0)
+        } else {
+            (exp_p * 1.3).clamp(0.0, 1.0)
+        };
+        LiquidState {
+            x0: self.x0,
+            y0: self.y0,
+            w: self.w,
+            h: self.h,
+            ear: self.ear,
+            r: self.r,
+            meniscus_bow: self.meniscus_bow(),
+            v_leading: self.v_leading,
+            motion_factor,
+            content_opacity,
+        }
+    }
+}
+
+/// Critically damped 1D spring for normalized reveal/height/veil tracks,
+/// strictly matching `stiffness = 175`, `damping = 1.00`, `< 0.02px` zero-jitter settle.
+#[derive(Clone, Debug)]
+struct Spring1D {
+    value: f32,
+    vel: f32,
+    target: f32,
+    eps_pos: f32,
+    eps_vel: f32,
+    stiffness: f32,
+    active: bool,
+    last: Option<Instant>,
+    release_at: Option<Instant>,
+    pending_target: Option<f32>,
+}
+
+impl Spring1D {
+    fn at(value: f32, eps_pos: f32, eps_vel: f32, stiffness: f32) -> Self {
+        Self {
+            value,
+            vel: 0.0,
+            target: value,
+            eps_pos,
+            eps_vel,
+            stiffness,
+            active: false,
+            last: None,
+            release_at: None,
+            pending_target: None,
+        }
+    }
+
+    fn aim(&mut self, now: Instant, target: f32, animate: bool, lead_ms: f64, boost: f32) {
+        if !animate {
+            self.value = target;
+            self.vel = 0.0;
+            self.target = target;
+            self.active = false;
+            self.last = None;
+            self.release_at = None;
+            self.pending_target = None;
+            return;
+        }
+        let effective = self.pending_target.unwrap_or(self.target);
+        if (effective - target).abs() < 1e-6 && (self.value - target).abs() < self.eps_pos {
+            return;
+        }
+        self.stiffness = STIFFNESS * boost;
+        if lead_ms > 0.0 {
+            self.pending_target = Some(target);
+            self.release_at = Some(now + std::time::Duration::from_secs_f64(lead_ms / 1000.0));
+        } else {
+            self.pending_target = None;
+            self.release_at = None;
+            self.target = target;
+        }
+        self.active = true;
+        self.last.get_or_insert(now);
+    }
+
+    fn moving(&self) -> bool {
+        self.active || self.pending_target.is_some()
+    }
+
+    fn sample(&mut self, now: Instant) -> f32 {
+        if let Some(at) = self.release_at {
+            if now >= at {
+                if let Some(t) = self.pending_target.take() {
+                    self.target = t;
+                }
+                self.release_at = None;
+            }
+        }
+        if !self.active {
+            return self.value;
+        }
+        let prev = self.last.replace(now).unwrap_or(now);
+        let dt = now
+            .saturating_duration_since(prev)
+            .as_secs_f32()
+            .min(MAX_DT_SECS);
+        if dt > 0.0 {
+            let hdt = dt * 0.5;
+            let k = self.stiffness;
+            let d = 2.0 * DAMPING_RATIO * k.sqrt();
+            for _ in 0..2 {
+                self.vel += (-k * (self.value - self.target) - d * self.vel) * hdt;
+                self.value += self.vel * hdt;
+            }
+        }
+        if self.pending_target.is_none()
+            && (self.target - self.value).abs() < self.eps_pos
+            && self.vel.abs() < self.eps_vel
+        {
+            // Exact floating-point settle without rounding jump.
+            self.value = self.target;
+            self.vel = 0.0;
+            self.active = false;
+            self.last = None;
+        }
+        self.value
     }
 }
 
 pub(super) struct Panel {
     pub open: bool,
-    edge: Track,
-    body: Track,
-    shade: Track,
+    /// Cross-axis reveal spring (0..1) — leads by 28ms on expand.
+    cross: Spring1D,
+    /// Main-axis reveal spring (0..1) — leads by 32ms on collapse.
+    main: Spring1D,
+    /// Dynamic panel content height (exact f32 DIPs, never snapped with round() during settle).
+    body: Spring1D,
+    /// Continuous optical veil / reverse siphon fade (0..1).
+    shade: Spring1D,
+    /// Concave ear tension spring (10..18 DIPs matching native MacBook Pro notch fillet).
+    ear: Spring1D,
+    /// Velocity-gated meniscus bow in DIPs.
+    bow: f32,
 }
 
 impl Panel {
     pub fn new() -> Self {
-        Self { open: true, edge: Track::at(1.), body: Track::at(0.), shade: Track::at(0.) }
+        Self {
+            open: true,
+            cross: Spring1D::at(1.0, 0.0001, 0.0004, STIFFNESS),
+            main: Spring1D::at(1.0, 0.0001, 0.0004, STIFFNESS * 0.90),
+            body: Spring1D::at(0.0, SETTLE_POS_EPS, SETTLE_VEL_EPS, STIFFNESS * 0.90),
+            shade: Spring1D::at(0.0, 0.001, 0.004, STIFFNESS),
+            ear: Spring1D::at(18.0, SETTLE_POS_EPS, SETTLE_VEL_EPS, STIFFNESS),
+            bow: 0.0,
+        }
     }
 
     pub fn moving(&self) -> bool {
-        self.edge.flight.is_some() || self.body.flight.is_some() || self.shade.flight.is_some()
+        self.cross.moving()
+            || self.main.moving()
+            || self.body.moving()
+            || self.shade.moving()
+            || self.ear.moving()
     }
 
     pub fn target(&mut self, now: Instant, open: bool, allow_motion: bool) {
-        let end = if open { 1. } else { 0. };
+        let end = if open { 1.0 } else { 0.0 };
         if !allow_motion || self.open != open {
-            let distance = if allow_motion { f64::from(end - self.edge.value).abs().sqrt() } else { 0. };
-            self.edge.aim(now, end, distance * if open { 340. } else { 260. });
-            self.shade.aim(now, 1. - end, distance * if open { 320. } else { 260. });
+            let boost = if open { 1.0 } else { 1.15 };
+            let (cross_lead, main_lead) = if open {
+                (0.0, LEAD_EXPAND_MS)
+            } else {
+                (LEAD_COLLAPSE_MS, 0.0)
+            };
+            self.cross.aim(now, end, allow_motion, cross_lead, boost);
+            self.main.aim(now, end, allow_motion, main_lead, 0.90 * boost);
+            self.ear
+                .aim(now, if open { 18.0 } else { 10.0 }, allow_motion, 0.0, boost);
+            self.shade
+                .aim(now, 1.0 - end, allow_motion, 0.0, boost);
             if !open || !allow_motion {
                 // Freeze the current height during a fold, even when the
                 // destination tab was still growing a moment ago.
-                self.body = Track::at(self.body.value);
+                let frozen = self.body.value;
+                self.body.aim(now, frozen, false, 0.0, 1.0);
+                if !allow_motion {
+                    self.bow = 0.0;
+                }
             }
         }
         self.open = open;
     }
 
     pub fn layout(&mut self, now: Instant, height: i32, switched: bool, animate: bool) {
-        let live = animate && self.edge.value > 0. && self.body.value > 0.;
-        self.body.aim(now, height as f32, if live { 240. } else { 0. });
+        let live = animate && self.main.value > 0.0 && self.body.value > 0.0;
+        self.body.aim(now, height as f32, live, 0.0, 0.90);
         if switched && live && self.shade.value < 0.55 {
             // Fade only the new, already laid-out page. Never cache pixels
             // from a preceding conversation or duplicate a native editor.
-            self.shade = Track::at(0.55);
-            self.shade.aim(now, 0., 240.);
+            self.shade = Spring1D::at(0.55, 0.001, 0.004, STIFFNESS);
+            self.shade.aim(now, 0.0, true, 0.0, 1.0);
         }
     }
 
     pub fn position(&mut self, now: Instant) -> f32 {
-        self.edge.sample(now, false);
-        self.body.sample(now, false);
-        self.shade.sample(now, true);
-        self.edge.value
+        let _ = self.cross.sample(now);
+        let main = self.main.sample(now).clamp(0.0, 1.0);
+        let _ = self.body.sample(now);
+        let _ = self.shade.sample(now);
+        let _ = self.ear.sample(now);
+        let span = self.body.value.max(196.0);
+        let v_leading = self.main.vel * span + self.body.vel;
+        let bow_gate = smoothstep(8.0, 70.0, v_leading.abs());
+        let mut raw = (v_leading * 0.015 * MENISCUS_MULT * bow_gate).clamp(-4.0, 9.0);
+        if DAMPING_RATIO >= 0.96 && self.open && raw < 0.0 {
+            raw = 0.0;
+        }
+        self.bow = if self.moving() { raw } else { 0.0 };
+        main
     }
 
+    /// Dual-axis cross progression (leads main by 28ms on expand, trails by 32ms on collapse).
+    pub fn cross_amount(&self) -> f32 {
+        self.cross.value.clamp(0.0, 1.0)
+    }
+
+    /// Exact floating-point height (zero tail rounding jump).
+    pub fn height_f32(&self) -> f32 {
+        self.body.value
+    }
+
+    /// Legacy integer height accessor for layout bounds (truncates only for buffer allocation).
     pub fn height(&self) -> i32 {
-        self.body.value.round() as i32
+        self.body.value as i32
     }
 
+    /// Current velocity-gated meniscus bow curvature in logical DIPs.
+    pub fn meniscus_bow(&self) -> f32 {
+        self.bow
+    }
+
+    /// Dynamic concave ear radius in logical DIPs (`16.0` collapsed -> `26.0` expanded).
+    pub fn ear_radius(&self) -> f32 {
+        self.ear.value.max(0.0)
+    }
+
+    /// Continuous optical veil / reverse siphon fade intensity (0..255).
     pub fn veil(&self) -> u8 {
-        (self.shade.value * 115.).round() as u8
+        let base = self.shade.value.clamp(0.0, 1.0);
+        // Reverse siphon fade on collapse smoothly eclipses content into pure black #050507.
+        let siphon = if !self.open && self.moving() {
+            (1.0 - (self.main.value * 1.3).clamp(0.0, 1.0)).max(base)
+        } else {
+            base * 0.55
+        };
+        (siphon * 235.0).clamp(0.0, 255.0) as u8
+    }
+
+    /// Continuous motion factor for leading optical curtain & feathered edge (`0.0` at rest).
+    pub fn motion_factor(&self) -> f32 {
+        if !self.moving() {
+            return 0.0;
+        }
+        let span = self.body.value.max(196.0);
+        let speed = (self.main.vel * span + self.body.vel).abs();
+        let p = self.main.value.clamp(0.0, 1.0);
+        (smoothstep(0.0, 160.0, speed) * (1.0 - (p - 0.5).abs() * 1.15)).clamp(0.0, 1.0)
     }
 }
 
@@ -339,132 +825,141 @@ mod tests {
     }
 
     #[test]
-    fn reverse_uses_last_presented_clip_even_when_timer_is_late() {
-        let mut panel = Panel::new();
+    fn liquid_spring_is_critically_damped_staggered_and_zero_tail_jitter() {
         let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        panel.target(start, false, true);
-        panel.target(at(80), true, true); // no intermediate frame
-        assert!(!panel.moving());
-        assert_eq!(panel.position(at(80)), 1.);
-        panel.target(at(81), false, true);
-        let last = panel.position(at(121));
-        panel.target(at(220), true, true);
-        assert_eq!(panel.position(at(220)), last);
-        let next = panel.position(at(245));
-        panel.target(at(288), false, true);
-        assert_eq!(panel.position(at(288)), next);
-        assert_eq!(panel.position(at(599)), 0.);
-        assert!(!panel.moving());
-    }
+        let compact = LiquidTarget {
+            x0: 266.0,
+            y0: 0.0,
+            w: 468.0,
+            h: 62.0,
+            ear: 16.0,
+            r: 22.0,
+        };
+        let expanded = LiquidTarget {
+            x0: 180.0,
+            y0: 0.0,
+            w: 640.0,
+            h: 310.5, // fractional target must never be snapped with round()
+            ear: 26.0,
+            r: 24.0,
+        };
+        let mut spring = LiquidSpring::snap(compact, false, false);
+        spring.aim(start, expanded, true, false, true);
 
-    #[test]
-    fn panel_timing_and_partial_reversals_do_not_restart_on_refresh() {
-        let mut panel = Panel::new();
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        panel.target(start, false, false);
-        panel.target(start, true, true);
-        assert!((0.86..0.88).contains(&panel.position(at(110))));
-        assert!((0.96..0.97).contains(&panel.position(at(170))));
-        assert_eq!(panel.position(at(340)), 1.);
-        assert!(!panel.moving());
-        panel.target(at(340), false, true);
-        let last = panel.position(at(380));
-        assert!((0.42..0.44).contains(&last));
-        panel.target(at(382), true, true);
-        assert_eq!(panel.position(at(382)), last);
-        for ms in 383..645 {
-            panel.target(at(ms), true, true);
-            panel.position(at(ms));
+        // At 16ms (< 28ms lead): width has already started growing while height waits.
+        let s16 = spring.step(start + Duration::from_millis(16));
+        assert!(s16.w > compact.w);
+        assert_eq!(s16.h, compact.h);
+
+        // Step at 60fps until settled; verify zero overshoot and positive meniscus during flight.
+        let mut max_bow = 0.0f32;
+        let mut prev_h = s16.h;
+        let mut settled_at = None;
+        for frame in 2..=120 {
+            let t = start + Duration::from_millis(frame * 16);
+            let s = spring.step(t);
+            assert!(s.h >= prev_h - 1e-4, "height must not oscillate on expand");
+            assert!(s.h <= expanded.h + 0.02, "critical damping must not overshoot");
+            assert!(s.w <= expanded.w + 0.02, "width must not overshoot");
+            max_bow = max_bow.max(s.meniscus_bow);
+            prev_h = s.h;
+            if !spring.is_moving() {
+                settled_at = Some(frame);
+                break;
+            }
         }
-        assert_eq!(panel.position(at(645)), 1.);
-        assert!(!panel.moving());
-        panel.target(at(650), false, true);
-        assert_eq!(panel.position(at(910)), 0.);
-        assert!(!panel.moving());
+        assert!(max_bow > 1.0, "expected velocity-gated meniscus bow during expand");
+        assert!(settled_at.is_some(), "spring must settle cleanly within 2s");
+        let final_s = spring.state();
+        assert_eq!(final_s.h, 310.5, "fractional target must settle without round() jump");
+        assert_eq!(final_s.meniscus_bow, 0.0);
+
+        // Collapse: height leads by 32ms before width starts retracting.
+        let t0 = start + Duration::from_secs(3);
+        spring.aim(t0, compact, false, false, true);
+        let c16 = spring.step(t0 + Duration::from_millis(16));
+        assert!(c16.h < expanded.h);
+        assert_eq!(c16.w, expanded.w);
+        for frame in 2..=120 {
+            spring.step(t0 + Duration::from_millis(frame * 16));
+            if !spring.is_moving() {
+                break;
+            }
+        }
+        assert!(!spring.is_moving());
+        assert_eq!(spring.h, compact.h);
+        assert_eq!(spring.w, compact.w);
+        assert_eq!(spring.meniscus_bow(), 0.0);
     }
 
     #[test]
-    fn switching_destinations_and_folding_use_the_last_displayed_height() {
+    fn panel_critically_damped_expand_reverse_and_settle_without_overshoot() {
+        let mut panel = Panel::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // Collapse immediately, then expand with motion.
+        panel.target(start, false, false);
+        assert!(!panel.moving());
+        assert_eq!(panel.position(start), 0.0);
+
+        panel.layout(start, 310, false, false);
+        panel.target(start, true, true);
+        // At 16ms (< 28ms expand lead): cross axis leads, main still at 0.
+        assert_eq!(panel.position(at(16)), 0.0);
+        assert!(panel.cross_amount() > 0.0);
+
+        let mut prev = 0.0f32;
+        for step in 2..=120 {
+            let p = panel.position(at(step * 16));
+            assert!(p >= prev - 1e-5 && p <= 1.0);
+            prev = p;
+            if !panel.moving() {
+                break;
+            }
+        }
+        assert_eq!(prev, 1.0);
+        assert!(!panel.moving());
+        assert_eq!(panel.meniscus_bow(), 0.0);
+
+        // Mid-flight reversal keeps continuous position with no jump.
+        let t1 = at(2000);
+        panel.target(t1, false, true);
+        let mid = panel.position(t1 + Duration::from_millis(64));
+        assert!((0.05..0.95).contains(&mid));
+        panel.target(t1 + Duration::from_millis(64), true, true);
+        let after = panel.position(t1 + Duration::from_millis(64));
+        assert!((after - mid).abs() < 1e-4);
+
+        // Settles back to 1.0 cleanly.
+        for step in 1..=120 {
+            panel.position(t1 + Duration::from_millis(64 + step * 16));
+            if !panel.moving() {
+                break;
+            }
+        }
+        assert!(!panel.moving());
+        assert_eq!(panel.position(t1 + Duration::from_millis(3000)), 1.0);
+    }
+
+    #[test]
+    fn switching_destinations_and_folding_preserve_continuous_height() {
         let mut panel = Panel::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         panel.layout(start, 218, false, true);
         panel.layout(at(1), 468, true, true);
-        panel.position(at(61));
-        let h = panel.height();
-        assert!((218..468).contains(&h));
-        panel.layout(at(90), 304, true, true);
-        panel.position(at(90));
-        assert_eq!(panel.height(), h);
-        panel.target(at(102), false, true);
-        let last = panel.position(at(121));
-        assert_eq!(panel.height(), h);
-        panel.target(at(122), true, true);
-        panel.layout(at(122), 520, true, true);
-        assert_eq!(panel.position(at(122)), last);
-        assert_eq!(panel.height(), h);
-        for ms in 123..365 {
-            panel.layout(at(ms), 520, false, true);
-            panel.position(at(ms));
-        }
-        assert_eq!(panel.height(), 520);
+        panel.position(at(65));
+        let h = panel.height_f32();
+        assert!(h > 218.0 && h < 468.0);
+        panel.target(at(100), false, true);
+        let frozen = panel.height_f32();
+        panel.position(at(132));
+        assert_eq!(panel.height_f32(), frozen);
+        panel.target(at(133), true, false);
+        panel.layout(at(133), 254, true, false);
+        assert_eq!(panel.height_f32(), 254.0);
         assert_eq!(panel.veil(), 0);
-        assert!(!panel.moving());
-        panel.layout(at(370), 520, true, true);
-        assert!(panel.veil() > 0);
-        panel.target(at(377), true, false);
-        panel.layout(at(377), 254, true, false);
-        assert_eq!(panel.height(), 254);
-        assert_eq!(panel.veil(), 0);
-        assert!(!panel.moving());
-    }
-
-    #[test]
-    fn curves_are_monotone_and_never_overshoot() {
-        for content in [true, false] {
-            let mut previous = 0.;
-            for tick in 0..=1000 {
-                let next = glide(f64::from(tick) / 1000., content);
-                assert!((previous..=1.).contains(&next));
-                previous = next;
-            }
-            assert_eq!(previous, 1.);
-        }
-    }
-
-    #[test]
-    fn clipped_panel_reverses_without_jump_and_stops() {
-        let mut panel = Panel::new();
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        panel.target(start, false, true);
-        let mid = panel.position(at(75));
-        assert!((0.16..0.18).contains(&mid));
-        panel.target(at(75), true, true);
-        assert_eq!(panel.position(at(75)), mid);
-        let mut previous = mid;
-        for ms in 76..395 {
-            panel.target(at(ms), true, true);
-            let value = panel.position(at(ms));
-            assert!((previous..=1.).contains(&value));
-            previous = value;
-        }
-        assert_eq!(panel.position(at(395)), 1.);
-        assert!(!panel.moving());
-        panel.target(at(396), false, true);
-        let mut previous = 1.;
-        for ms in 397..656 {
-            let value = panel.position(at(ms));
-            assert!((0.0..=previous).contains(&value));
-            previous = value;
-        }
-        assert_eq!(panel.position(at(656)), 0.);
-        assert!(!panel.moving());
-        panel.target(at(657), true, true);
-        panel.target(at(658), true, false);
-        assert_eq!(panel.position(at(658)), 1.);
         assert!(!panel.moving());
     }
 }

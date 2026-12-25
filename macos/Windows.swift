@@ -35,7 +35,13 @@ struct DragSurface: NSViewRepresentable {
             guard dragged || hypot(dx, dy) >= 5 else { return }
             dragged = true
             (window as? FloatingPanel)?.draggingHUD = true
-            window?.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+            var target = NSPoint(x: origin.x + dx, y: origin.y + dy)
+            if let win = window, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? win.screen {
+                let safe = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+                target.x = max(safe.minX - win.frame.width * 0.4, min(safe.maxX - win.frame.width * 0.6, target.x))
+                target.y = max(safe.minY, min(safe.maxY - min(win.frame.height, 52), target.y))
+            }
+            window?.setFrameOrigin(target)
         }
         override func mouseUp(with event: NSEvent) {
             let action = pressAction
@@ -106,7 +112,8 @@ struct DragSurface: NSViewRepresentable {
         title = name
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        // Pure Flat Zero Shadow: unconditionally disable AppKit window shadow.
+        hasShadow = false
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
@@ -132,34 +139,111 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
     return NSRect(x: x, y: y, width: rect.width, height: rect.height)
 }
 
-/// Reveal the opaque surface from the attached edge. Fading a whole window
-/// or card makes the document behind it legible through the message text.
+/// Critically damped dual-axis liquid spring engine (`stiffness = 175`, `damping = 1.00`,
+/// `leadExpand = 28ms`, `leadCollapse = 32ms`, `< 0.02pt` float settle with zero `.rounded()` jump).
+struct LiquidSpring {
+    static let stiffness: Double = 175.0
+    static let damping: Double = 1.00
+    static let meniscusMult: Double = 0.90
+    static let leadExpand: TimeInterval = 0.028
+    static let leadCollapse: TimeInterval = 0.032
+    static let settlePosEps: Double = 0.02
+    static let settleVelEps: Double = 0.08
+
+    var value: Double
+    var velocity: Double = 0
+    var target: Double
+
+    mutating func step(dt rawDt: TimeInterval, boost: Double = 1.0, axisScale: Double = 1.0) -> Bool {
+        let dt = min(0.032, max(0, rawDt))
+        let hdt = dt * 0.5
+        let k = Self.stiffness * axisScale * boost
+        let d = 2.0 * Self.damping * sqrt(k)
+        for _ in 0..<2 {
+            velocity += (-k * (value - target) - d * velocity) * hdt
+            value += velocity * hdt
+        }
+        if abs(target - value) < Self.settlePosEps && abs(velocity) < Self.settleVelEps {
+            // Lock directly to exact floating-point target (never `.rounded()` on settle).
+            value = target
+            velocity = 0
+            return true
+        }
+        return false
+    }
+
+    static func meniscusBow(velocity: Double, expanded: Bool) -> CGFloat {
+        let bowGate = smoothstep(8.0, 70.0, abs(velocity))
+        var raw = min(9.0, max(-4.0, velocity * 0.015 * meniscusMult * bowGate))
+        if damping >= 0.96 && expanded && raw < 0 { raw = 0 }
+        return CGFloat(raw)
+    }
+}
+
+/// Watertight 6-form shell clip driven by the exact same `FluidShellShape` contour
+/// as the OLED background fill and 3-layer silk rim.
+/// - `top` / `notch`: expands downward from top edge
+/// - `bottom`: expands upward from bottom edge
+/// - `left` / `right`: expands horizontally from docked edge
+/// - `floating`: expands **symmetrically outward from center** on both axes
 struct PanelReveal: Shape {
     let placement: Placement
     var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+    var crossProgress: CGFloat = 1
+    var meniscusBow: CGFloat = 0
+
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(progress, AnimatablePair(crossProgress, meniscusBow)) }
+        set {
+            progress = newValue.first
+            crossProgress = newValue.second.first
+            meniscusBow = newValue.second.second
+        }
     }
 
     func visible(in rect: CGRect) -> CGRect {
         let amount = min(1, max(0, progress))
         var area = rect
-        if placement.vertical {
+        switch placement {
+        case .left:
             area.size.width = rect.width * amount
-            if placement == .right { area.origin.x = rect.maxX - area.width }
-        } else {
+        case .right:
+            area.size.width = rect.width * amount
+            area.origin.x = rect.maxX - area.width
+        case .bottom:
+            area.size.height = rect.height * amount
+            area.origin.y = rect.maxY - area.height
+        case .floating:
+            let cp = min(1, max(0, crossProgress))
+            let w = rect.width * (cp >= 1 ? 1 : (0.28 + 0.72 * cp))
+            let h = rect.height * amount
+            area = CGRect(x: rect.midX - w * 0.5, y: rect.midY - h * 0.5, width: w, height: h)
+        case .top:
             area.size.height = rect.height * amount
         }
         return area
     }
 
+    func shell(in rect: CGRect) -> FluidShellShape {
+        let form: ShellForm
+        switch placement {
+        case .left: form = .left
+        case .right: form = .right
+        case .bottom: form = .bottom
+        case .top: form = .topFloat
+        case .floating: form = .freeFloat
+        }
+        let r: CGFloat = min(24, min(rect.width, rect.height) * 0.5)
+        return FluidShellShape(form: form, earR: 0, cornerR: r, meniscusBow: meniscusBow)
+    }
+
     func path(in rect: CGRect) -> Path {
         let area = visible(in: rect)
         guard !area.isEmpty else { return Path() }
-        if progress >= 1 { return Path(rect) }
-        let radius = min(20, min(rect.width, rect.height) * 0.065)
-        return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: area)
+        if progress >= 1 && abs(meniscusBow) < 0.01 {
+            return FluidShellShape(form: shell(in: rect).form, earR: 0, cornerR: 24, meniscusBow: 0).path(in: rect)
+        }
+        return shell(in: area).path(in: area)
     }
 }
 
@@ -234,26 +318,45 @@ struct PanelGlide {
     }
 }
 
-/// Keep the editor and scroll view mounted. No window alpha, scaling of
-/// text, overlapping versions of a page, or animated movement of the strip.
+/// Keep the editor and scroll view mounted. Watertight `FluidShellShape` clipping
+/// + velocity-gated meniscus bow + 3-layer silk rim + reverse siphon fade (zero text scaling).
 struct PanelPresentation: ViewModifier {
     let travel: PanelTravel
     let placement: Placement
     let size: CGSize
     let glide: PanelGlide?
+    @ObservedObject var rimController: RimFlowController
 
     func body(content: Content) -> some View {
-        TimelineView(.animation(paused: !travel.moving && glide == nil)) { _ in
+        TimelineView(.animation(paused: !travel.moving && glide == nil && !rimController.active)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
             let progress = travel.position(at: now)
+            // Dual-axis stagger: cross-axis leads by 28ms on expand, main leads by 32ms on collapse.
+            let crossTime = travel.expanded ? now + LiquidSpring.leadExpand : max(0, now - LiquidSpring.leadCollapse)
+            let crossProgress = travel.moving ? travel.position(at: crossTime) : progress
+            let dtSample: TimeInterval = 0.008
+            let span = Double(placement.vertical ? size.width : size.height)
+            let velocity = travel.moving
+                ? Double(travel.position(at: now + dtSample) - progress) / dtSample * span
+                : 0.0
+            let bow = travel.moving ? LiquidSpring.meniscusBow(velocity: velocity, expanded: travel.expanded) : 0
             let shift = 10 * (1 - travel.position(at: now, layer: .content))
+            let siphonOpacity: Double = !travel.expanded && travel.moving
+                ? min(1.0, max(0.0, Double(progress) * 1.3))
+                : 1.0
             let target = glide?.target ?? CGRect(origin: .zero, size: size)
             let card = glide?.rect(at: now) ?? target
+            let clip = PanelReveal(placement: placement, progress: progress,
+                                   crossProgress: crossProgress, meniscusBow: bow)
+            let liveArea = clip.visible(in: CGRect(origin: .zero, size: card.size))
+            let shell = clip.shell(in: liveArea)
             content
+                .opacity(siphonOpacity)
                 .frame(width: card.width, height: card.height)
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
-                        y: placement.vertical ? 0 : -shift)
-                .clipShape(PanelReveal(placement: placement, progress: progress))
+                        y: placement.vertical ? 0 : (placement == .bottom ? shift : -shift))
+                .clipShape(clip)
+                .overlay(SilkRimView(controller: rimController, shell: shell, drawRect: liveArea))
                 .offset(x: card.midX - target.midX, y: target.midY - card.midY)
         }
     }
@@ -357,7 +460,11 @@ struct PanelPresentation: ViewModifier {
     private var noticePanel: FloatingPanel?
     private var presented: HubAlert?
     private var preferredScreen: NSScreen?
-    private var freeTopCenter: NSPoint?
+    private var freeCenter: NSPoint? = {
+        let d = UserDefaults.standard
+        guard d.object(forKey: "freeAnchorX") != nil, d.object(forKey: "freeAnchorY") != nil else { return nil }
+        return NSPoint(x: d.double(forKey: "freeAnchorX"), y: d.double(forKey: "freeAnchorY"))
+    }()
     private var petPosition: NSPoint?
     private var preferences: NSWindow?
     private func showSettings() {
@@ -456,9 +563,18 @@ struct PanelPresentation: ViewModifier {
         guard let screen else { return }
         preferredScreen = screen
         motion.settle(hub.expanded)
-        let x = motion.layout.map { panel.frame.minX + $0.local($0.bar).midX } ?? panel.frame.midX
-        freeTopCenter = NSPoint(x: x, y: panel.frame.maxY)
-        hub.setPlacement(EdgeDock.snap(cursor: mouse, in: screen.visibleFrame))
+        let safe = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        let rawX = motion.layout.map { panel.frame.minX + $0.local($0.bar).midX } ?? panel.frame.midX
+        let rawY = panel.frame.midY
+        let clamped = NSPoint(x: max(safe.minX, min(safe.maxX, rawX)),
+                              y: max(safe.minY, min(safe.maxY, rawY)))
+        freeCenter = clamped
+        let next = EdgeDock.snap(cursor: mouse, in: screen.visibleFrame)
+        if next == .floating {
+            UserDefaults.standard.set(Double(clamped.x), forKey: "freeAnchorX")
+            UserDefaults.standard.set(Double(clamped.y), forKey: "freeAnchorY")
+        }
+        hub.setPlacement(next)
     }
 
     private func defaultDisplay() -> NSScreen? {
@@ -610,7 +726,8 @@ struct PanelPresentation: ViewModifier {
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let band = top && hub.option("notch") == 1 ?
             TopBand(screen: screen, strip: hub.strip, focused: hub.focusedConversation) : nil
-        if panel.hasShadow != (band == nil) { panel.hasShadow = band == nil }
+        // Pure Flat Zero Shadow across all 6 adaptive forms.
+        if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)
         var width = min(available, 478)
@@ -661,12 +778,22 @@ struct PanelPresentation: ViewModifier {
                                         card: card, scale: backing)
         } else if let band {
             layout = band.layout(in: screen.frame, card: card, scale: backing)
-        } else {
-            let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 4
-            let topCenter = NSPoint(x: visible.midX, y: safeTop)
-            let anchor = top ? topCenter : (freeTopCenter ?? NSPoint(x: visible.midX, y: safeTop - 48))
+        } else if hub.placement == .bottom {
             let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
-            layout = HUDLayout.horizontal(in: visible.insetBy(dx: 4, dy: 4), anchor: anchor,
+            layout = HUDLayout.bottom(in: visible, anchorX: visible.midX,
+                                      size: CGSize(width: barWidth, height: 52),
+                                      card: card, scale: backing)
+        } else if hub.placement == .floating {
+            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
+            let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
+            layout = HUDLayout.freeFloating(in: visible, center: anchor,
+                                            size: CGSize(width: barWidth, height: 52),
+                                            card: card, scale: backing)
+        } else {
+            let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 12
+            let topCenter = NSPoint(x: visible.midX, y: safeTop)
+            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
+            layout = HUDLayout.horizontal(in: visible.insetBy(dx: 4, dy: 4), anchor: topCenter,
                                           size: CGSize(width: barWidth, height: 52),
                                           card: card, scale: backing)
         }

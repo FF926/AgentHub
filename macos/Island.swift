@@ -14,14 +14,16 @@ extension IslandActivity {
 }
 
 extension IslandActivity.Phase {
-    var tint: Color {
+    var visualState: AgentVisualState {
         switch self {
         case .running: return .running
-        case .question: return .sky
-        case .approval: return .honey
-        case .done: return .running
+        case .question: return .dialogue
+        case .approval: return .pending
+        case .done: return .done
         }
     }
+
+    var tint: Color { visualState.palette.color }
 
     var symbol: String {
         switch self {
@@ -33,8 +35,8 @@ extension IslandActivity.Phase {
     }
 }
 
-/// SwiftUI draws the chip in the existing HUD surface. The progress arc
-/// follows measured work only, with no polling or perpetual animation.
+/// Minimalist live activity chip: zero inner backing circle, flat `butt`-cap progress arc,
+/// zero resting shell border, and zero drop shadow.
 @MainActor
 struct IslandChip: View {
     @ObservedObject var hub: HubState
@@ -43,7 +45,7 @@ struct IslandChip: View {
     @State private var highlighted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var tint: Color { activity.accent }
+    private var tint: Color { activity.phase.tint }
     private var caption: String {
         guard !vertical, activity.phase == .running,
               let row = hub.snapshot.find(activity.key), !row.updatePreview.isEmpty else { return activity.agent }
@@ -60,11 +62,11 @@ struct IslandChip: View {
     }
     private var symbol: some View {
         ZStack {
-            Circle().fill(tint.opacity(highlighted ? 0.27 : 0.16))
+            // Minimalist icon slot: no inner circle or square backing plate.
             if let progress = activity.progress {
-                Circle().strokeBorder(tint.opacity(0.18), lineWidth: 1.5)
+                Circle().stroke(Color.white.opacity(0.08), lineWidth: 1.7)
                 Circle().trim(from: 0, to: CGFloat(progress))
-                    .stroke(tint, style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
+                    .stroke(tint, style: StrokeStyle(lineWidth: 1.95, lineCap: .butt))
                     .rotationEffect(.degrees(-90))
             }
             AgentLogo(agent: activity.agent, side: 18)
@@ -84,9 +86,9 @@ struct IslandChip: View {
                             Text(fraction).font(.system(size: 10, weight: .medium)).monospacedDigit()
                         }
                     }
-                    .foregroundColor(activity.phase.tint)
+                    .foregroundColor(tint)
                     Text(caption).font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.primary.opacity(0.85))
+                        .foregroundColor(Color(rgb: 0xF5F7FA).opacity(0.85))
                 }
                 .lineLimit(1).minimumScaleFactor(0.74)
                 Spacer(minLength: 0)
@@ -94,19 +96,7 @@ struct IslandChip: View {
         }
         .padding(.leading, narrow ? 0 : 4).padding(.trailing, narrow ? 0 : 5)
         .frame(width: width, height: 33)
-        .background(Capsule().fill(LinearGradient(
-            colors: [tint.opacity(highlighted ? 0.23 : 0.13), tint.opacity(highlighted ? 0.12 : 0.035)],
-            startPoint: .leading, endPoint: .trailing)))
-        .overlay(Capsule().strokeBorder(tint.opacity(highlighted ? 0.38 : 0.13), lineWidth: 0.75))
-        .overlay(alignment: .bottom) {
-            if let progress = activity.progress, !vertical {
-                Capsule().fill(tint.opacity(0.22))
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(tint).frame(width: (width - 48) * CGFloat(progress))
-                    }
-                    .frame(width: width - 48, height: 2).offset(x: 10, y: -1)
-            }
-        }
+        .background(Capsule().fill(tint.opacity(highlighted ? 0.16 : 0.08)))
         .animation(active ? .easeInOut(duration: 0.32) : nil, value: activity.agent)
         .animation(active ? .easeOut(duration: 0.16) : nil, value: activity.progress)
         .animation(active ? .easeOut(duration: 0.12) : nil, value: highlighted)

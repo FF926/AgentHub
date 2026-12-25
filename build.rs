@@ -30,7 +30,14 @@ fn main() {
         (cmd, obj)
     } else {
         let obj = out.join("AgentHub.o");
-        let mut cmd = Command::new("x86_64-w64-mingw32-windres");
+        let tool = ["x86_64-w64-mingw32-windres", "windres"]
+            .into_iter()
+            .find(|name| Command::new(name).arg("--version").output().is_ok());
+        let Some(tool) = tool else {
+            println!("cargo:warning=Windows resource compiler (windres) unavailable; skipping embedded .ico resource");
+            return;
+        };
+        let mut cmd = Command::new(tool);
         cmd.args(["-i", "assets/AgentHub.rc", "-O", "coff", "-o"])
             .arg(&obj);
         (cmd, obj)

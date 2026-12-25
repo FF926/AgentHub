@@ -96,11 +96,11 @@ impl Mark {
                 | (u32::from(b & 32 != 0) << 2)
                 | (u32::from(b & 128 != 0) << 3),
             height: if title {
-                276
+                235
             } else if code || table {
-                210
+                182
             } else {
-                225
+                195
             },
             color: rgb(draw::themed(if b & tables::LABEL != 0 {
                 FAINT
@@ -309,6 +309,51 @@ thread_local! {
     static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
     static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
     static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool)>>=const {RefCell::new(None)};
+    static LAST_HOVER:Cell<Option<(i32,bool)>>=const {Cell::new(None)};
+    static CHAT_BUF:RefCell<Option<draw::ChatBackbuf>>=const {RefCell::new(None)};
+}
+
+/// Compute which message row (if any) and whether the `"过程"` fold button is under `mouse`,
+/// so `WM_MOUSEMOVE` never invalidates the RichEdit when hover state hasn't changed.
+unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<(i32, bool)> {
+    DECOR.with(|v| {
+        let Ok(state) = v.try_borrow() else { return None };
+        let Some((spans, _, dpi, icons)) = state.as_ref() else { return None };
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        if mouse.x < 0 || mouse.x >= client.right || mouse.y < 0 || mouse.y >= client.bottom {
+            return None;
+        }
+        let pad = px(*dpi, if *icons { 34 } else { 3 });
+        for (i, item) in spans.iter().enumerate() {
+            let start = item.body_start();
+            if item.end <= start { continue }
+            let a = char_point(hwnd, start);
+            if item.time_end > item.start && a.y >= -px(*dpi, 4) && a.y < client.bottom + px(*dpi, 30) {
+                let p = char_point(hwnd, item.start);
+                if mouse.x >= p.x - px(*dpi, 5)
+                    && mouse.x < p.x + px(*dpi, 52)
+                    && mouse.y >= p.y - px(*dpi, 3)
+                    && mouse.y < p.y + px(*dpi, 18)
+                {
+                    return Some((i as i32, true));
+                }
+            }
+            if a.y >= client.bottom { break }
+            let bottom = char_point(hwnd, item.end + 1).y;
+            let footer = bottom + px(*dpi, FOOTER_DIP);
+            if footer <= 0 || bottom <= a.y { continue }
+            if mouse.y >= a.y && mouse.y < footer {
+                let fold = item.fold.filter(|_| item.time_end == item.start);
+                let hot = fold.is_some()
+                    && mouse.x >= pad
+                    && mouse.x < pad + px(*dpi, 46)
+                    && mouse.y >= bottom;
+                return Some((i as i32, hot));
+            }
+        }
+        None
+    })
 }
 unsafe fn local_stamp(epoch:u64)->String{
     #[link(name="kernel32")]
@@ -391,6 +436,9 @@ unsafe fn fit_bubble(hwnd: HWND, item: &Span, dpi: i32, rect: &mut RECT) {
 }
 
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
+    if msg==WM_ERASEBKGND {
+        return 1;
+    }
     if msg==WM_TIMER && w==CHAT_TIMER {
         if GLIDE.with(|v|v.borrow().as_ref().is_none_or(|g|g.remaining()==0)){
             stop_glide(hwnd);
@@ -399,6 +447,10 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     }
     if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_KEYDOWN|WM_SIZE|WM_DESTROY|WM_KILLFOCUS){
         stop_glide(hwnd);
+        if msg == WM_DESTROY {
+            LAST_HOVER.set(None);
+            CHAT_BUF.with(|b| *b.borrow_mut() = None);
+        }
     }
     if msg==WM_PAINT && w==0 && GLIDE.with(|v|{
         let Ok(g)=v.try_borrow() else{return false};
@@ -409,40 +461,94 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
         EndPaint(hwnd,&ps);
         true
     }) {return 0}
-    // RichEdit validates the update region while painting. Capture it first
-    // so the bubble pass touches only the pixels RichEdit just refreshed.
-    // Invalidating a child inside WM_PAINT also dirties its composited parent.
-    let dirty = if msg == WM_PAINT && w == 0 {
-        let region = CreateRectRgn(0, 0, 0, 0);
-        if !region.is_null() && GetUpdateRgn(hwnd, region, 0) == RGN_ERROR {
-            DeleteObject(region);
-            null_mut()
-        } else { region }
-    } else { null_mut() };
-    // A supplied DC is an off-screen repaint. RichEdit may ignore WM_PAINT's
-    // wParam and leave the previous viewport in that bitmap.
+    // Atomic offscreen double-buffered WM_PAINT: RichEdit renders into CHAT_BUF first,
+    // then message bubbles, avatars, and footers are composited onto that SAME offscreen
+    // buffer before a single atomic BitBlt to screen — zero intermediate raw-text flash!
+    if msg == WM_PAINT && w == 0 {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let cw = client.right - client.left;
+        let ch = client.bottom - client.top;
+        if cw > 0 && ch > 0 {
+            let has_spans = DECOR.with(|v| v.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|d| !d.0.is_empty())));
+            let mut ps = PAINTSTRUCT::default();
+            let dest = BeginPaint(hwnd, &mut ps);
+            if !dest.is_null() {
+                HINT.set(None);
+                let mut mouse = cursor();
+                ScreenToClient(hwnd, &mut mouse);
+                // Take ChatBackbuf out of RefCell before DefSubclassProc/decorate (re-entrancy safe).
+                let mut buf = CHAT_BUF
+                    .with(|slot| slot.borrow_mut().take())
+                    .unwrap_or_else(draw::ChatBackbuf::new);
+                let painted = if let Some(dc) = buf.prepare(cw, ch, themed(BASE)) {
+                    DefSubclassProc(hwnd, WM_PRINTCLIENT, dc as WPARAM, (0x04 | 0x08) as LPARAM);
+                    if has_spans && buf.is_solid(themed(BASE)) {
+                        render_visible(hwnd, dc, cw, ch);
+                    }
+                    decorate(hwnd, dc, mouse);
+                    let r = ps.rcPaint;
+                    let (x, y) = (r.left.max(0), r.top.max(0));
+                    let (bw, bh) = (r.right.min(cw) - x, r.bottom.min(ch) - y);
+                    if bw > 0 && bh > 0 {
+                        BitBlt(dest, x, y, bw, bh, dc, x, y, SRCCOPY);
+                    }
+                    true
+                } else {
+                    false
+                };
+                CHAT_BUF.with(|slot| *slot.borrow_mut() = Some(buf));
+                EndPaint(hwnd, &ps);
+                if painted {
+                    return 0;
+                }
+            } else {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+        }
+    }
+    if msg == WM_MOUSEMOVE {
+        let result = DefSubclassProc(hwnd, msg, w, l);
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        TrackMouseEvent(&mut track);
+        let pt = POINT {
+            x: l as i16 as i32,
+            y: (l >> 16) as i16 as i32,
+        };
+        let next = hover_key(hwnd, pt);
+        if LAST_HOVER.replace(next) != next {
+            invalidate(hwnd);
+        }
+        return result;
+    }
+    if msg == WM_MOUSELEAVE {
+        let result = DefSubclassProc(hwnd, msg, w, l);
+        if LAST_HOVER.take().is_some() {
+            invalidate(hwnd);
+        }
+        return result;
+    }
     let result = if msg == WM_PAINT && w != 0 {
         DefSubclassProc(hwnd, WM_PRINTCLIENT, w, 0x04 | 0x08) // PRF_CLIENT | PRF_ERASEBKGND
     } else {
         DefSubclassProc(hwnd, msg, w, l)
     };
-    if msg==WM_MOUSEMOVE {
-        let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
-        TrackMouseEvent(&mut track);
-        invalidate(hwnd);
+    if msg != WM_PAINT {
+        return result;
     }
-    if msg==WM_MOUSELEAVE {invalidate(hwnd)}
-    if msg!=WM_PAINT {return result}
     HINT.set(None);
-    let mut mouse=cursor();
-    ScreenToClient(hwnd,&mut mouse);
-    let dc=if w==0 {GetDC(hwnd)} else {w as HDC};
-    if !dc.is_null(){
-        if !dirty.is_null() { SelectClipRgn(dc, dirty); }
-        decorate(hwnd,dc,mouse);
-        if w==0 {ReleaseDC(hwnd,dc);}
+    let mut mouse = cursor();
+    ScreenToClient(hwnd, &mut mouse);
+    let dc = w as HDC;
+    if !dc.is_null() {
+        decorate(hwnd, dc, mouse);
     }
-    if !dirty.is_null() { DeleteObject(dirty); }
     result
 }
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
@@ -711,6 +817,7 @@ impl Chat {
         }
         stop_glide(self.hwnd);
         HINT.set(None);
+        LAST_HOVER.set(None);
         ShowWindow(self.hwnd, SW_HIDE);
         SetWindowTextW(self.hwnd, wide("").as_ptr());
         self.id.clear();
@@ -785,7 +892,7 @@ impl Chat {
             // zoom used by the popup, including the work-area size cap.
             let native = GetDpiForWindow(self.hwnd).max(1);
             SendMessageW(self.hwnd, EM_SETZOOM, dpi as usize, native as isize);
-            self.format(SCF_ALL, WHITE, 225, false);
+            self.format(SCF_ALL, WHITE, 195, false);
             self.select(0, -1);
             self.paragraphs(&[], 0);
             for tab in &tabs {
@@ -823,7 +930,7 @@ impl Chat {
                 }
                 if p.process {
                     self.select(start,p.end);
-                    self.format(SCF_SELECTION,FAINT,205,false);
+                    self.format(SCF_SELECTION,FAINT,178,false);
                     let offset=ParaFormat{
                         size:size_of::<ParaFormat>() as u32,mask:1,
                         indents:[if icons{900}else{435},0,0],
@@ -833,7 +940,7 @@ impl Chat {
                 }
                 if p.time_end>p.start {
                     self.select(p.start,p.time_end);
-                    self.format(SCF_SELECTION,FAINT,170,false);
+                    self.format(SCF_SELECTION,FAINT,150,false);
                 }
             }
             for mark in marks {
