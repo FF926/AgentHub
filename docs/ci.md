@@ -35,7 +35,7 @@ Windows 的会话列表单独上传为 `agenthub-windows.bmp`。其余 38 张截
 | 灵动岛状态 | `island`、`island-running`、`island-done`、`island-approval` |
 | 任务栏 | `taskbar`、`taskbar-mini` |
 
-macOS 在两种架构上执行原生布局和交互自检。Apple Silicon 额外上传顶部刘海预览 `agenthub-notch.png` 和原生截图集 `agenthub-mac-views`。01 至 11 依次为会话列表、详情、审批、问答、独立会话审阅、用量、新建任务、桌宠、设置、提醒与收起态。12 是动效设置页，13 是问答界面边缘流光的中间帧。必需截图导出失败会阻止本轮打包通过。
+macOS 在两种架构上执行原生布局和交互自检。Apple Silicon 额外上传顶部刘海预览 `agenthub-notch.png` 和原生截图集 `agenthub-mac-views`。01 至 11 依次为会话列表、详情、审批、问答、独立会话审阅、用量、新建任务、桌宠、设置、提醒与收起态。12 是动效设置页，13 是问答界面边缘流光的中间帧，14 是 Codex 原端待答界面。自检分别核对静止状态无亮边，流光中段左右两侧均有高亮像素。必需截图导出失败会阻止本轮打包通过。
 
 截图使用离线演示数据，保留 7 天，不放入桌面应用包。视觉效果、中文输入法、跨屏吸附、真实账户连接和持续功耗仍须在目标设备上验证。Windows 包没有发布者签名。Mac 的本地签名检查不代表已完成 Apple 公证。
 

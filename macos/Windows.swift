@@ -420,7 +420,7 @@ struct PanelPresentation: ViewModifier {
                     if contrastBorder {
                         clip.stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false)
                     }
-                    SilkRimView(controller: rimController, shell: shell, drawRect: liveArea)
+                    SilkRimView(controller: rimController, shell: shell, drawRect: liveArea, panelTime: now)
                 }
                 .offset(x: card.midX - target.midX, y: target.midY - card.midY)
         }

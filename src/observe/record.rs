@@ -14,13 +14,20 @@ use std::collections::{HashMap, VecDeque};
 use super::RUNNING_TTL;
 const MAX_MESSAGES: usize = 256;
 
+struct PendingInput {
+    id: u64,
+    at: u64,
+    asynchronous: bool,
+    // Only the redacted, user-facing AgentMessage. Never tool arguments.
+    preview: String,
+}
+
 #[derive(Default)]
 pub(super) struct Record {
     id: String,
     turn_id: String,
     // A non-blocking request is acknowledged before the human answers.
-    // Retain only bounded identifiers, never the question or its arguments.
-    questions: VecDeque<(u64, u64, bool)>,
+    questions: VecDeque<PendingInput>,
     turn_started_ms: Option<(String, u64)>,
     turn_duration_sec: Option<u64>,
     transcript_revision: u64,
@@ -204,7 +211,11 @@ impl Record {
         }
         let said = self.preview.update(source, &v);
         if source == Source::Codex && said == Some(Role::User) {
-            self.questions.retain(|&(_, _, asynchronous)| !asynchronous);
+            // A plain user message has no correlation ID. Do not assume it
+            // settles several distinct notices, or a live request.
+            if self.questions.iter().filter(|q| q.asynchronous).count() == 1 {
+                self.questions.retain(|q| !q.asynchronous);
+            }
         }
         // Two equal prompts can arrive in the same second and turn. Their
         // preview is identical, but the open transcript must still advance.
@@ -217,7 +228,7 @@ impl Record {
         let activity = match source {
             Source::Codex => {
                 let kind = payload["type"].as_str().unwrap_or_default();
-                let event = self.codex(ty, payload, at, &v["timestamp"]);
+                let event = self.codex(&v, at);
                 if said.is_some()
                     || (ty == "response_item" && event.is_some())
                     || (ty == "event_msg"
@@ -384,26 +395,35 @@ impl Record {
         self.plan = (done, rows.len());
     }
 
-    fn remember_question(&mut self, call: &Value, at: u64, asynchronous: bool) -> bool {
-        let Some(call) = call.as_str().filter(|s| (1..=512).contains(&s.len())) else {
-            return false;
-        };
+    fn remember_question(
+        &mut self,
+        call: &Value,
+        at: u64,
+        asynchronous: bool,
+    ) -> Option<&mut PendingInput> {
+        let call = call.as_str().filter(|s| (1..=512).contains(&s.len()))?;
         let key = hash(&call);
-        self.questions.retain(|&(id, _, _)| id != key);
+        if let Some(index) = self.questions.iter().position(|q| q.id == key) {
+            let question = &mut self.questions[index];
+            question.asynchronous |= asynchronous;
+            return Some(question);
+        }
         if self.questions.len() == 8 {
             self.questions.pop_front();
         }
-        self.questions.push_back((key, at, asynchronous));
-        true
+        self.questions.push_back(PendingInput {
+            id: key,
+            at,
+            asynchronous,
+            preview: String::new(),
+        });
+        self.questions.back_mut()
     }
 
-    fn codex(
-        &mut self,
-        ty: &str,
-        p: &Value,
-        at: u64,
-        timestamp: &Value,
-    ) -> Option<(&'static str, &'static str)> {
+    fn codex(&mut self, v: &Value, at: u64) -> Option<(&'static str, &'static str)> {
+        let ty = v["type"].as_str()?;
+        let p = &v["payload"];
+        let timestamp = &v["timestamp"];
         let kind = p["type"].as_str()?;
         if ty == "event_msg" {
             match kind {
@@ -417,11 +437,15 @@ impl Record {
                             .as_array()
                             .is_some_and(|qs| !qs.is_empty()) =>
                 {
-                    if self.remember_question(&p["item"]["id"], at, true) {
+                    if let Some(q) = self.remember_question(&p["item"]["id"], at, true) {
+                        if let Some((Role::Assistant, text)) =
+                            super::preview::visible(Source::Codex, v)
+                        {
+                            q.preview = super::preview::snippet(&text, 2048);
+                        }
                         return Some(("running", "正在处理请求"));
                     }
                 }
-                "user_message" => self.questions.retain(|&(_, _, asynchronous)| !asynchronous),
                 "task_complete" | "turn_complete" | "turn_completed" | "turn_aborted"
                 | "task_cancelled" | "turn_cancelled" | "task_canceled" | "turn_canceled"
                 | "task_failed" | "error" | "turn_paused" | "task_paused" => self.questions.clear(),
@@ -527,7 +551,10 @@ impl Record {
                     }
                     Some("request_user_input" | "request_user_input_async") => {
                         let asynchronous = p["name"] == "request_user_input_async";
-                        if self.remember_question(&p["call_id"], at, asynchronous) {
+                        if self
+                            .remember_question(&p["call_id"], at, asynchronous)
+                            .is_some()
+                        {
                             return Some(("running", "正在处理请求"));
                         }
                         return Some(("stale", "发现提问记录，请在原窗口确认"));
@@ -546,7 +573,7 @@ impl Record {
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
                         .is_some_and(|v| v["accepted"] == true && v.get("answers").is_none());
                     self.questions
-                        .retain(|&(id, _, asynchronous)| id != key || asynchronous && accepted);
+                        .retain(|q| q.id != key || q.asynchronous && accepted);
                 }
                 Some(("running", "已收到工具结果"))
             }
@@ -737,12 +764,12 @@ impl Record {
                 let active = self
                     .questions
                     .iter()
-                    .filter(|&&(_, at, _)| now.saturating_sub(at) < RUNNING_TTL)
-                    .map(|&(id, _, _)| id)
+                    .filter(|q| now.saturating_sub(q.at) < RUNNING_TTL)
+                    .map(|q| (q.id, q.preview.as_str()))
                     .collect::<Vec<_>>();
                 if !active.is_empty() {
                     row["inputSignal"] = json!(true);
-                    row["inputIds"] = json!(active);
+                    row["pendingInputs"] = json!(active);
                 }
             }
         }
@@ -807,8 +834,8 @@ mod tests {
         assert_eq!(tail["inputSignal"], true);
         assert_eq!(tail["lastAssistant"], "请选择导出格式\n- PDF\n- HTML");
         assert_eq!(event(&mut r, item, ask.clone())["inputSignal"], true);
-        let delivered = event(&mut r, "event_msg", delivery);
-        assert_eq!(delivered["inputIds"].as_array().unwrap().len(), 1);
+        let delivered = event(&mut r, "event_msg", delivery.clone());
+        assert_eq!(delivered["pendingInputs"].as_array().unwrap().len(), 1);
         assert_eq!(event(&mut r, item, ack)["inputSignal"], true);
         assert_eq!(
             event(
@@ -821,7 +848,7 @@ mod tests {
         let sync =
             json!({"type":"function_call","name":"request_user_input","call_id":"private-2"});
         assert_eq!(
-            event(&mut r, item, sync.clone())["inputIds"]
+            event(&mut r, item, sync.clone())["pendingInputs"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -860,8 +887,39 @@ mod tests {
             "user_message",
         ] {
             event(&mut r, item, ask.clone());
-            assert!(event(&mut r, "event_msg", json!({"type":kind}))["inputSignal"].is_null());
+            assert!(
+                event(&mut r, "event_msg", json!({"type":kind,"message":"ok"}))["inputSignal"]
+                    .is_null()
+            );
         }
+        event(&mut r, "event_msg", delivery.clone());
+        let mut next = delivery;
+        next["item"]["id"] = json!("private-3");
+        next["item"]["content"][0]["text"] = json!("token=private-3");
+        event(&mut r, "event_msg", next);
+        let notices = event(
+            &mut r,
+            "event_msg",
+            json!({"type":"user_message","message":"继续工作"}),
+        );
+        assert_eq!(notices["pendingInputs"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            notices["pendingInputs"][0][1],
+            "请选择导出格式
+- PDF
+- HTML"
+        );
+        assert_eq!(
+            notices["pendingInputs"][1][1],
+            "已隐藏可能含有敏感信息的消息"
+        );
+        let one = event(
+            &mut r,
+            item,
+            json!({"type":"function_call_output","call_id":"private-1","output":"{}"}),
+        );
+        assert_eq!(one["pendingInputs"].as_array().unwrap().len(), 1);
+        assert_eq!(one["pendingInputs"][0][1], "已隐藏可能含有敏感信息的消息");
         event(&mut r, item, ask);
         assert!(r.snapshot(Source::Codex, 1000 + RUNNING_TTL).unwrap().1["inputSignal"].is_null());
     }

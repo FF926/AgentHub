@@ -696,6 +696,14 @@ pub fn wheel_lines(remainder: &mut i32, delta: i16) -> i32 {
     lines
 }
 pub fn disclosure(t: &Value) -> String {
+    // An async question can outlive several unrelated assistant messages.
+    // Only the redacted, question-specific preview belongs in this control.
+    if t["status"] == "question" && t["nativePending"] == true && t["readonly"] == true {
+        let question = s(t, "questionPreview");
+        if !question.trim().is_empty() {
+            return edit_text(question);
+        }
+    }
     // Identity, route and project live in the header and composer. Keep the
     // complete request text here, in particular approval arguments and options.
     let mut out = String::new();
@@ -744,6 +752,29 @@ pub fn disclosure(t: &Value) -> String {
     }
     // Win32 EDIT expects CRLF and terminates at NUL. Make embedded NUL visible.
     edit_text(&out)
+}
+
+#[test]
+fn native_async_question_shows_the_full_notice_without_answer_controls() {
+    let mut row = json!({
+        "id":"observed", "agent":"Codex", "status":"question", "nativePending":true,
+        "readonly":true, "request":"", "canText":false, "canReply":false, "options":[],
+        "canOpen":true, "nativeKey":"codex:2999a421-e44c-41cc-b4c5-ec79b6fe635b",
+        "summary":"Codex 有提问，请在原会话确认", "detail":"本机日志 · #b6fe635b",
+        "lastAssistant":"正在整理下一份报告", "cwd":"D:/project",
+        "questionPreview":"请选择导出格式\n- PDF\n- HTML"
+    });
+    assert_eq!(disclosure(&row), "请选择导出格式\r\n- PDF\r\n- HTML");
+    assert!(native_link(&row).is_some());
+    assert!(!actionable(&row) && !can_draft(&row) && choices(&row).is_empty());
+    assert!(answer_text(&row, Some(0), "").is_none());
+    assert!(submitted(&row, "PDF").is_none());
+
+    row["questionPreview"] = Value::Null;
+    assert_eq!(
+        disclosure(&row),
+        "D:/project\r\n\r\nCodex 有提问，请在原会话确认\r\n\r\n本机日志 · #b6fe635b"
+    );
 }
 
 pub const AGENTS: [&str; 4] = ["Codex", "Claude Code", "ZCode", "Antigravity"];

@@ -213,6 +213,8 @@ def check(hub_exe, client, server, env, workspace):
             assert not row.get("liveHook") and not row.get("request") and not row.get("canText")
             if sys.platform in ("win32", "darwin"):
                 assert row["canOpen"] and row["nativeKey"] == "codex:" + sid
+            assert all(part in row.get("questionPreview", "") for part in ("Local question", *OPTIONS))
+            assert "pendingInputs" not in row
             history = hub.timeline(row)
             preview = row.get("lastAssistant", "")
             messages = [preview, *(text for role, text in history if role == "assistant")]

@@ -1302,7 +1302,9 @@ private struct Detail: View {
                     .truncationMode(.middle).help(path)
             }
             Spacer(minLength: 0)
-            if source { Text("原文").font(.caption).foregroundColor(.dim) }
+            if source && (showEarlierTurns || row.nativeQuestion == nil) {
+                Text("原文").font(.caption).foregroundColor(.dim)
+            }
             if row.historyLoading == true { ProgressView().controlSize(.small) }
             SessionStatus(item: row, state: hub.visualState(for: row))
             if hub.canCreateAgy(row) && hub.panelWidth >= 670 {
@@ -1567,6 +1569,10 @@ private struct Detail: View {
                             .keyboardShortcut("o", modifiers: .command)
                             .modifier(HubPrimary())
                     }
+                    if row.nativeQuestion != nil && (showEarlierTurns || row.history?.isEmpty == false) {
+                        Button(showEarlierTurns ? "返回当前请求" : "历史记录") { showEarlierTurns.toggle() }
+                            .buttonStyle(Chip(fg: .sky))
+                    }
                     Button("问答接入设置") { hub.openConnectionSettings() }.buttonStyle(Chip())
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1672,7 +1678,13 @@ private struct Detail: View {
                             .padding(.horizontal, 8).padding(.bottom, 7)
                     }
                     HStack(alignment: .top, spacing: 15) {
-                        if showEarlierTurns || (row.nativePending == true && row.history?.isEmpty == false) ||
+                        if !showEarlierTurns, let question = row.nativeQuestion {
+                            ScrollView {
+                                chatLine(author: row.agent, text: question, mine: false)
+                                    .padding(.horizontal, 8).padding(.vertical, 10)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        } else if showEarlierTurns || (row.nativePending == true && row.history?.isEmpty == false) ||
                             (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
                             ConversationPane(hub: hub, row: row, jump: jump &+ hub.replyScroll, source: source)
                         } else {
@@ -1704,7 +1716,7 @@ private struct Detail: View {
                                 if row.editable { Text("↩ 发送　⇧↩ 换行") }
                             }.font(.system(size: 11)).foregroundColor(.muted)
                         }
-                        if showEarlierTurns && row.pending {
+                        if showEarlierTurns && row.pending && row.nativeQuestion == nil {
                             Button("返回当前请求") { showEarlierTurns = false }.buttonStyle(Chip(fg: .sky))
                         } else {
                             controls(row)

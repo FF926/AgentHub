@@ -49,6 +49,8 @@ Windows 和 macOS 都直接连接 `CODEX_HOME/app-server-control/app-server-cont
 | `request_user_input` | 带请求号的 `item/tool/requestUserInput`。即便 `isBlocking=false`，线程也可能标记为 `waitingOnUserInput`。 | 原服务重放请求并核对通过后可作答。 |
 | `request_user_input_async` | 带 `delivery=async` 和 `questions` 的 `agentMessage`，没有答题请求号。工具返回的 `accepted` 只表示已受理。 | 只读提示，请回原窗口处理。 |
 
+两端的「原端待答」会单独保留已脱敏的可见问题正文和选项，后续进度仍可在历史中查看。只发现工具记录时不解析工具参数。只有一条异步提问时，下一条可见用户消息会取消提示，这只是本机推断。若同一轮有多条异步提问，无法关联的普通消息不会一次清掉所有题目。原端未提供单题回执时，提示可能保留至本轮结束。结束、中断、换轮或超时后不再显示。
+
 `turn/steer` 只能指定回合，无法绑定具体问题编号。AgentHub 不会用普通补充消息代替问卷答复。
 
 ## 可选的单次命令与文件审批

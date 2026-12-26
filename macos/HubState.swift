@@ -332,7 +332,7 @@ enum HUDAdjustment: String {
             guard scope == nil || item.agent == scope else { return false }
             if words.isEmpty { return true }
             let fields = [item.project, item.title ?? "", item.cwd, item.agent,
-                          item.lastUser ?? "", item.lastAssistant ?? "", item.summary]
+                          item.lastUser ?? "", item.lastAssistant ?? "", item.summary, item.nativeQuestion ?? ""]
             return words.allSatisfy { word in
                 fields.contains { $0.localizedCaseInsensitiveContains(word) }
             }
@@ -416,6 +416,16 @@ enum HUDAdjustment: String {
     }
     init(muted: Bool = UserDefaults.standard.bool(forKey: "muted")) {
         _muted = Published(wrappedValue: muted)
+    }
+
+    // ScreenChecks supplies the full in-memory transcript. Calling open()
+    // here would request history from the running client and replace it.
+    convenience init(previewing key: RequestKey, in sample: Snapshot) {
+        self.init(muted: true)
+        receive(sample, alert: false)
+        page = .detail(key)
+        pinned = true
+        expanded = true
     }
 
     @Published var folder = ""

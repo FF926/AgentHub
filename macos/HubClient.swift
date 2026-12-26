@@ -59,7 +59,7 @@ struct Session: Decodable, Identifiable {
     let historyHint: String?
     let options: [String]
     let optionDescriptions: [String]?
-    let questionHeader: String?
+    let questionHeader, questionPreview: String?
     let questionIndex, questionCount: Int?
     let canSkip, canReturn: Bool?
     let queueOrder, deadlineMs: UInt64?
@@ -131,7 +131,15 @@ struct Session: Decodable, Identifiable {
         let value = head.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return head.endIndex == text.endIndex ? value : value + "…"
     }
+    // Progress messages can follow an asynchronous question. Keep its
+    // redacted text separate from history and from live answer options.
+    var nativeQuestion: String? {
+        guard nativePending == true, readonly, status == "question", let questionPreview,
+              !questionPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return questionPreview
+    }
     var updatePreview: String {
+        if let nativeQuestion { return Self.preview(nativeQuestion) }
         if status == "done" || summary.isEmpty, let lastAssistant {
             let latest = lastAssistant.drop(while: { $0 == "#" || $0 == "*" || $0.isWhitespace })
             if !latest.isEmpty { return Self.preview(String(latest.prefix(513))) }

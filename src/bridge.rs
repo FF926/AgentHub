@@ -63,7 +63,7 @@ struct Hub {
     desktop: desktop::State,
     queued: HashMap<String, PendingReply>,
     hidden_children: HashMap<String, u64>,
-    codex_inputs: HashMap<String, Vec<u64>>,
+    codex_inputs: HashMap<String, Vec<(u64, String)>>,
     codex_resolved: std::collections::VecDeque<u64>,
     refresh: refresh::Queue,
     initialized: bool,
@@ -955,6 +955,26 @@ fn input_key(source: &str, turn: &str, call: u64) -> u64 {
     crate::observe::hash(&(source, turn, call))
 }
 
+// Update the read-only question text and guard together. A later assistant
+// message must never replace the question or grant permission to answer.
+fn set_input_signal(row: &mut Value, active: &[(u64, String)]) {
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("inputSignal");
+        fields.remove("questionPreview");
+    }
+    if !active.is_empty() {
+        row["inputSignal"] = json!(true);
+        let text = active
+            .iter()
+            .filter_map(|(_, body)| (!body.is_empty()).then_some(body.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !text.is_empty() {
+            row["questionPreview"] = json!(short(&text, 4096));
+        }
+    }
+}
+
 pub(crate) fn codex_resolved(sid: &str, turn: &str, item: &str) {
     if !is_uuid(sid) || !is_uuid(turn) || item.is_empty() {
         return;
@@ -969,20 +989,24 @@ pub(crate) fn codex_resolved(sid: &str, turn: &str, item: &str) {
         let Some(active) = h.codex_inputs.get_mut(&source) else {
             return;
         };
-        active.retain(|&v| v != key);
-        if !active.is_empty() {
+        let count = active.len();
+        active.retain(|(id, _)| *id != key);
+        if count == active.len() {
             return;
         }
-        h.codex_inputs.remove(&source);
+        let empty = active.is_empty();
         if let Some(e) = h
             .items
             .values_mut()
             .find(|e| e.key.as_ref() == Some(&source))
         {
             if e.row["turnId"] == turn && e.row["inputSignal"] == true {
-                e.row.as_object_mut().unwrap().remove("inputSignal");
+                set_input_signal(&mut e.row, active);
                 h.changed();
             }
+        }
+        if empty {
+            h.codex_inputs.remove(&source);
         }
     });
 }
@@ -1081,20 +1105,23 @@ pub fn observed(key: &str, delta: Value) {
         merge(row, &delta, String::new(), true);
         if key.starts_with("codex:") {
             h.codex_inputs.remove(key);
-            row.as_object_mut().unwrap().remove("inputSignal");
-            if let Some(ids) = delta["inputIds"].as_array() {
-                let turn = row["turnId"].as_str().unwrap_or_default();
-                let active = ids
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|call| input_key(key, turn, call))
-                    .filter(|v| !h.codex_resolved.contains(v))
-                    .collect::<Vec<_>>();
-                if !active.is_empty() {
-                    row["inputSignal"] = json!(true);
-                    // Entries have the same lifetime as the bounded observed rows.
-                    h.codex_inputs.insert(key.to_owned(), active);
-                }
+            let turn = row["turnId"].as_str().unwrap_or_default();
+            let active = delta["pendingInputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| {
+                    let id = input_key(key, turn, part[0].as_u64()?);
+                    if h.codex_resolved.contains(&id) {
+                        return None;
+                    }
+                    Some((id, part[1].as_str()?.to_owned()))
+                })
+                .collect::<Vec<_>>();
+            set_input_signal(row, &active);
+            if !active.is_empty() {
+                // Entries have the same lifetime as the bounded observed rows.
+                h.codex_inputs.insert(key.to_owned(), active);
             }
             if row["inputSignal"] == true && !in_use && row["identityProbe"] != true {
                 if let (Some(sid), Some(turn), Some(cwd)) = (

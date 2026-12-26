@@ -474,6 +474,7 @@ final class RimFlowController: ObservableObject {
     private(set) var mode: RimFlowMode = .idle
     private var flowStart: TimeInterval = 0
     private var flowBase: Double = 0
+    private(set) var fixedFrame = false
     private var curAura: (Double, Double, Double) = AgentVisualState.idle.palette.aura
     private var curGlow: (Double, Double, Double) = AgentVisualState.idle.palette.glow
     private var curCore: (Double, Double, Double) = AgentVisualState.idle.palette.core
@@ -517,16 +518,18 @@ final class RimFlowController: ObservableObject {
         restingState = next
     }
 
-    func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0) {
+    func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0, fixedFrame: Bool = false) {
         guard state != .idle, nextMode != .idle else { stop(); return }
         restingState = nil
         mode = nextMode
         flowBase = min(0.93, max(0, startProgress))
         flowStart = ProcessInfo.processInfo.systemUptime
         lastSample = flowStart
+        self.fixedFrame = fixedFrame
         active = true
-        let remaining = max(0.05, (0.94 - flowBase) / nextMode.speed)
         settleTask?.cancel()
+        if fixedFrame { return }
+        let remaining = max(0.05, (0.94 - flowBase) / nextMode.speed)
         settleTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
             catch { return }
@@ -539,6 +542,7 @@ final class RimFlowController: ObservableObject {
         settleTask?.cancel()
         settleTask = nil
         mode = .idle
+        fixedFrame = false
         if let next = restingState {
             restingState = nil
             state = next
@@ -561,7 +565,7 @@ final class RimFlowController: ObservableObject {
         curAura = lerp(curAura, tgtAura)
         curGlow = lerp(curGlow, tgtGlow)
         curCore = lerp(curCore, tgtCore)
-        let p = min(1.0, flowBase + max(0, now - flowStart) * mode.speed)
+        let p = fixedFrame ? flowBase : min(1.0, flowBase + max(0, now - flowStart) * mode.speed)
         let env = rimEnvelope(p: p, rimMult: rimMult, state: state, mode: mode)
         guard env > 0 else { return nil }
         func toColor(_ t: (Double, Double, Double)) -> Color {
@@ -572,63 +576,70 @@ final class RimFlowController: ObservableObject {
     }
 }
 
-/// 3-Layer Silk Filament (`3.4pt / blur 2.2`, `1.75pt / blur 0.8`, `0.95pt` sharp)
-/// hugging `FluidShellShape`'s de Casteljau symmetric half-paths.
-/// Renders zero pixels and runs zero timers in resting state (`opacity == 0.000`).
+// Keep the layer as large as the shell. A trimmed filament on a straight
+// vertical or horizontal edge can have zero width or height on its own.
+private struct RimSegment: Shape {
+    let left, right: Path
+    let from, to: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let lower = max(0, from), upper = min(1, to)
+        guard upper > lower else { return Path() }
+        var result = Path()
+        result.addPath(left.trimmedPath(from: lower, to: upper))
+        result.addPath(right.trimmedPath(from: lower, to: upper))
+        return result
+    }
+}
+
 @MainActor
 struct SilkRimView: View {
     @ObservedObject var controller: RimFlowController
     let shell: FluidShellShape
     var drawRect: CGRect? = nil
+    // The expanding panel already has a display clock. Sharing its timestamp
+    // keeps the light on the moving contour and avoids nested animation loops.
+    var panelTime: TimeInterval? = nil
     @AppStorage("silkIntensity") private var rimMult = 1.3
     @AppStorage("silkWidth") private var widthMult = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        if controller.active && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !controller.active)) { _ in
-                if let sample = controller.sample(at: ProcessInfo.processInfo.systemUptime, rimMult: min(1.6, max(0.5, rimMult))) {
-                    GeometryReader { geo in
-                        let rect = drawRect ?? CGRect(origin: .zero, size: geo.size)
-                        if !rect.isEmpty {
-                        let (rimA, rimB) = shell.rimHalfPaths(in: rect)
-                        let segFrac = shell.rimSegmentFraction(in: rect)
-                        let coreFrac: CGFloat = segFrac * 0.68
-                        let p = CGFloat(sample.progress)
-                        let pos = sample.mode == .expand
-                            ? (p * (1 + segFrac) - segFrac)
-                            : ((1 - p) * (1 + segFrac) - segFrac)
-                        let from = max(0, min(1, pos))
-                        let to = max(0, min(1, pos + segFrac))
-                        let coreFrom = max(0, min(1, pos + segFrac * 0.16))
-                        let coreTo = max(0, min(1, pos + segFrac * 0.16 + coreFrac))
-                        let aAura = min(0.68, max(0, sample.alpha * 0.44))
-                        let aGlow = min(1.0, max(0, sample.alpha * 0.92))
-                        let aCore = min(1.0, max(0, sample.alpha * 0.98))
-                        let strokeWidth = CGFloat(min(1.6, max(0.6, widthMult)))
-                        let styleAura = StrokeStyle(lineWidth: 3.4 * strokeWidth, lineCap: .round, lineJoin: .round)
-                        let styleGlow = StrokeStyle(lineWidth: 1.75 * strokeWidth, lineCap: .round, lineJoin: .round)
-                        let styleCore = StrokeStyle(lineWidth: 0.95 * strokeWidth, lineCap: .round, lineJoin: .round)
+    @ViewBuilder private func filament(at time: TimeInterval) -> some View {
+        if let sample = controller.sample(at: time, rimMult: min(1.6, max(0.5, rimMult))) {
+            GeometryReader { geo in
+                let bounds = drawRect ?? CGRect(origin: .zero, size: geo.size)
+                let width = CGFloat(min(1.6, max(0.6, widthMult)))
+                let inset = 0.6 * width
+                if bounds.width > 2 * inset && bounds.height > 2 * inset {
+                    let rect = bounds.insetBy(dx: inset, dy: inset)
+                    let (a, b) = shell.rimHalfPaths(in: rect)
+                    let length = shell.rimSegmentFraction(in: rect)
+                    let p = CGFloat(sample.progress)
+                    let start = (sample.mode == .expand ? p : 1 - p) * (1 + length) - length
+                    let outer = RimSegment(left: a, right: b, from: start, to: start + length)
+                    let core = RimSegment(left: a, right: b, from: start + 0.16 * length, to: start + 0.84 * length)
+                    ZStack {
+                        outer.stroke(sample.aura, style: StrokeStyle(lineWidth: 3.4 * width, lineCap: .round, lineJoin: .round))
+                            .blur(radius: 2.2).opacity(min(0.68, sample.alpha * 0.44))
+                        outer.stroke(sample.glow, style: StrokeStyle(lineWidth: 1.75 * width, lineCap: .round, lineJoin: .round))
+                            .blur(radius: 0.8).opacity(min(1, sample.alpha * 0.92))
+                        core.stroke(sample.core, style: StrokeStyle(lineWidth: 0.95 * width, lineCap: .round, lineJoin: .round))
+                            .opacity(min(1, sample.alpha * 0.98))
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
+            }
+        }
+    }
 
-                        ZStack {
-                            if to > from {
-                                rimA.trimmedPath(from: from, to: to).stroke(sample.aura, style: styleAura)
-                                    .blur(radius: 2.2).opacity(aAura)
-                                rimB.trimmedPath(from: from, to: to).stroke(sample.aura, style: styleAura)
-                                    .blur(radius: 2.2).opacity(aAura)
-                                rimA.trimmedPath(from: from, to: to).stroke(sample.glow, style: styleGlow)
-                                    .blur(radius: 0.8).opacity(aGlow)
-                                rimB.trimmedPath(from: from, to: to).stroke(sample.glow, style: styleGlow)
-                                    .blur(radius: 0.8).opacity(aGlow)
-                            }
-                            if coreTo > coreFrom {
-                                rimA.trimmedPath(from: coreFrom, to: coreTo).stroke(sample.core, style: styleCore)
-                                    .opacity(aCore)
-                                rimB.trimmedPath(from: coreFrom, to: coreTo).stroke(sample.core, style: styleCore)
-                                    .opacity(aCore)
-                            }
-                        }
-                        }
+    var body: some View {
+        if controller.active && (!reduceMotion || controller.fixedFrame) {
+            Group {
+                if let time = panelTime {
+                    filament(at: time)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !controller.active)) { _ in
+                        filament(at: ProcessInfo.processInfo.systemUptime)
                     }
                 }
             }

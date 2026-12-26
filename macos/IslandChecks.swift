@@ -145,6 +145,40 @@ enum IslandChecks {
         guard hub.visualState(for: fresh) == .done, hub.unread.isEmpty, hub.listRows.isEmpty else { throw fail }
     }
 
+    static func checkNativeQuestion(in panel: FloatingPanel) throws {
+        let question = "要导出哪种格式？\n- PDF\n- HTML"
+        let progress = "正在检查地图。"
+        let history: [[String: Any]] = [
+            ["role": "assistant", "text": question, "at": 1],
+            ["role": "assistant", "text": progress, "at": 2]
+        ]
+        var fields: [String: Any] = [
+            "nativePending": true, "canOpen": true, "nativeKey": "codex:example",
+            "title": "导出湖区变化分析报告", "project": "湖区变化监测", "cwd": "/Users/demo/Projects/Lake",
+            "summary": "Codex 有提问，请在原会话确认",
+            "replyHint": "尚未接到实时问卷，请回 Codex 确认。",
+            "liveHook": false, "canReply": false, "canText": false, "options": [String](),
+            "lastAssistant": progress, "history": history
+        ]
+        let legacy = try session("Codex", "question", request: "", fields: fields)
+        fields["questionPreview"] = question
+        let row = try session("Codex", "question", request: "", fields: fields)
+        fields["nativePending"] = false
+        let resolved = try session("Codex", "running", request: "", fields: fields)
+        let hub = HubState(previewing: row.key, in: frame("Codex", [row]))
+        hub.sessionQuery = "PDF"
+        guard hub.expanded, hub.page == .detail(row.key), hub.listRows.map(\.key) == [row.key],
+              row.nativeQuestion == question, row.updatePreview == "要导出哪种格式？ - PDF - HTML",
+              row.history?.last?.text == progress, row.lastAssistant == progress,
+              row.canOpenOriginal, row.activeWaiting, !row.interactive, !row.editable,
+              legacy.nativeQuestion == nil, legacy.updatePreview == legacy.summary,
+              resolved.nativeQuestion == nil, resolved.updatePreview == resolved.summary else {
+            throw HubClient.Failure(message: "原端待答题目、历史消息或回复权限异常。")
+        }
+        hub.sessionQuery = ""
+        try ScreenChecks.card(hub, in: panel, name: "14-codex-notice")
+    }
+
     private static func checkSources() throws {
         guard sources.count == 44, Set(sources).count == 44,
               Set(AgentInfo.names).isSubset(of: Set(sources)) else {

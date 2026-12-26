@@ -26,6 +26,30 @@ enum ScreenChecks {
         let path = URL(fileURLWithPath: preview).deletingLastPathComponent()
             .appendingPathComponent("agenthub-mac-" + name + ".png")
         try bytes.write(to: path, options: .atomic)
+        if name == "13-question-rim" || name == "04-question" {
+            // At half travel both filaments are on the vertical edges.
+            let band = max(3, Int(4 * CGFloat(rep.pixelsWide) / size.width))
+            func litRows(_ start: Int) -> Int {
+                var count = 0
+                for y in (rep.pixelsHigh / 5)..<(4 * rep.pixelsHigh / 5) {
+                    for x in start..<(start + band) {
+                        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        if c.alphaComponent > 0.4 && c.blueComponent > 0.5 && c.greenComponent > 0.4 {
+                            count += 1
+                            break
+                        }
+                    }
+                }
+                return count
+            }
+            let left = litRows(0), right = litRows(rep.pixelsWide - band)
+            print("AgentHub rim pixels", name, left, right)
+            if name == "13-question-rim" {
+                guard min(left, right) > 40 else { throw fail }
+            } else {
+                guard max(left, right) == 0 else { throw fail }
+            }
+        }
     }
 
     static func card(_ hub: HubState, in panel: FloatingPanel, name: String) throws {
@@ -67,9 +91,10 @@ enum ScreenChecks {
         }
         // Prime the open card midway through the same path used on screen.
         flow.stop()
-        flow.trigger(.expand, startProgress: 0.32)
+        flow.trigger(.expand, startProgress: 0.50, fixedFrame: true)
         try card(demo, in: panel, name: "13-question-rim")
         flow.stop()
+        try IslandChecks.checkNativeQuestion(in: panel)
         print("AgentHub macOS checked all 11 native surfaces, motion controls and question rim")
     }
 }

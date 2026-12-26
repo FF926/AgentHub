@@ -114,4 +114,4 @@ node scripts/verify-zhost.mjs
 node scripts/verify-zplugin.mjs --hub target/debug/agenthub
 ```
 
-本次 Windows Rust 检查通过 337 个库测试、14 个矩阵测试（含共用模型已有测试）、2 个核心集成测试，并单独通过 native_ipc。配额脚本的 live 模式使用本机进程间通信和模拟报告。Linux 专用的用量模拟、真实 CLI 登录、模型调用和桌面逐像素验收没有计入这些结果。
+本次 Windows Rust 检查通过 337 个库测试、15 个矩阵测试（含共用模型已有测试）、2 个核心集成测试，并单独通过 native_ipc。配额脚本的 live 模式使用本机进程间通信和模拟报告。Linux 专用的用量模拟、真实 CLI 登录、模型调用和桌面逐像素验收没有计入这些结果。

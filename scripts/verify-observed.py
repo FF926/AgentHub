@@ -126,10 +126,10 @@ def verify(hub):
                         for payload in payloads:
                             f.write((json.dumps(dict(type="response_item", payload=payload)) + "\n").encode())
 
-                def wait_for(status):
+                def wait_for(status, progress=None):
                     for _ in range(140):
                         row = next((r for r in call("snapshot")["sessions"] if r["sourceId"] == source), {})
-                        if row.get("status") == status:
+                        if row.get("status") == status and (not progress or row.get("lastAssistant") == progress):
                             return row
                         time.sleep(0.05)
                     raise AssertionError(f"Expected {status}, got {row.get('status')}")
@@ -141,8 +141,20 @@ def verify(hub):
                 check(row["nativePending"] and row["readonly"] and not row["canReply"] and
                       not row["canText"] and not row["relay"] and not row["request"] and
                       "inputIds" not in row and "Codex" in row["replyHint"], "Unsafe desktop question")
+                # Simulate delivery before later work overwrites the ordinary preview.
+                question = "Export format?\n- PDF\n- HTML"
+                notice = dict(type="AgentMessage", delivery="async", id="a1",
+                              questions=[dict(title="TOOL_SECRET")], content=[dict(type="Text", text=question)])
+                with log.open("ab") as f:
+                    f.write((json.dumps(dict(type="event_msg", payload=dict(type="item_completed", item=notice))) + "\n").encode())
+                append(dict(type="message", role="assistant", content=[dict(type="output_text", text="Progress")]))
+                row = wait_for("question", "Progress")
+                check(row.get("questionPreview") == question and "pendingInputs" not in row,
+                      "Question lost behind progress or exposed internal metadata")
                 append(dict(type="message", role="user", content=[dict(type="input_text", text="yes")]))
-                check(wait_for("running")["relay"] == "queue", "Answer did not restore the original route")
+                resumed = wait_for("running")
+                check(resumed["relay"] == "queue" and not resumed.get("questionPreview"),
+                      "Answer did not restore the original route")
                 call("watch", enabled=False)
                 check(not call("snapshot")["sessions"], "Disabling observation should clear previews")
                 call("shutdown")
