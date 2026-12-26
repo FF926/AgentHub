@@ -368,6 +368,37 @@ private func signalChange() { changes.add(data: 1) }
         let parameters = String(repeating: "配置项=值\n", count: 682) + "末尾参数"
         fields["detail"] = parameters
         let updated = try sample()
+        fields["highRisk"] = true
+        let risky = try sample()
+        fields["detail"] = "同一请求的新参数"
+        let revised = try sample()
+        fields["detail"] = parameters
+        fields["highRisk"] = nil
+        let review = HubState(muted: true)
+        review.receive(fixture([risky]), alert: false)
+        review.open(.interaction(risky.key))
+        var prompts = 0
+        review.confirmHighRisk = { _ in prompts += 1; return false }
+        review.submit(risky.key, allow: true)
+        guard prompts == 1, review.expanded, review.page == .interaction(risky.key),
+              risky.matchesHighRiskApproval(risky), !revised.matchesHighRiskApproval(risky),
+              !updated.matchesHighRiskApproval(risky), try HubClient.snapshot().pending == 2 else { throw fail }
+        // A changed payload keeps its request key but loses the prior consent.
+        let replacement = fixture([revised])
+        review.confirmHighRisk = { [weak review] _ in
+            prompts += 1
+            review?.receive(replacement, alert: false)
+            return true
+        }
+        review.submit(risky.key, allow: true)
+        guard prompts == 2, review.message.contains("重新核对"),
+              try HubClient.snapshot().pending == 2 else { throw fail }
+        // A stale local card also fails the final read from the demo core.
+        review.confirmHighRisk = { _ in prompts += 1; return true }
+        review.submit(revised.key, allow: true)
+        guard prompts == 3, review.message.contains("重新核对"),
+              try HubClient.snapshot().pending == 2 else { throw fail }
+        review.collapse()
         fields["queueOrder"] = 2
         fields["updated"] = 120
         fields["request"] = "another-request"
@@ -377,6 +408,16 @@ private func signalChange() { changes.add(data: 1) }
         fields["detail"] = "  \n"
         let incomplete = try sample()
         let queue = fixture([incomplete, second, updated])
+        let shortcuts = HubState(muted: true)
+        shortcuts.receive(fixture([updated]), alert: false)
+        shortcuts.openMeter(updated.agent)
+        guard shortcuts.page == .interaction(updated.key), shortcuts.expanded else { throw fail }
+        shortcuts.collapse()
+        shortcuts.receive(queue, alert: false)
+        shortcuts.openMeter(updated.agent)
+        guard shortcuts.page == .list, shortcuts.scope == updated.agent, shortcuts.filter == 0,
+              shortcuts.listRows.count == 3 else { throw fail }
+        shortcuts.collapse()
         let expected = [first.key, second.key]
         guard !incomplete.interactive, updated.key == first.key, updated.remainingSeconds() == nil,
               updated.interactionTarget == "编辑 · 资料/坐标系.json", updated.interactionNote.count == 4096,
@@ -849,13 +890,14 @@ private func signalChange() { changes.add(data: 1) }
         let window = FloatingPanel(name: "AgentHub OLED Check")
         defer { window.close() }
         guard !window.hasShadow, hub_material_radius(CALayer(), 10) < 0,
-              AgentVisualState.thinking.palette.hex == 0x6E8BFF,
-              AgentVisualState.running.palette.hex == 0x38BDF8,
+              AgentVisualState.thinking.palette.hex == 0x0A84FF,
+              AgentVisualState.running.palette.hex == 0x0A84FF,
               AgentVisualState.pending.palette.hex == 0xF59E0B,
-              AgentVisualState.highRisk.palette.hex == 0xEF4444,
-              AgentVisualState.dialogue.palette.hex == 0xA78BFA,
-              AgentVisualState.done.palette.hex == 0x10B981,
-              AgentVisualState.error.palette.hex == 0xF87171,
+              AgentVisualState.highRisk.palette.hex == 0xFF453A,
+              AgentVisualState.question.palette.hex == 0x22D3EE,
+              AgentVisualState.unread.palette.hex == 0xBF5AF2,
+              AgentVisualState.done.palette.hex == 0x30D158,
+              AgentVisualState.error.palette.hex == 0xFF453A,
               AgentVisualState.idle.palette.sd.isEmpty else { throw fail }
         print("AgentHub macOS Pure Flat zero-shadow, no-blur and STATE_PALETTE checks passed")
     }

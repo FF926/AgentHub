@@ -21,6 +21,7 @@ const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
 const EM_SETZOOM: u32 = WM_USER + 225;
 const FOOTER_DIP: i32 = 20;
+const PROCESS_WIDTH: i32 = 71;
 const SCF_SELECTION: usize = 1;
 const SCF_ALL: usize = 4;
 // Up to 256 rendered 64 KiB messages, including Markdown table padding
@@ -347,7 +348,7 @@ unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<(i32, bool)> {
                 let fold = item.fold.filter(|_| item.time_end == item.start);
                 let hot = fold.is_some()
                     && mouse.x >= pad
-                    && mouse.x < pad + px(*dpi, 46)
+                    && mouse.x < pad + px(*dpi, PROCESS_WIDTH)
                     && mouse.y >= bottom;
                 return Some((i as i32, hot));
             }
@@ -539,7 +540,9 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     } else {
         DefSubclassProc(hwnd, msg, w, l)
     };
-    if msg != WM_PAINT {
+    // Print clients (including accessibility snapshots and native UI tests)
+    // must see the exact same message surfaces and fold controls as WM_PAINT.
+    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
         return result;
     }
     HINT.set(None);
@@ -593,9 +596,10 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                 fit_bubble(hwnd, item, *dpi, &mut bubble);
                 draw::message_surface(dc,bubble,*dpi,item.mine,client.bottom);
             }
-            if mouse.x>=0 && mouse.x<client.right && mouse.y>=a.y && mouse.y<footer {
-                let line=local_stamp(item.epoch);
-                let fold = item.fold.filter(|_|item.time_end==item.start);
+            let hover = mouse.x >= 0 && mouse.x < client.right && mouse.y >= a.y && mouse.y < footer;
+            let fold = item.fold.filter(|_| item.time_end == item.start);
+            if hover || fold.is_some() {
+                let line = if hover { local_stamp(item.epoch) } else { String::new() };
                 if !line.is_empty() || fold.is_some() {
                     let mut r=RECT{left:if item.mine {0}else{pad+px(*dpi,5)},right:if item.mine {bubble.right-px(*dpi,5)}else{client.right},top:bottom,bottom:footer};
                     let small=draw::font(*dpi,11);
@@ -603,13 +607,15 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                     SetBkMode(dc,TRANSPARENT as i32);
                     if let Some(key) = fold {
                         let left = r.left;
-                        let right = left + px(*dpi, 41);
-                        let hot = mouse.x >= pad && mouse.x < right && mouse.y >= bottom;
-                        SetTextColor(dc, rgb(themed(if hot { WHITE } else { FAINT })));
-                        DrawTextW(dc, wide("过程").as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-                        draw::process_arrow(dc, left + px(*dpi, 24), bottom + px(*dpi, 4), *dpi, false, hot);
-                        HINT.set(Some((pad, bottom, right, footer, key)));
-                        r.left = left + px(*dpi, 47);
+                        let right = pad + px(*dpi, PROCESS_WIDTH);
+                        let hot = hover && mouse.x >= pad && mouse.x < right && mouse.y >= bottom;
+                        SetTextColor(dc, rgb(themed(if hot { WHITE } else { SKY_FG })));
+                        DrawTextW(dc, wide("查看过程").as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+                        draw::process_arrow(dc, left + px(*dpi, 48), bottom + px(*dpi, 4), *dpi, false, hot);
+                        if hot {
+                            HINT.set(Some((pad, bottom, right, footer, key)));
+                        }
+                        r.left = right + px(*dpi, 6);
                     }
                     SetTextColor(dc,rgb(themed(FAINT)));
                     DrawTextW(dc,wide(&line).as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|if item.mine{DT_RIGHT}else{DT_LEFT});
@@ -911,9 +917,9 @@ impl Chat {
                 });
                 // Pad the outer edges once per bubble, never every hard break.
                 self.select(start, start + 1);
-                self.set_paragraph(ParaFormat {mask: 0x40, before: 45, ..ParaFormat::default()});
+                self.set_paragraph(ParaFormat {mask: 0x40, before: 80, ..ParaFormat::default()});
                 self.select(p.end - 1, p.end);
-                self.set_paragraph(ParaFormat {mask: 0x80, after: 60, ..ParaFormat::default()});
+                self.set_paragraph(ParaFormat {mask: 0x80, after: 90, ..ParaFormat::default()});
                 let footer = p.end + 1;
                 self.spacer(footer, (footer + 1).min(content.len() as i32 - 1), FOOTER_DIP);
                 // Keep paragraph and stacked-table separators selectable, but

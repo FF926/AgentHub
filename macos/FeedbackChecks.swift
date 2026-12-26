@@ -50,9 +50,9 @@ enum FeedbackChecks {
 
         let quotaError = HubClient.Failure(message: "额度预警颜色或多周期显示异常。")
         let red = Color.quotaCritical, yellow = Color.quotaLow
-        guard readingTint(.percent(0)) == red, readingTint(.percent(20)) == red,
-              readingTint(.percent(21)) == yellow, readingTint(.percent(40)) == yellow,
-              readingTint(.percent(41)) == .running, readingTint(nil) == .dim,
+        guard readingTint(.percent(0)) == red, readingTint(.percent(10)) == red,
+              readingTint(.percent(11)) == yellow, readingTint(.percent(25)) == yellow,
+              readingTint(.percent(26)) == .success, readingTint(nil) == .dim,
               readingTint(.amount(0)) == red, readingTint(.amount(1)) == .sky else { throw quotaError }
         var item = AgentInfo(agent: "Codex", quota: 60, weekly: 42)
         guard item.leading == .percent(60), item.stripValue == "60%" else { throw quotaError }
@@ -123,8 +123,17 @@ enum FeedbackChecks {
         let sp = splitQuadMid(CGPoint(x: 24, y: 200), CGPoint(x: 120, y: 208), CGPoint(x: 216, y: 200))
         guard abs(sp.mid.x - 120) < 0.001, abs(sp.mid.y - 204) < 0.001,
               rimEnvelope(p: 0.45, state: .thinking, mode: .expand) > 1.0,
+              abs(rimEnvelope(p: 0.83, state: .running, mode: .expand) - 0.65) < 0.0001,
               rimEnvelope(p: 0.94, state: .thinking, mode: .expand) == 0,
               rimEnvelope(p: 0.50, state: .idle, mode: .expand) == 0 else { throw motionSpecError }
+
+        let shell = FluidShellShape(form: .freeFloat, cornerR: 0)
+        guard shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 400, height: 100)) == 0.32,
+              shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 600, height: 400)) == 0.23,
+              shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 80, height: 20)) == 0.6,
+              LiquidSpring.meniscusBow(velocity: 900, expanded: true) == 8,
+              LiquidSpring.meniscusBow(velocity: -900, expanded: false) == -3,
+              LiquidSpring.meniscusBow(velocity: -900, expanded: true) == 0 else { throw motionSpecError }
 
         var deb = StateDebouncer()
         guard deb.observe("Codex", raw: .thinking, at: 0) == .thinking else { throw motionSpecError }
@@ -144,12 +153,13 @@ enum FeedbackChecks {
 
     private static func panelChecks() throws {
         let fail = HubClient.Failure(message: "弹窗反向、取消或收起时页面保持异常。")
-        guard abs(PanelCurve.edge.sample(0.25) - 0.77538) < 0.0001,
-              abs(PanelCurve.content.sample(0.25) - 0.59977) < 0.0001,
-              PanelGlide.duration == 0.240 else { throw fail }
+        let open = PanelTravel(from: 0, expanded: true, start: 0)
+        let close = PanelTravel(from: 1, expanded: false, start: 0)
+        guard open.position(at: 0.020) == 0, open.position(at: 0.020, layer: .cross) > 0,
+              close.position(at: 0.025) < 1, close.position(at: 0.025, layer: .cross) == 1,
+              open.position(at: 0.140) > 0.4, open.position(at: 0.140) < 0.45 else { throw fail }
         for opening in [true, false] {
             let path = PanelTravel(from: opening ? 0 : 1, expanded: opening, start: 0)
-            guard path.duration == (opening ? 0.340 : 0.260) else { throw fail }
             var previous = path.from
             for frame in 0...32 {
                 let position = path.position(at: path.duration * Double(frame) / 32)
@@ -159,7 +169,7 @@ enum FeedbackChecks {
                 let instant = path.duration * Double(frame) / 32
                 var reverse = path.retarget(!opening, at: instant)
                 reverse.start = instant
-                for layer in [PanelCurve.edge, .content] {
+                for layer in [PanelCurve.edge, .cross, .content] {
                     guard reverse.position(at: instant, layer: layer) == path.position(at: instant, layer: layer),
                           reverse.position(at: 1, layer: layer) == path.from else { throw fail }
                 }
@@ -171,7 +181,7 @@ enum FeedbackChecks {
             let now = Double(tick) * 0.027
             var next = rapid.retarget(!rapid.expanded, at: now)
             next.start = now
-            for layer in [PanelCurve.edge, .content] {
+            for layer in [PanelCurve.edge, .cross, .content] {
                 let sample = next.position(at: now, layer: layer)
                 guard (0...1).contains(sample), sample == rapid.position(at: now, layer: layer)
                 else { throw fail }
@@ -225,8 +235,10 @@ enum FeedbackChecks {
               glide == glide.sorted(), glide.last == 220,
               again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,
               top.target == 0, bottom.target == 100,
-              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 217,
-              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 7,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 198,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 26,
+              SessionWheel.anchor(y: 140, old: ["a", "b"], new: ["a", "b"],
+                                  oldOffsets: [34, 120], newOffsets: [34, 154]) == 174,
               SessionWheel.anchor(y: 0, old: ["a"], new: ["b", "a"]) == nil else { throw fail }
         let rows = try HubClient.snapshot().sorted
         let ids = rows.map(\.id)

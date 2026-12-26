@@ -225,8 +225,8 @@ struct NotchStrip: View {
                 VStack(spacing: 1) {
                     HStack(spacing: 3) {
                         Image(systemName: state.phase.symbol).font(.system(size: 10,weight: .bold))
-                        Text(state.phase.label).font(.system(size: 11,weight: .semibold))
-                    }.foregroundColor(state.phase.tint)
+                        Text(hub.activityState(state).palette.label).font(.system(size: 11,weight: .semibold))
+                    }.foregroundColor(hub.activityState(state).palette.color)
                     Text(state.fraction ?? state.agent)
                         .foregroundColor(.primary.opacity(0.82)).font(.system(size: 10,weight: .medium))
                 }.lineLimit(1).minimumScaleFactor(0.7)
@@ -241,7 +241,7 @@ struct NotchStrip: View {
         }, moved: { hub.moveHUD(false) }))
         .help("点按查看会话，拖动可贴靠屏幕边缘")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(state?.phase.label ?? "显示会话"))
+        .accessibilityLabel(Text(state.map { hub.activityState($0).palette.label } ?? "显示会话"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
             if let state { hub.openIsland(state) } else { hub.openList(nil) }
@@ -335,7 +335,7 @@ enum DockChecks {
                 let left = (screen.width - gap) / 2 - 3
                 let right = screen.width - left - gap
                 let lens: CGFloat? = gap > 0 ? screen.minX + left + gap / 2 : nil
-                let samples: [[CGFloat]] = [[], [30], [30,30], [30,30,30], [30,30,30,30], [73,30,88,30]]
+                let samples: [[CGFloat]] = [[], [30], [30,30], [30,30,30], [30,30,30,30], [73,30,88,30], [73,30,88,30,73], [88,88,88,88,88,88]]
                 var last: CGFloat = 0
                 for meters in samples {
                     let band = TopBand(frame: screen, safeTop: gap > 0 ? 36 : 0,

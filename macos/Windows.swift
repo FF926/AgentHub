@@ -144,7 +144,6 @@ private func confined(_ rect: NSRect, to area: NSRect) -> NSRect {
 struct LiquidSpring {
     static let stiffness: Double = 175.0
     static let damping: Double = 1.00
-    static let meniscusMult: Double = 0.90
     static let leadExpand: TimeInterval = 0.028
     static let leadCollapse: TimeInterval = 0.032
     static let settlePosEps: Double = 0.02
@@ -172,9 +171,23 @@ struct LiquidSpring {
         return false
     }
 
+    /// Analytic critical damping keeps both axes in sync across 60/120 Hz
+    /// displays. Normalize the short tail so the AppKit frame lands exactly.
+    static func response(at elapsed: TimeInterval, duration: TimeInterval,
+                         expanded: Bool, verticalAxis: Bool) -> CGFloat {
+        guard elapsed > 0 else { return 0 }
+        guard elapsed < duration else { return 1 }
+        let omega = sqrt(stiffness * (verticalAxis ? 0.90 : 1) * (expanded ? 1 : 1.15))
+        func sample(_ t: TimeInterval) -> Double {
+            let x = omega * t
+            return 1 - (1 + x) * exp(-x)
+        }
+        return CGFloat(min(1, max(0, sample(elapsed) / max(1e-12, sample(duration)))))
+    }
+
     static func meniscusBow(velocity: Double, expanded: Bool) -> CGFloat {
         let bowGate = smoothstep(8.0, 70.0, abs(velocity))
-        var raw = min(9.0, max(-4.0, velocity * 0.015 * meniscusMult * bowGate))
+        var raw = min(8.0, max(-3.0, velocity * 0.014 * bowGate))
         if damping >= 0.96 && expanded && raw < 0 { raw = 0 }
         return CGFloat(raw)
     }
@@ -203,7 +216,17 @@ struct PanelReveal: Shape {
 
     func visible(in rect: CGRect) -> CGRect {
         let amount = min(1, max(0, progress))
+        let cross = min(1, max(0, crossProgress))
         var area = rect
+        if placement.vertical {
+            let height = min(368, rect.height)
+            area.size.height = height + (rect.height - height) * cross
+            area.origin.y = rect.midY - area.height * 0.5
+        } else {
+            let width = min(468, rect.width)
+            area.size.width = width + (rect.width - width) * cross
+            area.origin.x = rect.midX - area.width * 0.5
+        }
         switch placement {
         case .left:
             area.size.width = rect.width * amount
@@ -214,10 +237,8 @@ struct PanelReveal: Shape {
             area.size.height = rect.height * amount
             area.origin.y = rect.maxY - area.height
         case .floating:
-            let cp = min(1, max(0, crossProgress))
-            let w = rect.width * (cp >= 1 ? 1 : (0.28 + 0.72 * cp))
-            let h = rect.height * amount
-            area = CGRect(x: rect.midX - w * 0.5, y: rect.midY - h * 0.5, width: w, height: h)
+            area.size.height = rect.height * amount
+            area.origin.y = rect.midY - area.height * 0.5
         case .top:
             area.size.height = rect.height * amount
         }
@@ -240,87 +261,121 @@ struct PanelReveal: Shape {
     func path(in rect: CGRect) -> Path {
         let area = visible(in: rect)
         guard !area.isEmpty else { return Path() }
-        if progress >= 1 && abs(meniscusBow) < 0.01 {
+        if progress >= 1 && crossProgress >= 1 && abs(meniscusBow) < 0.01 {
             return FluidShellShape(form: shell(in: rect).form, earR: 0, cornerR: 24, meniscusBow: 0).path(in: rect)
         }
         return shell(in: area).path(in: area)
     }
 }
 
-/// Sample the easing functions in elapsed time, not the Bezier parameter.
-/// The panel uses the unroll and row timings in Magpie's app.js. Evaluate
-/// them against a single monotonic clock so the two layers can turn together.
-enum PanelCurve {
-    case edge, content
-
-    func sample(_ elapsed: TimeInterval) -> CGFloat {
-        guard elapsed > 0 else { return 0 }
-        guard elapsed < 1 else { return 1 }
-        let x1 = self == .edge ? 0.23 : 0.25
-        let x2 = self == .edge ? 0.32 : 0.10
-        let y1 = self == .edge ? 1.0 : 0.30
-        func cubic(_ t: Double, _ a: Double, _ b: Double) -> Double {
-            let r = 1 - t
-            return 3 * r * r * t * a + 3 * r * t * t * b + t * t * t
-        }
-        var lo = 0.0, hi = 1.0
-        for _ in 0..<18 {
-            let mid = (lo + hi) / 2
-            if cubic(mid, x1, x2) < elapsed { lo = mid } else { hi = mid }
-        }
-        return CGFloat(cubic((lo + hi) / 2, y1, 1))
-    }
-}
+enum PanelCurve { case edge, cross, content }
 
 struct PanelTravel {
     let from: CGFloat
     let expanded: Bool
     var start: TimeInterval? = nil
     var contentFrom: CGFloat? = nil
+    var crossFrom: CGFloat? = nil
+    var sideDocked = false
     var end: CGFloat { expanded ? 1 : 0 }
 
     private var distance: Double {
-        Double(max(abs(end - from), abs(end - (contentFrom ?? from))))
+        Double(max(abs(end - from), abs(end - (contentFrom ?? from)), abs(end - (crossFrom ?? from))))
     }
     var moving: Bool { distance > 0 }
-    var duration: TimeInterval { (expanded ? 0.340 : 0.260) * sqrt(distance) }
+    var duration: TimeInterval { (expanded ? 0.480 : 0.425) * sqrt(distance) }
 
     func position(at now: TimeInterval, layer: PanelCurve = .edge) -> CGFloat {
-        let initial = layer == .edge ? from : contentFrom ?? from
+        let initial: CGFloat
+        switch layer {
+        case .edge: initial = from
+        case .cross: initial = crossFrom ?? from
+        case .content: initial = contentFrom ?? from
+        }
         guard moving, let start, now > start else { return initial }
-        let span = layer == .content && expanded ? 0.320 * sqrt(distance) : duration
-        let elapsed = (now - start) / span
-        guard elapsed < 1 else { return end }
-        return initial + (end - initial) * layer.sample(elapsed)
+        let elapsed = now - start
+        guard elapsed < duration else { return end }
+        let lead = expanded ? LiquidSpring.leadExpand : LiquidSpring.leadCollapse
+        let delayed = expanded ? layer == .edge : layer == .cross
+        let delay = delayed ? min(lead, duration * 0.25) : 0
+        let vertical = layer == .cross ? sideDocked : !sideDocked
+        let amount = LiquidSpring.response(at: elapsed - delay, duration: duration - delay,
+                                           expanded: expanded, verticalAxis: vertical)
+        return initial + (end - initial) * amount
     }
 
     func retarget(_ opening: Bool, at now: TimeInterval) -> PanelTravel {
         PanelTravel(from: position(at: now), expanded: opening,
-                    contentFrom: position(at: now, layer: .content))
+                    contentFrom: position(at: now, layer: .content),
+                    crossFrom: position(at: now, layer: .cross), sideDocked: sideDocked)
     }
 }
 
 /// A page switch can be interrupted by a second selection or a history
 /// load. Work in display coordinates to preserve the top or rail anchor.
 struct PanelGlide {
-    static let duration: TimeInterval = 0.240
+    static let duration: TimeInterval = 0.420
     let from: CGRect
     let target: CGRect
     let start: TimeInterval
 
     func rect(at now: TimeInterval) -> CGRect {
-        let t = PanelCurve.edge.sample((now - start) / Self.duration)
-        if t == 0 { return from }
-        if t == 1 { return target }
-        func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
-        return CGRect(x: mix(from.minX, target.minX), y: mix(from.minY, target.minY),
-                      width: mix(from.width, target.width), height: mix(from.height, target.height))
+        let elapsed = now - start
+        if elapsed <= 0 { return from }
+        if elapsed >= Self.duration { return target }
+        let x = LiquidSpring.response(at: elapsed, duration: Self.duration, expanded: true, verticalAxis: false)
+        let y = LiquidSpring.response(at: elapsed, duration: Self.duration, expanded: true, verticalAxis: true)
+        return CGRect(x: from.minX + (target.minX - from.minX) * x,
+                      y: from.minY + (target.minY - from.minY) * y,
+                      width: from.width + (target.width - from.width) * x,
+                      height: from.height + (target.height - from.height) * y)
+    }
+}
+
+/// The moving edge catches a short highlight and a fade over the last
+/// lines of text. Both layers disappear completely once the panel stops.
+private struct MovingPanelEdge: View {
+    let placement: Placement
+    let area: CGRect
+    let tint: Color
+    let strength: Double
+
+    private var anchor: CGPoint {
+        switch placement {
+        case .top, .floating: return CGPoint(x: area.midX, y: area.maxY - 40)
+        case .bottom: return CGPoint(x: area.midX, y: area.minY + 40)
+        case .left: return CGPoint(x: area.maxX - 40, y: area.midY)
+        case .right: return CGPoint(x: area.minX + 40, y: area.midY)
+        }
+    }
+    private var rotation: Angle {
+        switch placement {
+        case .left: return .degrees(-90)
+        case .right: return .degrees(90)
+        case .bottom: return .degrees(180)
+        default: return .zero
+        }
+    }
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            EllipticalGradient(colors: [tint, tint.opacity(0)], center: UnitPoint(x: 0.5, y: 0.6),
+                               startRadiusFraction: 0, endRadiusFraction: 0.46)
+                .opacity(strength * 0.24).blendMode(.screen)
+            LinearGradient(colors: [Color.clear, HubTheme.oled.backdrop], startPoint: .top, endPoint: .bottom)
+                .frame(height: 58).opacity(strength * 0.88)
+        }
+        .frame(width: placement.vertical ? area.height : area.width, height: 80)
+        .rotationEffect(rotation)
+        .position(anchor)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
 /// Keep the editor and scroll view mounted. Watertight `FluidShellShape` clipping
 /// + velocity-gated meniscus bow + 3-layer silk rim + reverse siphon fade (zero text scaling).
 struct PanelPresentation: ViewModifier {
+    @AppStorage("contrastBorder") private var contrastBorder = false
     let travel: PanelTravel
     let placement: Placement
     let size: CGSize
@@ -331,21 +386,20 @@ struct PanelPresentation: ViewModifier {
         TimelineView(.animation(paused: !travel.moving && glide == nil && !rimController.active)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
             let progress = travel.position(at: now)
-            // Dual-axis stagger: cross-axis leads by 28ms on expand, main leads by 32ms on collapse.
-            let crossTime = travel.expanded ? now + LiquidSpring.leadExpand : max(0, now - LiquidSpring.leadCollapse)
-            let crossProgress = travel.moving ? travel.position(at: crossTime) : progress
+            let crossProgress = travel.position(at: now, layer: .cross)
             let dtSample: TimeInterval = 0.008
             let span = Double(placement.vertical ? size.width : size.height)
-            let velocity = travel.moving
-                ? Double(travel.position(at: now + dtSample) - progress) / dtSample * span
-                : 0.0
-            let bow = travel.moving ? LiquidSpring.meniscusBow(velocity: velocity, expanded: travel.expanded) : 0
-            let shift = 10 * (1 - travel.position(at: now, layer: .content))
-            let siphonOpacity: Double = !travel.expanded && travel.moving
-                ? min(1.0, max(0.0, Double(progress) * 1.3))
-                : 1.0
             let target = glide?.target ?? CGRect(origin: .zero, size: size)
             let card = glide?.rect(at: now) ?? target
+            let next = glide?.rect(at: now + dtSample) ?? card
+            let change = placement.vertical ? next.width - card.width : next.height - card.height
+            let velocity = travel.moving
+                ? Double(travel.position(at: now + dtSample) - progress) / dtSample * span
+                : Double(change) / dtSample
+            let bow = LiquidSpring.meniscusBow(velocity: velocity, expanded: travel.expanded)
+            let strength = smoothstep(0, 150, abs(velocity)) * (1 - abs(Double(progress) - 0.5) * 1.15)
+            let shift = 10 * (1 - travel.position(at: now, layer: .content))
+            let siphonOpacity = min(1, Double(progress) * (travel.expanded ? 2.1 : 1.2))
             let clip = PanelReveal(placement: placement, progress: progress,
                                    crossProgress: crossProgress, meniscusBow: bow)
             let liveArea = clip.visible(in: CGRect(origin: .zero, size: card.size))
@@ -355,8 +409,19 @@ struct PanelPresentation: ViewModifier {
                 .frame(width: card.width, height: card.height)
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
                         y: placement.vertical ? 0 : (placement == .bottom ? shift : -shift))
+                .overlay {
+                    if strength > 0 && !liveArea.isEmpty && rimController.active {
+                        MovingPanelEdge(placement: placement, area: liveArea,
+                                        tint: rimController.state.palette.highlight, strength: strength)
+                    }
+                }
                 .clipShape(clip)
-                .overlay(SilkRimView(controller: rimController, shell: shell, drawRect: liveArea))
+                .overlay {
+                    if contrastBorder {
+                        clip.stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false)
+                    }
+                    SilkRimView(controller: rimController, shell: shell, drawRect: liveArea)
+                }
                 .offset(x: card.midX - target.midX, y: target.midY - card.midY)
         }
     }
@@ -424,10 +489,12 @@ struct PanelPresentation: ViewModifier {
         }
     }
 
-    func update(expanded: Bool, animated: Bool, page: Page = .list, onSettled: @escaping () -> Void) {
+    func update(expanded: Bool, animated: Bool, page: Page = .list, sideDocked: Bool = false,
+                onSettled: @escaping () -> Void) {
         guard animated else { settle(expanded); return }
         guard expanded != revealed else { return }
-        let next = travel.retarget(expanded, at: ProcessInfo.processInfo.systemUptime)
+        var next = travel.retarget(expanded, at: ProcessInfo.processInfo.systemUptime)
+        next.sideDocked = sideDocked
         // A reversal before the first frame has nothing left to animate.
         guard next.moving else { settle(expanded); return }
         movement?.cancel()
@@ -699,11 +766,12 @@ struct PanelPresentation: ViewModifier {
         guard !asleep, !panel.draggingHUD, let screen = preferredScreen ?? defaultDisplay() else { return }
         preferredScreen = screen
         let policy = MotionPolicy.current(hub.snapshot.pet)
-        if hub.rimMotionAllowed != (policy == .normal) { hub.rimMotionAllowed = policy == .normal }
+        let allowMotion = policy == .normal && SessionWheel.advanced
+        if hub.rimMotionAllowed != allowMotion { hub.rimMotionAllowed = allowMotion }
         if policy != .normal { hub.stopPulse() }
-        let animated = panel.isVisible && policy == .normal && SessionWheel.advanced
+        let animated = panel.isVisible && allowMotion
         motion.update(expanded: hub.expanded, animated: animated,
-                      page: hub.page) {
+                      page: hub.page, sideDocked: hub.placement.vertical) {
             [weak self] in self?.place()
         }
         hub.closingHUD = motion.holdingFrame
@@ -730,17 +798,18 @@ struct PanelPresentation: ViewModifier {
         if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }
         let available = visible.width - (vertical ? 136 : 18)
-        var width = min(available, 478)
+        var width = min(available, 560)
         var desired: CGFloat = 492
         switch hub.page {
         case .interaction(let key):
             width = min(available, 560)
             desired = hub.snapshot.find(key)?.interactionHeight(width: width) ?? 225
         case .list:
-            let count = hub.listRows.count
-            // Keep the search field under the pointer as the result count changes.
-            desired = hub.searching ? 440 :
-                (count == 0 ? 338 : min(510, 89 + CGFloat(min(count, 4)) * SessionWheel.row))
+            let rows = hub.listRows
+            let groups = hub.sections(for: rows)
+            let height = CGFloat(rows.count) * SessionWheel.row + CGFloat(groups.count) * SessionWheel.heading
+            // Keep search fixed while results change. The list may scroll under the header.
+            desired = hub.searching ? 520 : (rows.isEmpty ? 356 : min(550, 134 + height))
         case .detail(let key):
             width = min(available, hub.theme.detailWidth)
             if let item = hub.snapshot.find(key) {
@@ -751,8 +820,10 @@ struct PanelPresentation: ViewModifier {
                     desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
                 } else { desired = 512 }
             }
-        case .settings: desired = hub.snapshot.demo ? 436 : 534
-        case .start: desired = 410
+        case .settings:
+            width = min(available, 690)
+            desired = 566
+        case .start: desired = 540
         case .usage: break
         }
         if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
@@ -769,7 +840,7 @@ struct PanelPresentation: ViewModifier {
 
         // Keep the pill centered and stationary when a tooltip appears. The
         // transparent window is otherwise no larger than its interactive views.
-        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 276, height: 30) : nil)
+        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 300, height: 96) : nil)
         let strip = hub.strip
         let layout: HUDLayout
         if vertical {

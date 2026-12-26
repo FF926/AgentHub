@@ -3,9 +3,45 @@
 use super::*;
 
 pub(crate) const GROUP: usize = 4;
-const OPTION: i32 = 50;
+const OPTION: i32 = 55;
 const GUTTER: i32 = 16;
-const FORM_TOP: i32 = 90;
+const FORM_TOP: i32 = 100;
+const FORM_FOOT: i32 = 64;
+
+pub(crate) fn previous_prompt(snapshot: &Value, current: &Target) -> Option<Target> {
+    let queue = prompt_queue(snapshot);
+    let index = queue.iter().position(|key| key == current)?;
+    (queue.len() > 1).then(|| queue[(index + queue.len() - 1) % queue.len()].clone())
+}
+
+fn question_step(row: &Value) -> Option<(u64, u64)> {
+    let (step, total) = (n(row, "questionIndex"), n(row, "questionCount"));
+    (row["status"] == "question" && total > 1 && (1..=total).contains(&step))
+        .then_some((step, total))
+}
+
+fn fixed_height(visible: usize, input: i32, error: i32) -> i32 {
+    FORM_TOP + 20 + visible.min(GROUP) as i32 * OPTION + input + FORM_FOOT + error
+}
+
+fn option_badge(f: &mut Frame, x: i32, cy: i32, index: usize, selected: bool, accent: u32) {
+    let mark = Area(x + 28, cy - 11, 22, 22);
+    let radio = Area(x + W - 45, cy - 8, 16, 16);
+    if selected {
+        f.fill(mark, 7, accent);
+        f.fill(radio, 8, accent);
+        f.fill(Area(radio.0 + 5, cy - 3, 6, 6), 3, BASE);
+    } else {
+        f.card(mark, 7, BTN, BORDER_2);
+        f.stroke(radio, 8, MUTED);
+    }
+    f.center(
+        mark,
+        (index + 1).to_string(),
+        -12,
+        if selected { BASE } else { FAINT },
+    );
+}
 
 // Disabled decisions have no hit region. A press that starts while the
 // guard is active cannot become a click even if its release arrives later.
@@ -74,8 +110,8 @@ impl<'a> Prompt<'a> {
                     .max(1)
             })
             .sum::<usize>();
-        let (body_height, truncated) = if row["status"] == "approval" {
-            ((expanded_text_height(&text) + 16).clamp(96, 192), rows > 8)
+        let (preferred, truncated) = if row["status"] == "approval" {
+            ((expanded_text_height(&text) + 16).clamp(108, 214), rows > 8)
         } else {
             (rows.clamp(1, 5) as i32 * 20 + 2, rows > 5)
         };
@@ -83,82 +119,126 @@ impl<'a> Prompt<'a> {
             if labels.is_empty() {
                 76
             } else {
-                44
+                58
             }
         } else {
             0
         };
+        let error_height = if prompt_note(app, row).is_empty() {
+            0
+        } else {
+            24
+        };
+        // Reserve every decision and error before sizing the scrollable body.
+        // At 4 options plus a free response the full text still fits the
+        // native editor, while the last action never extends past the shell.
+        let fixed = fixed_height(labels.len() - top, input_height, error_height);
+        let body_height = preferred.min(PANEL_MAX - fixed);
         Some(Self {
             key,
             row,
             text,
             labels,
             body_height,
-            truncated,
+            truncated: truncated || body_height < preferred,
             top,
             input_height,
-            error_height: if prompt_note(app, row).is_empty() {
-                0
-            } else {
-                24
-            },
+            error_height,
         })
     }
     pub(super) fn height(&self) -> i32 {
-        FORM_TOP
-            + self.body_height
-            + 20
-            + OPTION * (self.labels.len() - self.top).min(GROUP) as i32
-            + self.input_height
-            + 58
-            + self.error_height
+        self.body_height
+            + fixed_height(
+                self.labels.len() - self.top,
+                self.input_height,
+                self.error_height,
+            )
     }
 
     pub(super) fn draw(&self, app: &App, f: &mut Frame, x: i32, y: i32) {
         let Self { key, row, .. } = *self;
         let approval = row["status"] == "approval";
+        let high_risk = attention::row_agent_state(row) == attention::AgentState::HighRisk;
+        let (state, ink, _) = status(row);
+        let (t_fg, t_bg, t_bd) = status_chip_style(ink);
+        let step = question_step(row);
         let agent = s(row, "agent");
         let queue = prompt_queue(&app.snapshot);
-        let top = y + 8;
+        let top = y + 12;
         tool_btn(f, x + 8, top, "back", WHITE, false, Cmd::Back);
         f.card(Area(x + 44, top + 3, 26, 26), 8, ICON_WELL, BORDER_1);
         f.logo(Area(x + 48, top + 7, 18, 18), agent, true);
-        let title = if headline(row) == agent {
-            agent.into()
-        } else {
-            format!("{agent}  ·  {}", headline(row))
-        };
         let multiple = queue.len() > 1;
-        let actions = x + if multiple { 346 } else { 437 };
+        let actions = x + if multiple { 322 } else { 437 };
         let linked = !app.demo() && origin_control(f, Area(actions - 102, top, 98, 32), row);
-        let title_end = actions - if linked {
-            106
-        } else if app.demo() {
-            48
+        let title_end = actions
+            - if linked {
+                106
+            } else if app.demo() {
+                48
+            } else {
+                6
+            };
+        let title_width = title_end - x - 77;
+        f.text(
+            Area(x + 77, top - 5, title_width, 22),
+            headline(row),
+            -14,
+            WHITE,
+        );
+        let project = s(row, "project").trim();
+        let source = if project.is_empty() || project == agent {
+            agent.to_owned()
         } else {
-            6
+            format!("{agent} · {project}")
         };
-        f.text(Area(x + 77, top, title_end - x - 77, 32), title, -14, WHITE);
+        f.text(Area(x + 77, top + 17, title_width, 18), source, 11, FAINT);
         if app.demo() {
-            f.chip(Area(actions - 46, top + 6, 40, 20), "演示", WARN_FG, WARN_BG, WARN_BD);
+            f.chip(
+                Area(actions - 46, top + 6, 40, 20),
+                "演示",
+                WARN_FG,
+                WARN_BG,
+                WARN_BD,
+            );
         }
         if multiple {
             let index = queue.iter().position(|k| k == key).unwrap_or(0) + 1;
-            let area = Area(actions, top + 4, 88, 24);
-            f.chip(area, format!("待办 {index}/{} ›", queue.len()), SKY_FG, SKY_BG, SKY_BD);
-            f.hit(Area(actions, top, 90, 32), Cmd::NextPrompt(key.clone()));
+            f.card(Area(actions, top + 1, 114, 30), 10, TRACK, BORDER_1);
+            f.center(
+                Area(actions + 29, top, 56, 32),
+                format!("{index} / {}", queue.len()),
+                -12,
+                WHITE,
+            );
+            for (offset, arrow, cmd) in [
+                (0, "‹", Cmd::PreviousPrompt(key.clone())),
+                (84, "›", Cmd::NextPrompt(key.clone())),
+            ] {
+                let button = Area(actions + offset, top, 30, 32);
+                f.center(button, arrow, 21, SKY_FG);
+                f.hit(button, cmd);
+            }
         }
         tool_btn(f, x + 441, top, "down", FAINT, false, Cmd::Fold);
 
         // Keep identifiers and paths available on demand. A known deadline
         // always gets its own space, even when the question header is long.
-        let meta = y + 50;
+        rule(f, x, y + 55);
+        let meta = y + 58;
         let identity = Area(x + W - GUTTER - 52, meta + 4, 52, 24);
         let mut right = identity.0 - 6;
         if !history(row).is_empty() {
             right -= 54;
             let history = Area(right, meta + 4, 50, 24);
-            f.outlined_button(history, "历史", SKY_FG, BTN, BORDER_1, Cmd::HistoryView(key.clone()));
+            f.outlined_button(
+                history,
+                "历史",
+                SKY_FG,
+                BTN,
+                BORDER_1,
+                Cmd::HistoryView(key.clone()),
+            );
             right -= 6;
         }
         if let Some(ms) = deadline_left(row, wall_ms()) {
@@ -168,7 +248,13 @@ impl<'a> Prompt<'a> {
                 1..=15_000 => (WARN_FG, WARN_BG, WARN_BD),
                 _ => (FAINT, NEUTRAL_BG, NEUTRAL_BD),
             };
-            f.chip(Area(right, meta + 4, 92, 24), deadline_label(Some(ms)), fg, bg, bd);
+            let clock = if ms >= 60_000 {
+                let sec = ms.div_ceil(1000);
+                format!("剩余 {:02}:{:02}", sec / 60, sec % 60)
+            } else {
+                deadline_label(Some(ms))
+            };
+            f.chip(Area(right, meta + 4, 92, 24), clock, fg, bg, bd);
             right -= 6;
         }
         // The native disclosure scrolls without drawing a permanent scrollbar.
@@ -177,35 +263,40 @@ impl<'a> Prompt<'a> {
             right -= 56;
             f.center(Area(right, meta, 54, 32), "更多 ↓", 11, MUTED);
         }
-        let tag = match s(row, "questionHeader").trim() {
-            _ if approval => "操作审批",
-            "" if self.labels.is_empty() => "回复",
-            "" => "选择回答",
-            name => name,
-        };
-        let label = if !approval && n(row, "questionCount") > 1 {
-            format!("{}/{}  {tag}", n(row, "questionIndex").max(1), n(row, "questionCount"))
+        let chip_w = if approval {
+            94
+        } else if step.is_some() {
+            112
         } else {
-            tag.to_owned()
-        };
-        let max_w = (right - (x + GUTTER) - 6).clamp(62, 176);
-        let text_w: i32 = label
-            .chars()
-            .map(|c| if c.is_ascii() { 7 } else { 13 })
-            .sum();
-        let chip_w = (text_w + if approval { 38 } else { 24 }).clamp(62, max_w);
-        let (t_fg, t_bg, t_bd) = if approval {
-            (WARN_FG, WARN_BG, WARN_BD)
-        } else {
-            (SKY_FG, SKY_BG, SKY_BD)
+            66
         };
         let tag_area = Area(x + GUTTER, meta + 4, chip_w, 24);
         f.card(tag_area, 12, t_bg, t_bd);
         if approval {
             f.glyph(Area(x + GUTTER + 8, meta + 9, 14, 14), "shield", t_fg);
-            f.text(Area(x + GUTTER + 26, meta + 4, chip_w - 32, 24), label, -12, t_fg);
+            f.text(
+                Area(x + GUTTER + 26, meta + 4, chip_w - 32, 24),
+                state,
+                -12,
+                t_fg,
+            );
+        } else if let Some((index, total)) = step {
+            f.center(tag_area, format!("{state} · {index}/{total}"), -12, t_fg);
+            let length = W - 2 * GUTTER;
+            let progress = ((length as u128 * index as u128) / total as u128) as i32;
+            f.fill(Area(x + GUTTER, y + 54, length, 3), 2, BORDER_1);
+            f.fill(Area(x + GUTTER, y + 54, progress.max(2), 3), 2, t_fg);
         } else {
-            f.center(tag_area, label, -12, t_fg);
+            f.center(tag_area, state, -12, t_fg);
+        }
+        let label = if approval {
+            s(row, "approvalTarget")
+        } else {
+            s(row, "questionHeader")
+        };
+        let left = x + GUTTER + chip_w + 8;
+        if right - left >= 40 {
+            f.text(Area(left, meta, right - left, 32), label, -12, FAINT);
         }
         f.outlined_button(
             identity,
@@ -229,7 +320,12 @@ impl<'a> Prompt<'a> {
             Area(x + GUTTER, body - 5, W - 2 * GUTTER, self.body_height + 16),
             12,
             TILE,
-            BORDER_1,
+            t_bd,
+        );
+        f.fill(
+            Area(x + GUTTER + 3, body + 5, 3, self.body_height - 4),
+            2,
+            t_fg,
         );
         // Read back the scrollable control before delivering any decision.
         f.detail = Some((
@@ -237,66 +333,69 @@ impl<'a> Prompt<'a> {
             self.text.clone(),
         ));
         let mut line = body + self.body_height + 20;
-        let visible = (self.labels.len() - self.top).min(GROUP);
         for (i, &label) in self.labels.iter().enumerate().skip(self.top).take(GROUP) {
             let active = app.choice == Some(i);
             let area = Area(x + GUTTER, line + 3, W - 2 * GUTTER, OPTION - 6);
-            if active {
-                f.card(area, 10, 0x0e1d2c | RESOLVED, SKY);
+            let (fill, border) = if active {
+                (t_bg, t_fg)
             } else {
-                f.card(area, 10, TILE, BORDER_1);
-            }
-            let mark = Area(x + 28, line + 14, 22, 22);
-            if active {
-                f.fill(mark, 7, SKY);
-                f.glyph(Area(x + 31, line + 17, 16, 16), "check", ON_PRIMARY);
-            } else {
-                f.card(mark, 7, BTN, BORDER_2);
-                f.center(mark, (i + 1).to_string(), -12, FAINT);
-            }
+                (TILE, BORDER_1)
+            };
+            f.card(area, 11, fill, border);
+            option_badge(f, x, line + OPTION / 2, i, active, t_fg);
             let desc = option_description(row, i);
-            let (dy, h) = if desc.is_empty() { (3, OPTION - 6) } else { (6, 20) };
-            f.text(Area(x + 60, line + dy, W - 88, h), label, -14, WHITE);
+            let (dy, h) = if desc.is_empty() {
+                (3, OPTION - 6)
+            } else {
+                (6, 22)
+            };
+            f.text(Area(x + 60, line + dy, W - 113, h), label, -14, WHITE);
             if !desc.is_empty() {
                 f.text(
-                    Area(x + 60, line + 25, W - 88, 19),
+                    Area(x + 60, line + 28, W - 113, 19),
                     desc,
                     12,
-                    if active { SKY_FG } else { FAINT },
+                    if active { t_fg } else { FAINT },
                 );
             }
-            f.hit(Area(x + GUTTER, line, W - 2 * GUTTER, OPTION), Cmd::Choose(key.clone(), i));
+            f.hit(
+                Area(x + GUTTER, line, W - 2 * GUTTER, OPTION),
+                Cmd::Choose(key.clone(), i),
+            );
             line += OPTION;
         }
         if self.input_height > 0 {
-            let gap = if visible > 0 { 8 } else { 0 };
-            let height = self.input_height - gap;
-            let a = Area(x + GUTTER, line + gap, W - 2 * GUTTER, height);
+            let choice = !self.labels.is_empty();
+            let a = Area(x + GUTTER, line + 3, W - 2 * GUTTER, self.input_height - 6);
             let open = app.choice.is_none();
-            if open {
-                f.card(a, 10, INPUT, SKY);
-            } else {
-                f.card(a, 10, TILE, BORDER_1);
+            let selected = open && app.has_draft();
+            let label = x + if choice { 60 } else { 28 };
+            let right = x + W - if choice { 55 } else { 30 };
+            let cy = a.1 + a.3 / 2;
+            f.card(
+                a,
+                11,
+                if open { INPUT } else { TILE },
+                if selected { t_fg } else { BORDER_2 },
+            );
+            if choice {
+                option_badge(f, x, cy, self.labels.len(), selected, t_fg);
             }
-            let caption = if self.labels.is_empty() {
-                "回答"
-            } else {
-                "其他"
-            };
             f.text(
-                Area(x + 28, a.1 + 8, 44, 20),
-                caption,
+                Area(label, cy - 11, 40, 22),
+                if choice { "其他" } else { "回答" },
                 -13,
-                if open { SKY_FG } else { FAINT },
+                if selected { t_fg } else { FAINT },
             );
             f.hit(a, Cmd::Other(key.clone()));
+            f.fill(Area(label + 41, cy - 10, 1, 20), 0, BORDER_2);
+            let text = label + 54;
             if open {
-                f.fill(Area(x + 68, a.1 + 8, 1, 20), 0, BORDER_2);
-                f.input = Some(Area(x + 80, a.1 + 7, W - 110, height - 14));
+                f.input = Some(Area(text, a.1 + 12, right - text, a.3 - 24));
             } else {
                 let draft = app.drafts.contains_key(&app.page);
                 f.text(
-                    Area(x + 80, a.1 + 8, 340, 20),
+                    Area(text, cy - 11, right - text, 22),
                     if draft {
                         "继续编辑草稿"
                     } else {
@@ -316,14 +415,15 @@ impl<'a> Prompt<'a> {
             line += self.error_height;
         }
 
-        let footer = line + 13;
+        rule(f, x, line + 4);
+        let footer = line + 15;
         let ready = app.can_decide(key, row);
         let handoff = return_request(row).is_some();
         if approval {
             if handoff {
                 decision_styled(
                     f,
-                    Area(x + 16, footer, 110, 32),
+                    Area(x + 16, footer, 110, 34),
                     "交回原客户端",
                     SKY_FG,
                     BTN,
@@ -331,10 +431,21 @@ impl<'a> Prompt<'a> {
                     Cmd::ReturnNative(key.clone()),
                     ready,
                 );
+            } else {
+                f.text(
+                    Area(x + GUTTER, footer, 193, 34),
+                    if high_risk {
+                        "高危操作，请逐项核对参数。"
+                    } else {
+                        "仅对本次请求生效"
+                    },
+                    12,
+                    if high_risk { t_fg } else { FAINT },
+                );
             }
             decision_styled(
                 f,
-                Area(x + 258, footer, 94, 32),
+                Area(x + 238, footer, 94, 34),
                 "拒绝",
                 DENY_FG,
                 DENY_BG,
@@ -344,11 +455,15 @@ impl<'a> Prompt<'a> {
             );
             decision_styled(
                 f,
-                Area(x + 360, footer, 108, 32),
-                "允许本次",
-                ALLOW_FG,
-                ALLOW_BG,
-                Some(ALLOW_BD),
+                Area(x + 342, footer, 126, 34),
+                if high_risk {
+                    "核对并允许…"
+                } else {
+                    "本次允许"
+                },
+                ON_PRIMARY,
+                PRIMARY,
+                None,
                 Cmd::Approve(key.clone(), true),
                 ready,
             );
@@ -358,7 +473,7 @@ impl<'a> Prompt<'a> {
         if more {
             let pages = self.labels.len().div_ceil(GROUP);
             f.outlined_button(
-                Area(x + GUTTER, footer, 101, 32),
+                Area(x + GUTTER, footer, 101, 34),
                 format!("下组选项 {}/{}", self.top / GROUP + 1, pages),
                 SKY_FG,
                 BTN,
@@ -369,7 +484,7 @@ impl<'a> Prompt<'a> {
         if handoff {
             decision_styled(
                 f,
-                Area(x + if more { 124 } else { GUTTER }, footer, 98, 32),
+                Area(x + if more { 124 } else { GUTTER }, footer, 98, 34),
                 "交回原客户端",
                 SKY_FG,
                 BTN,
@@ -382,7 +497,7 @@ impl<'a> Prompt<'a> {
         if skip {
             decision_styled(
                 f,
-                Area(x + 264, footer, 86, 32),
+                Area(x + 264, footer, 86, 34),
                 "跳过",
                 WHITE,
                 BTN,
@@ -391,17 +506,61 @@ impl<'a> Prompt<'a> {
                 ready,
             );
         }
-        let submit = Area(x + 359, footer, 109, 32);
+        let submit = Area(x + 359, footer, 109, 34);
         decision_styled(
             f,
             submit,
-            "提交回答",
+            if step.is_some_and(|(index, total)| index < total) {
+                "提交并继续"
+            } else {
+                "提交回答"
+            },
             ON_PRIMARY,
             PRIMARY,
             None,
             Cmd::Send(app.page.clone()),
-            ready && (app.choice.is_some() || self.input_height > 0),
+            ready && (app.choice.is_some() || (self.input_height > 0 && app.has_draft())),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_wraps_and_ignores_replaced_requests() {
+        let snapshot = json!({"sessions": [
+            {"id":"a", "request":"a1", "status":"approval", "detail":"A", "readonly":false},
+            {"id":"b", "request":"b1", "status":"approval", "detail":"B", "readonly":false},
+            {"id":"c", "request":"c1", "status":"approval", "detail":"C", "readonly":false}
+        ]});
+        let keys = prompt_queue(&snapshot);
+        assert_eq!(keys.len(), 3);
+        for key in &keys {
+            let previous = previous_prompt(&snapshot, key).unwrap();
+            assert_eq!(next_prompt(&snapshot, &previous).as_ref(), Some(key));
+        }
+        let mut stale = keys[0].clone();
+        stale.request.push('2');
+        assert_eq!(previous_prompt(&snapshot, &stale), None);
+    }
+
+    #[test]
+    fn question_steps_require_a_valid_one_based_position() {
+        for (index, expected) in [(0, None), (1, Some((1, 3))), (3, Some((3, 3))), (4, None)] {
+            assert_eq!(
+                question_step(
+                    &json!({"status":"question", "questionIndex":index, "questionCount":3})
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn densest_prompt_keeps_three_visible_lines_and_all_actions() {
+        assert!(PANEL_MAX - fixed_height(GROUP, 58, 24) >= 60);
     }
 }
 
@@ -484,7 +643,11 @@ impl App {
             if self.demo() || (installed.is_empty() && s(desktop, "codexHookConfig").is_empty()) {
                 f.chip(
                     Area(button.0 + 10, button.1 + 4, button.2 - 14, 22),
-                    if self.demo() { label } else { "配置不可用" },
+                    if self.demo() {
+                        label
+                    } else {
+                        "配置不可用"
+                    },
                     MUTED,
                     NEUTRAL_BG,
                     NEUTRAL_BD,
@@ -496,19 +659,49 @@ impl App {
             f.text(Area(x + 26, top + 74, W - 52, 21), two, 12, FAINT);
             if i == 0 && !self.demo() {
                 if desktop["zReviewLegacy"] == true {
-                    f.button(Area(x + 248, top + 10, 78, 30), "移除旧版", RED, BTN, Cmd::Setup(remove));
+                    f.button(
+                        Area(x + 248, top + 10, 78, 30),
+                        "移除旧版",
+                        RED,
+                        BTN,
+                        Cmd::Setup(remove),
+                    );
                 }
                 f.fill(Area(x + 26, top + 98, W - 52, 1), 0, BORDER_SOFT);
-                f.button(Area(x + 26, top + 108, 121, 31), "官方远控 ↗", SKY, BTN, Cmd::ZRemote);
+                f.button(
+                    Area(x + 26, top + 108, 121, 31),
+                    "官方远控 ↗",
+                    SKY,
+                    BTN,
+                    Cmd::ZRemote,
+                );
                 let slot = Area(x + 156, top + 108, 152, 31);
                 if desktop["zcodeInline"] == true {
                     f.button(slot, "移除本地扩展", RED, BTN, Cmd::Setup("removeZInline"));
                 } else if desktop["zcodeConnected"] == true {
-                    f.chip(Area(slot.0 + 12, slot.1 + 5, slot.2 - 24, 21), "即时回复已连接", ALLOW_FG, ALLOW_BG, ALLOW_BD);
+                    f.chip(
+                        Area(slot.0 + 12, slot.1 + 5, slot.2 - 24, 21),
+                        "即时回复已连接",
+                        ALLOW_FG,
+                        ALLOW_BG,
+                        ALLOW_BD,
+                    );
                 } else {
-                    f.button(slot, "添加即时回复扩展", WHITE, BTN, Cmd::Setup("installZInline"));
+                    f.button(
+                        slot,
+                        "添加即时回复扩展",
+                        WHITE,
+                        BTN,
+                        Cmd::Setup("installZInline"),
+                    );
                 }
-                f.button(Area(x + 317, top + 108, 139, 31), "手动导出插件", WHITE, BTN, Cmd::Setup("exportZcode"));
+                f.button(
+                    Area(x + 317, top + 108, 139, 31),
+                    "手动导出插件",
+                    WHITE,
+                    BTN,
+                    Cmd::Setup("exportZcode"),
+                );
             }
         }
     }

@@ -8,35 +8,17 @@ use super::*;
 pub(super) const LEAD: i32 = 114;
 pub(super) const VERTICAL: i32 = 74;
 
-pub(super) fn style(state: &str) -> Option<(&'static str, &'static str, u32, u32)> {
-    use attention::AgentState;
-    match state {
-        "question" => Some((
-            "待回复",
-            "question",
-            RESOLVED | AgentState::Dialogue.palette().hex,
-            0x161124,
-        )),
-        "approval" => Some((
-            "待审批",
-            "shield",
-            RESOLVED | AgentState::Pending.palette().hex,
-            0x261a0c,
-        )),
-        "running" => Some((
-            "运行中",
-            "pulse",
-            RESOLVED | AgentState::Running.palette().hex,
-            0x0d1b2a,
-        )),
-        "done" => Some((
-            "已完成",
-            "check",
-            RESOLVED | AgentState::Done.palette().hex,
-            0x0c241b,
-        )),
-        _ => None,
-    }
+fn style(row: &Value) -> Option<(&'static str, &'static str, u32, u32)> {
+    let glyph = match s(row, "status") {
+        "question" => "question",
+        "approval" => "shield",
+        "running" => "pulse",
+        "done" => "check",
+        _ => return None,
+    };
+    let palette = attention::row_agent_state(row).palette();
+    let ink = RESOLVED | palette.hex;
+    Some((palette.label, glyph, ink, status_chip_style(ink).1))
 }
 
 pub(super) fn accent(agent: &str) -> u32 {
@@ -101,7 +83,7 @@ pub(super) fn capsule(
     let progress = island_progress(row);
     f.text(Area(x + 47, y, width, H - if progress.is_some() { 4 } else { 0 }),
         title, if w <= 176 { 13 } else { 14 }, WHITE);
-    let (_, glyph, ink, _) = style(s(row, "status")).unwrap_or(("详情", "right", FAINT, BTN));
+    let (_, glyph, ink, _) = style(row).unwrap_or(("详情", "right", FAINT, BTN));
     if let Some(p) = progress.filter(|_| counts) {
         f.center(Area(x + w - 54, y, 43, H - 2), format!("{p}%"), -12, SKY);
     } else {
@@ -117,7 +99,7 @@ pub(super) fn capsule(
 }
 
 pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
-    let Some((title, glyph, ink, _tint)) = style(s(row, "status")) else {
+    let Some((title, glyph, ink, _tint)) = style(row) else {
         return;
     };
     f.lead_tint = Some(accent(s(row, "agent")));
@@ -214,6 +196,24 @@ impl App {
             self.snapshot["sessions"] = json!([row]);
             self.snapshot["pet"] = json!({"id":row["id"],"request":row["request"],"state":state});
             self.snapshot["notifications"]["island"] = json!(true);
+            self.sync_slots();
+            if state == "running" {
+                self.dock = Dock::Free;
+                let policy = (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]);
+                let valid = [(false, false, 1), (true, false, 1), (false, true, 1),
+                    (false, false, 0), (true, false, 2), (true, true, 2)]
+                    .into_iter().all(|(reduced, eco, advanced)| {
+                        (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) =
+                            (reduced, eco, advanced);
+                        self.layout(144).smoke_running_icon(
+                            s(row, "agent"), !eco && (!reduced || advanced == 2) && advanced != 0,
+                        )
+                    });
+                (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) = policy;
+                if !valid {
+                    return smoke_failure();
+                }
+            }
             let open = Cmd::Open(target(row));
             for dock in [Dock::Free, Dock::Top, Dock::Left, Dock::Right, Dock::Bottom] {
                 self.dock = dock;
@@ -282,6 +282,7 @@ impl App {
             }
         }
         self.snapshot = original;
+        self.sync_slots();
         self.dock = old_dock;
         true
     }

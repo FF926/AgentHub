@@ -10,6 +10,44 @@ enum IslandChecks {
         guard demo.demo, let question = demo.nextWaiting,
               let first = IslandActivity(demo), first.phase == .question,
               first.key == question.key, let initialPet = demo.pet else { throw fail }
+        let motion = HubState(muted: false)
+        motion.rimMotionAllowed = true
+        motion.receive(demo, alert: false)
+        let rim = motion.rimController
+        motion.open(.start)
+        guard rim.active, rim.mode == .expand, rim.state == .running else { throw fail }
+        rim.stop()
+        motion.open(.usage)
+        guard rim.active, rim.mode == .expand, rim.state == .done else { throw fail }
+        rim.stop()
+        motion.open(.interaction(question.key), automatic: true)
+        guard rim.active, rim.state == .question else { throw fail }
+        motion.open(.start)
+        rim.stop()
+        motion.filter = 2
+        motion.open(.list)
+        guard rim.active, rim.state == .running else { throw fail }
+        motion.open(.usage)
+        rim.stop()
+        var refreshing = demo
+        refreshing.refreshing = true
+        motion.receive(refreshing, alert: false)
+        refreshing.refreshing = false
+        motion.receive(refreshing, alert: false)
+        guard rim.active, rim.state == .done else { throw fail }
+        motion.collapse()
+        motion.receive(demo, alert: false)
+        guard rim.active, rim.mode == .collapse, rim.state == .done else { throw fail }
+        rim.stop()
+        guard !rim.active, rim.state == motion.foregroundVisualState else { throw fail }
+        motion.open(.start)
+        motion.rimMotionAllowed = false
+        motion.open(.usage)
+        guard !rim.active, rim.state == .done else { throw fail }
+        motion.rimMotionAllowed = true
+        motion.open(.start)
+        motion.panelAsleep = true
+        guard !rim.active else { throw fail }
         let check = HubState(muted: true)
         check.receive(demo, alert: false)
         check.preferList(question.agent)
@@ -21,6 +59,13 @@ enum IslandChecks {
         var labelled = demo
         labelled.notifications?.showUsage = true
         let shown = StripMetrics(labelled)
+        var many = labelled
+        let extra = ["Cursor", "OpenCode", "Cursor", "Gemini CLI"].map { AgentInfo(agent: $0, quota: 66) }
+        many.providers = labelled.agents + extra
+        let crowded = StripMetrics(many)
+        guard crowded.agents.count == 6, Set(crowded.agents.map(\.agent)).count == 6,
+              crowded.width <= 478, many.visibleAgents.count == 7,
+              crowded.agents.contains(where: { $0.agent == question.agent }) else { throw fail }
         var disabled = labelled
         disabled.notifications?.island = false
         let classic = StripMetrics(disabled)
@@ -94,6 +139,10 @@ enum IslandChecks {
         pet.receive(sample, alert: true)
         guard pet.unread == [done.key], pet.strip.activity == nil,
               let activity = IslandActivity(sample) else { throw fail }
+        pet.preferList(done.agent)
+        guard pet.filter == 1, pet.listRows.contains(where: { $0.key == done.key }),
+              pet.visualState(for: done) == .unread,
+              pet.sections(for: pet.listRows).flatMap(\.rows).map(\.key) == [done.key] else { throw fail }
         pet.open(.start)
         pet.prompts[pet.selectedAgent] = "草稿"
         pet.openCompanion(activity)
@@ -104,6 +153,9 @@ enum IslandChecks {
         pet.openCompanion(activity)
         guard pet.page == .detail(running.key), pet.prompt == "草稿" else { throw fail }
         pet.collapse()
+        pet.markViewed(done.key)
+        guard pet.visualState(for: done) == .done, !pet.needsAttention(done),
+              pet.unread.isEmpty else { throw fail }
         probe.receive(demo, alert: false)
         var updates = 0
         probe.layout = { updates += 1 }

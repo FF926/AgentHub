@@ -409,7 +409,7 @@ fn label(name: &str) -> String {
 }
 fn card(f: &mut Frame, a: Area, selected: bool) {
     if selected {
-        f.card(a, 10, 0x0e1c2b | RESOLVED, SKY);
+        f.card(a, 10, SKY_BG, SKY);
     } else {
         f.card(a, 10, CARD_HI, BORDER_1);
     }
@@ -472,7 +472,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             return draft.paint(f);
         }
         let (name, path) = playback::selection();
-        f.text(Area(190, 54, 96, 30), "选择宠物", -15, WHITE);
+        f.text(Area(190, 54, 96, 30), "已安装皮肤", -14, WHITE);
         let selected_name = if has_sheet() {
             let source = state
                 .pets
@@ -532,6 +532,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
                 Some(px) if !px.is_empty() => {
                     f.ops.push(Op::Sprite(Area(x + 31, 98, 42, 42), px.clone()))
                 }
+                None if i == 0 => f.sprite(Area(x + 31, 98, 42, 42), 0, 0),
                 Some(_) => f.center(Area(x, 98, 104, 40), "图集无效", 12, RED),
                 None => f.center(Area(x, 98, 104, 40), "…", 14, FAINT),
             }
@@ -549,10 +550,15 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             );
             f.hit(a, cmd(slot));
         }
+        if state.pets.is_empty() && state.listing.is_none() {
+            f.card(Area(310, 97, 323, 76), 10, TRACK, BORDER_1);
+            f.text(Area(327, 107, 284, 25), "添加更多皮肤", -14, WHITE);
+            f.text(Area(327, 134, 292, 24), "从社区图库安装，也可以用自己的图集创建。", 12, FAINT);
+        }
         f.button(
             Area(199, 180, 94, 27),
-            "浏览宠物…",
-            WHITE,
+            "社区图库",
+            SKY,
             BTN,
             Cmd::Preference("gallery", 0),
         );
@@ -560,74 +566,10 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         f.button(Area(401, 180, 68, 27), "刷新", FAINT, BTN, cmd(32));
         f.button(
             Area(476, 180, 157, 27),
-            "导入、导出与动效  ›",
+            "动作与功耗  ›",
             FAINT,
             BTN,
             cmd(36),
-        );
-        f.text(Area(190, 216, 100, 26), "状态动作", -15, WHITE);
-        f.text(
-            Area(286, 216, 356, 26),
-            "先选择状态，再点击动作。悬停可预览。",
-            12,
-            FAINT,
-        );
-        f.card(Area(190, 243, 452, 221), 13, TILE, BORDER_1);
-        f.card(Area(199, 248, 434, 75), 9, TRACK, BORDER_1);
-        for (slot, i) in PREVIEW_ORDER.into_iter().enumerate() {
-            let a = Area(
-                201 + (slot % 5) as i32 * 86,
-                250 + (slot / 5) as i32 * 24,
-                86,
-                23,
-            );
-            let selected = state.mood == i;
-            if selected {
-                f.fill(a, 7, PRIMARY);
-            }
-            f.center(
-                a,
-                MOODS[i],
-                if selected { -13 } else { 13 },
-                if selected { ON_PRIMARY } else { FAINT },
-            );
-            f.hit(a, cmd(i + SELECT_MOOD));
-        }
-        for (slot, row) in (0..9).filter(|&r| playback::frame_count(r) > 0).enumerate() {
-            let x = 199 + (slot % 5) as i32 * 88;
-            let y = 329 + (slot / 5) as i32 * 66;
-            let selected = !playback::native_sleep(state.mood) && playback::clip(state.mood) == row;
-            let a = Area(x, y, 82, 61);
-            card(f, a, selected);
-            let hover_period = if state.mood == 5 { 500 } else { 125 };
-            let frame = state
-                .hover
-                .filter(|h| animate && h.0 == row)
-                .map_or(0, |h| {
-                    (h.1.elapsed().as_millis() / hover_period % playback::frame_count(row) as u128)
-                        as u8
-                        + 1
-                });
-            f.clip(Area(x + 21, y + 1, 40, 40), row, frame);
-            f.center(
-                Area(x, y + 40, 82, 19),
-                playback::SHEET_ACTIONS[row],
-                12,
-                if selected { WHITE } else { FAINT },
-            );
-            f.hit(a, cmd(20 + row));
-        }
-        f.button(Area(551, 409, 82, 32), "还原动作", SKY, BTN, cmd(29));
-        f.button(
-            Area(190, 481, 100, 34),
-            if state.preview.is_some() && !state.single {
-                "停止预览"
-            } else {
-                "全部预览"
-            },
-            ON_PRIMARY,
-            PRIMARY,
-            cmd(30),
         );
         let elapsed = state.preview.map(|t| t.elapsed().as_millis());
         let mood = elapsed
@@ -641,7 +583,16 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         } else {
             0
         };
-        let preview_area = Area(303, 467, 60, 60);
+
+        // Local playback never changes a real session. The stage tint follows
+        // the currently previewed state even while the editor stays selected.
+        let tint = playback::tint(mood);
+        f.card(Area(190, 228, 145, 276), 14, TILE, BORDER_1);
+        playback::badge(f, 209, 243, mood);
+        f.text(Area(234, 239, 96, 25), MOODS[mood], -14, mix(tint, WHITE, 0.2));
+        f.fill(Area(204, 272, 117, 117), 58, mix(TILE, tint, 0.09));
+        f.fill(Area(216, 284, 93, 93), 46, mix(TILE, tint, 0.075));
+        let preview_area = Area(208, 276, 109, 109);
         let action = if playback::native_sleep(mood) {
             f.sprite(preview_area, 6, 0);
             "默认睡姿"
@@ -649,33 +600,70 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             f.clip(preview_area, row, frame);
             playback::SHEET_ACTIONS[row]
         };
-        if !state.note.is_empty() && elapsed.is_none() {
-            f.text(
-                Area(375, 470, 267, 24),
-                state.note.clone(),
-                12,
-                if state.failed { RED } else { FAINT },
-            );
-        } else {
-            playback::badge(f, 375, 473, mood);
-            let suffix = if elapsed.is_some() {
-                "  ·  本地预览"
-            } else {
-                ""
-            };
-            f.text(
-                Area(400, 470, 242, 24),
-                format!("{}  ·  {}{}", MOODS[mood], action, suffix),
-                13,
-                WHITE,
-            );
-        }
+        f.center(
+            Area(196, 390, 133, 26),
+            if elapsed.is_some() { format!("预览 · {action}") } else { action.into() },
+            12,
+            FAINT,
+        );
         let direct = if state.single && state.preview.is_some() {
-            "停止播放".to_string()
+            "停止播放".to_owned()
         } else {
             format!("播放{}", MOODS[state.mood])
         };
-        f.button(Area(375, 498, 100, 28), direct, SKY, TILE, cmd(37));
+        f.button(Area(201, 421, 123, 31), direct, ON_PRIMARY, PRIMARY, cmd(37));
+        f.button(
+            Area(201, 460, 123, 31),
+            if state.preview.is_some() && !state.single { "停止预览" } else { "全部预览" },
+            SKY,
+            BTN,
+            cmd(30),
+        );
+
+        f.card(Area(345, 228, 297, 276), 14, TILE, BORDER_1);
+        f.text(Area(358, 234, 180, 24), "任务状态", -13, WHITE);
+        f.text(Area(534, 234, 100, 24), "选择后预览", 12, MUTED);
+        f.card(Area(353, 262, 281, 86), 9, TRACK, BORDER_1);
+        for (slot, i) in PREVIEW_ORDER.into_iter().enumerate() {
+            let a = Area(356 + (slot % 5) as i32 * 55, 265 + (slot / 5) as i32 * 27, 54, 26);
+            let selected = state.mood == i;
+            if selected {
+                let tint = playback::tint(i);
+                f.card(a, 7, mix(TRACK, tint, 0.25), mix(TRACK, tint, 0.46));
+            }
+            f.center(a, MOODS[i], if selected { -12 } else { 12 }, if selected { WHITE } else { FAINT });
+            f.hit(a, cmd(i + SELECT_MOOD));
+        }
+        f.text(Area(358, 350, 114, 26), "动作绑定", -13, WHITE);
+        f.text(Area(511, 350, 124, 26), "点击动作即保存", 12, MUTED);
+        for (slot, row) in (0..9).filter(|&r| playback::frame_count(r) > 0).enumerate() {
+            let x = 354 + (slot % 5) as i32 * 56;
+            let y = 378 + (slot / 5) as i32 * 59;
+            let selected = !playback::native_sleep(state.mood) && playback::clip(state.mood) == row;
+            let a = Area(x, y, 53, 55);
+            card(f, a, selected);
+            let hover_period = if state.mood == 5 { 500 } else { 125 };
+            let frame = state.hover.filter(|h| animate && h.0 == row).map_or(0, |h| {
+                (h.1.elapsed().as_millis() / hover_period % playback::frame_count(row) as u128) as u8 + 1
+            });
+            f.clip(Area(x + 10, y + 2, 33, 33), row, frame);
+            f.center(
+                Area(x, y + 34, 53, 19),
+                playback::SHEET_ACTIONS[row],
+                12,
+                if selected { WHITE } else { FAINT },
+            );
+            f.hit(a, cmd(20 + row));
+        }
+        f.button(Area(578, 437, 53, 55), "还原", SKY, BTN, cmd(29));
+        let note = if !state.note.is_empty() {
+            state.note.as_str()
+        } else if animate {
+            "悬停查看动作。预览仅在此窗口播放，不影响当前任务。"
+        } else {
+            "已减少动态效果，预览仅显示各状态的静态画面。"
+        };
+        f.text(Area(192, 508, 450, 24), note, 12, if state.failed { RED } else { FAINT });
     });
 }
 

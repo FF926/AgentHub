@@ -5,8 +5,8 @@ use super::*;
 
 pub(super) const LOST_CAPTURE: u32 = WM_APP + 120;
 const INHERIT: u8 = u8::MAX;
-pub(super) const DEFAULTS: [u8; 12] = [
-    100, 100, 100, 28, 100, 50, 1, 1, INHERIT, INHERIT, INHERIT, INHERIT,
+pub(super) const DEFAULTS: [u8; 14] = [
+    100, 100, 100, 28, 100, 50, 1, 1, INHERIT, INHERIT, INHERIT, INHERIT, 100, 130,
 ];
 
 // Values are integer percentages, tenths of a second for the breathing cycle,
@@ -23,6 +23,8 @@ pub(super) enum Slider {
     Leave,
     Dismiss,
     Halo,
+    SilkWidth,
+    SilkIntensity,
     Channel(usize, u32),
 }
 
@@ -33,10 +35,10 @@ impl Slider {
         (Self::Cycle, "呼吸周期"),
     ];
     pub(super) const POPUP: [(Self, &'static str); 6] = [
-        (Self::Scale, "弹窗大小"),
+        (Self::Scale, "悬浮窗大小"),
         (Self::Panel, "弹窗不透明度"),
         (Self::Glass, "毛玻璃强度"),
-        (Self::Enter, "悬停展开"),
+        (Self::Enter, "悬停预览"),
         (Self::Leave, "移出收起"),
         (Self::Dismiss, "完成后收起"),
     ];
@@ -53,6 +55,8 @@ impl Slider {
             Self::Leave => 9,
             Self::Dismiss => 10,
             Self::Halo => 11,
+            Self::SilkWidth => 12,
+            Self::SilkIntensity => 13,
             Self::Channel(..) => unreachable!(),
         }
     }
@@ -67,6 +71,8 @@ impl Slider {
             Self::Leave => (15, 150),
             Self::Dismiss => (0, 10),
             Self::Halo => (4, 13),
+            Self::SilkWidth => (60, 160),
+            Self::SilkIntensity => (50, 160),
             Self::Channel(..) => (0, 255),
         }
     }
@@ -77,6 +83,7 @@ impl Slider {
             Self::Dismiss if value == 0 => "手动".into(),
             Self::Dismiss => format!("{value} 秒"),
             Self::Halo => format!("{value} px"),
+            Self::SilkWidth => format!("{:.2}×", f32::from(value) / 100.0),
             Self::Channel(..) => value.to_string(),
             Self::Glass | Self::Intensity if value == 0 => "关闭".into(),
             _ => format!("{value}%"),
@@ -91,7 +98,7 @@ impl Slider {
             // Continue tracking pre-slider bridge options until the user
             // adjusts that specific control. Other settings stay untouched.
             match self {
-                Self::Enter => [7, 22, 45, 80][app.option("enter").min(3)],
+                Self::Enter => [12, 22, 45, 80][app.option("enter").min(3)],
                 Self::Leave => [15, 38, 80, 150][app.option("leave").min(3)],
                 Self::Dismiss => [0, 3, 6, 10][app.option("dismiss").min(3)],
                 Self::Halo => [4, 8, 13][app.option("breath_size").min(2)],
@@ -158,17 +165,21 @@ impl Slider {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<[u8; 12]> {
-    if let Ok(values) = <[u8; 12]>::try_from(bytes) {
+pub(super) fn decode(bytes: &[u8]) -> Option<[u8; 14]> {
+    if matches!(bytes.len(), 12 | 14) {
+        let mut values = DEFAULTS;
+        values[..bytes.len()].copy_from_slice(bytes);
         let valid = |s: Slider| {
             let (lo, hi) = s.range();
             let value = values[s.slot()];
-            (lo..=hi).contains(&value) || (s.slot() >= 8 && value == INHERIT)
+            (lo..=hi).contains(&value) || ((8..=11).contains(&s.slot()) && value == INHERIT)
         };
         return (values[6] <= 1
-            && values[7] <= 1
+            && values[7] <= 2
             && Slider::STRIP.iter().chain(Slider::POPUP.iter()).all(|(s, _)| valid(*s))
-            && valid(Slider::Halo))
+            && valid(Slider::Halo)
+            && valid(Slider::SilkWidth)
+            && valid(Slider::SilkIntensity))
         .then_some(values);
     }
     if !matches!(bytes.len(), 4 | 6 | 7 | 8) || bytes.iter().any(|n| *n > 4) {
@@ -248,14 +259,15 @@ impl App {
         // Reset just the visible group. Do not restore the legacy preset
         // sentinel, since that may refer to a non-default choice.
         let slots: &[(usize, u8)] = match self.prefs.tab {
-            1 => &[(0, 100), (2, 100), (3, 28), (11, 8)],
-            2 => &[(1, 100), (4, 100), (5, 50), (8, 7), (9, 15), (10, 0)],
+            1 => &[(12, DEFAULTS[12]), (13, DEFAULTS[13])],
+            2 => &[(4, 100), (8, 12), (9, 15), (10, 0)],
             _ => return,
         };
         for &(slot, value) in slots {
-            if slot != 5 { self.prefs.values[slot] = value; }
+            self.prefs.values[slot] = value;
         }
         if self.prefs.tab == 2 { self.dismiss_at = None; }
+        if self.prefs.tab == 1 { self.play_silk(true); }
         self.apply_sliders(true);
     }
 
@@ -277,6 +289,13 @@ impl App {
     // Mouse capture can be lost without a commit. Read the drag each time
     // so release, Escape and capture loss all restore the saved material.
     unsafe fn preview_slider(&mut self, control: Slider, settings: bool) {
+        if matches!(control, Slider::SilkWidth | Slider::SilkIntensity) {
+            preferences::preview_silk(Slider::SilkWidth.preview(self), Slider::SilkIntensity.preview(self));
+            if settings && self.prefs.drag.is_some() {
+                self.play_silk(false);
+            }
+            invalidate(self.hwnd);
+        }
         let material = matches!(control, Slider::Glass | Slider::Panel | Slider::Strip);
         if control == Slider::Glass {
             preferences::preview_glass(control.preview(self));
@@ -303,6 +322,9 @@ impl App {
             return;
         }
         self.prefs.values[s.slot()] = value;
+        if matches!(s, Slider::SilkWidth | Slider::SilkIntensity) {
+            self.play_silk(true);
+        }
         if s == Slider::Dismiss {
             self.dismiss_at = None;
         }
@@ -401,10 +423,20 @@ mod tests {
         assert_eq!(decode(&[4, 4, 4, 1, 2, 2, 1, 1]), Some(DEFAULTS));
         assert_eq!(
             decode(&[0, 1, 3, 4, 1, 3, 0, 0]),
-            Some([40, 55, 75, 60, 95, 75, 0, 0, 255, 255, 255, 255])
+            Some([40, 55, 75, 60, 95, 75, 0, 0, 255, 255, 255, 255, 100, 130])
         );
         assert_eq!(decode(&[1, 0, 2, 1]).unwrap()[4], 100);
         assert_eq!(decode(&DEFAULTS), Some(DEFAULTS));
+        assert_eq!(decode(&DEFAULTS[..12]), Some(DEFAULTS));
+        let mut custom = DEFAULTS;
+        custom[7] = 2;
+        custom[12..].copy_from_slice(&[85, 112]);
+        assert_eq!(decode(&custom), Some(custom));
+        for (slot, value) in [(7, 3), (12, 59), (12, 255), (13, 49), (13, 161)] {
+            let mut corrupt = custom;
+            corrupt[slot] = value;
+            assert_eq!(decode(&corrupt), None);
+        }
         let mut invalid = DEFAULTS;
         invalid[3] = 0;
         assert_eq!(decode(&invalid), None);
@@ -419,6 +451,8 @@ mod tests {
                 Slider::Cycle,
                 Slider::Glass,
                 Slider::Leave,
+                Slider::SilkWidth,
+                Slider::SilkIntensity,
                 Slider::Channel(0, 16),
             ] {
                 let (lo, hi) = s.range();

@@ -23,23 +23,31 @@ pub(crate) const MOODS: [&str; 15] = [
     "已暂停",
     "已取消",
 ];
+const RUNNING: u32 = attention::AgentState::Running.palette().hex | RESOLVED;
+const ANSWER: u32 = attention::AgentState::Dialogue.palette().hex | RESOLVED;
+const APPROVAL: u32 = attention::AgentState::Pending.palette().hex | RESOLVED;
+const DONE: u32 = attention::AgentState::Done.palette().hex | RESOLVED;
+const ERROR: u32 = attention::AgentState::Error.palette().hex | RESOLVED;
 const BADGES: [(&str, u32); MOODS.len()] = [
     ("○", FAINT),
-    ("▶", SKY),
-    ("?", SKY),
-    ("✓", MINT),
-    ("★", MINT),
+    ("▶", RUNNING),
+    ("?", ANSWER),
+    ("✓", DONE),
+    ("★", DONE),
     ("Z", FAINT),
     ("↑", AMBER),
-    ("…", SKY),
-    ("≡", SKY),
-    ("✎", SKY),
-    (">_", SKY),
-    ("!", AMBER),
-    ("×", RED),
+    ("…", RUNNING),
+    ("≡", RUNNING),
+    ("✎", RUNNING),
+    (">_", RUNNING),
+    ("!", APPROVAL),
+    ("×", ERROR),
     ("Ⅱ", AMBER),
     ("■", FAINT),
 ];
+pub(super) fn tint(state: usize) -> u32 {
+    BADGES[state].1
+}
 pub(crate) fn badge(f: &mut Frame, x: i32, y: i32, state: usize) {
     let (mark, tint) = BADGES[state];
     let dot = Area(x, y, 18, 18);

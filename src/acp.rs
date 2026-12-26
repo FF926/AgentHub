@@ -287,6 +287,7 @@ fn permission_card(tool: &Value) -> Option<Value> {
         _ => "工具调用",
     };
     Some(json!({"status":"approval","summary":title,"detail":detail,
+        "highRisk":bridge::explicit_high_risk(tool),
         "approvalTarget":crate::claude::approval_target(operation, object)}))
 }
 

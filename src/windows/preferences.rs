@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[link(name = "dwmapi", kind = "raw-dylib")]
 extern "system" {
@@ -14,6 +15,45 @@ thread_local! {
     static SCALE: Cell<i32> = const { Cell::new(96) };
     pub(super) static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
     static GLASS: Cell<u8> = const { Cell::new(0) };
+    static SILK: Cell<(u8, u8)> = const { Cell::new((100, 130)) };
+    static SILK_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+const SILK_TIMER: usize = 0x5145;
+pub(super) const SILK_CARD: Area = Area(190, 186, 452, 78);
+pub(super) const SILK_SAMPLES: [(attention::AgentState, &str); 6] = [
+    (attention::AgentState::Running, "运行中"),
+    (attention::AgentState::Unread, "未读回复"),
+    (attention::AgentState::Dialogue, "待回答"),
+    (attention::AgentState::Pending, "待审批"),
+    (attention::AgentState::HighRisk, "高危审批"),
+    (attention::AgentState::Done, "已完成"),
+];
+
+fn silk_progress(start: Instant, now: Instant) -> Option<f32> {
+    let progress = now.saturating_duration_since(start).as_secs_f32() * attention::FLOW_SPEED_EXPAND;
+    (progress < 0.94).then_some(progress)
+}
+
+unsafe fn stop_silk(hwnd: HWND) {
+    if SILK_STARTED.take().is_some() {
+        KillTimer(hwnd, SILK_TIMER);
+        CONTENT.with(|v| {
+            if let Ok(mut f) = v.try_borrow_mut() {
+                f.silk_preview = None;
+            }
+        });
+    }
+}
+
+pub(super) fn silk_width() -> f32 {
+    f32::from(SILK.get().0) / 100.0
+}
+pub(super) fn silk_intensity() -> f32 {
+    f32::from(SILK.get().1) / 100.0
+}
+pub(super) fn preview_silk(width: u8, intensity: u8) {
+    SILK.set((width, intensity));
 }
 
 pub(super) fn glass_strength() -> u8 {
@@ -26,10 +66,11 @@ pub(super) fn preview_glass(_value: u8) {
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
-    pub values: [u8; 12],
+    pub values: [u8; 14],
     pub drag: Option<sliders::Drag>,
     pub color_editor: Option<usize>,
     pub smoke: bool,
+    silk_state: attention::AgentState,
     pressed: Option<Cmd>,
 }
 
@@ -103,6 +144,7 @@ unsafe extern "system" fn settings_proc(
             0
         }
         WM_DESTROY => {
+            stop_silk(hwnd);
             glass::settings_material(hwnd, false, 255);
             close_pets(hwnd);
             0
@@ -151,7 +193,14 @@ unsafe extern "system" fn settings_proc(
             ShowWindow(hwnd, SW_HIDE);
             0
         }
+        WM_SHOWWINDOW if w == 0 => {
+            stop_silk(hwnd);
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_SIZE => {
+            if w == SIZE_MINIMIZED as usize {
+                stop_silk(hwnd);
+            }
             pet_timer(hwnd);
             DefWindowProcW(hwnd, msg, w, l)
         }
@@ -170,11 +219,10 @@ impl Preferences {
         } else {
             path()
                 .and_then(|p| {
-                    std::fs::read(p.with_file_name("appearance-v2"))
-                        .ok()
-                        .and_then(|bytes| sliders::decode(&bytes))
-                        .or_else(|| {
-                            std::fs::read(p)
+                    ["appearance-v3", "appearance-v2", "appearance-v1"]
+                        .into_iter()
+                        .find_map(|version| {
+                            std::fs::read(p.with_file_name(version))
                                 .ok()
                                 .and_then(|bytes| sliders::decode(&bytes))
                         })
@@ -186,6 +234,7 @@ impl Preferences {
         values[0] = 100;
         values[1] = 100;
         values[5] = 0;
+        preview_silk(values[12], values[13]);
         GLASS.set(0);
         draw::CUSTOM.set([None; 3]);
         Self {
@@ -193,6 +242,7 @@ impl Preferences {
             tab: 0,
             values,
             smoke,
+            silk_state: attention::AgentState::Running,
             pressed: None,
             drag: None,
             color_editor: None,
@@ -200,19 +250,110 @@ impl Preferences {
     }
 
     pub(super) fn save_values(&self) -> std::io::Result<()> {
+        preview_silk(self.values[12], self.values[13]);
         GLASS.set(0);
         if self.smoke {
             return Ok(());
         }
         let p = path()
             .ok_or_else(|| std::io::Error::other("无本地配置目录"))?
-            .with_file_name("appearance-v2");
+            .with_file_name("appearance-v3");
         std::fs::create_dir_all(p.parent().unwrap())?;
         std::fs::write(p, self.values)
     }
 }
 
 impl App {
+    unsafe fn can_preview_silk(&self) -> bool {
+        let hwnd = self.prefs.hwnd;
+        self.prefs.tab == 1 && self.hud_motion_enabled() && !hwnd.is_null()
+            && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0
+    }
+
+    // Keep the previous selection when adjusting either slider. Repeating
+    // pointer moves must not restart the fade-in before it becomes visible.
+    pub(super) unsafe fn play_silk(&self, restart: bool) {
+        if !self.can_preview_silk() {
+            return;
+        }
+        if SILK_STARTED.get().is_none() {
+            if SetTimer(self.prefs.hwnd, SILK_TIMER, 16, None) == 0 {
+                return;
+            }
+        } else if !restart {
+            return;
+        }
+        SILK_STARTED.set(Some(Instant::now()));
+    }
+
+    pub(super) fn silk_frame(&self, now: Instant) -> Option<(Area, attention::RimFlowFrame)> {
+        if self.prefs.tab != 1 || !self.hud_motion_enabled() {
+            return None;
+        }
+        let progress = silk_progress(SILK_STARTED.get()?, now)?;
+        attention::preview_rim(self.prefs.silk_state, progress, silk_intensity(), silk_width())
+            .map(|flow| (SILK_CARD, flow))
+    }
+
+    unsafe fn silk_tick(&self) {
+        let Some(start) = SILK_STARTED.get() else { return };
+        let hwnd = self.prefs.hwnd;
+        let now = Instant::now();
+        if !self.can_preview_silk() || silk_progress(start, now).is_none() {
+            stop_silk(hwnd);
+        } else {
+            CONTENT.with(|v| v.borrow_mut().silk_preview = self.silk_frame(now));
+        }
+        if self.prefs.tab == 1 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+            // Only the sample border moves. No settings layout, host refresh
+            // or bridge request is needed on these frames.
+            let Area(x, y, w, h) = SILK_CARD;
+            let dirty = Area(x - 12, y - 12, w + 24, h + 24).scaled(SCALE.get());
+            InvalidateRect(hwnd, &dirty, 0);
+        }
+    }
+
+    // Probe the real settings layout without opening a window, registering
+    // a timer or saving a preference in the user's profile.
+    pub(super) unsafe fn smoke_silk_settings(&mut self) -> bool {
+        if !self.prefs.smoke || !self.prefs.hwnd.is_null() {
+            return false;
+        }
+        let saved = (self.prefs.tab, self.prefs.values[7], self.prefs.silk_state,
+            self.motion.system_reduced, self.motion.system_eco);
+        self.prefs.tab = 1;
+        self.motion.system_reduced = true;
+        self.motion.system_eco = false;
+        let mut ok = true;
+        for (mode, eco, enabled) in [(0, false, false), (1, false, false),
+            (2, true, false), (2, false, true)] {
+            self.prefs.values[7] = mode;
+            self.motion.system_eco = eco;
+            let frame = self.preferences_frame(144);
+            let count = |name| frame.hits.iter().filter(|(_, cmd)|
+                matches!(cmd, Cmd::Preference(key, _) if *key == name)).count();
+            ok &= self.hud_motion_enabled() == enabled && frame.silk_preview.is_none()
+                && count("hud-motion") == 3
+                && count("silk-preview") == if enabled { SILK_SAMPLES.len() } else { 0 };
+            if eco {
+                ok &= frame.smoke_named(self.hwnd, "agenthub-motion-paused.bmp");
+            }
+        }
+        let now = Instant::now();
+        self.prefs.silk_state = attention::AgentState::Unread;
+        SILK_STARTED.set(Some(now - std::time::Duration::from_millis(300)));
+        let frame = self.preferences_frame(144);
+        ok &= frame.silk_preview.is_some_and(|(area, rim)| {
+            area == SILK_CARD && rim.mode == attention::FlowMode::Expand
+                && rim.aura_rgb == attention::AgentState::Unread.palette().hex
+        }) && frame.smoke_named(self.hwnd, "agenthub-motion-preview.bmp");
+        ok &= self.silk_frame(now + std::time::Duration::from_secs(1)).is_none();
+        SILK_STARTED.set(None);
+        (self.prefs.tab, self.prefs.values[7], self.prefs.silk_state,
+            self.motion.system_reduced, self.motion.system_eco) = saved;
+        ok
+    }
+
     pub(super) unsafe fn show_settings(&mut self) {
         self.fold();
         self.refresh();
@@ -286,6 +427,9 @@ impl App {
 
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd = self.prefs.hwnd;
+        if SILK_STARTED.get().is_some() && !self.can_preview_silk() {
+            stop_silk(hwnd);
+        }
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
             return;
         }
@@ -328,6 +472,10 @@ impl App {
     }
 
     pub(super) unsafe fn preferences_message(&mut self, m: &MSG) -> bool {
+        if m.message == WM_TIMER && m.wParam == SILK_TIMER {
+            self.silk_tick();
+            return true;
+        }
         if (matches!(self.prefs.tab, 1 | 2) || self.prefs.drag.is_some())
             && self.slider_message(m, true)
         {
@@ -362,7 +510,7 @@ impl App {
             match m.message {
                 gallery::search::EDIT_CHANGED => gallery::search::filter(),
                 WM_MOUSEWHEEL => {
-                    let smooth = self.prefs.values[7] != 0 && self.mode() == kinetics::Mode::Auto;
+                    let smooth = self.hud_motion_enabled();
                     gallery::wheel((m.wParam >> 16) as i16, smooth);
                 }
                 WM_KEYDOWN if m.wParam == VK_ESCAPE as usize => gallery::back(),
@@ -526,6 +674,20 @@ impl App {
                 }
             }
             Cmd::Preference("reset-sliders", _) => self.reset_sliders(),
+            Cmd::Preference("hud-motion", i) if i <= 2 => {
+                self.prefs.values[7] = i as u8;
+                if let Err(e) = self.prefs.save_values() {
+                    self.error = format!("无法保存动效设置 · {e}");
+                }
+                self.play_silk(true);
+                self.refresh();
+            }
+            Cmd::Preference("silk-preview", i) => {
+                if let Some(&(state, _)) = SILK_SAMPLES.get(i) {
+                    self.prefs.silk_state = state;
+                    self.play_silk(true);
+                }
+            }
             Cmd::Preference("appearance-local", i) => {
                 self.prefs.values[i / 5] = (i % 5) as u8;
                 if let Err(e) = self.prefs.save_values() {
@@ -561,6 +723,16 @@ impl App {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+    #[test]
+    fn sample_uses_hud_clock_and_stops_at_the_zero_alpha_tail() {
+        let start = Instant::now();
+        let at = |ms| silk_progress(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(at(0), Some(0.0));
+        assert_eq!(at(500), Some(attention::FLOW_SPEED_EXPAND * 0.5));
+        assert!(at(790).is_some());
+        assert!(at(800).is_none());
+    }
+
     #[test]
     fn the_title_drags_except_for_its_controls_at_each_scale() {
         for dpi in [72, 96, 120, 144, 192, 240] {

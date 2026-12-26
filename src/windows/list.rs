@@ -3,6 +3,31 @@
 use super::*;
 use std::time::Instant;
 
+/// A primary touch or left-button press starts as a tap. Once it pans,
+/// releasing over the original card or link must never activate it.
+pub(super) struct ListPan {
+    start: i32,
+    units: Option<i32>,
+}
+
+impl ListPan {
+    pub(super) fn new(y: i32) -> Self {
+        Self { start: y, units: None }
+    }
+
+    pub(super) fn update(&mut self, y: i32, dpi: i32) -> Option<i16> {
+        let distance = y - self.start;
+        if self.units.is_none() && distance.abs() < px(dpi, 5) {
+            return None;
+        }
+        // Convert the cumulative distance so small moves on a high-DPI
+        // screen do not get rounded away one event at a time.
+        let units = distance * 120 / px(dpi, TASK_ROW_HEIGHT).max(1);
+        let delta = units - self.units.replace(units).unwrap_or(0);
+        Some(delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+    }
+}
+
 impl App {
     pub(super) fn searching_tasks(&self) -> bool {
         self.page == Page::Tasks && self.task_query.is_some()
@@ -29,14 +54,16 @@ impl App {
     }
 
     pub(super) fn task_rows(&self) -> Vec<&Value> {
-        let mut rows = filtered(&self.snapshot, self.tab);
-        rows.retain(|r| task_matches(r, self.scope, self.task_query.as_deref()));
-        if !self.task_order.is_empty() {
-            rows.sort_by_key(|t| {
-                // New approvals still take precedence over stable peers.
-                (queue_key(t), self.task_order.get(s(t, "id")).copied().unwrap_or(usize::MAX))
-            });
-        }
+        let mut rows: Vec<_> = sessions(&self.snapshot).iter().filter(|r| {
+            if !visible_session(&self.snapshot, r) { return false; }
+            let visible = match self.tab {
+                1 => self.alerts.needs_attention(r),
+                2 => r["status"] == "running",
+                _ => true,
+            };
+            visible && task_matches(r, self.scope, self.task_query.as_deref())
+        }).collect();
+        self.alerts.arrange(&mut rows, self.grouping, &self.task_order);
         rows
     }
 
@@ -48,7 +75,7 @@ impl App {
                 .filter(|r| visible_session(&self.snapshot,r))
                 .filter(|r| task_matches(r, name, self.task_query.as_deref()))
         };
-        self.tab = if rows().any(pending) {
+        self.tab = if rows().any(|r| self.alerts.needs_attention(r)) {
             1
         } else if rows().any(|r| r["status"] == "running") {
             2
@@ -63,7 +90,7 @@ impl App {
         self.snapshot["pet"]["display"][key]
             .as_u64()
             .unwrap_or(match key {
-                "notch" | "dots" | "enter" | "leave" | "breath_size" | "breath_when" => 1,
+                "notch" | "dots" | "leave" | "breath_size" | "breath_when" => 1,
                 _ => 0,
             })
             .min(4) as usize
@@ -90,13 +117,33 @@ impl App {
     }
 
     pub(super) unsafe fn list_wheel(&mut self, delta: i16) {
-        if self.hidden
-            || !self.expanded
-            || self.page != Page::Tasks
-            || self.press.is_some()
-            || self.motion.panel.moving()
-            || delta == 0
-        {
+        if self.press.is_none() {
+            self.scroll_list(delta, self.hud_motion_enabled());
+        }
+    }
+
+    pub(super) unsafe fn list_key(&mut self, key: u16) -> bool {
+        if self.press.is_some() || self.hidden || !self.expanded || self.page != Page::Tasks {
+            return false;
+        }
+        let rows = match key {
+            VK_UP => 1,
+            VK_DOWN => -1,
+            VK_PRIOR => scroll::VISIBLE as i16,
+            VK_NEXT => -(scroll::VISIBLE as i16),
+            _ => return false,
+        };
+        self.pan_list(rows * 120);
+        true
+    }
+
+    pub(super) unsafe fn pan_list(&mut self, delta: i16) {
+        self.scroll_list(delta, false);
+    }
+
+    unsafe fn scroll_list(&mut self, delta: i16, smooth: bool) {
+        if self.hidden || !self.expanded || self.page != Page::Tasks
+            || self.motion.panel.moving() || delta == 0 {
             return;
         }
         if self.task_order.is_empty() {
@@ -104,12 +151,7 @@ impl App {
         }
         let before = (self.scroll.first(), self.scroll.shift());
         let was = self.scroll.moving();
-        self.scroll.wheel(
-            Instant::now(),
-            delta,
-            self.task_order.len(),
-            self.mode() == kinetics::Mode::Auto && self.prefs.values[7]!=0,
-        );
+        self.scroll.wheel(Instant::now(), delta, self.task_order.len(), smooth);
         if !was && self.scroll.moving() && SetTimer(self.hwnd, LIST_ANIM, 10, None) == 0 {
             self.scroll.finish();
         }
@@ -237,7 +279,7 @@ impl App {
 
     // No provider calls, fixture data is rendered directly into offscreen
     // frames. A header filter must stay reachable at fractional DPI even
-    // while the session footer owns notice or paging actions.
+    // while the session footer displays a notice.
     unsafe fn smoke_scoped_list(&mut self) -> bool {
         let snapshot = self.snapshot.clone();
         let (scope, tab, dock) = (self.scope, self.tab, self.dock);
@@ -266,6 +308,7 @@ impl App {
                 for command in [
                     Cmd::Tab(0), Cmd::Tab(1), Cmd::Tab(2), Cmd::AllAgents, Cmd::TaskSearch, Cmd::New,
                     Cmd::Pin, Cmd::Fold, Cmd::Usage, Cmd::Settings,
+                    Cmd::Group(GroupMode::Agent), Cmd::Group(GroupMode::Status),
                     Cmd::Open(target(&row)), Cmd::Jump(native_link(&row).unwrap()),
                 ] {
                     passed &= f.hits.iter().any(|(area, c)| {
@@ -298,14 +341,72 @@ impl App {
                 *cmd == Cmd::Open(target(&row))
                     && matched.strip.contains(area.0 + area.2 / 2, area.1 + area.3 / 2)
             });
-        self.task_query = None;
         self.dock = Dock::Free;
+        self.sync_slots();
+        let mut search = self.layout(192);
+        if let Some(input) = search.input {
+            // Offscreen UI fixtures have no native edit child.
+            search.text(input, "组件库", 14, WHITE);
+        }
+        search.hover = search.hits.iter().position(|(_, cmd)| *cmd == Cmd::Tab(1));
+        passed &= search.smoke_named(self.hwnd, "agenthub-search.bmp");
+        self.task_query = None;
         self.scope = Some("Codex");
+        self.sync_slots();
         passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-scoped.bmp");
         self.scope = None;
         passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-sessions.bmp");
         passed &= self.smoke_list_pointer(&row, &second);
+        let alerts = std::mem::take(&mut self.alerts);
+        let grouping = self.grouping;
+        self.tab = 0;
+        #[cfg(debug_assertions)]
+        if let Some(dir) = std::env::var_os("AGENTHUB_MOTION_PREVIEW").filter(|s| !s.is_empty()) {
+            if let Err(err) = draw::motion_preview::export(self, std::path::Path::new(&dir)) {
+                eprintln!("AgentHub motion preview: {err}");
+                passed = false;
+            }
+        }
+        self.grouping = GroupMode::Status;
+        self.snapshot = json!({
+            "watching":true, "alertSeq":0,
+            "sessions":[
+                {"id":"allow","agent":"Claude Code","project":"桌面客户端","status":"approval",
+                 "highRisk":true,"title":"清理旧版构建目录","summary":"需要确认删除范围后才能继续。","updated":now},
+                {"id":"report","agent":"Codex","project":"组件库","status":"done",
+                 "title":"检查深色模式下的对比度","summary":"已整理 3 处需要调整的文字颜色。","updated":now-60},
+                second,
+                {"id":"release","agent":"ZCode","project":"桌面客户端","status":"done",
+                 "title":"准备更新说明","summary":"已列出本次界面与交互变更。","updated":now-240},
+                {"id":"spec","agent":"Gemini CLI","status":"done","title":"核对设计规范","updated":now-300},
+                {"id":"tests","agent":"OpenCode","status":"done","title":"运行回归测试","updated":now-360}
+            ]
+        });
+        self.alerts.observe(&self.snapshot, true);
+        self.snapshot["alertSeq"] = json!(1);
+        self.snapshot["alerts"] = json!([{"id":"report","seq":1,"kind":"done"}]);
+        self.alerts.observe(&self.snapshot, true);
+        self.sync_slots();
+        passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-grouped.bmp");
+        self.tab = 1;
+        passed &= self.task_rows().len() == 2;
+        for dpi in [96, 120, 144, 192] {
+            let f = self.layout(dpi);
+            let mut meters = 0;
+            for &(a, ref cmd) in &f.hits {
+                if matches!(cmd, Cmd::Meter(_)) {
+                    meters += 1;
+                    passed &= a.0 >= f.strip.0 && a.0 + a.2 <= f.strip.0 + f.strip.2
+                        && f.at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
+                            .is_some_and(|i| &f.hits[i].1 == cmd);
+                }
+            }
+            passed &= meters == 6;
+        }
+        self.alerts = alerts;
+        self.grouping = grouping;
         self.snapshot = snapshot;
+        self.sync_slots();
         (self.scope, self.tab, self.dock) = (scope, tab, dock);
         passed
     }
@@ -384,11 +485,69 @@ impl App {
         {
             return smoke_failure();
         }
+        for (key, expected) in [
+            (VK_NEXT, "scroll-5"), (VK_PRIOR, "scroll-1"), (VK_UP, "scroll-0"),
+            (VK_UP, "scroll-0"), (VK_DOWN, "scroll-1"), (VK_NEXT, "scroll-5"),
+            (VK_PRIOR, "scroll-1"), (VK_PRIOR, "scroll-0"),
+        ] {
+            if !self.handle(&MSG {
+                hwnd, message: WM_KEYDOWN, wParam: key as usize, ..Default::default()
+            }) || !clip(expected) || self.scroll.shift() != 0 || self.scroll.moving() {
+                return smoke_failure();
+            }
+        }
+        // When the sheet tracks the pointer the same card is under the
+        // pointer on release. A click-through would navigate to its detail.
+        let Some(rect) = VIEW.with(|view| {
+            let f = view.borrow();
+            f.hits.iter().rev().find_map(|(area, cmd)| {
+                matches!(cmd, Cmd::Open(k) if k.id == "scroll-2").then(|| area.scaled(f.dpi))
+            })
+        }) else { return smoke_failure() };
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let row = px(self.dpi, TASK_ROW_HEIGHT);
+        let mouse = |message, y: i32| MSG {
+            hwnd, message, lParam: (x | (y << 16)) as isize, ..Default::default()
+        };
+        self.handle(&mouse(WM_LBUTTONDOWN, y));
+        self.handle(&mouse(WM_MOUSEMOVE, y - row));
+        let dragged = GetCapture() == hwnd && clip("scroll-1");
+        self.handle(&mouse(WM_LBUTTONUP, y - row));
+        if !dragged || self.page != Page::Tasks || self.press.is_some() || GetCapture() == hwnd {
+            return smoke_failure();
+        }
+        self.handle(&mouse(WM_LBUTTONDOWN, y - row));
+        self.handle(&mouse(WM_LBUTTONUP, y));
+        if self.page != Page::Tasks || !clip("scroll-0") || self.scroll.shift() != 0 {
+            return smoke_failure();
+        }
         self.reset_list();
         self.snapshot = original;
         (self.motion.system_reduced, self.motion.system_eco) = policy;
         self.refresh();
-        eprintln!("AgentHub task list wheel, clipping, reordering, hit and edge checks passed");
+        eprintln!("AgentHub task list wheel, keys, drag, clipping, reordering, hit and edge checks passed");
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_pan_keeps_tap_slop_then_cancels_click_even_after_reversing() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let mut pan = ListPan::new(400);
+            let row = px(dpi, TASK_ROW_HEIGHT);
+            assert_eq!(pan.update(400 - px(dpi, 5) + 1, dpi), None);
+            let mut units = 0;
+            for offset in px(dpi, 5)..=row {
+                units += pan.update(400 - offset, dpi).unwrap();
+            }
+            assert_eq!(units, -120);
+            assert_eq!(pan.update(400, dpi), Some(120));
+            assert_eq!(pan.update(400, dpi), Some(0));
+        }
     }
 }

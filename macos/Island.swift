@@ -17,7 +17,7 @@ extension IslandActivity.Phase {
     var visualState: AgentVisualState {
         switch self {
         case .running: return .running
-        case .question: return .dialogue
+        case .question: return .question
         case .approval: return .pending
         case .done: return .done
         }
@@ -45,7 +45,7 @@ struct IslandChip: View {
     @State private var highlighted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var tint: Color { activity.phase.tint }
+    private var tint: Color { hub.activityState(activity).palette.color }
     private var caption: String {
         guard !vertical, activity.phase == .running,
               let row = hub.snapshot.find(activity.key), !row.updatePreview.isEmpty else { return activity.agent }
@@ -58,7 +58,7 @@ struct IslandChip: View {
     }
     private var hint: String {
         let step = activity.fraction.map { " · " + $0 } ?? ""
-        return activity.agent + " · " + activity.phase.label + step
+        return activity.agent + " · " + hub.activityState(activity).palette.label + step
     }
     private var symbol: some View {
         ZStack {
@@ -75,13 +75,13 @@ struct IslandChip: View {
     }
 
     var body: some View {
-        let active = !reduceMotion && !hub.muted && MotionPolicy.current(hub.snapshot.pet) == .normal
+        let active = !reduceMotion && hub.allowsRim
         return HStack(spacing: vertical ? 5 : 7) {
             symbol
             if !narrow {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 3) {
-                        Text(activity.phase.label).font(.system(size: 12, weight: .semibold))
+                        Text(hub.activityState(activity).palette.label).font(.system(size: 12, weight: .semibold))
                         if let fraction = activity.fraction, !vertical {
                             Text(fraction).font(.system(size: 10, weight: .medium)).monospacedDigit()
                         }

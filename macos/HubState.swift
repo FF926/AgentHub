@@ -124,7 +124,7 @@ enum Page: Equatable {
         case .list: return "会话"
         case .settings: return "悬浮窗设置"
         case .usage: return "用量概览"
-        case .start: return "新建会话"
+        case .start: return "新建任务"
         case .detail: return "会话详情"
         case .interaction: return "待处理"
         }
@@ -175,22 +175,56 @@ enum HUDAdjustment: String {
     func stateFor(_ agent: String) -> AgentVisualState { slotStates[agent] ?? .idle }
     func phaseStartFor(_ agent: String) -> TimeInterval { debouncer.phaseStart(of: agent) }
     func doneStartFor(_ agent: String) -> TimeInterval { debouncer.doneStart(of: agent) }
-    var foregroundVisualState: AgentVisualState {
-        if let row = focusedConversation {
-            let st = AgentVisualState.from(session: row)
-            if st != .idle { return st }
-        }
-        if let act = strip.activity { return act.phase.visualState }
-        return snapshot.sessions.map(AgentVisualState.from(session:))
-            .max(by: { $0.priority < $1.priority }) ?? .idle
+    func visualState(for row: Session) -> AgentVisualState {
+        if row.status == "done", unread.contains(row.key) { return .unread }
+        return AgentVisualState.from(session: row)
     }
+    func activityState(_ activity: IslandActivity) -> AgentVisualState {
+        guard let row = snapshot.find(activity.key) else { return activity.phase.visualState }
+        return visualState(for: row)
+    }
+    var foregroundVisualState: AgentVisualState {
+        if expanded {
+            switch page {
+            case .detail(let key), .interaction(let key):
+                if let row = snapshot.find(key) { return visualState(for: row) }
+            case .start: return .running
+            case .usage: return .done
+            case .list:
+                let states = listRows.map { visualState(for: $0) }
+                if states.contains(.unread) { return .unread }
+                if states.contains(.running) { return .running }
+                return states.max(by: { $0.priority < $1.priority }) ?? .idle
+            case .settings: break
+            }
+        }
+        if let act = strip.activity { return activityState(act) }
+        return slotStates.values.max(by: { $0.priority < $1.priority }) ?? .idle
+    }
+
+    var allowsRim: Bool { rimMotionAllowed && !muted && !panelAsleep }
+
+    private func replayRim(_ mode: RimFlowMode = .expand) {
+        if mode == .collapse && allowsRim && rimController.state != .idle {
+            rimController.trigger(.collapse)
+            rimController.settleAfterCollapse(to: foregroundVisualState)
+        } else {
+            rimController.setState(foregroundVisualState, pulseFlow: false, animated: allowsRim)
+            if allowsRim && mode != .collapse { rimController.trigger(mode) }
+        }
+    }
+
     private func syncOpticalStates(pulseOnChange: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
         var nextStates: [String: AgentVisualState] = [:]
-        let names = Set(snapshot.stripAgents.map(\.agent) + snapshot.sessions.map(\.agent))
+        // A past completion stays in the list. Only a live transition should
+        // start the short green completion animation on a meter.
+        let visible = snapshot.sessions.filter(snapshot.visibleSession)
+        let names = Set(snapshot.stripAgents.map(\.agent) + visible.map(\.agent))
         for agent in names {
-            let raw = snapshot.sessions.filter { $0.agent == agent }
-                .map(AgentVisualState.from(session:))
+            let raw = visible.filter { $0.agent == agent }
+                .map { visualState(for: $0) }
+                .filter { $0 != .done }
                 .max(by: { $0.priority < $1.priority }) ?? .idle
             nextStates[agent] = debouncer.observe(agent, raw: raw, at: now)
         }
@@ -207,30 +241,53 @@ enum HUDAdjustment: String {
             debounceWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
-        let allowRim = rimMotionAllowed && !muted && !panelAsleep
-        rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange && allowRim, animated: allowRim)
+        if !expanded && allowsRim && rimController.mode == .collapse {
+            rimController.settleAfterCollapse(to: foregroundVisualState)
+        } else {
+            rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange, animated: allowsRim)
+        }
     }
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false {
         didSet {
             if expanded && pulse?.sustained == true { stopPulse() }
-            if expanded != oldValue {
-                let allowRim = rimMotionAllowed && !muted && !panelAsleep
-                rimController.setState(foregroundVisualState, pulseFlow: false, animated: allowRim)
-                if allowRim { rimController.trigger(expanded ? .expand : .collapse) }
-                else { rimController.stop() }
-            }
+            if expanded != oldValue { replayRim(expanded ? .expand : .collapse) }
         }
     }
-    @Published var rimMotionAllowed = false
+    @Published var rimMotionAllowed = false {
+        didSet { if !rimMotionAllowed { rimController.stop() } }
+    }
     @Published var panelAsleep = false {
-        didSet { if panelAsleep { stopPulse() } }
+        didSet { if panelAsleep { stopPulse(); rimController.stop() } }
     }
     @Published private(set) var pinned = false
+    @Published var groupByStatus = UserDefaults.standard.bool(forKey: "groupByStatus") {
+        didSet {
+            UserDefaults.standard.set(groupByStatus, forKey: "groupByStatus")
+            if expanded && page == .list { layout() }
+        }
+    }
+    struct SessionSection: Identifiable {
+        let id: String
+        let rows: [Session]
+    }
+    func sections(for rows: [Session]) -> [SessionSection] {
+        let titles = ["审批与提问", "未读回复", "运行中", "已完成与近期"]
+        let groups = Dictionary(grouping: rows) { item -> String in
+            guard groupByStatus else { return item.agent }
+            if item.pending { return titles[0] }
+            if unread.contains(item.key) { return titles[1] }
+            return titles[item.status == "running" ? 2 : 3]
+        }
+        // Stable agent order, including providers absent from the built-in catalog.
+        let names = AgentInfo.names + groups.keys.filter { !AgentInfo.names.contains($0) }.sorted()
+        return (groupByStatus ? titles : names).compactMap { title in
+            groups[title].map { SessionSection(id: title, rows: $0) }
+        }
+    }
     @Published var filter = 0 { didSet { if expanded && page == .list { layout() } } }
     @Published var scope: String?
-    private var meterWork: DispatchWorkItem?
     private var resultWork: DispatchWorkItem?
     var notifySystem: ((HubAlert, String) -> Void)?
     func option(_ key: String) -> Int {
@@ -280,34 +337,29 @@ enum HUDAdjustment: String {
         }
         layout()
     }
-    var listRows: [Session] { scopedRows.filter { filter == 1 ? $0.pending : filter == 2 ? $0.status == "running" : true } }
+    func needsAttention(_ row: Session) -> Bool { row.pending || unread.contains(row.key) }
+    var listRows: [Session] { scopedRows.filter { filter == 1 ? needsAttention($0) : filter == 2 ? $0.status == "running" : true } }
     func preferList(_ name: String?) {
         scope = name
         let rows = scopedRows
-        filter = rows.contains(where: { $0.pending }) ? 1 : rows.contains(where: { $0.status == "running" }) ? 2 : 0
+        filter = rows.contains(where: needsAttention) ? 1 : rows.contains(where: { $0.status == "running" }) ? 2 : 0
     }
-    func openList(_ name: String?, previewing: Bool = false) {
+    func openList(_ name: String?) {
         preferList(name)
         open(.list)
-        if previewing { pinned = false }
     }
-    func meterHover(_ name: String, inside: Bool) {
-        if inside && closingHUD { return }
-        if !inside {
-            if hoveredMeter == name { meterWork?.cancel(); hoveredMeter = nil }
-            return
+    func openMeter(_ name: String) {
+        guard !panelAsleep, snapshot.stripAgents.contains(where: { $0.agent == name }) else { return }
+        // Keep all conversations reachable, including older completed ones.
+        // Returning from a single conversation restores the same source.
+        scope = name
+        filter = 0
+        let rows = snapshot.sessions.filter { $0.agent == name && snapshot.visibleSession($0) }
+        if !expanded, rows.count == 1, let only = rows.first {
+            openSession(only)
+        } else {
+            open(.list)
         }
-        guard !expanded || (page == .list && !pinned && !listScrolling) else { return }
-        hoverWork?.cancel()
-        meterWork?.cancel()
-        hoveredMeter = name
-        let job = DispatchWorkItem { [weak self] in
-            guard let self, self.hoveredMeter == name, !self.panelAsleep,
-                  !self.expanded || (self.page == .list && !self.pinned && !self.listScrolling) else { return }
-            self.openList(name, previewing: true)
-        }
-        meterWork = job
-        DispatchQueue.main.asyncAfter(deadline: .now() + enterDelay, execute: job)
     }
     func countFor(_ name: String) -> (Int, Bool) {
         let items = snapshot.sessions.filter { $0.agent == name && snapshot.visibleSession($0) }
@@ -344,7 +396,7 @@ enum HUDAdjustment: String {
     @Published var muted: Bool {
         didSet {
             UserDefaults.standard.set(muted, forKey: "muted")
-            if muted { compact = nil; stopPulse() }
+            if muted { compact = nil; stopPulse(); rimController.stop() }
             layout()
         }
     }
@@ -595,7 +647,6 @@ enum HUDAdjustment: String {
         let follow = followPrompt(previous: prior, next: next)
         if let pet = next.pet { CompanionSheet.syncCharacter(pet.display?["character"] ?? 0) }
         snapshot = next
-        syncOpticalStates(pulseOnChange: continuous && !next.demo)
         if !continuous || muted || panelAsleep { settling.removeAll() }
         else { settling = settling.filter { confirmed($0.value) != nil } }
         if !next.options.banner, compact != nil { compact = nil }
@@ -653,6 +704,10 @@ enum HUDAdjustment: String {
                 page = .detail(row.key)
                 if historyID != row.id { closeHistory() }
             }
+        }
+        syncOpticalStates(pulseOnChange: continuous && !next.demo)
+        if expanded && page == .usage && prior.refreshing == true && next.refreshing == false {
+            replayRim()
         }
         guard !muted, !panelAsleep else { layout(); return }
         for event in events where !event.waiting && confirmed(event) != nil {
@@ -766,9 +821,12 @@ enum HUDAdjustment: String {
         return true
     }
 
-    private func markViewed(_ key: RequestKey) {
+    func markViewed(_ key: RequestKey) {
         if compact?.key == key { compact = nil }
-        if unread.contains(key) { unread.removeAll { $0 == key } }
+        if unread.contains(key) {
+            unread.removeAll { $0 == key }
+            syncOpticalStates(pulseOnChange: false)
+        }
     }
 
     // CLI verification and receipts change the request key asynchronously.
@@ -946,6 +1004,8 @@ enum HUDAdjustment: String {
             choices[key] = row.options.count
         }
         page = target
+        // A screen switch should play even if the two screens have the same colour.
+        if expanded { replayRim() }
         pinned = true
         resetPreview()
         expanded = true
@@ -966,7 +1026,6 @@ enum HUDAdjustment: String {
         replyFocus = nil
         settling.removeAll()
         hovering = false
-        meterWork?.cancel()
         resultWork?.cancel()
         hoverWork?.cancel()
         dismissWork?.cancel()
@@ -1064,7 +1123,9 @@ enum HUDAdjustment: String {
     }
 
     func setPlacement(_ value: Placement) {
+        let changed = placement != value
         placement = value
+        if changed { replayRim() }
         UserDefaults.standard.set(value.rawValue, forKey: "placement")
         layout()
     }
@@ -1078,7 +1139,6 @@ enum HUDAdjustment: String {
     private func resetPreview() {
         previewWork?.cancel()
         previewWork = nil
-        meterWork?.cancel()
         hoveredMeter = nil
         if hoverAgent != nil { hoverAgent = nil }
     }
@@ -1103,7 +1163,7 @@ enum HUDAdjustment: String {
         } else {
             let work = DispatchWorkItem { [weak self] in self?.settlePreview() }
             previewWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + (inside ? 0.09 : 0.12), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
         }
     }
 
@@ -1137,7 +1197,7 @@ enum HUDAdjustment: String {
         if inside && closingHUD { return }
         guard hovering != inside else { return }
         hovering = inside
-        if inside { resultWork?.cancel() } else { meterWork?.cancel() }
+        if inside { resultWork?.cancel() }
         hoverWork?.cancel()
         if inside {
             dismissWork?.cancel()
@@ -1299,7 +1359,38 @@ enum HUDAdjustment: String {
         return true
     }
 
+    var confirmHighRisk: (Session) -> Bool = { ApprovalWarning.present($0) }
+    private var confirmingApproval = false
+    private func reviewApproval(_ shown: Session) -> Bool {
+        let demo = snapshot.demo
+        confirmingApproval = true
+        defer { confirmingApproval = false }
+        guard confirmHighRisk(shown) else { return false }
+        // The modal runs a nested event loop. Require both the current UI
+        // and a fresh, successful IPC snapshot to agree with the reviewed row.
+        let changed = "请求已变化或到期，请重新核对。"
+        guard snapshot.demo == demo, let local = snapshot.find(shown.key),
+              local.matchesHighRiskApproval(shown), canDecide(local) else {
+            message = changed
+            return false
+        }
+        do {
+            let latest = try HubClient.snapshot()
+            guard latest.demo == demo, let current = latest.find(shown.key),
+                  current.matchesHighRiskApproval(shown), canDecide(current) else {
+                receive(latest, alert: false)
+                message = changed
+                return false
+            }
+            return true
+        } catch {
+            message = "无法核对最新请求，本次未授权。"
+            return false
+        }
+    }
+
     func submit(_ key: RequestKey, allow: Bool? = nil) {
+        guard !confirmingApproval else { return }
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         guard let item = snapshot.find(key), !key.request.isEmpty, item.relay != "queued" else {
             message = "请求已失效，请返回会话列表重新核对。"
@@ -1326,6 +1417,7 @@ enum HUDAdjustment: String {
         let op: String
         if let allow {
             guard item.status == "approval", !item.detail.isEmpty else { return }
+            if allow, AgentVisualState.from(session: item) == .highRisk, !reviewApproval(item) { return }
             op = "approve"
             fields["allow"] = allow
         } else {

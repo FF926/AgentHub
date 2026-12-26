@@ -113,37 +113,14 @@ jobs:
           retention-days: 7
           overwrite: true
 
-      - name: Save Windows pill, conversation and usage screenshots
+      - name: Save Windows native UI screenshots
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agenthub-views
           path: |
-            dist/agenthub-pill.bmp
-            dist/agenthub-detail.bmp
-            dist/agenthub-lake.bmp
-            dist/agenthub-porcelain.bmp
-            dist/agenthub-twilight.bmp
-            dist/agenthub-obsidian.bmp
-            dist/agenthub-scoped.bmp
-            dist/agenthub-scoped-glass.bmp
-            dist/agenthub-sessions.bmp
-            dist/agenthub-themes.bmp
-            dist/agenthub-usage.bmp
-            dist/agenthub-question.bmp
-            dist/agenthub-approval.bmp
-            dist/agenthub-pet.bmp
-            dist/agenthub-notifications.bmp
-            dist/agenthub-quota.bmp
-            dist/agenthub-edges.bmp
-            dist/agenthub-zcode.bmp
-            dist/agenthub-island.bmp
-            dist/agenthub-island-running.bmp
-            dist/agenthub-island-done.bmp
-            dist/agenthub-island-approval.bmp
-            dist/agenthub-taskbar.bmp
-            dist/agenthub-settings.bmp
-            dist/agenthub-taskbar-mini.bmp
+            dist/agenthub-*.bmp
+            !dist/agenthub-windows.bmp
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -167,12 +144,12 @@ jobs:
                          timeout=45, check=True)
           PY
 
-      - name: Save macOS theme previews
+      - name: Save macOS OLED preview
         if: runner.os == 'macOS' && matrix.arch == 'arm64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: agenthub-mac-themes
-          path: dist/agenthub-mac-theme-*.png
+          path: dist/agenthub-mac-oled.png
           if-no-files-found: warn
           retention-days: 7
           overwrite: true

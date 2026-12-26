@@ -64,6 +64,8 @@ struct Session: Decodable, Identifiable {
     let canSkip, canReturn: Bool?
     let queueOrder, deadlineMs: UInt64?
     let approvalTarget, skipHint: String?
+    let highRisk: Bool?
+    let risk, severity: String?
     let canText, canReply, readonly: Bool
     let step, total: Int
     let tokens: UInt64
@@ -307,8 +309,8 @@ struct Session: Decodable, Identifiable {
         if relay == "delivered" { return "已交给 Codex" }
         if relay == "queued" { return "已排队" }
         switch status {
-        case "question": return "待回复"
-        case "approval": return "待审批"
+        case "question": return "待回答"
+        case "approval": return AgentVisualState.from(session: self).palette.label
         case "done": return "已完成"
         case "running": return "运行中"
         case "error": return "异常"
@@ -381,14 +383,14 @@ enum QuotaReading: Equatable {
     enum Level { case regular, low, critical }
     var lowRemaining: Int? {
         switch self {
-        case .percent(let value) where (0...40).contains(value): return value
+        case .percent(let value) where (0...25).contains(value): return value
         case .amount(0): return 0
         default: return nil
         }
     }
     var level: Level {
         guard let lowRemaining else { return .regular }
-        return lowRemaining <= 20 ? .critical : .low
+        return lowRemaining <= 10 ? .critical : .low
     }
 
     var percent: Int? {
@@ -525,7 +527,7 @@ struct IslandActivity: Equatable {
         var label: String {
             switch self {
             case .running: return "运行中"
-            case .question: return "待回复"
+            case .question: return "待回答"
             case .approval: return "待审批"
             case .done: return "已完成"
             }
@@ -694,7 +696,8 @@ struct Snapshot: Decodable {
         return true
     }
     var visibleAgents: [AgentInfo] {
-        let observed = (providers ?? []).filter { !AgentInfo.names.contains($0.agent) }
+        var seen = Set(AgentInfo.names)
+        let observed = (providers ?? []).filter { seen.insert($0.agent).inserted }
         return (agents + observed).filter { item in
             demo || online(item.agent) ||
             sessions.contains { $0.agent == item.agent && visibleSession($0) }
@@ -702,15 +705,16 @@ struct Snapshot: Decodable {
     }
     var stripAgents: [AgentInfo] {
         let items = visibleAgents
-        guard items.count > 4 else { return items }
-        // The session list stays complete even when the notch has four slots.
+        guard items.count > AgentInfo.names.count else { return items }
+        // Prioritize live work when observed clients share the six shortcuts.
+        // The full list and usage page remain unbounded.
         let order = sorted.map { $0.agent }
         let ranked = items.sorted { lhs, rhs in
             let a = order.firstIndex(of: lhs.agent) ?? Int.max
             let b = order.firstIndex(of: rhs.agent) ?? Int.max
             return a < b
         }
-        return Array(ranked.prefix(4))
+        return Array(ranked.prefix(6))
     }
     func find(_ key: RequestKey) -> Session? {
         sessions.first { $0.key == key }

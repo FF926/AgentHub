@@ -14,7 +14,8 @@ pub(crate) const SLEEP_AFTER_MS: u128 = 45_000;
 /// Benchmark physical constants from `agenthub_motion_system.html`.
 pub const STIFFNESS: f32 = 175.0;
 pub const DAMPING_RATIO: f32 = 1.00;
-pub const MENISCUS_MULT: f32 = 0.90;
+pub const EAR_COMPACT: f32 = 16.0;
+pub const EAR_OPEN: f32 = 24.0;
 pub const LEAD_EXPAND_MS: f64 = 28.0;
 pub const LEAD_COLLAPSE_MS: f64 = 32.0;
 pub const SETTLE_POS_EPS: f32 = 0.02;
@@ -356,7 +357,7 @@ impl LiquidSpring {
     pub fn meniscus_bow(&self) -> f32 {
         let speed_mag = self.v_leading.abs();
         let bow_gate = smoothstep(8.0, 70.0, speed_mag);
-        let mut raw = (self.v_leading * 0.015 * MENISCUS_MULT * bow_gate).clamp(-4.0, 9.0);
+        let mut raw = (self.v_leading * 0.014 * bow_gate).clamp(-3.0, 8.0);
         if DAMPING_RATIO >= 0.96 && self.expanded && raw < 0.0 {
             raw = 0.0;
         }
@@ -435,7 +436,7 @@ impl LiquidSpring {
         let exp_p = ((cur_main - self.compact_main) / span).clamp(0.0, 1.0);
         let speed_mag = self.v_leading.abs();
         let motion_factor =
-            (smoothstep(0.0, 160.0, speed_mag) * (1.0 - (exp_p - 0.5).abs() * 1.15)).clamp(0.0, 1.0);
+            (smoothstep(0.0, 150.0, speed_mag) * (1.0 - (exp_p - 0.5).abs() * 1.15)).clamp(0.0, 1.0);
         // Expanding: quick cascade fade-in; collapsing: reverse siphon fade-out.
         let content_opacity = if self.expanded {
             (exp_p * 2.0).clamp(0.0, 1.0)
@@ -585,7 +586,7 @@ impl Panel {
             main: Spring1D::at(1.0, 0.0001, 0.0004, STIFFNESS * 0.90),
             body: Spring1D::at(0.0, SETTLE_POS_EPS, SETTLE_VEL_EPS, STIFFNESS * 0.90),
             shade: Spring1D::at(0.0, 0.001, 0.004, STIFFNESS),
-            ear: Spring1D::at(18.0, SETTLE_POS_EPS, SETTLE_VEL_EPS, STIFFNESS),
+            ear: Spring1D::at(EAR_OPEN, SETTLE_POS_EPS, SETTLE_VEL_EPS, STIFFNESS),
             bow: 0.0,
         }
     }
@@ -610,7 +611,7 @@ impl Panel {
             self.cross.aim(now, end, allow_motion, cross_lead, boost);
             self.main.aim(now, end, allow_motion, main_lead, 0.90 * boost);
             self.ear
-                .aim(now, if open { 18.0 } else { 10.0 }, allow_motion, 0.0, boost);
+                .aim(now, if open { EAR_OPEN } else { EAR_COMPACT }, allow_motion, cross_lead, boost);
             self.shade
                 .aim(now, 1.0 - end, allow_motion, 0.0, boost);
             if !open || !allow_motion {
@@ -646,7 +647,7 @@ impl Panel {
         let span = self.body.value.max(196.0);
         let v_leading = self.main.vel * span + self.body.vel;
         let bow_gate = smoothstep(8.0, 70.0, v_leading.abs());
-        let mut raw = (v_leading * 0.015 * MENISCUS_MULT * bow_gate).clamp(-4.0, 9.0);
+        let mut raw = (v_leading * 0.014 * bow_gate).clamp(-3.0, 8.0);
         if DAMPING_RATIO >= 0.96 && self.open && raw < 0.0 {
             raw = 0.0;
         }
@@ -664,17 +665,12 @@ impl Panel {
         self.body.value
     }
 
-    /// Legacy integer height accessor for layout bounds (truncates only for buffer allocation).
-    pub fn height(&self) -> i32 {
-        self.body.value as i32
-    }
-
     /// Current velocity-gated meniscus bow curvature in logical DIPs.
     pub fn meniscus_bow(&self) -> f32 {
         self.bow
     }
 
-    /// Dynamic concave ear radius in logical DIPs (`16.0` collapsed -> `26.0` expanded).
+    /// Dynamic concave ear radius in logical DIPs (`16.0` collapsed -> `24.0` expanded).
     pub fn ear_radius(&self) -> f32 {
         self.ear.value.max(0.0)
     }
@@ -682,13 +678,13 @@ impl Panel {
     /// Continuous optical veil / reverse siphon fade intensity (0..255).
     pub fn veil(&self) -> u8 {
         let base = self.shade.value.clamp(0.0, 1.0);
-        // Reverse siphon fade on collapse smoothly eclipses content into pure black #050507.
-        let siphon = if !self.open && self.moving() {
-            (1.0 - (self.main.value * 1.3).clamp(0.0, 1.0)).max(base)
-        } else {
-            base * 0.55
-        };
-        (siphon * 235.0).clamp(0.0, 255.0) as u8
+        // Text and native editors stay at their final coordinates. Keep them
+        // veiled while the lateral edges would cut through the first columns.
+        let spread = smoothstep(0.68, 0.975, self.cross_amount());
+        let reveal = if self.open { 2.1 } else { 1.2 };
+        let opacity = spread * (self.main.value * reveal).clamp(0.0, 1.0);
+        let shade = if self.open { base * 0.55 } else { base };
+        ((1.0 - opacity).max(shade) * 255.0).round() as u8
     }
 
     /// Continuous motion factor for leading optical curtain & feathered edge (`0.0` at rest).
@@ -699,7 +695,7 @@ impl Panel {
         let span = self.body.value.max(196.0);
         let speed = (self.main.vel * span + self.body.vel).abs();
         let p = self.main.value.clamp(0.0, 1.0);
-        (smoothstep(0.0, 160.0, speed) * (1.0 - (p - 0.5).abs() * 1.15)).clamp(0.0, 1.0)
+        (smoothstep(0.0, 150.0, speed) * (1.0 - (p - 0.5).abs() * 1.15)).clamp(0.0, 1.0)
     }
 }
 

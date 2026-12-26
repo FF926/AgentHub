@@ -36,6 +36,22 @@ enum NoticeChecks {
         func sample() throws -> Session {
             try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: values))
         }
+        let originalFields = values
+        values["status"] = "approval"
+        values["deadlineMs"] = 99_000
+        values["urgent"] = true
+        values["highRisk"] = false
+        values["risk"] = "normal"
+        values["severity"] = "normal"
+        guard AgentVisualState.from(session: try sample()) == .pending else { throw fail }
+        values["severity"] = "HIGH"
+        guard AgentVisualState.from(session: try sample()) == .highRisk else { throw fail }
+        values["severity"] = "normal"
+        values["highRisk"] = true
+        guard AgentVisualState.from(session: try sample()) == .highRisk else { throw fail }
+        values["status"] = "question"
+        guard AgentVisualState.from(session: try sample()) == .question else { throw fail }
+        values = originalFields
         values["sourceId"] = "zcode:session-for-notice-test"
         values["request"] = "history-token"
         values["status"] = "running"
@@ -215,6 +231,9 @@ enum NoticeChecks {
         search.filter = 1
         guard search.listRows.isEmpty else { throw fail }
         search.filter = 0
+        search.searchSessions(false)
+        guard search.expanded, !search.searching, search.sessionQuery.isEmpty, search.listRows.count == 1 else { throw fail }
+        search.searchSessions(true)
         search.sessionQuery = "no-such-title"
         guard search.listRows.isEmpty else { throw fail }
         search.collapse()

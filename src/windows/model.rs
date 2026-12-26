@@ -443,6 +443,73 @@ pub fn visible_session(snapshot: &Value, row: &Value) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupMode {
+    Agent,
+    Status,
+}
+
+impl Alerts {
+    pub fn needs_attention(&self, row: &Value) -> bool {
+        pending(row) || self.is_unread(row)
+    }
+
+    fn section(&self, row: &Value) -> usize {
+        if pending(row) { 0 }
+        else if self.is_unread(row) { 1 }
+        else if row["status"] == "running" { 2 }
+        else { 3 }
+    }
+
+    pub fn group_label<'r>(&self, mode: GroupMode, row: &'r Value) -> &'r str {
+        match mode {
+            GroupMode::Agent => s(row, "agent"),
+            GroupMode::Status => ["审批与提问", "未读回复", "运行中", "已完成与近期"][self.section(row)],
+        }
+    }
+
+    /// Keep groups in the order in which their most urgent member appears.
+    /// The core queue remains independent of this presentation order.
+    pub fn arrange(&self, rows: &mut [&Value], mode: GroupMode,
+                   order: &std::collections::HashMap<String, usize>) {
+        rows.sort_by_key(|row| (
+            self.section(row), queue_key(row),
+            order.get(s(row, "id")).copied().unwrap_or(usize::MAX),
+        ));
+        if mode == GroupMode::Agent {
+            let mut groups = std::collections::HashMap::new();
+            for (i, row) in rows.iter().enumerate() {
+                groups.entry(s(row, "agent")).or_insert(i);
+            }
+            rows.sort_by_key(|row| groups[s(row, "agent")]);
+        }
+    }
+}
+
+#[test]
+fn status_and_agent_sections_preserve_order_and_unread_identity() {
+    let mut alerts = Alerts::default();
+    let mut v = json!({"sessions":[
+        {"id":"a","agent":"A","status":"running"},
+        {"id":"b","agent":"B","status":"done","sourceId":"b1"},
+        {"id":"c","agent":"A","status":"question","request":"q"},
+        {"id":"d","agent":"B","status":"running"}
+    ]});
+    alerts.observe(&v,true);
+    v["alertSeq"] = json!(1);
+    v["alerts"] = json!([{"id":"b","seq":1,"kind":"done"}]);
+    alerts.observe(&v,true);
+    let mut rows = filtered(&v,0);
+    let ids = |rows: &[&Value]| rows.iter().map(|r| s(r,"id").to_string()).collect::<Vec<_>>();
+    alerts.arrange(&mut rows,GroupMode::Agent,&Default::default());
+    assert_eq!(ids(&rows),["c","a","b","d"]);
+    alerts.arrange(&mut rows,GroupMode::Status,&Default::default());
+    assert_eq!(ids(&rows),["c","b","a","d"]);
+    assert_eq!(rows.iter().filter(|r|alerts.needs_attention(r)).count(),2);
+    alerts.read(&target(rows[1]),&v);
+    assert!(!alerts.needs_attention(rows[1]));
+}
+
 pub fn filtered(snapshot: &Value, tab: u8) -> Vec<&Value> {
     let mut rows: Vec<_> = sessions(snapshot)
         .iter()
@@ -784,7 +851,7 @@ impl Reading {
     // a remaining count can prove exhaustion, but not a low percentage.
     fn low_remaining(self) -> Option<i32> {
         match self {
-            Self::Percent(p @ 0..=40) => Some(p),
+            Self::Percent(p @ 0..=25) => Some(p),
             Self::Amount(0) => Some(0),
             _ => None,
         }
@@ -792,7 +859,7 @@ impl Reading {
 
     pub fn warning(self) -> Option<QuotaWarning> {
         self.low_remaining().map(|p| {
-            if p <= 20 {
+            if p <= 10 {
                 QuotaWarning::Critical
             } else {
                 QuotaWarning::Low
@@ -983,6 +1050,28 @@ pub fn account_agents(snapshot: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+/// A single target can be opened directly. Multiple conversations must
+/// stay selectable, even when only one currently has a pending action.
+pub fn single_session(snapshot: &Value, agent: &str) -> Option<Target> {
+    let mut rows = sessions(snapshot).iter()
+        .filter(|r| s(r, "agent") == agent && visible_session(snapshot, r));
+    let row = rows.next()?;
+    (rows.next().is_none() && !s(row,"id").is_empty()).then(|| target(row))
+}
+
+#[test]
+fn direct_open_requires_exactly_one_visible_session_for_the_agent() {
+    let mut v = json!({"sessions":[
+        {"id":"hidden", "agent":"Codex", "status":"stale"},
+        {"id":"live", "agent":"Codex", "status":"question"},
+        {"id":"other", "agent":"Claude Code", "status":"done"}
+    ]});
+    assert_eq!(single_session(&v, "Codex"), Some(target(&v["sessions"][1])));
+    assert_eq!(single_session(&v, "ZCode"), None);
+    v["sessions"][0]["status"] = json!("done");
+    assert_eq!(single_session(&v, "Codex"), None);
+}
+
 pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
     let mut result = account_agents(snapshot);
     if snapshot["demo"] == true {return result}
@@ -991,13 +1080,13 @@ pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
             if !result.contains(&name) { result.push(name) }
         }
     }
-    if result.len()>4 {
+    if result.len()>AGENTS.len() {
         // Keep the bar compact. Pending / running work has priority over inactive history.
         result.sort_by_key(|&name| sessions(snapshot).iter()
             .filter(|r| r["agent"] == name && visible_session(snapshot,r))
             .map(|r| (if pending(r) {0} else if r["status"]=="running" {1} else {2}, std::cmp::Reverse(n(r,"updated"))))
             .min().unwrap_or((3,std::cmp::Reverse(0))));
-        result.truncate(4);
+        result.truncate(6);
     }
     result
 }
@@ -1010,7 +1099,7 @@ fn observed_sources_have_separate_filters_not_commands() {
         assert!(refresh_command(&snapshot,Some(name)).is_none());
     }
     snapshot["sessions"][4]["status"]=json!("running");
-    assert_eq!(strip_agents(&snapshot,1).len(),4);
+    assert_eq!(strip_agents(&snapshot,1).len(),5);
     assert_eq!(strip_agents(&snapshot,1)[0],"Kiro CLI");
     assert_eq!(filtered(&snapshot,0).len(),5);
     assert!(account_agents(&snapshot).is_empty());
@@ -1100,6 +1189,46 @@ pub fn prompt_tick(delay: Duration, left: Option<u64>) -> Option<u32> {
     let guard = (!delay.is_zero()).then(|| delay.as_micros().div_ceil(1000) as u32);
     let clock = left.map(|ms| ((ms - 1) % 1000 + 1) as u32);
     guard.into_iter().chain(clock).min().map(|ms| ms.max(10))
+}
+
+/// The provider can change an approval while a modal is open, even without
+/// replacing its request key. Compare the exact operation that was shown.
+pub fn same_approval(snapshot: &Value, shown: &Value, now_ms: u64) -> bool {
+    if snapshot["ok"] != true || shown["status"] != "approval" || !actionable(shown) {
+        return false;
+    }
+    let Some(row) = resolve(snapshot, &target(shown)) else {
+        return false;
+    };
+    actionable(row)
+        && deadline_left(row, now_ms) != Some(0)
+        && [
+            "status", "agent", "sourceId", "sessionId", "turnId", "queueOrder",
+            "deadlineMs", "cwd", "approvalTarget", "summary", "detail", "title",
+            "highRisk", "risk", "severity",
+        ].iter().all(|&field| row[field] == shown[field])
+}
+
+#[test]
+fn approval_recheck_rejects_changed_parameters_and_expired_requests() {
+    let row = json!({
+        "id":"a", "request":"r", "agent":"Codex", "status":"approval",
+        "detail":"build --preview", "cwd":"A", "highRisk":true,
+        "deadlineMs":5000, "readonly":false
+    });
+    let ok = json!({"ok":true, "sessions":[row]});
+    assert!(same_approval(&ok, &row, 4999));
+    assert!(!same_approval(&ok, &row, 5000));
+    assert!(!same_approval(&Value::Null, &row, 100));
+    for (field, value) in [
+        ("request", json!("new")), ("detail", json!("build --publish")),
+        ("cwd", json!("B")), ("highRisk", json!(false)), ("readonly", json!(true)),
+        ("status", json!("done")), ("approvalTarget", json!("other")),
+    ] {
+        let mut changed = ok.clone();
+        changed["sessions"][0][field] = value;
+        assert!(!same_approval(&changed, &row, 100), "{field}");
+    }
 }
 
 /// Keep complete text available in the native read-only control when one
@@ -1405,6 +1534,13 @@ impl Alerts {
         }
     }
 
+    /// Unread is a local receipt, never an actionable request. Session IDs
+    /// may be reused by another source after a client reconnects.
+    pub fn is_unread(&self, row: &Value) -> bool {
+        row["status"] == "done" && self.unread.get(s(row, "id"))
+            .is_some_and(|(_, source)| source == s(row, "sourceId"))
+    }
+
     pub fn latest_unread(&self, snapshot: &Value) -> Option<Target> {
         sessions(snapshot)
             .iter()
@@ -1424,12 +1560,7 @@ impl Alerts {
             if waiting_notice(r) {
                 waiting = true;
                 count += 1
-            } else if r["status"] == "done"
-                && self
-                    .unread
-                    .get(s(r, "id"))
-                    .is_some_and(|(_, src)| src == s(r, "sourceId"))
-            {
+            } else if self.is_unread(r) {
                 count += 1
             }
         }

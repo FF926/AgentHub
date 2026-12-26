@@ -3,39 +3,41 @@
 use super::*;
 mod inbox;
 pub(super) mod gallery;
+#[cfg(debug_assertions)]
+pub(super) mod motion_preview;
 pub(super) mod playback;
 pub(super) mod studio;
 use agenthub::pet::packs::{self, decode_sheet};
 mod rows;
-/// Pure Black OLED · Pure Flat Zero-Shadow design tokens (`agenthub_motion_system.html`).
+/// Pure Black OLED · Pure Flat Zero-Shadow design tokens (`AgentHub HIG`).
 pub(super) const BASE: u32 = 0x000000;
-pub(super) const TILE: u32 = 0x0a0a0e;
+pub(super) const TILE: u32 = 0x0d0d12;
 pub(super) const WHITE: u32 = 0xf5f7fa;
-pub(super) const FAINT: u32 = 0x9aa3b5;
-pub(super) const AMBER: u32 = 0xd9902b;
-pub(super) const MINT: u32 = 0x34b37e;
+pub(super) const FAINT: u32 = 0x9fa8b8;
+pub(super) const AMBER: u32 = 0xf59e0b;
+pub(super) const MINT: u32 = 0x30d158;
 pub(super) const SKY: u32 = 0x38bdf8;
-pub(super) const RED: u32 = 0xe05252;
-pub(super) const BTN: u32 = 0x111117;
+pub(super) const RED: u32 = 0xff453a;
+pub(super) const BTN: u32 = 0x15151d;
 pub(super) const PRIMARY: u32 = 0xffffff;
-pub(super) const SELECTED: u32 = 0x181a22;
-pub(super) const INPUT: u32 = 0x0f1016;
+pub(super) const SELECTED: u32 = 0x1c1c26;
+pub(super) const INPUT: u32 = 0x15151c;
 pub(super) const ON_COLOR: u32 = 0xffffff;
 pub(super) const ON_PRIMARY: u32 = 0x000000;
 pub(super) const PANEL_RADIUS: i32 = 22;
 
 // Precision Pure-Flat OLED depth tokens (resolved RGB, never applied to outer shell at rest).
 pub(super) const TRACK: u32 = 0x07070b | RESOLVED;
-pub(super) const CARD_HI: u32 = 0x0f1017 | RESOLVED;
-pub(super) const THUMB: u32 = 0x1c1f2a | RESOLVED;
+pub(super) const CARD_HI: u32 = 0x191922 | RESOLVED;
+pub(super) const THUMB: u32 = 0x2e2e38 | RESOLVED;
 pub(super) const BORDER_1: u32 = 0x1c1f29 | RESOLVED;
 pub(super) const BORDER_2: u32 = 0x2c3142 | RESOLVED;
 pub(super) const BORDER_SOFT: u32 = 0x151720 | RESOLVED;
-pub(super) const MUTED: u32 = 0x6b7489 | RESOLVED;
+pub(super) const MUTED: u32 = 0x858d9e | RESOLVED;
 pub(super) const ICON_WELL: u32 = 0x12131b | RESOLVED;
 pub(super) const SWITCH_OFF: u32 = 0x181a24 | RESOLVED;
 
-// Semantic tinted pill & button palettes matching `agenthub_motion_system.html`.
+// Semantic tinted pill & button palettes matching `AgentHub HIG`.
 pub(super) const ALLOW_BG: u32 = 0x0b241a | RESOLVED;
 pub(super) const ALLOW_BD: u32 = 0x246b4d | RESOLVED;
 pub(super) const ALLOW_FG: u32 = 0x6ee7b7 | RESOLVED;
@@ -48,9 +50,6 @@ pub(super) const WARN_FG: u32 = 0xfcd34d | RESOLVED;
 pub(super) const SKY_BG: u32 = 0x0b1c2a | RESOLVED;
 pub(super) const SKY_BD: u32 = 0x1f5278 | RESOLVED;
 pub(super) const SKY_FG: u32 = 0x7dd3fc | RESOLVED;
-pub(super) const INDIGO_BG: u32 = 0x14162c | RESOLVED;
-pub(super) const INDIGO_BD: u32 = 0x39407c | RESOLVED;
-pub(super) const INDIGO_FG: u32 = 0xa5b4fc | RESOLVED;
 pub(super) const NEUTRAL_BG: u32 = 0x13151d | RESOLVED;
 pub(super) const NEUTRAL_BD: u32 = 0x262a37 | RESOLVED;
 
@@ -161,22 +160,22 @@ pub(super) fn themed(token: u32) -> u32 {
     }
     match token {
         BASE => 0x000000,
-        TILE => 0x0a0a0e,
-        INPUT => 0x0f1016,
-        BTN => 0x111117,
-        SELECTED => 0x181a22,
+        TILE => 0x0d0d12,
+        INPUT => 0x15151c,
+        BTN => 0x15151d,
+        SELECTED => 0x1c1c26,
         PRIMARY => 0xffffff,
         WHITE => 0xf5f7fa,
-        FAINT | 0xababaf => 0x9aa3b5,
-        MINT | 0x85e989 => 0x34b37e,
-        AMBER => 0xd9902b,
-        RED => 0xe05252,
+        FAINT | 0xababaf => 0x9fa8b8,
+        MINT | 0x85e989 => 0x30d158,
+        AMBER => 0xf59e0b,
+        RED => 0xff453a,
         SKY => 0x38bdf8,
         0x38383b | 0x303339 => 0x16171d, // subtle internal card divider only
-        0x252527 => 0x08080c,            // settings sidebar
+        0x252527 => 0x0a0a0f,            // settings sidebar
         0x32353d => 0x191a20,            // static watch-dial track
         0xdadadf => 0xe2e8f0,
-        0xc3c7ce | 0xb4baca => 0x9aa3b5,
+        0xc3c7ce | 0xb4baca => 0x9fa8b8,
         0xc8c9ce => 0xcbd5e1,            // table header
         0xc1dfff => 0xbae6fd,            // inline code
         0x283240 => 0x121620,            // inline code background
@@ -184,8 +183,8 @@ pub(super) fn themed(token: u32) -> u32 {
         0x38281c => 0x261a0c,
         0x103329 | 0x18321f => 0x0c241b,
         0x3b2020 => 0x261214,
-        layout::QUOTA_RED => 0xe05252,
-        layout::QUOTA_YELLOW => 0xd9902b,
+        layout::QUOTA_RED => 0xff453a,
+        layout::QUOTA_YELLOW => 0xf59e0b,
         other => other,
     }
 }
@@ -199,12 +198,12 @@ pub(super) fn control_accent() -> u32 {
 #[test]
 fn pure_oled_tokens_match_html_prototype() {
     assert_eq!(themed(BASE), 0x000000);
-    assert_eq!(themed(TILE), 0x0a0a0e);
+    assert_eq!(themed(TILE), 0x0d0d12);
     assert_eq!(themed(WHITE), 0xf5f7fa);
-    assert_eq!(themed(FAINT), 0x9aa3b5);
-    assert_eq!(themed(MINT), 0x34b37e);
-    assert_eq!(themed(AMBER), 0xd9902b);
-    assert_eq!(themed(RED), 0xe05252);
+    assert_eq!(themed(FAINT), 0x9fa8b8);
+    assert_eq!(themed(MINT), 0x30d158);
+    assert_eq!(themed(AMBER), 0xf59e0b);
+    assert_eq!(themed(RED), 0xff453a);
     assert_eq!(themed(SKY), 0x38bdf8);
 }
 pub(super) const KEY: u32 = 0xff00ff;
@@ -378,6 +377,9 @@ impl Fringe {
             frame.region(hwnd, amount);
         }
     }
+    pub(super) fn rim_frame(&self) -> Option<attention::RimFlowFrame> {
+        self.mask.as_ref()?.rim_flow
+    }
     pub unsafe fn smoke(&self, owner: HWND) -> bool {
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
         let a = bounds(owner);
@@ -423,14 +425,14 @@ impl Mask {
             .map(|area| {
                 let edge = Reveal::from_strip(frame.strip, area);
                 let continuous = if motion_f > 0.002 {
-                    motion_f * 0.90
+                    motion_f * 0.88
                 } else {
                     ((1.0 - amount) * 5.0).clamp(0.0, 1.0) * 0.88
                 };
                 let alpha = (255.0 * continuous).round().clamp(0.0, 230.0) as u8;
                 (edge, alpha)
             });
-        let curtain_alpha = (motion_f * 0.28 * 255.0).round().clamp(0.0, 72.0) as u8;
+        let curtain_alpha = (motion_f * 0.24 * 255.0).round().clamp(0.0, 61.0) as u8;
         Self {
             dpi: frame.dpi,
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
@@ -507,7 +509,7 @@ impl Mask {
         }
     }
     /// Single seamless edge-fused shell for all 4 edge forms (`Notch`, `Bottom`, `Left`, `Right`),
-    /// matching native MacBook Pro notch curvature (`10 -> 18` DIP concave ears, `12 -> 22` corners)
+    /// matching native MacBook Pro notch curvature (`16 -> 24` DIP concave ears, `12 -> 22` corners)
     /// with zero gap between the icon strip and expanded command deck.
     fn fused_edge_shell(&self) -> Option<outline::ShellBox> {
         if !self.form.has_ears() {
@@ -539,7 +541,7 @@ impl Mask {
             _ => 0.0,
         };
         let Some(bits) = self.panel_f32 else {
-            let ear = clamp_ear(10.0 * scale, sx0, sy0, sw, sh);
+            let ear = clamp_ear(kinetics::EAR_COMPACT * scale, sx0, sy0, sw, sh);
             return Some(outline::ShellBox {
                 form: self.form,
                 x0: sx0,
@@ -590,7 +592,12 @@ impl Mask {
             _ => return None,
         };
         let r = strip_r + (panel_r - strip_r) * expand_t;
-        let ear_target = f32::from_bits(self.ear_bits).max(0.0) * scale;
+        let mut ear_target = f32::from_bits(self.ear_bits).max(0.0);
+        if self.form != outline::ShellForm::Notch {
+            // Side and bottom docks use a 22 DIP ear at full expansion.
+            ear_target = kinetics::EAR_COMPACT + (ear_target - kinetics::EAR_COMPACT) * 0.75;
+        }
+        let ear_target = ear_target * scale;
         let ear = clamp_ear(ear_target, fused_x0, fused_y0, fused_w, fused_h);
         Some(outline::ShellBox {
             form: self.form,
@@ -611,16 +618,7 @@ impl Mask {
             .fused_edge_shell()
             .or_else(|| self.panel_shell())
             .unwrap_or_else(|| self.strip_shell());
-        let params = outline::SilkRimParams {
-            scale: self.dpi as f32 / 96.0,
-            flow_t: rim.flow_t(),
-            expand: rim.mode == attention::FlowMode::Expand,
-            env_alpha: rim.env_alpha(),
-            width_mult: rim.width_mult(),
-            aura_rgb: rim.aura_rgb,
-            glow_rgb: rim.glow_rgb,
-            core_rgb: rim.core_rgb,
-        };
+        let params = silk_params(self.dpi, rim);
         outline::paint_silk_rim(surf.data, surf.w, surf.h, &shell, &params);
     }
     unsafe fn raster_shell_to_rgn(shell: &outline::ShellBox, surf: &mut Surface<'_>, base: u32) -> HRGN {
@@ -755,6 +753,9 @@ impl Mask {
         if clip.is_null() {
             return None;
         }
+        self.shade_panel(&mut glass.surface());
+        self.soften_edge(&mut glass.surface());
+        self.paint_rim(&mut glass.surface());
         let ok = OffsetRgn(clip, pad, pad) != RGN_ERROR
             && SelectClipRgn(mat.dc, clip) != RGN_ERROR
             && BitBlt(mat.dc, pad, pad, w, h, source, 0, 0, SRCCOPY) != 0;
@@ -772,19 +773,47 @@ impl Mask {
         }
         Some(mat)
     }
+    // A curved moving edge can extend beyond the layout rectangle. Include its
+    // bulge in the veil and curtain so the next line of text cannot shine through.
+    fn veil_bounds(&self, area: Area, fused: Option<&outline::ShellBox>) -> RECT {
+        let mut r = area.scaled(self.dpi);
+        if let Some(shell) = fused {
+            let extra = shell.bow.max(0.0) * 0.5;
+            match shell.form {
+                outline::ShellForm::Notch => r.bottom = ((shell.y0 + shell.h + extra).ceil() as i32).min(self.size.1),
+                outline::ShellForm::Bottom => r.top = ((shell.y0 - extra).floor() as i32).max(0),
+                outline::ShellForm::Left => r.right = ((shell.x0 + shell.w + extra).ceil() as i32).min(self.size.0),
+                outline::ShellForm::Right => r.left = ((shell.x0 - extra).floor() as i32).max(0),
+                _ => {}
+            }
+        }
+        r
+    }
+    // Match the four subpixel samples used by outline::raster_shell.
+    fn opaque_span(shell: &outline::ShellBox, py: i32, width: i32) -> Option<(i32, i32)> {
+        let mut left = 0.0_f32;
+        let mut right = width as f32;
+        for dy in [0.125, 0.375, 0.625, 0.875] {
+            let (l, r) = outline::shell_scanline(shell, py as f32 + dy)?;
+            left = left.max(l);
+            right = right.min(r);
+        }
+        let span = (left.ceil() as i32, right.floor() as i32);
+        (span.0 < span.1).then_some(span)
+    }
     // The existing click-through plane tints only the panel's opaque spans.
     // The strip, gap, antialiased corners and the desktop remain untouched.
     fn shade_panel(&self, surf: &mut Surface<'_>) {
         let Some(area) = self.panel.filter(|_| self.veil > 0) else { return };
-        let r = area.scaled(self.dpi);
+        let fused = self.fused_edge_shell();
+        let r = self.veil_bounds(area, fused.as_ref());
         if r.left < 0 || r.top < 0 || r.right > surf.w || r.bottom > surf.h { return; }
         let ink = outline::premultiply(themed(BASE), self.veil);
-        // On edge-fused shells, strictly clip every scanline to the exact fused contour!
-        if let Some(fused) = self.fused_edge_shell() {
+        if let Some(fused) = fused {
             for y in r.top..r.bottom {
-                let Some((l, rr)) = outline::shell_scanline(&fused, y as f32 + 0.5) else { continue };
-                let x0 = (l.ceil() as i32).max(r.left).max(0);
-                let x1 = (rr.floor() as i32).min(r.right).min(surf.w);
+                let Some((l, rr)) = Self::opaque_span(&fused, y, surf.w) else { continue };
+                let x0 = l.max(r.left);
+                let x1 = rr.min(r.right);
                 if x0 < x1 {
                     let row = (y * surf.w) as usize;
                     surf.data[row + x0 as usize..row + x1 as usize].fill(ink);
@@ -816,10 +845,11 @@ impl Mask {
         let (Some(area), Some((edge, alpha))) = (self.panel, self.feather) else {
             return;
         };
-        let r = area.scaled(self.dpi);
+        let fused = self.fused_edge_shell();
+        let r = self.veil_bounds(area, fused.as_ref());
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (span, length) = if edge.horizontal() { (h, w) } else { (w, h) };
-        let depth = px(self.dpi, 28).min(length);
+        let depth = px(self.dpi, 58).min(length);
         if depth <= 0 || span <= 0 || alpha == 0
             || r.left < 0 || r.top < 0 || r.right > surf.w || r.bottom > surf.h
         {
@@ -829,29 +859,20 @@ impl Mask {
         let curtain_rgb = self.curtain_tint;
         let curtain_peak = f32::from(self.curtain_alpha) / 255.0;
 
-        // Edge-fused shells (`Notch`, `Bottom`, `Left`, `Right`): strictly clip every
-        // softened pixel inside the exact opaque interior of `fused_edge_shell` so NO
-        // horizontal 1-2px bar can ever protrude past the curved bottom corners!
-        if let Some(fused) = self.fused_edge_shell() {
-            const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
-            let opaque_span = |py: i32| -> Option<(i32, i32)> {
-                let mut il = f32::NEG_INFINITY;
-                let mut ir = f32::INFINITY;
-                for &dy in &SUB {
-                    let (l, rr) = outline::shell_scanline(&fused, py as f32 + dy)?;
-                    il = il.max(l);
-                    ir = ir.min(rr);
-                }
-                let x0 = (il.ceil() as i32).max(0);
-                let x1 = (ir.floor() as i32).min(surf.w);
-                (x0 < x1).then_some((x0, x1))
+        if let Some(fused) = fused {
+            let opaque_span = |py| Self::opaque_span(&fused, py, surf.w);
+            // A side reveal reuses each scanline for the full depth of the veil.
+            let spans: Vec<_> = if edge.horizontal() {
+                (r.top..r.bottom).map(opaque_span).collect()
+            } else {
+                Vec::new()
             };
             for i in 0..depth as usize {
                 let t = 1. - i as f32 / depth as f32;
                 let smooth = t * t * (3. - 2. * t);
                 let edge_alpha = f32::from(alpha) * smooth;
                 let tint_rgb = if curtain_peak > 0.005 {
-                    blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.28))
+                    blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.24))
                 } else {
                     base
                 };
@@ -865,8 +886,8 @@ impl Mask {
                 };
                 if edge.horizontal() {
                     let px_x = r.left + offset;
-                    for py in r.top..r.bottom {
-                        if let Some((x0, x1)) = opaque_span(py) {
+                    for (py, &span) in (r.top..r.bottom).zip(&spans) {
+                        if let Some((x0, x1)) = span {
                             if px_x >= x0 && px_x < x1 {
                                 surf.data[(py * surf.w + px_x) as usize] = ink;
                             }
@@ -901,7 +922,7 @@ impl Mask {
             let smooth = t * t * (3. - 2. * t);
             let edge_alpha = f32::from(alpha) * smooth;
             let tint_rgb = if curtain_peak > 0.005 {
-                blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.28))
+                blend(base, curtain_rgb, (curtain_peak * smooth).clamp(0.0, 0.24))
             } else {
                 base
             };
@@ -1014,21 +1035,9 @@ impl SlotOptics {
     }
 }
 
-/// Zero-blur icon breathing scale from `agenthub_motion_system.html`:
-/// - `Thinking`: ±6.0% over 3.8s (`[0.94, 1.06]`)
-/// - `Running`: ±4.2% over 2.4s (`[0.958, 1.042]`)
-/// - All other states: 1.0 (strictly steady).
-#[inline]
+/// A single phase per slot keeps the mark and its optical ring in sync.
 pub(super) fn breath_scale(state: attention::AgentState, phase_s: f32) -> f32 {
-    match state {
-        attention::AgentState::Thinking => {
-            1.0 - 0.06 * (phase_s / 3.8 * std::f32::consts::TAU).cos()
-        }
-        attention::AgentState::Running => {
-            1.0 - 0.042 * (phase_s / 2.4 * std::f32::consts::TAU).cos()
-        }
-        _ => 1.0,
-    }
+    attention::icon_breath_scale(state, phase_s)
 }
 
 #[derive(PartialEq)]
@@ -1064,6 +1073,19 @@ impl Op {
         }
     }
 }
+fn silk_params(dpi: i32, rim: attention::RimFlowFrame) -> outline::SilkRimParams {
+    outline::SilkRimParams {
+        scale: dpi as f32 / 96.0,
+        flow_t: rim.flow_t(),
+        expand: rim.mode == attention::FlowMode::Expand,
+        env_alpha: rim.env_alpha(),
+        width_mult: rim.width_mult(),
+        aura_rgb: rim.aura_rgb,
+        glow_rgb: rim.glow_rgb,
+        core_rgb: rim.core_rgb,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Frame {
     pub dpi: i32,
@@ -1074,6 +1096,7 @@ pub(super) struct Frame {
     pub lead_tint: Option<u32>,
     pub card_tint: Option<u32>,
     pub rim_flow: Option<attention::RimFlowFrame>,
+    pub(super) silk_preview: Option<(Area, attention::RimFlowFrame)>,
     pub state_glow_rgb: u32,
     inbox: Vec<inbox::Inbox>,
     pub notch: bool,
@@ -1110,7 +1133,7 @@ impl Frame {
             form: outline::ShellForm::FreeFloat,
             state_glow_rgb: SKY,
             cross_amount: 1.0,
-            ear: 10.0,
+            ear: kinetics::EAR_COMPACT,
             material: theme(),
             ..Self::default()
         }
@@ -1454,6 +1477,11 @@ impl Frame {
         r.top = (r.top - pad).max(0);
         r.right = (r.right + pad).min(px(self.dpi, self.width));
         r.bottom = (r.bottom + pad).min(px(self.dpi, self.height));
+        // Keep the strip alive while the rest of the panel uses cached pixels.
+        if let Some(mut cache) = self.transition.take() {
+            unsafe { self.render_clipped(&mut cache, false, r) };
+            self.transition = Some(cache);
+        }
         Some(r)
     }
     pub fn otter(&mut self, r: Area) {
@@ -1491,7 +1519,7 @@ impl Frame {
     // the critically damped spring curves. Never round() on settle.
     #[cfg(test)]
     pub fn present_panel(&mut self, height: i32, veil: u8) {
-        self.present_liquid(height as f32, veil, 1.0, 0.0, if self.panel.is_some() { 18.0 } else { 10.0 }, 0.0);
+        self.present_liquid(height as f32, veil, 1.0, 0.0, if self.panel.is_some() { kinetics::EAR_OPEN } else { kinetics::EAR_COMPACT }, 0.0);
     }
     pub fn present_liquid(
         &mut self,
@@ -1776,6 +1804,36 @@ impl Frame {
             }
         }
         Self::paint_ops_clipped(dst, d, &self.ops, clip);
+        if let Some((area, rim)) = self.silk_preview {
+            let r = area.scaled(d);
+            let params = silk_params(d, rim);
+            let shell = outline::ShellBox {
+                form: outline::ShellForm::FreeFloat,
+                x0: r.left as f32,
+                y0: r.top as f32,
+                w: (r.right - r.left) as f32,
+                h: (r.bottom - r.top) as f32,
+                r: 13.0 * params.scale,
+                ear: 0.0,
+                bow: 0.0,
+            };
+            let mut bounds = r;
+            InflateRect(&mut bounds, px(d, 12), px(d, 12));
+            if Self::rects_intersect(bounds, clip) {
+                // Native GDI writes RGB. Supply opaque alpha for the premultiplied
+                // compositor used by the transparent HUD window.
+                let surf = dst.surface();
+                for y in bounds.top.max(0)..bounds.bottom.min(surf.h) {
+                    let row = y * surf.w;
+                    let left = (row + bounds.left.max(0)) as usize;
+                    let right = (row + bounds.right.min(surf.w)) as usize;
+                    for pixel in &mut surf.data[left..right] {
+                        *pixel |= 0xff000000;
+                    }
+                }
+                outline::paint_silk_rim(surf.data, surf.w, surf.h, &shell, &params);
+            }
+        }
         if !pet {
             let mut sb = self.strip_bounds();
             let pad = px(d, 8);
@@ -1793,7 +1851,18 @@ impl Frame {
                     continue;
                 }
                 let mut r = area.scaled(d);
-                InflateRect(&mut r, -1, -1);
+                // Tap targets can be larger than the visible glyph or track.
+                // Keep all feedback within the control and reserve strokes for focus.
+                let (dx, dy) = match cmd {
+                    Cmd::Tab(_) => (5, 3),
+                    Cmd::Group(_) => (2, 3),
+                    Cmd::Preference("character" | "action", _) => (0, 0),
+                    Cmd::Preference(_, _) if area.3 == 36 => (2, 5),
+                    Cmd::Pin | Cmd::New | Cmd::Fold | Cmd::ClearTaskSearch => (2, 2),
+                    Cmd::EndTaskSearch => (1, 3),
+                    _ => (1, 1),
+                };
+                InflateRect(&mut r, -px(d, dx), -px(d, dy));
                 if Self::rects_intersect(r, clip) {
                     dst.surface().highlight(r, focus, d);
                 }
@@ -2431,12 +2500,8 @@ impl Surface<'_> {
         let selection = themed(SKY);
         let half_w = (r.right - r.left) as f32 / 2.;
         let half_h = (r.bottom - r.top) as f32 / 2.;
-        let rad = half_h.min(half_w).min(px(dpi, 12) as f32);
-        let line = if focus {
-            (dpi as f32 / 64.).max(1.5)
-        } else {
-            1.
-        };
+        let rad = half_h.min(half_w).min(px(dpi, 8) as f32);
+        let line = (dpi as f32 / 64.).max(1.5);
         for y in r.top.max(0)..r.bottom.min(self.h) {
             let dy = ((y - r.top) as f32 + 0.5 - half_h).abs() - half_h + rad;
             let offset = (y * self.w) as usize;
@@ -2449,23 +2514,20 @@ impl Surface<'_> {
                 };
                 let dist = rad - edge;
                 let p = &mut self.data[offset + x as usize];
-                if !focus && dist > 0. {
-                    *p = blend(*p, highlight, 0.052);
-                }
-                let a = (line * 0.5 + 0.5 - (dist - line * 0.5).abs()).min(1.);
                 *p = if focus {
-                    blend(*p, selection, a)
+                    let coverage = line * 0.5 + 0.5 - (dist - line * 0.5).abs();
+                    blend(*p, selection, coverage.clamp(0., 1.))
                 } else {
-                    blend(*p, highlight, a * 0.14)
+                    blend(*p, highlight, (dist + 0.5).clamp(0., 1.) * 0.065)
                 };
             }
         }
     }
-    /// Dotless watch-grade static dial (`agenthub_motion_system.html` `buildDialSVG` "blade"):
+    /// Dotless watch-grade static dial (`AgentHub HIG` `buildDialSVG` "blade"):
     /// - `None` (N/A): subtle 14% white thin ring.
     /// - `Some(0)`: 12-segment dark crimson dashed ring (`#882630`), zero endpoint dot.
     /// - `Some(1..=100)`: 24 fine radial ticks + flat-cap (`butt`) gradient arc
-    ///   (`#34B37E -> #52E0A6`, low <=30% `#D9902B -> #F5B951`, critical <=10% `#E05252 -> #FF6B6B`).
+    ///   Use the same thresholds and colors as the printed percentages.
     fn watch_dial(&mut self, r: RECT, percent: Option<i32>, dpi: i32, done_override: bool) {
         let cx = (r.left + r.right) as f32 * 0.5;
         let cy = (r.top + r.bottom) as f32 * 0.5;
@@ -2479,21 +2541,16 @@ impl Surface<'_> {
         let arc_w = 1.95 * scale * 0.5;
         let max_w = tick_w + 1.0;
 
-        let (c1, c2) = if done_override {
-            (0x10B981u32, 0x52E0A6u32)
-        } else {
-            match percent {
-                Some(p) if p <= 10 => (0xE05252u32, 0xFF6B6Bu32),
-                Some(p) if p <= 30 => (0xD9902Bu32, 0xF5B951u32),
-                _ => (0x34B37Eu32, 0x52E0A6u32),
+        let state = if done_override { attention::AgentState::Done } else {
+            match percent.and_then(|v| Reading::Percent(v).warning()) {
+                Some(QuotaWarning::Critical) => attention::AgentState::HighRisk,
+                Some(QuotaWarning::Low) => attention::AgentState::Pending,
+                None => attention::AgentState::Done,
             }
         };
+        let (c1, c2) = (state.palette().hex, attention::rgb_pack(state.palette().glow));
 
-        let sweep = if done_override {
-            tau
-        } else {
-            percent.map_or(0.0, |p| tau * p.clamp(0, 100) as f32 / 100.0)
-        };
+        let sweep = percent.map_or(0.0, |p| tau * p.clamp(0, 100) as f32 / 100.0);
 
         for y in r.top.max(0)..r.bottom.min(self.h) {
             let dy = y as f32 + 0.5 - cy;
@@ -2592,82 +2649,28 @@ impl Surface<'_> {
         let accent1 = pal.hex;
         let accent2 = attention::rgb_pack(pal.glow);
 
-        // Layer 0 ambient glow (clipped to slot bounds + 4px margin).
-        let amb_alpha = match opt.state {
-            AgentState::Thinking => {
-                0.28 - 0.14 * (opt.phase_s / 3.8 * tau).cos()
-            }
-            AgentState::Running => 0.24,
-            AgentState::Pending => {
-                let u = (opt.phase_s / 2.8).fract();
-                if u < 0.18 {
-                    0.12 + 0.30 * (u / 0.18)
-                } else if u < 0.32 {
-                    0.42 - 0.24 * ((u - 0.18) / 0.14)
-                } else if u < 0.48 {
-                    0.18 + 0.18 * ((u - 0.32) / 0.16)
-                } else if u < 0.72 {
-                    0.36 - 0.24 * ((u - 0.48) / 0.24)
-                } else {
-                    0.12
-                }
-            }
-            AgentState::HighRisk => 0.28 - 0.14 * (opt.phase_s / 2.3 * tau).cos(),
-            AgentState::Dialogue => 0.28 - 0.14 * (opt.phase_s / 2.4 * tau).cos(),
-            AgentState::Done => 0.42,
-            AgentState::Stardust => 0.22,
-            AgentState::Error | AgentState::Idle => 0.0,
-        };
-
-        let pad = (6.0 * scale).ceil() as i32;
-        if amb_alpha > 0.01 {
-            let amb_r = half + 5.0 * scale;
+        let motion = attention::IconMotion::at(opt.state, opt.phase_s);
+        // A soft radial lobe approximates the blurred CSS ambient layer.
+        // Keep enough light outside the logo matte to see the breath.
+        if motion.ambient > 0.0 {
+            let pad = (6.0 * scale).ceil() as i32;
+            let inv_r2 = (half + 6.0 * scale).powi(2).recip();
             for y in (r.top - pad).max(0)..(r.bottom + pad).min(self.h) {
                 let dy = y as f32 + 0.5 - cy;
                 for x in (r.left - pad).max(0)..(r.right + pad).min(self.w) {
                     let dx = x as f32 + 0.5 - cx;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d < amb_r {
-                        let t = (1.0 - d / amb_r).max(0.0);
-                        let a = amb_alpha * 0.45 * t * t;
-                        if a > 0.004 {
-                            let p = &mut self.data[(y * self.w + x) as usize];
-                            *p = blend(*p, accent1, a);
-                        }
+                    let t = 1.0 - (dx * dx + dy * dy) * inv_r2;
+                    if t > 0.0 {
+                        let p = &mut self.data[(y * self.w + x) as usize];
+                        *p = blend(*p, accent1, motion.ambient * 0.52 * t * t);
                     }
                 }
             }
         }
 
-        // Done state renders the full emerald watch dial + 0.85s white highlight sweep.
+        // Completion changes the tint, never the measured quota or the timer.
         if opt.state == AgentState::Done {
-            self.watch_dial(r, Some(100), dpi, true);
-            if opt.done_s < 0.85 {
-                let prog = (opt.done_s / 0.85).clamp(0.0, 1.0);
-                let eased = 1.0 - (1.0 - prog).powi(3);
-                let head = eased * tau;
-                for y in r.top.max(0)..r.bottom.min(self.h) {
-                    let dy = y as f32 + 0.5 - cy;
-                    for x in r.left.max(0)..r.right.min(self.w) {
-                        let dx = x as f32 + 0.5 - cx;
-                        let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
-                        let a = (ring_hw + 0.5 - dist).clamp(0.0, 1.0);
-                        if a <= 0.0 {
-                            continue;
-                        }
-                        let ang = (dx.atan2(-dy) - head).rem_euclid(tau) * 360.0 / tau;
-                        if (285.0..=360.0).contains(&ang) {
-                            let w = if ang < 345.0 {
-                                (ang - 285.0) / 60.0
-                            } else {
-                                (360.0 - ang) / 15.0
-                            };
-                            let p = &mut self.data[(y * self.w + x) as usize];
-                            *p = blend(*p, 0xFFFFFF, a * w.clamp(0.0, 1.0) * 0.95);
-                        }
-                    }
-                }
-            }
+            self.watch_dial(r, opt.percent, dpi, true);
             return;
         }
 
@@ -2686,22 +2689,16 @@ impl Surface<'_> {
                     let q = deg % 90.0;
                     if (14.0..=76.0).contains(&q) {
                         let p = &mut self.data[(y * self.w + x) as usize];
-                        *p = blend(*p, 0xF87171, a);
+                        *p = blend(*p, accent1, a);
                     }
                 }
             }
             return;
         }
 
-        // Sonar pulse helper (Pending = 1 amber ring, HighRisk = 2 crimson rings staggered 0.56s).
-        let mut draw_sonar = |period: f32, offset: f32, col: u32| {
-            let u = ((opt.phase_s + offset) / period).fract();
-            let ease = 1.0 - (1.0 - u).powi(2);
-            let sr = rad * (1.0 + 0.36 * ease);
+        if let Some(ease) = motion.wave.filter(|&t| t < 0.99) {
+            let sr = (half - 0.6 * scale) * (1.0 + 0.34 * ease);
             let alpha = 0.78 * (1.0 - ease);
-            if alpha <= 0.01 {
-                return;
-            }
             let sp = (sr + 2.0 * scale).ceil() as i32;
             let y0 = (cy as i32 - sp).max(0);
             let y1 = (cy as i32 + sp + 1).min(self.h);
@@ -2712,22 +2709,18 @@ impl Surface<'_> {
                 for x in x0..x1 {
                     let dx = x as f32 + 0.5 - cx;
                     let dist = ((dx * dx + dy * dy).sqrt() - sr).abs();
-                    let a = (0.65 * scale + 0.5 - dist).clamp(0.0, 1.0) * alpha;
+                    let a = (0.6 * scale + 0.5 - dist).clamp(0.0, 1.0) * alpha;
                     if a > 0.005 {
                         let p = &mut self.data[(y * self.w + x) as usize];
-                        *p = blend(*p, col, a);
+                        *p = blend(*p, accent1, a);
                     }
                 }
             }
-        };
-        if opt.state == AgentState::Pending {
-            draw_sonar(2.8, 0.0, 0xF59E0B);
-        } else if opt.state == AgentState::HighRisk {
-            draw_sonar(2.3, 0.0, 0xEF4444);
-            draw_sonar(2.3, 0.56, 0xFF6B6B);
         }
 
-        // Active outer ring (conic spinners / dual-heartbeat / violet dialogue gradient).
+        // Match the two conic gradients and the three static 135° gradients.
+        let rotation = motion.turn * tau;
+        let core = attention::rgb_pack(pal.core);
         for y in r.top.max(0)..r.bottom.min(self.h) {
             let dy = y as f32 + 0.5 - cy;
             for x in r.left.max(0)..r.right.min(self.w) {
@@ -2737,126 +2730,59 @@ impl Surface<'_> {
                 if a <= 0.0 {
                     continue;
                 }
-                let base_ang = dx.atan2(-dy).rem_euclid(tau);
+                let angle = || (dx.atan2(-dy) - rotation).rem_euclid(tau).to_degrees();
                 let (col, alpha) = match opt.state {
-                    AgentState::Thinking => {
-                        let rot = (opt.phase_s / 3.8 * tau).rem_euclid(tau);
-                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
-                        if deg < 155.0 {
-                            (0, 0.0)
-                        } else if deg < 235.0 {
-                            (accent1, (deg - 155.0) / 80.0)
-                        } else if deg < 305.0 {
-                            (blend(accent1, accent2, (deg - 235.0) / 70.0), 1.0)
-                        } else if deg < 348.0 {
-                            (blend(accent2, 0xFFFFFF, (deg - 305.0) / 43.0), 0.96)
-                        } else {
-                            (0xFFFFFF, (360.0 - deg) / 12.0 * 0.95)
-                        }
-                    }
                     AgentState::Running => {
-                        let rot = (opt.phase_s / 2.4 * tau).rem_euclid(tau);
-                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
-                        if (62.0..182.0).contains(&deg) {
-                            if deg < 95.0 {
-                                (0x0EA5E9, (deg - 62.0) / 33.0 * 0.35)
-                            } else if deg < 156.0 {
-                                (blend(0x0EA5E9, 0x38BDF8, (deg - 95.0) / 61.0), 0.35 + 0.65 * (deg - 95.0) / 61.0)
-                            } else if deg < 176.0 {
-                                (blend(0x38BDF8, 0xFFFFFF, (deg - 156.0) / 20.0), 1.0)
-                            } else {
-                                (0xFFFFFF, (182.0 - deg) / 6.0)
-                            }
-                        } else if (298.0..356.0).contains(&deg) {
-                            let w = if deg < 332.0 {
-                                (deg - 298.0) / 34.0
-                            } else {
-                                (356.0 - deg) / 24.0
-                            };
-                            (0x38BDF8, w * 0.48)
+                        let deg = angle();
+                        if (65.0..115.0).contains(&deg) {
+                            (accent1, (deg - 65.0) / 50.0 * 0.42)
+                        } else if (115.0..175.0).contains(&deg) {
+                            let t = (deg - 115.0) / 60.0;
+                            let alpha = 0.42 + 0.58 * t;
+                            (blend(accent1, accent2, t / alpha), alpha)
+                        } else if (175.0..205.0).contains(&deg) {
+                            (blend(accent2, core, (deg - 175.0) / 30.0), 1.0)
+                        } else if (205.0..220.0).contains(&deg) {
+                            (core, (220.0 - deg) / 15.0)
+                        } else if deg >= 300.0 {
+                            (accent2, 0.45 * ((deg - 300.0) / 38.0).min((360.0 - deg) / 22.0))
                         } else {
                             (0, 0.0)
                         }
-                    }
-                    AgentState::Pending => {
-                        let u = (opt.phase_s / 2.8).fract();
-                        let beat = if u < 0.18 {
-                            0.55 + 0.45 * (u / 0.18)
-                        } else if u < 0.32 {
-                            1.0 - 0.35 * ((u - 0.18) / 0.14)
-                        } else if u < 0.48 {
-                            0.65 + 0.31 * ((u - 0.32) / 0.16)
-                        } else if u < 0.72 {
-                            0.96 - 0.41 * ((u - 0.48) / 0.24)
-                        } else {
-                            0.55
-                        };
-                        let g = ((dx + dy) / (2.0 * rad) + 0.5).clamp(0.0, 1.0);
-                        let col = if g < 0.55 {
-                            blend(0xD9902B, 0xF59E0B, g / 0.55)
-                        } else {
-                            blend(0xF59E0B, 0xFDE68A, (g - 0.55) / 0.45)
-                        };
-                        (col, beat)
                     }
                     AgentState::HighRisk => {
-                        let rot = (opt.phase_s / 1.9 * tau).rem_euclid(tau);
-                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
-                        if (45.0..182.0).contains(&deg) {
-                            if deg < 90.0 {
-                                (0x991B1B, (deg - 45.0) / 45.0)
-                            } else if deg < 150.0 {
-                                (blend(0x991B1B, 0xEF4444, (deg - 90.0) / 60.0), 1.0)
-                            } else if deg < 175.0 {
-                                (blend(0xEF4444, 0xFFF1F2, (deg - 150.0) / 25.0), 1.0)
-                            } else {
-                                (0xFFF1F2, (182.0 - deg) / 7.0)
-                            }
-                        } else if (230.0..360.0).contains(&deg) {
-                            if deg < 290.0 {
-                                (0xDC2626, (deg - 230.0) / 60.0)
-                            } else if deg < 342.0 {
-                                (blend(0xDC2626, 0xFF6B6B, (deg - 290.0) / 52.0), 1.0)
-                            } else {
-                                (0xFF6B6B, (360.0 - deg) / 18.0)
-                            }
+                        let deg = angle();
+                        if (45.0..90.0).contains(&deg) {
+                            (0x991B1B, (deg - 45.0) / 45.0)
+                        } else if (90.0..150.0).contains(&deg) {
+                            (blend(0x991B1B, accent1, (deg - 90.0) / 60.0), 1.0)
+                        } else if (150.0..175.0).contains(&deg) {
+                            (blend(accent1, core, (deg - 150.0) / 25.0), 1.0)
+                        } else if (175.0..182.0).contains(&deg) {
+                            (core, (182.0 - deg) / 7.0)
+                        } else if (230.0..290.0).contains(&deg) {
+                            (0xDC2626, (deg - 230.0) / 60.0)
+                        } else if (290.0..342.0).contains(&deg) {
+                            (blend(0xDC2626, accent2, (deg - 290.0) / 52.0), 1.0)
+                        } else if deg >= 342.0 {
+                            (accent2, (360.0 - deg) / 18.0)
                         } else {
                             (0, 0.0)
                         }
                     }
-                    AgentState::Dialogue => {
-                        let g = ((dx + dy) / (2.0 * rad) + 0.5).clamp(0.0, 1.0);
-                        let col = if g < 0.55 {
-                            blend(0x6366F1, 0x818CF8, g / 0.55)
-                        } else {
-                            blend(0x818CF8, 0xC084FC, (g - 0.55) / 0.45)
+                    AgentState::Unread | AgentState::Dialogue | AgentState::Pending => {
+                        let (start, end, alpha) = match opt.state {
+                            AgentState::Unread => (0x9333EA, 0xF0D6FF, 0.92),
+                            AgentState::Dialogue => (0x0891B2, core, 0.94),
+                            _ => (0xD97706, core, 1.0),
                         };
-                        (col, 0.92)
-                    }
-                    AgentState::Stardust => {
-                        let rot = (opt.phase_s / 3.4 * tau).rem_euclid(tau);
-                        let deg = (base_ang - rot).rem_euclid(tau) * 360.0 / tau;
-                        if (45.0..158.0).contains(&deg) {
-                            let w = if deg < 105.0 {
-                                (deg - 45.0) / 60.0
-                            } else if deg < 135.0 {
-                                1.0
-                            } else {
-                                (158.0 - deg) / 23.0
-                            };
-                            (blend(0xFDE68A, 0xFFFFFF, ((deg - 105.0) / 30.0).clamp(0.0, 1.0)), w)
-                        } else if (220.0..360.0).contains(&deg) {
-                            let w = if deg < 290.0 {
-                                (deg - 220.0) / 70.0
-                            } else if deg < 330.0 {
-                                1.0
-                            } else {
-                                (360.0 - deg) / 30.0
-                            };
-                            (blend(0xA78BFA, 0xE0F2FE, ((deg - 290.0) / 40.0).clamp(0.0, 1.0)), w)
+                        let g = ((dx + dy) / (4.0 * half) + 0.5).clamp(0.0, 1.0);
+                        let col = if g < 0.55 {
+                            blend(start, accent1, g / 0.55)
                         } else {
-                            (0, 0.0)
-                        }
+                            blend(accent1, end, (g - 0.55) / 0.45)
+                        };
+                        (col, alpha)
                     }
                     AgentState::Idle | AgentState::Done | AgentState::Error => (0, 0.0),
                 };
@@ -3199,6 +3125,17 @@ fn blend_linear(bg: u32, fg_lin: [f32; 3], alpha: f32) -> u32 {
                 line(&[(4., 12.), (20., 12.)], 2.1);
                 line(&[(12., 4.), (12., 20.)], 2.1);
             }
+            "sessions" => {
+                for y in [5., 12., 19.] {
+                    draw(3., y, 3., y, 0., 2.6);
+                    draw(8., y, 21., y, 0., 2.);
+                }
+            }
+            "external" => {
+                line(&[(5., 19.), (19., 5.)], 2.);
+                line(&[(7., 5.), (19., 5.), (19., 17.)], 2.);
+            }
+            "minus" => line(&[(4., 12.), (20., 12.)], 2.1),
             "pin" => {
                 line(
                     &[
@@ -3236,6 +3173,7 @@ fn blend_linear(bg: u32, fg_lin: [f32; 3], alpha: f32) -> u32 {
                 line(&[(5.8, 11.), (12., 4.8), (18.2, 11.)], 2.4);
                 line(&[(12., 5.5), (12., 19.2)], 2.4);
             }
+            "up" => line(&[(5., 15.), (12., 8.), (19., 15.)], 2.35),
             "down" => line(&[(5., 9.), (12., 16.), (19., 9.)], 2.35),
             "refresh" => {
                 line(&[(20., 4.), (20., 10.), (14., 10.)], 2.);
@@ -3398,6 +3336,25 @@ mod tests {
     }
 
     #[test]
+    fn veil_covers_the_curved_lip_during_expansion() {
+        let strip = Area(117, 0, 54, 38);
+        let mut frame = Frame::with_size(192, 288, 240, strip, Some(Area(64, 38, 160, 120)));
+        frame.form = outline::ShellForm::Notch;
+        frame.present_liquid(120., 255, 0.7, 8., kinetics::EAR_OPEN, 0.9);
+        let mask = Mask::new(&frame, 0.5);
+        let (w, h) = mask.size;
+        let mut data = vec![0; (w * h) as usize];
+        let mut surf = Surface { data: &mut data, w, h };
+        let lip = mask.panel.unwrap().scaled(192).bottom + 2;
+        let center = (lip * w + w / 2) as usize;
+        mask.shade_panel(&mut surf);
+        assert_eq!(surf.data[center] >> 24, 255);
+        mask.soften_edge(&mut surf);
+        assert_eq!(surf.data[center] >> 24, 255);
+        assert_eq!(surf.data[(lip * w) as usize], 0);
+    }
+
+    #[test]
     fn free_floating_expands_symmetrically_from_center() {
         let panel = Area(64, 64, 160, 120);
         let mut frame = Frame::with_size(96, 288, 240, Area(96, 12, 96, 44), Some(panel));
@@ -3416,26 +3373,26 @@ mod tests {
 
     #[test]
     fn fused_notch_forms_one_seamless_shell_with_zero_gap_and_concave_ears() {
-        // Host width includes 20px ear padding on each side (20 + 484 + 20 = 524), H = 38px macOS notch.
-        let strip = Area(202, 0, 120, 38);
-        let panel = Area(20, 38, 484, 220);
-        let mut frame = Frame::with_size(96, 524, 258, strip, Some(panel));
+        // Host width includes 26px ear padding on each side (26 + 484 + 26 = 536), H = 38px macOS notch.
+        let strip = Area(208, 0, 120, 38);
+        let panel = Area(26, 38, 484, 220);
+        let mut frame = Frame::with_size(96, 536, 258, strip, Some(panel));
         frame.notch = true;
         frame.form = outline::ShellForm::Notch;
-        frame.present_liquid(220.0, 0, 1.0, 0.0, 18.0, 0.0);
+        frame.present_liquid(220.0, 0, 1.0, 0.0, 24.0, 0.0);
         assert!(unsafe { frame.smoke_reveal() });
         let mask = Mask::new(&frame, 1.0);
         let fused = mask.fused_edge_shell().expect("fused notch shell");
         assert!((fused.y0 - 0.0).abs() < 1e-3);
-        assert!((fused.x0 - 20.0).abs() < 1e-3);
+        assert!((fused.x0 - 26.0).abs() < 1e-3);
         assert!((fused.w - 484.0).abs() < 1e-3);
         assert!((fused.h - 258.0).abs() < 1e-3);
-        assert!((fused.ear - 18.0).abs() < 1e-3);
-        // Collapsed (amount == 0) matches compact macOS notch exactly with 10px ears.
+        assert!((fused.ear - 24.0).abs() < 1e-3);
+        // Collapsed (amount == 0) matches compact macOS notch exactly with 16px ears.
         let collapsed = Mask::new(&frame, 0.0).fused_edge_shell().expect("collapsed notch");
         assert!((collapsed.w - 120.0).abs() < 1e-3);
         assert!((collapsed.h - 38.0).abs() < 1e-3);
-        assert!((collapsed.ear - 10.0).abs() < 1e-3);
+        assert!((collapsed.ear - 16.0).abs() < 1e-3);
     }
 
     #[test]
@@ -3515,6 +3472,41 @@ mod tests {
     }
 
     #[test]
+    fn icon_tick_reaches_strip_pixels_without_moving_static_states() {
+        use attention::AgentState::*;
+        use std::time::{Duration, Instant};
+        for dpi in [96, 120, 144, 192] {
+            let dim = px(dpi, 44);
+            let mut dst = unsafe { Dib::new(dim, dim, BASE).unwrap() };
+            for state in [Running, Unread, Pending, HighRisk, Dialogue, Done, Idle, Error] {
+                let start = Instant::now();
+                let mut slots = attention::StateDebouncer::default();
+                slots.observe("Codex", state, start);
+                let mut f = Frame::with_size(dpi, 44, 44, Area(0, 0, 44, 44), None);
+                f.slot_ring(Area(6, 6, 32, 32), "Codex", SlotOptics {
+                    state, ..SlotOptics::idle(Some(62))
+                });
+                f.logo_scaled(Area(11, 11, 22, 22), "Codex", true, breath_scale(state, 0.0), 255);
+                unsafe { f.render_clipped(&mut dst, false, f.strip_bounds()) };
+                let before = dst.surface().data.to_vec();
+                // Exercise the real display list update, without particles that
+                // could conceal a frozen ring, glow or logo.
+                let dirty = f.tick_slots(&slots, &Default::default(), start + Duration::from_millis(525));
+                if state.animates_icon() {
+                    assert!(dirty.is_some());
+                }
+                unsafe { f.render_clipped(&mut dst, false, dirty.unwrap_or_else(|| f.strip_bounds())) };
+                let changed = dst.surface().data.iter().zip(&before).filter(|(a, b)| a != b).count();
+                if state.animates_icon() {
+                    assert!(changed > 25, "{state:?} stalled at {dpi} dpi ({changed} pixels)");
+                } else {
+                    assert_eq!(changed, 0, "{state:?} moved at {dpi} dpi");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rounded_meters_preserve_the_logo_and_report_progress_monotonically() {
         for dpi in [96, 120, 144, 192] {
             let dim = px(dpi, 28);
@@ -3576,6 +3568,22 @@ mod tests {
         assert_eq!(surf.data[0], KEY);
         surf.round(Area(-2, -2, 24, 24).scaled(144), 20, MINT);
         assert_eq!(surf.data[16 * 32 + 16], MINT);
+    }
+}
+
+impl Frame {
+    /// Check the actual strip display list, not just the user's preference.
+    pub(super) fn smoke_running_icon(&self, agent: &str, animated: bool) -> bool {
+        let Some(opt) = self.ops.iter().find_map(|op| match op {
+            Op::SlotRing(_, name, opt) if *name == agent => Some(opt),
+            _ => None,
+        }) else { return false };
+        let expected = if animated { breath_scale(opt.state, opt.phase_s) } else { 1.0 };
+        let particles = self.ops.iter().any(|op| matches!(op,
+            Op::SlotStardust(_, name, ..) if *name == agent));
+        opt.state == attention::AgentState::Running && particles == animated
+            && self.ops.iter().any(|op| matches!(op,
+                Op::LogoScaled(_, name, _, scale, _) if *name == agent && *scale == expected))
     }
 }
 
@@ -3655,9 +3663,9 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
     if w <= 0 || h <= 0 { return; }
     let base=themed(BASE);
     let (tint, border) = if mine {
-        (0x0d1b2a, 0x1d4366)
+        (0x0065cc, 0x1875d6)
     } else {
-        (0x0c0d13, 0x1d202b)
+        (themed(TILE), themed(BORDER_1))
     };
     let rad = (px(d, 13).min(span / 2).min(w / 2).max(1)) as f32;
     let hw = w as f32 * 0.5;

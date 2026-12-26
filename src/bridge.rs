@@ -163,6 +163,7 @@ fn invalidate(row: &mut Value) {
         "skipHint",
         "canReturn",
         "approvalTarget",
+        "highRisk",
         "deadlineMs",
         "queueOrder",
     ] {
@@ -174,6 +175,28 @@ fn invalidate(row: &mut Value) {
     row["canText"] = json!(false);
     row["relay"] = json!("");
     row["request"] = json!("")
+}
+/// Risk is display metadata from the sender. It never grants permission.
+pub(crate) fn explicit_high_risk(input: &Value) -> bool {
+    input["highRisk"] == true
+        || ["risk", "severity"].iter().any(|field| {
+            input[*field].as_str().is_some_and(|v| v.eq_ignore_ascii_case("high"))
+        })
+}
+
+#[test]
+fn risk_belongs_only_to_the_current_approval() {
+    let mut row = json!({});
+    for marker in [json!({"highRisk":true}), json!({"severity":"HIGH"}), json!({"risk":"high"})] {
+        let mut request = marker;
+        request["status"] = json!("approval");
+        merge(&mut row, &request, "a".into(), false);
+        assert_eq!(row["highRisk"], true);
+        merge(&mut row, &json!({"status":"approval","urgent":true}), "b".into(), false);
+        assert!(row.get("highRisk").is_none());
+        merge(&mut row, &json!({"status":"question","highRisk":true}), "c".into(), false);
+        assert!(row.get("highRisk").is_none());
+    }
 }
 fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
     let change = delta.get("status").is_some() || delta.get("request").is_some();
@@ -305,6 +328,9 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
                     .collect(),
             );
         }
+    }
+    if change && status(row) == "approval" && explicit_high_risk(delta) {
+        row["highRisk"] = json!(true);
     }
     if status(row) == "approval"
         && delta["detail"]

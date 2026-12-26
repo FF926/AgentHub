@@ -40,14 +40,25 @@ try {
         cargo test --locked --bin agenthub windows::glass::pixels::composed_corners_and_gap_at_150_percent -- --exact --ignored --nocapture
         if ($LASTEXITCODE -ne 0) { throw "Windows composition check failed." }
     }
-    cargo build --release --locked --bin agenthub --target-dir target
+    # Cargo may place the executable under a configured target triple.
+    $artifacts = @(cargo build --release --locked --bin agenthub --target-dir target --message-format=json-render-diagnostics |
+        ForEach-Object { ConvertFrom-Json -InputObject $_ -AsHashtable } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'agenthub' -and
+                       $_.target.kind -contains 'bin' -and $_.executable })
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
     $null = [IO.Directory]::CreateDirectory($dist)
     $null = [IO.Directory]::CreateDirectory($staging)
     $exe = Join-Path $staging 'AgentHub.exe'
-    Copy-Item -LiteralPath 'target/release/agenthub.exe' -Destination $exe
+    if ($artifacts.Count -ne 1) { throw 'Expected a single AgentHub executable from Cargo.' }
+    Copy-Item -LiteralPath $artifacts[0].executable -Destination $exe
     $screenshot = Join-Path $dist 'agenthub-windows.bmp'
-    $views = @('windows', 'detail', 'usage', 'pill', 'question', 'approval', 'pet', 'notifications', 'quota', 'edges', 'zcode', 'island', 'island-running', 'island-done', 'island-approval', 'taskbar', 'settings', 'taskbar-mini', 'lake', 'porcelain', 'twilight', 'obsidian', 'scoped', 'scoped-glass', 'sessions', 'themes') | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
+    $views = @(
+        'windows', 'scoped', 'sessions', 'search', 'grouped', 'detail', 'question', 'approval', 'high-risk',
+        'review', 'review-edit', 'usage', 'usage-local', 'start', 'pet', 'studio', 'notifications',
+        'settings', 'themes', 'motion-preview', 'motion-paused', 'popup', 'keyboard', 'notice', 'pill', 'preview', 'notch', 'notch-collapsed',
+        'left-edge', 'quota', 'edges', 'zcode', 'island', 'island-running', 'island-done',
+        'island-approval', 'taskbar', 'taskbar-mini', 'obsidian'
+    ) | ForEach-Object { Join-Path $dist "agenthub-$_.bmp" }
     foreach ($view in $views) {
         if (Test-Path -LiteralPath $view) { Remove-Item -LiteralPath $view -Force }
     }

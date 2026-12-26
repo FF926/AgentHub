@@ -7,6 +7,19 @@ extension Session {
         return "请核对下方参数"
     }
 
+    // Match the exact request shown in the warning. A provider may revise
+    // parameters without rotating the request key. Paths and command texts
+    // are compared byte-for-byte, including Unicode normalization.
+    func matchesHighRiskApproval(_ shown: Session) -> Bool {
+        key == shown.key && sameConversation(as: shown) &&
+        status == "approval" && interactive && remainingSeconds() != 0 &&
+        AgentVisualState.from(session: self) == .highRisk &&
+        turnId == shown.turnId && queueOrder == shown.queueOrder && deadlineMs == shown.deadlineMs &&
+        summary.utf8.elementsEqual(shown.summary.utf8) &&
+        interactionTarget.utf8.elementsEqual(shown.interactionTarget.utf8) &&
+        cwd.utf8.elementsEqual(shown.cwd.utf8) && detail.utf8.elementsEqual(shown.detail.utf8)
+    }
+
     var interactionNote: String {
         guard status == "question" else { return detail }
         if detail == summary { return "" }
@@ -42,7 +55,7 @@ extension Session {
                                                        attributes: [.font: font])
             return ceil(rect.height) + 3
         }
-        var amount: CGFloat = 131 + height(summary, size: 15, inset: 98)
+        var amount: CGFloat = 169 + height(summary, size: 16, inset: 54)
         if status == "approval" {
             amount += 36 + height(interactionTarget, size: 13, inset: 118)
             if !cwd.isEmpty { amount += 7 + height(cwd, size: 13, inset: 118) }
@@ -60,6 +73,29 @@ extension Session {
             if canText { amount += 53 }
         }
         return min(540, max(224, amount))
+    }
+}
+
+@MainActor
+enum ApprovalWarning {
+    static func present(_ row: Session) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "仅允许 \(row.agent) 执行本次高危操作？"
+        var lines = [row.summary, "操作对象  \(row.interactionTarget)"]
+        if !row.cwd.isEmpty { lines.append("工作目录  \(row.cwd)") }
+        lines.append("请确认已核对完整参数。取消后可返回审批卡片查看。")
+        alert.informativeText = lines.joined(separator: "\n\n")
+        let cancel = alert.addButton(withTitle: "取消")
+        let approve = alert.addButton(withTitle: "仅允许本次")
+        approve.hasDestructiveAction = true
+        // Return and Escape must never grant a permission.
+        cancel.keyEquivalent = "\u{1b}"
+        cancel.keyEquivalentModifierMask = []
+        approve.keyEquivalent = ""
+        alert.window.defaultButtonCell = nil
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }
 
@@ -132,7 +168,7 @@ private struct AnswerOption: View {
                     }
                 }
                 .frame(width: 22, height: 22)
-                .background(selected ? Color.sky : Color(rgb: 0x13141C), in: keycap)
+                .background(selected ? AgentVisualState.question.palette.color : Color(rgb: 0x13141C), in: keycap)
                 .overlay(keycap.strokeBorder(selected ? Color.clear : Color.white.opacity(0.14), lineWidth: 0.85))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(.primary)
@@ -147,7 +183,7 @@ private struct AnswerOption: View {
             }
             .padding(.horizontal, 11).padding(.vertical, 10)
             .background(selected ? Color(rgb: 0x0E1D2C) : (hovered ? Color(rgb: 0x11121A) : Color.card), in: surface)
-            .overlay(surface.strokeBorder(selected ? Color.sky : Color.white.opacity(hovered ? 0.16 : 0.09), lineWidth: 1))
+            .overlay(surface.strokeBorder(selected ? AgentVisualState.question.palette.color : Color.white.opacity(hovered ? 0.16 : 0.09), lineWidth: 1))
             .contentShape(surface)
         }.buttonStyle(.plain).onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -172,6 +208,7 @@ struct InteractionCard: View {
     private var text: Binding<String> {
         Binding(get: { hub.drafts[key] ?? "" }, set: { value in
             guard hub.expanded, hub.page == .interaction(key), hub.snapshot.find(key)?.canText == true else { return }
+            if !custom { hub.selectInteraction(key, choice: row.options.count) }
             hub.drafts[key] = value
         })
     }
@@ -207,27 +244,29 @@ struct InteractionCard: View {
     }
 
     private var heading: some View {
-        let tag = row.questionHeader ?? ""
-        let accent = approval ? Color.honey : Color.sky
-        return HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: approval ? "checkmark.shield" : "questionmark")
-                .font(.system(size: 14, weight: .bold)).foregroundColor(accent)
-            if !tag.isEmpty || approval {
-                Text(tag.isEmpty ? "待审批" : tag).font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(accent).lineLimit(1).truncationMode(.middle)
-                    .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
-                    .frame(maxWidth: 128, alignment: .leading).fixedSize(horizontal: true, vertical: false)
-                    .help(tag)
+        let state = hub.visualState(for: row)
+        let accent = state.palette.color
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(state.palette.label, systemImage: approval ? "checkmark.shield.fill" : "questionmark.bubble.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(accent)
+                if let tag = row.questionHeader, !tag.isEmpty {
+                    Text(tag).font(.system(size: 12)).lineLimit(1).help(tag)
+                }
+                Spacer(minLength: 4)
+                if let index = row.questionIndex, let total = row.questionCount,
+                   total > 1, (1...total).contains(index) {
+                    ProgressView(value: Double(index), total: Double(total))
+                        .progressViewStyle(.linear).tint(accent).frame(width: 68)
+                    Text("第 \(index)/\(total) 题").monospacedDigit().font(.system(size: 11)).foregroundColor(.dim)
+                }
             }
-            Text(row.summary).font(.system(size: 15, weight: .semibold)).lineSpacing(2)
+            Text(row.summary).font(.system(size: 16, weight: .semibold)).lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-            if let index = row.questionIndex, let total = row.questionCount, total > 1 {
-                Text("第 \(index)/\(total) 题").font(.system(size: 11)).foregroundColor(.dim).fixedSize()
-            }
-        }.padding(.horizontal, 5).padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+        }
+        .padding(12).background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(accent.opacity(0.27)))
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {
@@ -239,10 +278,12 @@ struct InteractionCard: View {
     }
 
     @ViewBuilder private var note: some View {
+        if approval {
+            metadata("操作对象", row.interactionTarget)
+            if !row.cwd.isEmpty { metadata("工作目录", row.cwd) }
+        }
         if !row.interactionNote.isEmpty {
             if approval {
-                metadata("操作对象", row.interactionTarget)
-                if !row.cwd.isEmpty { metadata("工作目录", row.cwd) }
                 Text("完整参数").font(.system(size: 12)).foregroundColor(.dim).padding(.leading, 6)
                 Text(verbatim: row.interactionNote).font(.system(size: 13, design: .monospaced)).lineSpacing(2)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -266,17 +307,23 @@ struct InteractionCard: View {
     private var editor: some View {
         HStack(spacing: 8) {
             if !row.options.isEmpty {
-                Text("\(row.options.count + 1).").foregroundColor(.running).monospacedDigit()
+                Text("\(row.options.count + 1).").foregroundColor(AgentVisualState.question.palette.color).monospacedDigit()
                 Text("其他").foregroundColor(.dim)
             }
             TextField("输入你的回答…", text: text)
                 .textFieldStyle(.plain).font(.system(size: 14)).focused($writing)
-                .onSubmit { if ready { hub.submit(key) } }
+                .onChange(of: writing) { active in
+                    if active && !custom { hub.selectInteraction(key, choice: row.options.count) }
+                }
+                .onSubmit {
+                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+                    if ready && custom && hub.answer(for: row) != nil { hub.submit(key) }
+                }
                 .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
         }
         .padding(.horizontal, 12).frame(height: 43)
         .background(Color.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.running.opacity(writing ? 0.65 : 0.24)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AgentVisualState.question.palette.color.opacity(writing || custom ? 0.76 : 0.22)))
     }
 
     @ViewBuilder private var answers: some View {
@@ -285,17 +332,7 @@ struct InteractionCard: View {
                 hub.selectInteraction(key, choice: i)
             }.id(i)
         }
-        if row.canText {
-            Group {
-                if custom {
-                    editor
-                } else {
-                    AnswerOption(index: row.options.count, title: "其他", description: "", selected: false) {
-                        hub.selectInteraction(key, choice: row.options.count)
-                    }
-                }
-            }.id(row.options.count)
-        }
+        if row.canText { editor.id(row.options.count) }
     }
 
     private var contents: some View {
@@ -359,6 +396,7 @@ private struct DecisionFooter: View {
     var body: some View {
         let key = row.key
         let approval = row.status == "approval"
+        let highRisk = hub.visualState(for: row) == .highRisk
         let valid = hub.answer(for: row) != nil
         let remaining = row.remainingSeconds(at: now)
         let enabled = ready && !hub.panelAsleep && remaining != 0
@@ -378,17 +416,19 @@ private struct DecisionFooter: View {
                         .help("由原客户端处理，此处不提交允许或拒绝")
                 }
                 if approval {
-                    Button("拒绝", role: .destructive) { hub.submit(key, allow: false) }
-                        .buttonStyle(Chip(fg: Color(rgb: 0xFCA5A5), bg: Color(rgb: 0x240F13)))
-                    Button("仅允许本次") { hub.submit(key, allow: true) }
-                        .buttonStyle(Chip(fg: Color(rgb: 0x6EE7B7), bg: Color(rgb: 0x0B241A)))
+                    Button("拒绝") { hub.submit(key, allow: false) }
+                        .buttonStyle(Chip())
+                    Button(highRisk ? "允许本次…" : "仅允许本次") { hub.submit(key, allow: true) }
+                        .buttonStyle(Chip(fg: highRisk ? .coral : .honey,
+                                          bg: (highRisk ? Color.coral : Color.honey).opacity(0.14)))
+                        .help(highRisk ? "再次核对高危操作后确认" : "仅允许当前请求")
                 } else {
                     if row.canSkipQuestion {
                         Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)
                     }
                     if !row.options.isEmpty || row.canText {
-                        Button("提交") { hub.submit(key) }
-                            .modifier(HubPrimary())
+                        Button("提交回答") { hub.submit(key) }
+                            .buttonStyle(Chip(fg: .onAccent, bg: AgentVisualState.question.palette.color))
                             .help(writing ? "回车提交" : "数字或方向键选择，回车提交")
                             .disabled(!valid)
                     }

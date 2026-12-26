@@ -52,7 +52,8 @@ import SwiftUI
 /// remaining distance in the current direction only. A reversal starts at
 /// the displayed position, so a fast down/up does not coast the wrong way.
 struct SessionWheel {
-    static let row: CGFloat = 105
+    static let row: CGFloat = 86
+    static let heading: CGFloat = 34
     static var advanced: Bool { UserDefaults.standard.object(forKey:"advancedMotion") as? Bool ?? true }
     static let duration: UInt64 = 190_000_000
     let start: UInt64
@@ -88,13 +89,30 @@ struct SessionWheel {
         return target + (from - target) * decay * decay * (1 + (2 - slope) * (1 - decay))
     }
 
-    static func anchor(y: CGFloat, old: [String], new: [String]) -> CGFloat? {
-        guard y > 1, !old.isEmpty, !new.isEmpty, old != new else { return nil }
-        let top = min(old.count - 1, Int(y / row))
-        // If the first visible session was removed, keep the following
-        // visible session at the same pixel instead.
-        for i in top..<min(old.count, top + 5) {
-            if let next = new.firstIndex(of: old[i]) { return max(0, y + CGFloat(next - i) * row) }
+    static func offsets(_ counts: [Int]) -> [CGFloat] {
+        var y: CGFloat = 0
+        var positions: [CGFloat] = []
+        for count in counts {
+            y += heading
+            for _ in 0..<count {
+                positions.append(y)
+                y += row
+            }
+        }
+        return positions
+    }
+
+    static func anchor(y: CGFloat, old: [String], new: [String],
+                       oldOffsets: [CGFloat] = [], newOffsets: [CGFloat] = []) -> CGFloat? {
+        guard y > 1, !old.isEmpty, !new.isEmpty, old != new || oldOffsets != newOffsets else { return nil }
+        func top(_ i: Int, _ offsets: [CGFloat]) -> CGFloat {
+            offsets.indices.contains(i) ? offsets[i] : CGFloat(i) * row
+        }
+        let first = old.indices.first { top($0, oldOffsets) + row > y } ?? old.count - 1
+        for i in first..<min(old.count, first + 5) {
+            if let next = new.firstIndex(of: old[i]) {
+                return max(0, y + top(next, newOffsets) - top(i, oldOffsets))
+            }
         }
         return nil
     }
@@ -106,10 +124,11 @@ struct SessionWheel {
     let hub: HubState
     let order: SessionOrder
     let ids: [String]
+    let offsets: [CGFloat]
 
     func makeNSView(context: Context) -> ListScrollProbe { ListScrollProbe(frame: .zero) }
     func updateNSView(_ probe: ListScrollProbe, context: Context) {
-        probe.configure(hub: hub, order: order, ids: ids)
+        probe.configure(hub: hub, order: order, ids: ids, offsets: offsets)
     }
     static func dismantleNSView(_ probe: ListScrollProbe, coordinator: ()) { probe.detach() }
 }
@@ -120,6 +139,7 @@ struct SessionWheel {
     private weak var scroll: NSScrollView?
     private weak var panel: FloatingPanel?
     private var ids: [String] = []
+    private var offsets: [CGFloat] = []
     private var wheel: SessionWheel?
     private var movement: Task<Void, Never>?
     private var quiet: DispatchWorkItem?
@@ -169,19 +189,21 @@ struct SessionWheel {
         panel = nil
     }
 
-    func configure(hub: HubState, order: SessionOrder, ids next: [String]) {
+    func configure(hub: HubState, order: SessionOrder, ids next: [String], offsets nextOffsets: [CGFloat] = []) {
         self.hub = hub
         self.order = order
         attach()
         scroll?.scrollerKnobStyle = .light
         if !enabled || !SessionWheel.advanced || MotionPolicy.current(hub.snapshot.pet) != .normal { stopWheel() }
-        let old = ids
+        let old = ids, priorOffsets = offsets
         ids = next
-        guard old != next else { return }
+        offsets = nextOffsets
+        guard old != next || priorOffsets != nextOffsets else { return }
         generation &+= 1
         let token = generation
         guard enabled, !hub.listScrolling, let view = scroll,
-              let y = SessionWheel.anchor(y: view.contentView.bounds.minY, old: old, new: next) else { return }
+              let y = SessionWheel.anchor(y: view.contentView.bounds.minY, old: old, new: next,
+                                          oldOffsets: priorOffsets, newOffsets: nextOffsets) else { return }
         DispatchQueue.main.async { [weak self, weak view] in
             guard let self, let view, self.enabled, self.generation == token else { return }
             view.layoutSubtreeIfNeeded()

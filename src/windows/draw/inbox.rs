@@ -55,23 +55,12 @@ impl Frame {
     }
 
     fn badge_palette(state: AgentState, waiting: bool) -> (u32, u32) {
-        match state {
-            AgentState::HighRisk => (AgentState::HighRisk.palette().hex, 0xFFFFFF),
-            AgentState::Pending => (AgentState::Pending.palette().hex, 0x120A00),
-            AgentState::Thinking => (AgentState::Thinking.palette().hex, 0xFFFFFF),
-            AgentState::Running => (AgentState::Running.palette().hex, 0x05263A),
-            AgentState::Dialogue => (AgentState::Dialogue.palette().hex, 0xFFFFFF),
-            AgentState::Done => (AgentState::Done.palette().hex, 0xFFFFFF),
-            AgentState::Error => (AgentState::Error.palette().hex, 0x1C0606),
-            AgentState::Stardust => (0xC4B5FD, 0x1E1B4B),
-            AgentState::Idle => {
-                if waiting {
-                    (AgentState::Pending.palette().hex, 0x120A00)
-                } else {
-                    (AgentState::Done.palette().hex, 0xFFFFFF)
-                }
-            }
-        }
+        let color = match state {
+            AgentState::Idle if waiting => AgentState::Pending,
+            AgentState::Idle => AgentState::Unread,
+            other => other,
+        }.palette().hex;
+        (color, contrast(color))
     }
 
     pub(super) unsafe fn draw_inbox(&self, dst: &mut Dib, cue: Cue) {

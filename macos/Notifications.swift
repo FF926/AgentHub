@@ -50,18 +50,7 @@ struct MeterBadge: View {
 
     private var paletteColors: (bg: Color, fg: Color) {
         let effective = state ?? (waiting ? .pending : .done)
-        switch effective {
-        case .highRisk: return (Color(rgb: 0xEF4444), .white)
-        case .pending:  return (Color(rgb: 0xF59E0B), Color(rgb: 0x120A00))
-        case .thinking: return (Color(rgb: 0x6E8BFF), .white)
-        case .running:  return (Color(rgb: 0x38BDF8), Color(rgb: 0x05263A))
-        case .dialogue: return (Color(rgb: 0xA78BFA), .white)
-        case .done:     return (Color(rgb: 0x10B981), .white)
-        case .error:    return (Color(rgb: 0xF87171), Color(rgb: 0x1C0606))
-        case .stardust: return (Color(rgb: 0xC4B5FD), Color(rgb: 0x1E1B4B))
-        case .idle:     return (waiting ? Color(rgb: 0xF59E0B) : Color(rgb: 0x10B981),
-                                waiting ? Color(rgb: 0x120A00) : .white)
-        }
+        return (effective.palette.color, .onAccent)
     }
 
     private func symbol(_ sample: NoticePulse.Sample) -> some View {
@@ -251,7 +240,7 @@ struct NoticeView: View {
     @State private var openError = ""
 
     var body: some View {
-        let color: Color = event.resolve(hub.snapshot)?.tint ?? .running
+        let color: Color = event.resolve(hub.snapshot).map { hub.visualState(for: $0).palette.color } ?? .dim
         let surface = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return Group {
             if let row = event.resolve(hub.snapshot) {
@@ -262,7 +251,8 @@ struct NoticeView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {
                                     Text(row.agent).foregroundColor(hub.theme.ink)
-                                    Text(event.waiting ? row.statusTitle : "任务完成")
+                                    Circle().fill(color).frame(width: 6, height: 6)
+                                    Text(event.waiting ? row.statusTitle : hub.visualState(for: row).palette.label)
                                         .foregroundColor(color)
                                 }.font(.system(size: 13, weight: .semibold))
                                 let hint = openError.isEmpty ? (row.nativeHint ?? "") : openError
@@ -285,7 +275,9 @@ struct NoticeView: View {
                 .padding(.leading, 14).padding(.trailing, 8)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent)))
+                .environment(\.materialAlpha, cardAlpha)
                 .clipShape(surface)
+                .overlay(surface.strokeBorder(color.opacity(hovering ? 0.60 : 0.23)))
                 .environment(\.colorScheme, .dark)
                 .onHover { hovering = $0 }
                 .task(id: hovering) {

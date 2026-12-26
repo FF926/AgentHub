@@ -17,6 +17,7 @@ mod layout;
 mod list;
 mod model;
 mod motion;
+mod notice;
 mod outline;
 mod outside;
 mod preferences;
@@ -80,6 +81,7 @@ const QUOTA_EXPIRY: usize = 44;
 static PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
  static EDIT_LINES:Cell<i32>=const{Cell::new(1)};
+ static EDIT_HAS_TEXT:Cell<bool>=const{Cell::new(false)};
  static EDIT_REVISION: Cell<u64> = const { Cell::new(0) };
  static COMPOSING: Cell<bool> = const { Cell::new(false) };
  static SEARCH_COMPOSING: Cell<bool> = const { Cell::new(false) };
@@ -133,8 +135,10 @@ enum Cmd {
     Setup(&'static str),
     CopyPath,
     WithContext(Target),
+    ReviewContext(Page, bool),
     Project(Target),
     Browse,
+    ProjectFolder(String),
     Back,
     Usage,
     Meter(&'static str),
@@ -143,6 +147,7 @@ enum Cmd {
     ClearTaskSearch,
     EndTaskSearch,
     Tab(u8),
+    Group(GroupMode),
     Open(Target),
     Jump(NativeLink),
     Choose(Target, usize),
@@ -150,12 +155,12 @@ enum Cmd {
     Skip(Target),
     ReturnNative(Target),
     NextPrompt(Target),
+    PreviousPrompt(Target),
     Connections,
     CopyCodexConfig,
     Approve(Target, bool),
     Send(Page),
     More,
-    Scroll(bool),
     Notice(String),
     Quit,
     Hide,
@@ -196,6 +201,7 @@ struct Press {
     cmd: Cmd,
     drag: bool,
     draggable: bool,
+    pan: Option<list::ListPan>,
     hwnd: HWND,
 }
 
@@ -248,6 +254,7 @@ struct App {
     choice_base: usize,
     dock: Dock,
     tab: u8,
+    grouping: GroupMode,
     scope: Option<&'static str>,
     dismiss_at: Option<(Target, std::time::Instant)>,
     preview: Option<&'static str>,
@@ -273,6 +280,7 @@ struct App {
     press: Option<Press>,
     position: POINT,
     pet_pos: POINT,
+    notice: notice::Notice,
     balloon: Option<Target>,
     balloon_native: Option<NativeLink>,
     focused: Option<usize>,
@@ -484,7 +492,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             EDIT_REVISION.set(EDIT_REVISION.get().wrapping_add(1));
             // EN_CHANGE may be delivered during refresh. Defer geometry changes.
             let lines = edit_lines(l as HWND);
-            if EDIT_LINES.replace(lines) != lines {
+            let filled = GetWindowTextLengthW(l as HWND) != 0;
+            let changed = EDIT_HAS_TEXT.replace(filled) != filled;
+            if EDIT_LINES.replace(lines) != lines || changed {
                 PostMessageW(hwnd, DRAFT_REFLOW, 0, 0);
             }
             0
@@ -572,6 +582,14 @@ unsafe fn edit_lines(hwnd: HWND) -> i32 {
 }
 
 impl App {
+    fn has_draft(&self) -> bool {
+        if self.bound.as_ref() == Some(&self.page) {
+            // This is the actual native draft, which can be newer than the saved copy.
+            unsafe { GetWindowTextLengthW(self.input) != 0 }
+        } else {
+            self.drafts.get(&self.page).is_some_and(|text| !text.is_empty())
+        }
+    }
     fn draft_lines(&self) -> i32 {
         if self.bound.as_ref() == Some(&self.page) {
             // SAFETY: the app owns this EDIT and all layout calls are on its UI thread.
@@ -604,7 +622,7 @@ impl App {
         caption(&mut n.szTip, "AgentHub · 单击展开，右键查看菜单");
         if let Some(text) = info {
             n.uFlags |= NIF_INFO;
-            n.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+            n.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
             caption(&mut n.szInfoTitle, "AgentHub");
             caption(&mut n.szInfo, text);
         }
@@ -651,11 +669,6 @@ impl App {
             self.pet_frame = None;
         }
         self.arm_expiry();
-        let count = self.task_rows().len();
-        self.scroll.clamp(count);
-        if !self.task_order.is_empty() {
-            self.remember_list();
-        }
         // Keep the open transcript attached to a unique conversation across
         // nonce and turn changes. Pending decisions never inherit its input.
         if before["demo"] != self.snapshot["demo"] {
@@ -779,6 +792,11 @@ impl App {
         // On unmute the synchronous snapshot can already contain events that
         // arrived while the settings panel was quiet. Advance silently.
         let event = self.alerts.observe(&self.snapshot, self.quiet || resuming);
+        // New completions belong in the attention tab on the same frame.
+        if !self.task_order.is_empty() {
+            self.remember_list();
+            self.scroll.clamp(self.task_order.len());
+        }
         if self.quiet || resuming || self.demo() {
             self.settled.clear();
         }
@@ -825,7 +843,9 @@ impl App {
     }
 
     unsafe fn present_alert(&mut self, before: &Value, submitted: bool, event: Option<Alert>) {
+        self.notice.sync(&self.snapshot, self.quiet);
         if self.demo() != (before["demo"] == true) {
+            self.notice.dismiss();
             self.balloon = None;
             self.balloon_native = None;
             return;
@@ -915,12 +935,15 @@ impl App {
                 return;
             }
         }
-        if self.demo() || !notice_option(&self.snapshot, "banner") {
+        if self.quiet || self.demo() || !notice_option(&self.snapshot, "banner") {
             return;
         }
         let Some(t) = resolve(&self.snapshot, &event.key) else {
             return;
         };
+        if self.notice.show(self.hwnd, t) {
+            return;
+        }
         self.balloon_native = native_link(t);
         self.balloon = Some(event.key);
         let description = match s(t, "status") {
@@ -1114,7 +1137,8 @@ impl App {
             // Establish the order on the first visible frame, before any wheel
             // input. Subsequent snapshots reconcile IDs without moving peers.
             if self.task_order.is_empty() { self.remember_list(); }
-            if self.scroll.moving() && self.mode() != kinetics::Mode::Auto {
+            self.scroll.clamp(self.task_order.len());
+            if self.scroll.moving() && !self.hud_motion_enabled() {
                 KillTimer(self.hwnd, LIST_ANIM);
                 self.scroll.finish();
             }
@@ -1130,7 +1154,7 @@ impl App {
         self.reconcile_attention();
         self.sync_slots();
         let r = work(self.band.slot.map_or(self.position,|s|POINT{x:s.x,y:s.y}));
-        let scale=if self.expanded {i32::from(self.prefs.values[4])}else{100};
+        let scale = i32::from(self.prefs.values[4]);
         let d = (GetDpiForWindow(self.hwnd).clamp(72, 480) as i32 * scale / 100)
             .min(96 * (r.right - r.left) / MAX_WIDTH)
             .min(96 * (r.bottom - r.top) / MAX_HEIGHT)
@@ -1336,7 +1360,16 @@ impl App {
         if self.page != p || !self.expanded || self.hidden || COMPOSING.get() {
             return;
         }
-        let typed = if self.bound.as_ref() == Some(&p) {
+        let review = matches!(p, Page::Project(_, _, _, true));
+        if review && !self.reading {
+            // Enter in the editor advances to review. No operation leaves the
+            // process until the user confirms the exact preview on a second step.
+            self.review_draft(true);
+            return;
+        }
+        let typed = if review {
+            self.drafts.get(&p).cloned().unwrap_or_default()
+        } else if self.bound.as_ref() == Some(&p) {
             read_text(self.input)
         } else {
             String::new()
@@ -1344,8 +1377,13 @@ impl App {
         let cmd = match &p {
             Page::Start(agent) | Page::Project(agent, ..) => {
                 let cwd = self.selected_cwd();
-                if !cwd.is_empty() && read_text(self.detail) != cwd {
-                    self.error = "请重新选择并核对项目目录。".into();
+                let display = if review {
+                    layout::review_document(agent, cwd, &typed)
+                } else {
+                    cwd.to_owned()
+                };
+                if !cwd.is_empty() && read_text(self.detail) != display {
+                    self.error = "显示内容已变化，请重新核对目录和消息。".into();
                     return;
                 }
                 let Some(req) = start_command(&self.snapshot, agent, cwd, &typed) else {
@@ -1356,9 +1394,9 @@ impl App {
                     };
                     return;
                 };
-                if matches!(p, Page::Project(_, _, _, true)) {
+                if review {
                     let prompt = format!(
-                        "将把编辑框中的历史节选和消息发送给 {agent}，创建独立新会话。请核对内容和目录，避免分享敏感信息。\r\n\r\n{cwd}\r\n\r\n确认新建并发送吗？"
+                        "将把刚才审阅的内容发送给 {agent}，创建独立新会话。请确认已移除敏感信息。\r\n\r\n{cwd}\r\n\r\n确认新建并发送吗？"
                     );
                     if !confirm(self.hwnd, &prompt) {
                         return;
@@ -1408,7 +1446,9 @@ impl App {
                 self.sent_chat(typed);
                 return;
             }
-            if let Page::Project(_, original, ..) = &p {
+            // An edited excerpt is an independent message. It must never
+            // clear a different, unfinished reply in the original thread.
+            if let Page::Project(_, original, _, false) = &p {
                 self.drafts.remove(&Page::Detail(original.clone()));
             }
             self.bound = None;
@@ -1418,6 +1458,29 @@ impl App {
             self.reset_list();
             self.finish_submission();
         }
+    }
+    unsafe fn review_draft(&mut self, preview: bool) {
+        if !matches!(self.page, Page::Project(_, _, _, true))
+            || self.reading == preview || COMPOSING.get() || self.hidden || !self.expanded
+        {
+            return;
+        }
+        if preview {
+            if self.bound.as_ref() != Some(&self.page)
+                || self.selected_cwd().trim().is_empty()
+                || read_text(self.detail) != self.selected_cwd()
+            {
+                self.error = "请先选择并核对项目目录。".into();
+                return;
+            }
+            self.save_draft();
+            if self.drafts.get(&self.page).is_none_or(|text| text.trim().is_empty()) {
+                self.error = "请先填写要发送的消息。".into();
+                return;
+            }
+        }
+        self.reading = preview;
+        SetFocus(self.hwnd);
     }
     // Switching a draft's directory or provider only updates the explicitly
     // labelled new-session composer. Never transmit while changing a target.
@@ -1584,12 +1647,13 @@ impl App {
                 | Cmd::New
                 | Cmd::Project(_)
                 | Cmd::WithContext(_)
+                | Cmd::ReviewContext(_, false)
                 | Cmd::Verify(_)
                 | Cmd::Recheck(_)
                 | Cmd::Other(_)
         );
         let other_requested = matches!(c, Cmd::Other(_));
-        let refocus_search = matches!(c, Cmd::Back | Cmd::Tab(_) | Cmd::AllAgents | Cmd::Meter(_));
+        let refocus_search = matches!(c, Cmd::Back | Cmd::Tab(_) | Cmd::Group(_) | Cmd::AllAgents | Cmd::Meter(_));
         let with_context = matches!(c, Cmd::WithContext(_));
         self.error.clear();
         self.feedback = None;
@@ -1629,6 +1693,12 @@ impl App {
                     SendMessageW(self.search_edit, EM_SETSEL, 0, -1);
                 }
                 return;
+            }
+            Cmd::Group(mode) => {
+                if self.page == Page::Tasks && self.grouping != mode {
+                    self.grouping = mode;
+                    self.reset_list();
+                }
             }
             Cmd::Tab(t) => {
                 self.tab = t;
@@ -1761,6 +1831,11 @@ impl App {
                     }
                 }
             }
+            Cmd::ReviewContext(page, preview) => {
+                if page == self.page {
+                    self.review_draft(preview);
+                }
+            }
             Cmd::Project(key) | Cmd::WithContext(key) => {
                 if self.page != Page::Detail(key.clone()) {
                     return;
@@ -1777,10 +1852,12 @@ impl App {
                     return;
                 };
                 let next = Page::Project(agent, key.clone(), s(t, "cwd").to_owned(), with_context);
-                if with_context {
-                    if !can_copy_context(&self.snapshot, t) {
-                        return;
-                    }
+                if with_context && !can_copy_context(&self.snapshot, t) {
+                    return;
+                }
+                if let Some(saved) = self.context_draft(&key).filter(|_| with_context).cloned() {
+                    self.page(saved);
+                } else if with_context {
                     let result = agenthub::request(json!({"op":"historyDraft","id":key.id}));
                     if result["ok"] != true || s(&result, "draft").is_empty() {
                         self.error = if s(&result, "error").is_empty() {
@@ -1801,6 +1878,7 @@ impl App {
                         self.refresh();
                         return;
                     }
+                    self.page(next);
                 } else {
                     self.save_draft();
                     if let Some(text) = self.drafts.get(&self.page).cloned() {
@@ -1808,15 +1886,24 @@ impl App {
                     } else {
                         self.drafts.remove(&next);
                     }
+                    self.page(next);
                 }
-                self.page(next);
             }
             Cmd::Meter(name) => {
+                let collapsed = !self.expanded;
+                let direct = collapsed.then(|| single_session(&self.snapshot, name)).flatten();
                 self.scope_list(Some(name));
-                self.page(Page::Tasks);
+                if collapsed { self.tab = 0; }
+                if let Some(key) = direct {
+                    self.page(Page::Detail(key.clone()));
+                    self.check_open_thread(&key);
+                } else {
+                    self.page(Page::Tasks);
+                }
             }
             Cmd::AllAgents => {
                 self.scope_list(None);
+                if !self.expanded { self.tab = 0; }
                 self.page(Page::Tasks);
             }
             Cmd::Display => self.page(Page::Display),
@@ -1913,6 +2000,17 @@ impl App {
                     }
                 }
             }
+            Cmd::ProjectFolder(path) => {
+                if matches!(self.page, Page::Start(_)) && !self.demo() {
+                    if layout::recent_projects(&self.snapshot).contains(&path.as_str())
+                        && std::path::Path::new(&path).is_dir()
+                    {
+                        self.cwd = path;
+                    } else {
+                        self.error = "最近项目已不可用，请重新选择文件夹。".into();
+                    }
+                }
+            }
             Cmd::Browse => {
                 if let Some(path) = folder(self.hwnd) {
                     if let Page::Project(agent, k, ..) = self.page.clone() {
@@ -1966,6 +2064,13 @@ impl App {
                     }
                 }
             }
+            Cmd::PreviousPrompt(k) => {
+                if self.page == Page::Detail(k.clone()) {
+                    if let Some(previous) = layout::previous_prompt(&self.snapshot, &k) {
+                        self.page(Page::Detail(previous));
+                    }
+                }
+            }
             Cmd::Skip(k) | Cmd::ReturnNative(k) => {
                 let request = resolve(&self.snapshot, &k)
                     .filter(|t| self.presented(&k, t))
@@ -2004,6 +2109,35 @@ impl App {
                         && s(t, "status") == "approval"
                         && self.presented(&k, t);
                     if valid {
+                        if allow && attention::row_agent_state(t) == attention::AgentState::HighRisk {
+                            let message = format!(
+                                "高危审批  ·  {}\r\n{}\r\n{}\r\n\r\n请确认已核对操作及完整参数。仅允许本次请求吗？",
+                                s(t, "agent"), headline(t), s(t, "cwd")
+                            );
+                            if !confirm(self.hwnd, &message) {
+                                return;
+                            }
+                        }
+                        if allow {
+                            let latest = agenthub::request(json!({"op":"snapshot"}));
+                            if !same_approval(&latest, t, wall_ms())
+                                || latest["demo"] != self.snapshot["demo"]
+                                || !self.can_decide(&k, t)
+                                || !self.presented(&k, t)
+                            {
+                                self.error = if latest["ok"] == true {
+                                    "请求已变化或到期，请重新核对。"
+                                } else {
+                                    "无法核对最新请求，未授权。请稍后重试。"
+                                }.into();
+                                if latest["ok"] == true {
+                                    let before = self.apply_snapshot(latest);
+                                    self.deliver_notices(&before, false, false);
+                                }
+                                self.refresh();
+                                return;
+                            }
+                        }
                         if self.operation(
                             json!({"op":"approve","id":k.id,"request":k.request,"allow":allow}),
                         ) {
@@ -2021,10 +2155,6 @@ impl App {
                 {
                     self.page(Page::Tasks);
                 }
-            }
-            Cmd::Scroll(next) => {
-                self.list_wheel(if next { -480 } else { 480 });
-                return;
             }
             Cmd::Dock(mode) => {
                 self.hidden = false;
@@ -2148,14 +2278,17 @@ impl App {
         let frame = self.layout(dpi);
         let choices = frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Preference(..)));
         let expected = [
-            ("notch", 2), ("breath_when", 4),
+            ("notch", 2),
             ("character", 5), ("action", 4),
         ];
-        // Pure OLED dotless watch-dial removes the legacy "dots" switch;
-        // verify the remaining preference switches and sliders are hit-testable.
+        // Keep the compact fallback's optical controls and timing sliders
+        // reachable at the same scale factors as their settings counterparts.
         let hit = |x, y, cmd: &Cmd| frame.at(px(dpi, x), px(dpi, y))
             .is_some_and(|i| &frame.hits[i].1 == cmd);
-        frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == 4
+        let sliders = [Slider::SilkWidth, Slider::SilkIntensity, Slider::Enter, Slider::Leave, Slider::Dismiss];
+        frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == sliders.len()
+            && sliders.into_iter().all(|s| frame.hits.iter().any(|(a,c)|
+                *c == Cmd::Slider(s) && hit(a.0 + a.2 / 2, a.1 + a.3 / 2, c)))
             && choices.clone().count() == expected.iter().map(|(_, n)| n).sum::<usize>()
             && expected.into_iter().all(|(key, count)| (0..count).all(|i|
                 choices.clone().any(|(_, c)| *c == Cmd::Preference(key, i))))
@@ -2179,9 +2312,30 @@ impl App {
                 return smoke_failure();
             }
         }
-        self.prefs.tab=1;
-        if !self.preferences_frame(96).smoke_named(self.hwnd,"agenthub-themes.bmp") {return smoke_failure();}
-        self.prefs.tab=0;
+        if !self.smoke_silk_settings() {
+            return smoke_failure();
+        }
+        for (tab, file) in [
+            (1, "agenthub-themes.bmp"),
+            (2, "agenthub-popup.bmp"),
+            (4, "agenthub-studio.bmp"),
+            (6, "agenthub-keyboard.bmp"),
+        ] {
+            self.prefs.tab = tab;
+            if !self.preferences_frame(96).smoke_named(self.hwnd, file) {
+                return smoke_failure();
+            }
+            for dpi in [96, 120, 144, 192] {
+                let frame = self.preferences_frame(dpi);
+                if frame.hits.iter().any(|(a, c)| {
+                    let hit = frame.at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2));
+                    hit.is_none_or(|i| &frame.hits[i].1 != c)
+                }) {
+                    return smoke_failure();
+                }
+            }
+        }
+        self.prefs.tab = 0;
         self.act(Cmd::Settings);
         if !self
             .layout(96)
@@ -2415,10 +2569,28 @@ impl App {
         self.snapshot["desktop"] = json!({"agyConnected":true,"zcodeConnected":true});
         self.snapshot["sessions"] = json!([
             {"id":"smoke-codex","agent":"Codex","status":"running"},
-            {"id":"smoke-claude","agent":"Claude Code","status":"running"}
+            {"id":"smoke-claude","agent":"Claude Code","status":"running"},
+            {"id":"smoke-pi","agent":"Pi","liveHook":true,"status":"done"}
         ]);
+        self.snapshot["providers"].as_array_mut().unwrap().push(json!({
+            "agent":"Pi","tokens":8300,"canStart":false
+        }));
+        self.page = Page::Start("ZCode");
+        let unavailable = self.layout(96);
+        if unavailable.input.is_some()
+            || unavailable.hits.iter().any(|(_, c)| matches!(c, Cmd::Send(_)))
+        {
+            return smoke_failure();
+        }
+        self.page = Page::Usage;
         for dpi in [96, 144, 192] {
             let frame = self.layout(dpi);
+            if !frame.hits.iter().any(|(_, c)| matches!(c, Cmd::Notice(note)
+                if note.contains("Pi") && note.contains("8.3 K")))
+                || (dpi == 96 && !frame.smoke_named(self.hwnd, "agenthub-usage-local.bmp"))
+            {
+                return smoke_failure();
+            }
             for target in std::iter::once(None).chain(AGENTS.into_iter().map(Some)) {
                 let Some((area, _)) = frame
                     .hits
@@ -2436,8 +2608,37 @@ impl App {
                 }
             }
         }
+        // Render the actual native path and draft fields from local fixtures.
+        // Remain in the demo sandbox and never send a launch command.
+        self.snapshot["demo"] = json!(true);
+        self.snapshot["providers"][0] = json!({"agent":"Codex","canStart":true,"quota":83});
+        self.snapshot["sessions"][0]["cwd"] = json!(r"D:\Projects\AgentHub");
+        self.snapshot["sessions"][1]["cwd"] = json!(r"D:\Projects\Desktop");
+        let cwd = std::mem::replace(&mut self.cwd, r"D:\Projects\AgentHub".into());
+        let page = Page::Start("Codex");
+        self.page(page.clone());
+        self.refresh();
+        for dpi in [96, 120, 144, 192] {
+            let frame = self.layout(dpi);
+            for command in [
+                Cmd::ProjectFolder(r"D:\Projects\Desktop".into()), Cmd::Browse, Cmd::Send(page.clone())
+            ].into_iter().chain(AGENTS.map(Cmd::StartWith)) {
+                let Some((a, _)) = frame.hits.iter().find(|(_, c)| *c == command) else {
+                    return smoke_failure();
+                };
+                let hit = frame.at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2));
+                if hit.is_none_or(|i| frame.hits[i].1 != command) {
+                    return smoke_failure();
+                }
+            }
+        }
+        let ok = read_text(self.detail) == self.cwd
+            && VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-start.bmp"));
+        self.page(Page::Usage);
+        self.cwd = cwd;
         self.snapshot = original;
-        true
+        self.refresh();
+        ok
     }
 
     // The smoke branch has no message pump. Deliver the same one-shot timer
@@ -2499,6 +2700,7 @@ impl App {
         };
         let row = &mut self.snapshot["sessions"][index];
         row["request"] = json!("demo-next");
+        row["highRisk"] = json!(true);
         let b = target(row);
         self.reveal_prompt(&original);
         self.refresh();
@@ -2519,6 +2721,15 @@ impl App {
                 .any(|(_, c)| *c == Cmd::Approve(b.clone(), true))
         }) {
             return crate::windows::smoke_failure();
+        }
+        let row = &mut self.snapshot["sessions"][index];
+        row["title"] = json!("发布正式环境地图服务");
+        row["approvalTarget"] = json!("发布 · 湖区水深图");
+        row["summary"] = json!("新版本发布后将立即对所有用户生效。");
+        row["detail"] = json!("目标环境　正式环境\n当前版本　v2.7\n发布版本　v2.8\n生效范围　全部用户");
+        self.refresh();
+        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-high-risk.bmp")) {
+            return smoke_failure();
         }
         let row = &mut self.snapshot["sessions"][index];
         row["deadlineMs"] = json!(wall_ms());
@@ -2619,6 +2830,7 @@ impl App {
         if !self.demo()
             || !self.smoke_pet()
             || !self.smoke_notifications()
+            || !self.smoke_notice()
             || !self.smoke_zcode_notice()
             || !self.smoke_list()
         {
@@ -2638,7 +2850,7 @@ impl App {
             return crate::windows::smoke_failure();
         };
         self.act(Cmd::Fold);
-        if !taskbar::smoke(self.hwnd) || !self.smoke_island()
+        if !self.smoke_shell_motion() || !taskbar::smoke(self.hwnd) || !self.smoke_island()
             || !self.preferences_frame(96).smoke_named(self.hwnd, "agenthub-settings.bmp")
             || !self.smoke_fold_layout()
             || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-pill.bmp"))
@@ -2666,7 +2878,7 @@ impl App {
                 0,
                 1.0,
                 0.0,
-                18.0,
+                kinetics::EAR_OPEN,
                 0.0,
             );
             if !notch_frame.notch
@@ -2681,7 +2893,7 @@ impl App {
                 0,
                 1.0,
                 0.0,
-                18.0,
+                kinetics::EAR_OPEN,
                 0.0,
             );
             if left_frame.form != outline::ShellForm::Left
@@ -2695,6 +2907,9 @@ impl App {
         for dock in [Dock::Free, Dock::Top, Dock::Bottom, Dock::Left, Dock::Right] {
             self.dock = dock;
             let tip = self.layout(144);
+            if dock == Dock::Free && !tip.smoke_named(self.hwnd, "agenthub-preview.bmp") {
+                return smoke_failure();
+            }
             let Some(a) = tip.panel else {
                 return smoke_failure();
             };
@@ -2733,6 +2948,9 @@ impl App {
         }
         self.dock = old_dock;
         self.preview = None;
+        if !self.smoke_context_review() {
+            return smoke_failure();
+        }
         // Fictional observed session, never passed to the bridge. Exercise the
         // exact detail composer, including native edits, without contacting a CLI.
         let mut history = Vec::new();
@@ -2955,7 +3173,7 @@ impl App {
         if self.page != Page::Detail(a.clone()) {
             return crate::windows::smoke_failure();
         }
-        self.act(Cmd::NextPrompt(a.clone()));
+        self.act(Cmd::PreviousPrompt(a.clone()));
         if self.page != Page::Detail(q.clone()) || read_text(self.input) != "自己的选项" {
             return crate::windows::smoke_failure();
         }
@@ -3025,6 +3243,10 @@ impl App {
         }
         self.act(Cmd::Open(a.clone()));
         if !self.smoke_approval(&a) {
+            return crate::windows::smoke_failure();
+        }
+        let latest = agenthub::request(json!({"op":"snapshot"}));
+        if !resolve(&self.snapshot, &a).is_some_and(|shown| same_approval(&latest, shown, wall_ms())) {
             return crate::windows::smoke_failure();
         }
         let changed = "注入的过期请求";
@@ -3159,6 +3381,20 @@ impl App {
             }
         }
     }
+    // A notification can remain visible while the user is answering the
+    // automatically opened request. Keep its choice, scroll and editor.
+    unsafe fn open_notified_detail(&mut self, key: Target) {
+        if self.page == Page::Detail(key.clone()) {
+            self.hidden = false;
+            self.pinned = true;
+            self.expanded = true;
+            self.dismiss_at = None;
+            KillTimer(self.hwnd, FINISHED_CLOSE);
+            self.refresh();
+        } else {
+            self.act(Cmd::Open(key));
+        }
+    }
     unsafe fn alert_open(&mut self, notify: bool) {
         if notify {
             if let Some(key) = self
@@ -3173,14 +3409,7 @@ impl App {
                     self.act(Cmd::Jump(link));
                     return;
                 }
-                if self.page == Page::Detail(key.clone()) {
-                    self.hidden = false;
-                    self.pinned = true;
-                    self.expanded = true;
-                    self.refresh();
-                } else {
-                    self.act(Cmd::Open(key));
-                }
+                self.open_notified_detail(key);
             } else {
                 // A stale notification is never a shortcut to a different
                 // request, even if another card happens to head the queue.
@@ -3330,6 +3559,9 @@ impl App {
                 self.press = Some(Press {
                     point: cursor(),
                     origin: bounds(m.hwnd),
+                    pan: (!draggable && self.page == Page::Tasks
+                        && matches!(c, Cmd::Open(_) | Cmd::Jump(_)))
+                        .then(|| list::ListPan::new(y)),
                     cmd: c,
                     drag: false,
                     draggable,
@@ -3341,6 +3573,12 @@ impl App {
                 if let Some(p) = self.press.as_mut() {
                     if GetCapture() != p.hwnd {
                         self.press = None;
+                        return true;
+                    }
+                    if let Some(pan) = p.pan.as_mut() {
+                        if let Some(delta) = pan.update(y, self.dpi) {
+                            self.pan_list(delta);
+                        }
                         return true;
                     }
                     let at = cursor();
@@ -3411,10 +3649,18 @@ impl App {
                 }
             }
             WM_LBUTTONUP => {
-                let Some(p) = self.press.take() else {
+                let Some(mut p) = self.press.take() else {
                     return true;
                 };
+                if GetCapture() != p.hwnd {
+                    return true;
+                }
                 ReleaseCapture();
+                // The final position can arrive without a matching mouse-move.
+                if let Some(delta) = p.pan.as_mut().and_then(|pan| pan.update(y, self.dpi)) {
+                    self.pan_list(delta);
+                    return true;
+                }
                 if p.drag {
                     let pos = bounds(p.hwnd);
                     let at = cursor();
@@ -3479,23 +3725,15 @@ impl App {
                 }) {
                     return true;
                 }
-                // Pick an initial scope only when opening the panel. Crossing another
-                // meter on the way to a row may preview usage, never reset the
-                // filter, scroll offset or panel transition. Click still switches.
+                // A meter previews quota without claiming focus, resetting a
+                // filter, or replacing an open editor. Only a click navigates.
                 if let Some(Cmd::Meter(name)) = hit() {
-                    if !self.expanded {
-                        self.scope_list(Some(name));
-                        self.preview = None;
-                        self.page = Page::Tasks;
-                        self.expanded = true;
-                        self.pinned = false;
-                        self.refresh();
-                    } else if self.preview != Some(name) {
+                    if self.preview != Some(name) {
                         self.preview = Some(name);
                         self.refresh();
                     }
                 } else if !self.expanded
-                    && matches!(hit(), Some(Cmd::Tab(_) | Cmd::Toggle | Cmd::Open(_)))
+                    && matches!(hit(), Some(Cmd::Toggle | Cmd::Open(_)))
                 {
                     self.preview = None;
                     self.scope_list(None);
@@ -3580,12 +3818,38 @@ impl App {
                 return false;
             }
             if key == VK_RETURN {
+                if !ctrl && m.lParam & (1 << 30) == 0 {
+                    self.update_task_search();
+                    let first = self.task_rows().first().map(|r| target(r));
+                    if let Some(key) = first { self.act(Cmd::Open(key)); }
+                }
                 return true;
             }
+        }
+        if !ctrl && (m.hwnd == self.hwnd || m.hwnd == self.search_edit)
+            && GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_MENU as i32) >= 0
+            && self.list_key(key)
+        {
+            return true;
+        }
+        if ctrl && key == VK_G && self.page == Page::Tasks && self.expanded && !self.hidden {
+            self.act(Cmd::Group(match self.grouping {
+                GroupMode::Agent => GroupMode::Status,
+                GroupMode::Status => GroupMode::Agent,
+            }));
+            return true;
         }
         if ctrl && key == VK_F && self.page == Page::Tasks && self.expanded && !self.hidden {
             self.act(Cmd::TaskSearch);
             return true;
+        }
+        if ctrl && key == VK_O && self.expanded && !self.hidden && !self.demo() && !COMPOSING.get() {
+            if let Page::Detail(k) = &self.page {
+                if let Some(link) = resolve(&self.snapshot, k).and_then(native_link) {
+                    self.act(Cmd::Jump(link));
+                    return true;
+                }
+            }
         }
         if self.prompt_key(m, key, ctrl) {
             return true;
@@ -3698,6 +3962,10 @@ impl App {
             invalidate(self.hwnd);
             return true;
         }
+        if m.hwnd == self.hwnd && key == VK_SPACE && !self.expanded && !self.hidden {
+            if m.lParam & (1 << 30) == 0 { self.act(Cmd::AllAgents); }
+            return true;
+        }
         if m.hwnd == self.hwnd && (key == VK_SPACE || key == VK_RETURN) {
             if let Some(i) = self.focused {
                 let cmd = VIEW.with(|v| v.borrow().hits.get(i).map(|(_, c)| c.clone()));
@@ -3712,6 +3980,9 @@ impl App {
         false
     }
     unsafe fn handle(&mut self, m: &MSG) -> bool {
+        if self.notice.owns(m.hwnd) {
+            return self.notice_message(m);
+        }
         if m.hwnd==self.chat.hwnd && m.message==WM_LBUTTONDOWN && self.chat.toggle_process(m.lParam) {
             self.refresh(); return true;
         }
@@ -3792,7 +4063,7 @@ impl App {
                         && (m.hwnd != self.input
                             || PtInRect(&bounds(self.chat.hwnd), cursor()) != 0)
                     {
-                        let smooth = self.prefs.values[7]!=0 && self.mode()==kinetics::Mode::Auto && !self.prefs.smoke;
+                        let smooth = self.hud_motion_enabled() && !self.prefs.smoke;
                         self.chat.wheel(lines, smooth);
                     } else {
                         let ctrl = if m.hwnd == self.input {
@@ -4036,6 +4307,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
         input,
         search_edit,
         task_query: None,
+        grouping: GroupMode::Agent,
         detail,
         chat,
         chat_target: None,
@@ -4092,6 +4364,7 @@ unsafe fn create(smoke: bool) -> Option<App> {
             x: wa.right - 180,
             y: wa.bottom - 198,
         },
+        notice: notice::Notice::default(),
         balloon: None,
         balloon_native: None,
         focused: None,
@@ -4172,6 +4445,7 @@ pub fn run() {
             }
             app.tray(NIM_DELETE, None);
         }
+        app.notice.close();
         if !app.prefs.hwnd.is_null(){DestroyWindow(app.prefs.hwnd);}
         app.band.stop(app.hwnd);
         // Release the visual targets while the UI apartment is still alive.

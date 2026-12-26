@@ -18,15 +18,15 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     var customBase: Color? { nil }
     var backdrop: Color { Color(rgb: 0x050507) }
     var base: Color { Color(rgb: 0x000000) }
-    var cardSurface: Color { Color(rgb: 0x0A0A0E) }
-    var inputSurface: Color { Color(rgb: 0x0F1016) }
+    var cardSurface: Color { Color(rgb: 0x0D0D12) }
+    var inputSurface: Color { Color(rgb: 0x15151D) }
     var send: Color { Color(rgb: 0xFFFFFF) }
     var ink: Color { Color(rgb: 0xF5F7FA) }
-    var secondaryInk: Color { Color(rgb: 0x9AA3B5) }
-    var tertiaryInk: Color { Color(rgb: 0x646D80) }
-    var controlTint: Color { Color(rgb: 0x38BDF8) }
-    var settingsFill: Color { Color(rgb: 0x0A0A0E) }
-    var detailWidth: CGFloat { 478 }
+    var secondaryInk: Color { Color(rgb: 0x9FA8B8) }
+    var tertiaryInk: Color { Color(rgb: 0x858DA0) }
+    var controlTint: Color { .actionBlue }
+    var settingsFill: Color { Color(rgb: 0x0D0D12) }
+    var detailWidth: CGFloat { 560 }
 
     func detailHeight(width: CGFloat, session: Session) -> CGFloat {
         let concise = session.history?.count == 1 &&
@@ -34,9 +34,9 @@ enum HubTheme: Int, CaseIterable, Identifiable {
         if concise {
             let rows = session.history?.first?.md?.tables?.reduce(0) { $0 + $1.count } ?? 0
             let tableRoom = min(80, CGFloat(rows) * 16)
-            return 360 + tableRoom
+            return 404 + tableRoom
         }
-        return 450
+        return 500
     }
 }
 
@@ -48,63 +48,42 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
     case running
     case pending
     case highRisk = "high-risk"
-    case dialogue
-    case done
-    case error
-    case stardust
+    case question, unread, done, error
 
     struct PaletteSpec: Equatable {
         let label: String
-        let aura: (Double, Double, Double)
-        let glow: (Double, Double, Double)
-        let core: (Double, Double, Double)
         let hex: UInt32
+        let glowHex: UInt32
+        let coreHex: UInt32
         let sd: [UInt32]
 
-        static func == (lhs: PaletteSpec, rhs: PaletteSpec) -> Bool {
-            lhs.hex == rhs.hex && lhs.label == rhs.label
+        init(_ label: String, _ hex: UInt32, _ glow: UInt32, _ core: UInt32, particles: Bool = true) {
+            self.label = label
+            self.hex = hex
+            glowHex = glow
+            coreHex = core
+            sd = particles ? [hex, glow, core, 0xFFFFFF] : []
         }
-
+        private func components(_ rgb: UInt32) -> (Double, Double, Double) {
+            (Double((rgb >> 16) & 255), Double((rgb >> 8) & 255), Double(rgb & 255))
+        }
+        var aura: (Double, Double, Double) { components(hex) }
+        var glow: (Double, Double, Double) { components(glowHex) }
+        var core: (Double, Double, Double) { components(coreHex) }
         var color: Color { Color(rgb: hex) }
+        var highlight: Color { Color(rgb: glowHex) }
     }
 
     var palette: PaletteSpec {
         switch self {
-        case .thinking:
-            return PaletteSpec(label: "思考中", aura: (110, 139, 255), glow: (56, 189, 248),
-                               core: (224, 242, 254), hex: 0x6E8BFF,
-                               sd: [0x6E8BFF, 0x38BDF8, 0xE0F2FE, 0xFFFFFF])
-        case .running:
-            return PaletteSpec(label: "执行中", aura: (14, 165, 233), glow: (56, 189, 248),
-                               core: (240, 249, 255), hex: 0x38BDF8,
-                               sd: [0x0EA5E9, 0x38BDF8, 0xF0F9FF, 0xFFFFFF])
-        case .pending:
-            return PaletteSpec(label: "待审批", aura: (217, 119, 6), glow: (245, 158, 11),
-                               core: (254, 243, 199), hex: 0xF59E0B,
-                               sd: [0xD97706, 0xF59E0B, 0xFEF3C7, 0xFFFFFF])
-        case .highRisk:
-            return PaletteSpec(label: "高危审批", aura: (220, 38, 38), glow: (239, 68, 68),
-                               core: (255, 228, 230), hex: 0xEF4444,
-                               sd: [0xDC2626, 0xEF4444, 0xFFE4E6, 0xFFFFFF])
-        case .dialogue:
-            return PaletteSpec(label: "对话中", aura: (124, 58, 237), glow: (167, 139, 250),
-                               core: (245, 243, 255), hex: 0xA78BFA,
-                               sd: [0x7C3AED, 0xA78BFA, 0xF5F3FF, 0xFFFFFF])
-        case .done:
-            return PaletteSpec(label: "已完成", aura: (5, 150, 105), glow: (16, 185, 129),
-                               core: (236, 253, 245), hex: 0x10B981,
-                               sd: [0x059669, 0x10B981, 0xECFDF5, 0xFFFFFF])
-        case .error:
-            return PaletteSpec(label: "异常错误", aura: (225, 29, 72), glow: (248, 113, 113),
-                               core: (255, 228, 230), hex: 0xF87171,
-                               sd: [0xE11D48, 0xF87171, 0xFFE4E6, 0xFFFFFF])
-        case .stardust:
-            return PaletteSpec(label: "星尘灵光", aura: (196, 181, 253), glow: (253, 230, 138),
-                               core: (255, 255, 255), hex: 0xFDE68A,
-                               sd: [0xC4B5FD, 0xFDE68A, 0xFFFFFF, 0xE0F2FE])
-        case .idle:
-            return PaletteSpec(label: "空闲静默", aura: (100, 116, 139), glow: (148, 163, 184),
-                               core: (226, 232, 240), hex: 0x64748B, sd: [])
+        case .thinking, .running: return PaletteSpec("运行中", 0x0A84FF, 0x38BDF8, 0xE0F2FE)
+        case .unread: return PaletteSpec("待回复 · 未读", 0xBF5AF2, 0xD98BFF, 0xF5E1FF)
+        case .question: return PaletteSpec("待回答", 0x22D3EE, 0x67E8F9, 0xECFEFF)
+        case .pending: return PaletteSpec("待审批", 0xF59E0B, 0xFBBF24, 0xFEF3C7)
+        case .highRisk: return PaletteSpec("高危审批", 0xFF453A, 0xFF6961, 0xFFE4E6)
+        case .done: return PaletteSpec("已完成", 0x30D158, 0x52E0A6, 0xDCFCE7)
+        case .error: return PaletteSpec("异常", 0xFF453A, 0xFF6961, 0xFFE4E6, particles: false)
+        case .idle: return PaletteSpec("无会话", 0x636366, 0x8E8E93, 0xE5E5EA, particles: false)
         }
     }
 
@@ -112,12 +91,11 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
         switch self {
         case .highRisk: return 8
         case .pending: return 7
-        case .dialogue: return 6
-        case .thinking: return 5
-        case .running: return 4
+        case .question: return 6
+        case .unread: return 5
+        case .thinking, .running: return 4
         case .error: return 3
         case .done: return 2
-        case .stardust: return 1
         case .idle: return 0
         }
     }
@@ -128,15 +106,18 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
     static func from(session: Session) -> AgentVisualState {
         switch session.status {
         case "approval":
-            let urgent = (session.deadlineMs ?? 0) > 0
-            return urgent ? .highRisk : .pending
+            let highRisk = session.highRisk == true ||
+                session.risk?.lowercased() == "high" || session.severity?.lowercased() == "high"
+            return highRisk ? .highRisk : .pending
         case "question":
-            return .dialogue
+            return .question
         case "running":
             return .running
         case "done":
             return .done
         case "error":
+            return .error
+        case "stale" where session.liveHook != true:
             return .error
         default:
             return .idle
@@ -146,6 +127,8 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
 
 enum RimFlowMode: Equatable {
     case idle, expand, collapse
+
+    var speed: Double { self == .collapse ? 1.42 : 1.18 }
 }
 
 @inline(__always)
@@ -156,11 +139,11 @@ func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
 
 /// Exact monotonic envelope from `agenthub_motion_system.html`:
 /// strictly `0.000` for `p >= 0.94`, `alpha < 0.002`, `idle` state, or `idle` mode.
-func rimEnvelope(p: Double, rimMult: Double = 1.35, state: AgentVisualState, mode: RimFlowMode) -> Double {
+func rimEnvelope(p: Double, rimMult: Double = 1.3, state: AgentVisualState, mode: RimFlowMode) -> Double {
     guard state != .idle, mode != .idle, rimMult > 0.01, p < 0.94 else { return 0 }
     let cp = min(1, max(0, p))
     let headFade = smoothstep(0.0, 0.14, cp)
-    let tailFade = 1.0 - smoothstep(0.74, 0.94, cp)
+    let tailFade = 1.0 - smoothstep(0.72, 0.94, cp)
     let alpha = headFade * tailFade * rimMult
     return alpha < 0.002 ? 0 : alpha
 }
@@ -327,6 +310,17 @@ struct FluidShellShape: Shape {
         return p
     }
 
+    /// The HTML uses 32% of either half-path, bounded to 60...230 points.
+    /// A unit quadratic corner measures 1.6232 and a cubic ear 1.6013.
+    /// Ignore the transient bow here to avoid flattening both paths on every frame.
+    func rimSegmentFraction(in rect: CGRect) -> CGFloat {
+        let radius = min(cornerR, rect.width * 0.5, rect.height * 0.5)
+        let corners: CGFloat = form.hasEars ? 1 : 2
+        let ear = form.hasEars ? max(0, earR) : 0
+        let length = max(1, rect.width + rect.height - (2 - 1.623225) * radius * corners + 1.601321 * ear)
+        return min(230, max(60, length * 0.32)) / length
+    }
+
     /// Exact symmetric de Casteljau half-paths (`rimA`, `rimB`) meeting at `sp.mid` with 0.00px contour error.
     func rimHalfPaths(in rect: CGRect) -> (Path, Path) {
         guard rect.width > 0, rect.height > 0 else { return (Path(), Path()) }
@@ -441,9 +435,10 @@ extension EnvironmentValues {
 
 @MainActor
 struct HubBarSurface: View {
+    @Environment(\.materialAlpha) private var alpha
     let theme: HubTheme
     var body: some View {
-        Color(rgb: 0x050507)
+        theme.backdrop.opacity(alpha)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -451,6 +446,7 @@ struct HubBarSurface: View {
 
 @MainActor
 struct HubSurface: View {
+    @Environment(\.materialAlpha) private var alpha
     let theme: HubTheme
     var accent: Color? = nil
     var coverHeight: CGFloat = 0
@@ -462,7 +458,7 @@ struct HubSurface: View {
     }
 
     var body: some View {
-        Color(rgb: 0x050507)
+        theme.backdrop.opacity(alpha)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -482,8 +478,8 @@ extension IslandActivity.Phase {
 
 // MARK: - 5. 3-Layer Silk Filament State-Synced Rim Flow (3.4 / 1.75 / 0.95pt)
 
-/// Per-frame RGB interpolator (`cStep = min(1, dt * 8)`) + expand/collapse flow clock
-/// (`1.15/s` expand, `1.40/s` collapse, strictly `0.000` at `p >= 0.94` or `idle`).
+/// Per-frame RGB interpolator (`cStep = min(1, dt * 9)`) + expand/collapse flow clock
+/// (`1.18/s` expand, `1.42/s` collapse, strictly `0.000` at `p >= 0.94` or `idle`).
 @MainActor
 final class RimFlowController: ObservableObject {
     @Published private(set) var active = false
@@ -499,6 +495,7 @@ final class RimFlowController: ObservableObject {
     private var tgtCore: (Double, Double, Double) = AgentVisualState.idle.palette.core
     private var lastSample: TimeInterval = 0
     private var settleTask: Task<Void, Never>?
+    private var restingState: AgentVisualState?
 
     struct Sample {
         let mode: RimFlowMode
@@ -510,20 +507,15 @@ final class RimFlowController: ObservableObject {
     }
 
     func setState(_ next: AgentVisualState, pulseFlow: Bool, animated: Bool) {
+        restingState = nil
         let changed = state != next
         state = next
         let p = next.palette
         tgtAura = p.aura
         tgtGlow = p.glow
         tgtCore = p.core
-        if !animated {
-            curAura = tgtAura; curGlow = tgtGlow; curCore = tgtCore
+        if !animated || next == .idle {
             stop()
-            return
-        }
-        if next == .idle {
-            mode = .idle
-            scheduleStop()
         } else if pulseFlow && changed {
             trigger(.expand)
         } else if changed {
@@ -531,18 +523,25 @@ final class RimFlowController: ObservableObject {
         }
     }
 
+    // Polling can continue while the window closes. Preserve the outgoing
+    // screen's colour for the reverse pass, then adopt the latest strip state.
+    func settleAfterCollapse(to next: AgentVisualState) {
+        guard mode == .collapse else { return }
+        restingState = next
+    }
+
     func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0) {
         guard state != .idle, nextMode != .idle else { stop(); return }
+        restingState = nil
         mode = nextMode
         flowBase = min(0.93, max(0, startProgress))
         flowStart = ProcessInfo.processInfo.systemUptime
         lastSample = flowStart
         active = true
-        let speed = nextMode == .expand ? 1.15 : 1.40
-        let remaining = max(0.05, (1.0 - flowBase) / speed)
+        let remaining = max(0.05, (0.94 - flowBase) / nextMode.speed)
         settleTask?.cancel()
         settleTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: UInt64((remaining + 0.04) * 1e9)) }
+            do { try await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
             catch { return }
             guard let self, !Task.isCancelled else { return }
             self.stop()
@@ -553,29 +552,29 @@ final class RimFlowController: ObservableObject {
         settleTask?.cancel()
         settleTask = nil
         mode = .idle
+        if let next = restingState {
+            restingState = nil
+            state = next
+            tgtAura = next.palette.aura
+            tgtGlow = next.palette.glow
+            tgtCore = next.palette.core
+        }
         curAura = tgtAura; curGlow = tgtGlow; curCore = tgtCore
         if active { active = false }
     }
 
-    private func scheduleStop() {
-        settleTask?.cancel()
-        settleTask = nil
-        if active { active = false }
-    }
-
-    func sample(at now: TimeInterval, rimMult: Double = 1.35) -> Sample? {
+    func sample(at now: TimeInterval, rimMult: Double = 1.3) -> Sample? {
         guard active, mode != .idle, state != .idle else { return nil }
         let dt = min(0.032, max(0, now - lastSample))
         lastSample = now
-        let cStep = min(1.0, dt * 8.0)
+        let cStep = min(1.0, dt * 9.0)
         func lerp(_ c: (Double, Double, Double), _ t: (Double, Double, Double)) -> (Double, Double, Double) {
             (c.0 + (t.0 - c.0) * cStep, c.1 + (t.1 - c.1) * cStep, c.2 + (t.2 - c.2) * cStep)
         }
         curAura = lerp(curAura, tgtAura)
         curGlow = lerp(curGlow, tgtGlow)
         curCore = lerp(curCore, tgtCore)
-        let speed = mode == .expand ? 1.15 : 1.40
-        let p = min(1.0, flowBase + max(0, now - flowStart) * speed)
+        let p = min(1.0, flowBase + max(0, now - flowStart) * mode.speed)
         let env = rimEnvelope(p: p, rimMult: rimMult, state: state, mode: mode)
         guard env > 0 else { return nil }
         func toColor(_ t: (Double, Double, Double)) -> Color {
@@ -594,19 +593,19 @@ struct SilkRimView: View {
     @ObservedObject var controller: RimFlowController
     let shell: FluidShellShape
     var drawRect: CGRect? = nil
-    var rimMult: Double = 1.35
-    var widthMult: CGFloat = 1.0
+    @AppStorage("silkIntensity") private var rimMult = 1.3
+    @AppStorage("silkWidth") private var widthMult = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if controller.active && !reduceMotion {
             TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !controller.active)) { _ in
-                if let sample = controller.sample(at: ProcessInfo.processInfo.systemUptime, rimMult: rimMult) {
+                if let sample = controller.sample(at: ProcessInfo.processInfo.systemUptime, rimMult: min(1.6, max(0.5, rimMult))) {
                     GeometryReader { geo in
                         let rect = drawRect ?? CGRect(origin: .zero, size: geo.size)
                         if !rect.isEmpty {
                         let (rimA, rimB) = shell.rimHalfPaths(in: rect)
-                        let segFrac: CGFloat = 0.34
+                        let segFrac = shell.rimSegmentFraction(in: rect)
                         let coreFrac: CGFloat = segFrac * 0.68
                         let p = CGFloat(sample.progress)
                         let pos = sample.mode == .expand
@@ -616,12 +615,13 @@ struct SilkRimView: View {
                         let to = max(0, min(1, pos + segFrac))
                         let coreFrom = max(0, min(1, pos + segFrac * 0.16))
                         let coreTo = max(0, min(1, pos + segFrac * 0.16 + coreFrac))
-                        let aAura = min(0.65, max(0, sample.alpha * 0.42))
+                        let aAura = min(0.68, max(0, sample.alpha * 0.44))
                         let aGlow = min(1.0, max(0, sample.alpha * 0.92))
                         let aCore = min(1.0, max(0, sample.alpha * 0.98))
-                        let styleAura = StrokeStyle(lineWidth: 3.4 * widthMult, lineCap: .round, lineJoin: .round)
-                        let styleGlow = StrokeStyle(lineWidth: 1.75 * widthMult, lineCap: .round, lineJoin: .round)
-                        let styleCore = StrokeStyle(lineWidth: 0.95 * widthMult, lineCap: .round, lineJoin: .round)
+                        let strokeWidth = CGFloat(min(1.6, max(0.6, widthMult)))
+                        let styleAura = StrokeStyle(lineWidth: 3.4 * strokeWidth, lineCap: .round, lineJoin: .round)
+                        let styleGlow = StrokeStyle(lineWidth: 1.75 * strokeWidth, lineCap: .round, lineJoin: .round)
+                        let styleCore = StrokeStyle(lineWidth: 0.95 * strokeWidth, lineCap: .round, lineJoin: .round)
 
                         ZStack {
                             if to > from {
@@ -655,11 +655,15 @@ struct SilkRimView: View {
 /// so zero wide blurry resting bands ever render.
 @MainActor
 struct IslandRim: View {
+    @AppStorage("contrastBorder") private var contrastBorder = false
     @ObservedObject var hub: HubState
     let shell: FluidShellShape
 
     var body: some View {
-        if !hub.muted && !hub.panelAsleep && hub.rimMotionAllowed {
+        if contrastBorder {
+            shell.stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false).accessibilityHidden(true)
+        }
+        if hub.allowsRim {
             SilkRimView(controller: hub.rimController, shell: shell)
         }
     }
@@ -813,7 +817,7 @@ extension EnvironmentValues {
 struct HubPrimary: ViewModifier {
     @Environment(\.hubButton) var custom
     func body(content: Content) -> some View {
-        let fill = custom ?? Color.white
+        let fill = custom ?? Color.actionBlue
         content.buttonStyle(.borderedProminent).tint(fill)
             .foregroundColor(Palette.isLight(NSColor(fill)) ? Color(rgb: 0x050507) : .white)
     }
@@ -825,12 +829,11 @@ struct HubPrimary: ViewModifier {
 
     private func reset() {
         size = 1
-        hub.setAdjustments([.enter: 70, .leave: 150, .dismiss: 0])
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("弹窗与聊天").font(.headline)
+                Text("面板与聊天").font(.headline)
                 Spacer()
                 Button("重置滑块", action: reset).buttonStyle(.link)
             }

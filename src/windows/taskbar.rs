@@ -12,6 +12,37 @@ const COMPACT: i32 = 176;
 const MIN_WIDTH: i32 = 152;
 thread_local! { static BAR: RefCell<Frame> = RefCell::new(Frame::default()); }
 
+// The compact label describes one specific task. Never animate its logo
+// using the colour of an unrelated, higher-priority session for that agent.
+fn capsule_motion(
+    frame: &mut Frame,
+    snapshot: &Value,
+    slots: &attention::StateDebouncer,
+    dust: &attention::StardustField,
+    now: Instant,
+) -> bool {
+    let Some(row) = island_row(snapshot) else { return false };
+    let Some(agent) = AGENTS.into_iter().chain(OBSERVED.iter().map(|&(name, _)| name))
+        .find(|&name| name == s(row, "agent")) else {
+        return false;
+    };
+    let state = slots.state_of(agent);
+    if !state.animates_icon() || attention::row_agent_state(row) != state {
+        return false;
+    }
+    let Area(x, y, ..) = frame.strip;
+    let phase_s = slots.phase_secs(agent, now);
+    // Replace just the static 24 DIP logo in island::capsule, keeping
+    // the original text, measured progress, hit boxes and child size.
+    frame.fill(Area(x + 13, y + 10, 24, 24), 0, BASE);
+    let ring = Area(x + 9, y + 6, 32, 32);
+    frame.slot_ring(ring, agent, SlotOptics { state, percent: None, phase_s, done_s: 0.0 });
+    frame.logo_scaled(Area(x + 14, y + 11, 22, 22), agent, true, breath_scale(state, phase_s), 255);
+    let (embers, glints) = dust.snapshot_for(agent);
+    frame.slot_stardust(ring, agent, embers, glints);
+    true
+}
+
 // Slot.width is available space in Explorer, not a request to fill it.
 // Measure the same font and single-line text as the paint pass, rounding
 // up in small steps so adjacent glyphs don't continuously resize the child.
@@ -377,6 +408,10 @@ impl App {
             return false;
         }
         let mut frame=self.layout(self.dpi);
+        if self.hud_motion_enabled() {
+            capsule_motion(&mut frame, &self.snapshot, &self.motion.debouncer,
+                &self.motion.stardust, Instant::now());
+        }
         frame.cue=VIEW.with(|v|v.borrow().cue);
         let width = px(frame.dpi,frame.strip.2);
         let height = px(frame.dpi,frame.strip.3);
@@ -390,6 +425,16 @@ impl App {
         if ok==0 || IsWindowVisible(child)==0 { return false }
         invalidate(child);
         true
+    }
+    // The timer belongs to the host. Only switch display lists once the
+    // taskbar child is visible, never during the final frames of a fold.
+    pub(super) unsafe fn slot_surface(&self) -> (HWND, &'static std::thread::LocalKey<RefCell<Frame>>) {
+        let child = self.band.child as HWND;
+        if !self.expanded && self.band.valid() && IsWindowVisible(child) != 0 {
+            (child, &BAR)
+        } else {
+            (self.hwnd, &VIEW)
+        }
     }
     pub(super) unsafe fn band_cue(&self,cue:attention::Cue) {
         if self.band.child!=0 && !self.expanded {
@@ -469,6 +514,34 @@ pub(super) unsafe fn smoke(owner:HWND)->bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_motion_updates_only_the_displayed_task() {
+        let mut snapshot = json!({
+            "sessions": [{"id":"live", "agent":"Codex", "status":"running", "liveHook":true}],
+            "pet": {"id":"live", "state":"running"}
+        });
+        let start = Instant::now();
+        let next = start + Duration::from_millis(550);
+        let dust = attention::StardustField::default();
+        let mut slots = attention::StateDebouncer::default();
+        slots.observe("Codex", attention::AgentState::Running, start);
+        for dpi in [96, 120, 144, 192] {
+            let strip = Area(0, 0, COMPACT, 44);
+            let mut f = Frame::with_size(dpi, COMPACT, 44, strip, None);
+            assert!(capsule_motion(&mut f, &snapshot, &slots, &dust, start));
+            assert!(f.smoke_running_icon("Codex", true));
+            let r = f.tick_slots(&slots, &dust, next).unwrap();
+            assert!(f.smoke_running_icon("Codex", true));
+            assert_eq!((r.left, r.top, r.right, r.bottom), (0, 0, px(dpi, COMPACT), px(dpi, 44)));
+        }
+        let mut f = Frame::default();
+        slots.observe("Codex", attention::AgentState::Pending, next);
+        assert!(!capsule_motion(&mut f, &snapshot, &slots, &dust, next));
+        slots.observe("Codex", attention::AgentState::Running, next);
+        snapshot["notifications"] = json!({"island": false});
+        assert!(!capsule_motion(&mut f, &snapshot, &slots, &dust, next));
+        assert!(f.tick_slots(&slots, &dust, next).is_none());
+    }
     #[test]
     fn avoids_buttons_and_handles_small_gaps() {
         assert_eq!(fit(6,1400,96,&mut [(600,950),(0,160)]),Some((160,WIDTH)));

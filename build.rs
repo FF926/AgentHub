@@ -6,6 +6,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=assets/agenthub.ico");
     println!("cargo:rerun-if-changed=assets/AgentHub.rc");
+    println!("cargo:rerun-if-env-changed=AGENTHUB_ZIG");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let (cmd, obj) = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") { native_support(&out); }
@@ -27,6 +28,14 @@ fn main() {
             .arg("/fo")
             .arg(&obj)
             .arg("assets/AgentHub.rc");
+        (cmd, obj)
+    } else if let Some(zig) = env::var_os("AGENTHUB_ZIG")
+        .filter(|_| env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("llvm"))
+    {
+        // The LLVM linker accepts .res directly, including on machines without the SDK.
+        let obj = out.join("AgentHub.res");
+        let mut cmd = Command::new(zig);
+        cmd.args(["rc", "/nologo", "/fo"]).arg(&obj).arg("assets/AgentHub.rc");
         (cmd, obj)
     } else {
         let obj = out.join("AgentHub.o");

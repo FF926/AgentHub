@@ -21,10 +21,11 @@ enum PetMood: Int, CaseIterable {
     var ink: Color {
         switch self {
         case .approval, .paused, .upgrade: return .honey
+        case .waiting: return AgentVisualState.question.palette.color
         case .failed: return .coral
-        case .done, .celebrate: return .running
+        case .done, .celebrate: return .success
         case .idle, .sleep, .cancelled: return .dim
-        default: return .sky
+        default: return AgentVisualState.running.palette.color
         }
     }
     var defaultClip: Int { [0, 7, 6, 3, 4, 0, 4, 8, 8, 7, 7, 6, 5, 0, 0][rawValue] }
@@ -771,6 +772,9 @@ struct PetPreferences: View {
         var id: Int { rawValue }
     }
     @State private var modal: Modal?
+    @State private var tab = 0
+    @Namespace private var tabSelection
+    @Environment(\.accessibilityReduceMotion) private var reduceTabMotion
     @State private var mood = PetMood.idle
     @State private var installed: [InstalledPet] = []
     @State private var update = 0
@@ -910,7 +914,7 @@ struct PetPreferences: View {
                     .help("重新扫描本机的 AgentPet、Codex 和 AgentHub 宠物")
             }
             if exporting { ProgressView().controlSize(.small) }
-            if !notice.isEmpty { Text(notice).font(.callout).foregroundColor(.running) }
+            if !notice.isEmpty { Text(notice).font(.callout).foregroundColor(.success) }
             if !errorText.isEmpty { Text(errorText).font(.callout).foregroundColor(.honey) }
         }
         .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
@@ -983,18 +987,26 @@ struct PetPreferences: View {
     var body: some View {
         if let pet = hub.snapshot.pet {
             VStack(alignment: .leading, spacing: 11) {
-                Text("选择宠物").font(.headline)
-                chooser
-                Text("动画").font(.headline).padding(.top, 4)
-                animations
+                HStack(spacing: 8) {
+                    UnderlineTab(title: "选择宠物", selected: tab == 0, selection: tabSelection) { tab = 0 }
+                    UnderlineTab(title: "动作绑定", selected: tab == 1, selection: tabSelection) { tab = 1 }
+                    UnderlineTab(title: "配色与动效", selected: tab == 2, selection: tabSelection) { tab = 2 }
+                }
+                .animation(reduceTabMotion || MotionPolicy.current(pet) != .normal
+                           ? nil : .easeInOut(duration: 0.17), value: tab)
+                .accessibilityElement(children: .contain).accessibilityLabel("桌宠设置")
+                switch tab {
+                case 1: animations
+                case 2: options(pet)
+                default: chooser
+                }
+                Divider()
                 HStack {
                     Button { modal = .preview } label: { Label("实时预览", systemImage: "sparkles") }
                         .buttonStyle(.borderedProminent)
                     Text(mood == .upgrade ? "升级动作仅在预览中播放。" : "从当前状态开始预览，空闲 45 秒后入睡。")
                         .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
                 }
-                Divider()
-                options(pet)
             }
             .sheet(item: $modal) { item in
                 switch item {

@@ -245,6 +245,7 @@ private enum MessageSpacing {
 struct ConversationText: NSViewRepresentable {
     let agent: String
     @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("chatPetAvatar") private var petAvatar = false
     var petRevision: UInt64 = 0
     let rows: [HistoryMessage]
     let jump: Int
@@ -296,14 +297,16 @@ struct ConversationText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
         (scroll as? TranscriptScroll)?.enabled=motionAllowed && SessionWheel.advanced
-        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
+        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petAvatar)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
             (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? MessageSpacing.avatarInset : 16,height:26)
             c.avatars=avatars
-            c.avatarKey="\(agent)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
+            c.avatarKey="\(agent)-\(petAvatar)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
             c.needsStyle=true
             if let layout=(scroll.documentView as? NSTextView)?.layoutManager as? BubbleLayout {
-                layout.logo=avatars ? (AppArtwork.provider(agent) ?? AppArtwork.application) : nil
-                layout.pet=avatars ? PetArtwork.image(0,0) : nil
+                let provider = AppArtwork.provider(agent) ?? AppArtwork.application
+                let pet = PetArtwork.image(0, 0)
+                layout.logo = avatars ? (petAvatar ? pet : provider) : nil
+                layout.pet = avatars ? (petAvatar ? AppArtwork.application : pet) : nil
             }
         }
         context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, source: source, theme: theme)

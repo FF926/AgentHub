@@ -874,7 +874,7 @@ pub fn paint_silk_rim(
     let sig_glow = 0.8 * scale;
     let hw_core = 0.5 * 0.95 * rw * scale;
 
-    let a_aura = (params.env_alpha * 0.42).clamp(0.0, 0.65);
+    let a_aura = (params.env_alpha * 0.44).clamp(0.0, 0.68);
     let a_glow = (params.env_alpha * 0.92).clamp(0.0, 1.0);
     let a_core = (params.env_alpha * 0.98).clamp(0.0, 1.0);
     let reach = (hw_aura + 2.6 * sig_aura + 1.0).ceil();
@@ -896,7 +896,7 @@ pub fn paint_silk_rim(
 
     let (rim_a, rim_b) = rim_half_paths(shell);
     let len_l = rim_a.total_len().max(1.0);
-    let seg_len = (len_l * 0.34).clamp(56.0 * scale, 220.0 * scale);
+    let seg_len = (len_l * 0.32).clamp(60.0 * scale, 230.0 * scale);
     let core_len = seg_len * 0.68;
     let p = params.flow_t.clamp(0.0, 1.0);
     let pos = if params.expand {

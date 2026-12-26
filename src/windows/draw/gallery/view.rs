@@ -17,18 +17,23 @@ fn get(f: &mut Frame, b: &Browser, i: usize, area: Area, detail: bool) {
     let installed = entry.installed.as_ref();
     let selected = installed.is_some_and(|p| Some(&p.path) == playback::selection().1.as_ref());
     let busy = b.fetching == Some(i);
+    let other_busy = b.fetching.is_some() && !busy;
     let label = if busy {
-        "获取中…"
+        "安装中…"
     } else if b.errors.contains(&i) {
         "重试"
     } else if selected && !detail {
         "使用中"
+    } else if detail && selected {
+        "应用设置"
     } else if installed.is_some() {
         "使用"
+    } else if detail {
+        "安装并使用"
     } else {
-        "获取"
+        "安装"
     };
-    if busy {
+    if busy || other_busy {
         f.card(area, area.3 / 2, NEUTRAL_BG, NEUTRAL_BD);
     } else if selected && !detail {
         f.card(area, area.3 / 2, ALLOW_BG, ALLOW_BD);
@@ -39,7 +44,7 @@ fn get(f: &mut Frame, b: &Browser, i: usize, area: Area, detail: bool) {
         area,
         label,
         -12,
-        if busy {
+        if busy || other_busy {
             MUTED
         } else if selected && !detail {
             ALLOW_FG
@@ -57,10 +62,12 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
     let e = &b.index.entries[i];
     f.button(Area(198, 62, 66, 28), "‹ 返回", SKY, TILE, cmd(2));
     f.center(Area(268, 60, 286, 32), &e.name, -16, WHITE);
-    f.center(Area(202, 103, 426, 26), author(e), 13, FAINT);
+    f.center(Area(202, 96, 426, 26), author(e), 13, FAINT);
+    f.card(Area(197, 129, 438, 188), 14, super::super::TRACK, BORDER_1);
+    f.fill(Area(331, 139, 168, 168), 84, mix(super::super::TRACK, SKY, 0.08));
     if b.errors.contains(&i) {
         f.button(
-            Area(325, 253, 178, 32),
+            Area(325, 207, 178, 32),
             "预览失败，点击重试",
             SKY,
             TILE,
@@ -68,7 +75,7 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
         );
     } else if let Some(sheet) = &b.sheet {
         if let Some(tile) = sheet.frames.tile(&sheet.pixels, b.action, b.frame) {
-            f.ops.push(Op::Sprite(Area(326, 138, 176, 176), tile))
+            f.ops.push(Op::Sprite(Area(327, 135, 176, 176), tile))
         }
         let mut pos = 0;
         for (row, name) in playback::SHEET_ACTIONS.iter().enumerate() {
@@ -79,8 +86,8 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
             f.button(
                 area,
                 *name,
-                if row == b.action { ON_PRIMARY } else { WHITE },
-                if row == b.action { PRIMARY } else { BTN },
+                if row == b.action { SKY } else { WHITE },
+                BTN,
                 cmd(20 + row),
             );
             pos += 1;
@@ -96,9 +103,9 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
             f.fill(Area(579, 429, 16, 16), 8, FAINT);
         }
         f.hit(a, cmd(5));
-        get(f, b, i, Area(352, 479, 128, 34), true);
+        get(f, b, i, Area(343, 476, 144, 36), true);
     } else {
-        f.center(Area(213, 240, 404, 32), "正在加载动作…", 13, FAINT);
+        f.center(Area(213, 207, 404, 32), "正在加载动作…", 13, FAINT);
     }
 }
 pub(super) fn paint(f: &mut Frame, b: &Browser) {
@@ -117,8 +124,11 @@ pub(super) fn paint(f: &mut Frame, b: &Browser) {
             } else {
                 f.glyph(Area(207, y + 20, 22, 22), "pet", MUTED);
             }
-            f.text(Area(253, y + 9, 294, 23), &e.name, -14, WHITE);
-            f.text(Area(253, y + 32, 294, 21), author(e), 12, FAINT);
+            f.text(Area(253, y + 9, 228, 23), &e.name, -14, WHITE);
+            f.text(Area(253, y + 32, 228, 21), author(e), 12, FAINT);
+            if let Some(category) = SECTION.get(e.category).filter(|_| e.category != 0) {
+                f.chip(Area(490, y + 20, 48, 21), *category, FAINT, NEUTRAL_BG, NEUTRAL_BD);
+            }
             if let Some(a) = clipped(Area(190, y + 1, 362, ROW - 2)) {
                 f.hit(a, cmd(INSPECT + i));
             }
@@ -134,7 +144,11 @@ pub(super) fn paint(f: &mut Frame, b: &Browser) {
         if let Some(a) = b.handle() {
             f.fill(a, 2, BORDER_2)
         }
-        f.text(Area(195, 60, 258, 32), "浏览宠物", -16, WHITE);
+        f.text(Area(195, 60, 94, 32), "社区图库", -16, WHITE);
+        if !b.index.entries.is_empty() {
+            f.text(Area(286, 60, 282, 32),
+                format!("{} 个结果  ·  安装后自动启用", b.matches.len()), 12, FAINT);
+        }
         f.card(Area(194, 96, 444, 30), 9, search::BACKGROUND, BORDER_2);
         f.glyph(Area(201, 102, 17, 17), "search", FAINT);
         if !b.query.is_empty() {

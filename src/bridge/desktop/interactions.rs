@@ -168,6 +168,9 @@ pub(super) fn card(v: &Value) -> Option<Value> {
             target.push('…');
         }
         card["approvalTarget"] = json!(target);
+        if crate::bridge::explicit_high_risk(v) {
+            card["highRisk"] = json!(true);
+        }
     }
     Some(card)
 }
