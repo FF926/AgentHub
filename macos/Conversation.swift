@@ -89,9 +89,18 @@ private enum MessageSpacing {
                 let edge=mine ? origin.x+limit+MessageSpacing.edge : origin.x-MessageSpacing.edge
                 let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-MessageSpacing.padding,
                                   width:w,height:max(34,ceil(rect.height)+2*MessageSpacing.padding))
-                let tint:NSColor = mine ? userTint : (light ? .black : .white)
-                tint.withAlphaComponent(mine ? (light ? 0.14 : 0.28) : (light ? 0.055 : 0.09)).setFill()
-                NSBezierPath(roundedRect:bubble,xRadius:15,yRadius:15).fill()
+                let path = NSBezierPath(roundedRect: bubble, xRadius: 14, yRadius: 14)
+                let fill: NSColor = mine
+                    ? NSColor(srgbRed: 0.051, green: 0.106, blue: 0.165, alpha: 1) // #0D1B2A
+                    : NSColor(srgbRed: 0.047, green: 0.051, blue: 0.075, alpha: 1) // #0C0D13
+                let stroke: NSColor = mine
+                    ? NSColor(srgbRed: 0.114, green: 0.263, blue: 0.400, alpha: 1) // #1D4366
+                    : NSColor(srgbRed: 0.114, green: 0.125, blue: 0.169, alpha: 1) // #1D202B
+                fill.setFill()
+                path.fill()
+                stroke.setStroke()
+                path.lineWidth = 1.0
+                path.stroke()
                 // Use the existing gap. Moving across the label never relays out the text.
                 if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+MessageSpacing.footer {
                     let y=bubble.maxY+1

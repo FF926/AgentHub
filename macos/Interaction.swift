@@ -116,30 +116,39 @@ private struct AnswerOption: View {
     @State private var hovered = false
 
     var body: some View {
-        let tint = selected ? Color.sky : Color.dim
         let surface = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let keycap = RoundedRectangle(cornerRadius: 6, style: .continuous)
         return Button(action: action) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text("\(index + 1).").font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundColor(tint).frame(width: 24, alignment: .trailing)
+                Group {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.onAccent)
+                    } else {
+                        Text("\(index + 1)")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.dim)
+                    }
+                }
+                .frame(width: 22, height: 22)
+                .background(selected ? Color.sky : Color(rgb: 0x13141C), in: keycap)
+                .overlay(keycap.strokeBorder(selected ? Color.clear : Color.white.opacity(0.14), lineWidth: 0.85))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(.primary)
                     if !description.isEmpty {
-                        Text(description).font(.system(size: 12)).foregroundColor(.dim)
+                        Text(description).font(.system(size: 12))
+                            .foregroundColor(selected ? Color(rgb: 0x7DD3FC) : .dim)
                     }
                 }
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 14))
-                    .foregroundColor(selected ? .sky : Color.primary.opacity(hovered ? 0.5 : 0.17))
-                    .accessibilityHidden(true)
             }
-            .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 10)
-            .background(selected ? tint.opacity(0.11) : Color.primary.opacity(hovered ? 0.105 : 0.044), in: surface)
-            .overlay(surface.strokeBorder(selected ? tint.opacity(0.46) : .clear, lineWidth: 1))
-            .contentShape(Rectangle())
+            .padding(.horizontal, 11).padding(.vertical, 10)
+            .background(selected ? Color(rgb: 0x0E1D2C) : (hovered ? Color(rgb: 0x11121A) : Color.card), in: surface)
+            .overlay(surface.strokeBorder(selected ? Color.sky : Color.white.opacity(hovered ? 0.16 : 0.09), lineWidth: 1))
+            .contentShape(surface)
         }.buttonStyle(.plain).onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -238,7 +247,10 @@ struct InteractionCard: View {
                 Text(verbatim: row.interactionNote).font(.system(size: 13, design: .monospaced)).lineSpacing(2)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12).background(Color.card, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12)
+                    .background(Color.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.9))
             } else {
                 Text(row.interactionNote).font(.system(size: 13)).foregroundColor(.dim)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -366,9 +378,10 @@ private struct DecisionFooter: View {
                         .help("由原客户端处理，此处不提交允许或拒绝")
                 }
                 if approval {
-                    Button("拒绝", role: .destructive) { hub.submit(key, allow: false) }.buttonStyle(.bordered)
+                    Button("拒绝", role: .destructive) { hub.submit(key, allow: false) }
+                        .buttonStyle(Chip(fg: Color(rgb: 0xFCA5A5), bg: Color(rgb: 0x240F13)))
                     Button("仅允许本次") { hub.submit(key, allow: true) }
-                        .modifier(HubPrimary())
+                        .buttonStyle(Chip(fg: Color(rgb: 0x6EE7B7), bg: Color(rgb: 0x0B241A)))
                 } else {
                     if row.canSkipQuestion {
                         Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)

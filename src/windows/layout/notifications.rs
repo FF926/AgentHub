@@ -11,10 +11,10 @@ fn rows(f: &mut Frame, x: i32, y: i32, groups: [usize; 3]) -> [Area; 10] {
     let mut top = y + 58;
     let mut index = 0;
     for count in groups {
-        f.fill(Area(x + 16, top, W - 32, LINE * count as i32), 12, TILE);
+        f.card(Area(x + 16, top, W - 32, LINE * count as i32), 12, TILE, BORDER_1);
         for i in 0..count {
             if i > 0 {
-                f.fill(Area(x + 16 + INSET, top, W - 32 - 2 * INSET, 1), 0, BTN);
+                f.fill(Area(x + 16 + INSET, top, W - 32 - 2 * INSET, 1), 0, BORDER_SOFT);
             }
             result[index] = Area(x + 16, top, W - 32, LINE);
             index += 1;
@@ -25,11 +25,16 @@ fn rows(f: &mut Frame, x: i32, y: i32, groups: [usize; 3]) -> [Area; 10] {
     result
 }
 
-fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
+pub(super) fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
     let left = x + w - INSET - 40;
     let top = y + (h - 24) / 2;
-    f.fill(Area(left, top, 40, 24), 12, if on { PRIMARY } else { SELECTED });
-    f.fill(Area(left + if on { 18 } else { 2 }, top + 2, 20, 20), 10, if on { ON_PRIMARY } else { ON_COLOR });
+    if on {
+        f.card(Area(left, top, 40, 24), 12, MINT, ALLOW_BD);
+        f.fill(Area(left + 18, top + 2, 20, 20), 10, ON_COLOR);
+    } else {
+        f.card(Area(left, top, 40, 24), 12, SWITCH_OFF, BORDER_2);
+        f.fill(Area(left + 3, top + 3, 18, 18), 9, FAINT);
+    }
 }
 
 pub(super) fn toggle(f: &mut Frame, row: Area, on: bool, command: impl FnOnce(usize) -> Cmd) {
@@ -48,16 +53,21 @@ pub(super) fn segments(
     let count = labels.len() as i32;
     let width = if count <= 3 { count * 76 } else { 320 };
     let left = x + w - INSET - width;
-    f.fill(Area(left, y + 6, width, 30), 8, BASE);
+    f.card(Area(left, y + 6, width, 30), 9, TRACK, BORDER_1);
     for (i, &label) in labels.iter().enumerate() {
         // Derive adjacent endpoints independently to avoid a dead strip.
         let start = left + width * i as i32 / count;
         let end = left + width * (i as i32 + 1) / count;
         let area = Area(start, y + 6, end - start, 30);
         if i == selected {
-            f.fill(Area(start + 2, y + 8, end - start - 4, 26), 6, SELECTED);
+            f.card(Area(start + 2, y + 8, end - start - 4, 26), 7, THUMB, BORDER_2);
         }
-        f.center(area, label, if i == selected { -13 } else { 13 }, if i == selected { WHITE } else { FAINT });
+        f.center(
+            area,
+            label,
+            if i == selected { -13 } else { 13 },
+            if i == selected { WHITE } else { FAINT },
+        );
         f.hit(Area(start, y + 3, end - start, 36), command(i));
     }
 }
@@ -143,9 +153,9 @@ impl App {
                     3 => 3,
                     _ => 2,
                 };
-                f.fill(Area(x + 16, top, W - 32, height * group), 12, TILE);
+                f.card(Area(x + 16, top, W - 32, height * group), 12, TILE, BORDER_1);
             } else {
-                f.fill(Area(x + 30, top, W - 60, 1), 0, mix(TILE, FAINT, 0.16));
+                f.fill(Area(x + 30, top, W - 60, 1), 0, BORDER_SOFT);
             }
             let row = Area(x + 16, top, W - 32, height);
             f.text(Area(row.0 + INSET, top, 110, height), strip.map_or(name, |s| s.1), 14, WHITE);

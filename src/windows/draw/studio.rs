@@ -408,31 +408,20 @@ fn label(name: &str) -> String {
     }
 }
 fn card(f: &mut Frame, a: Area, selected: bool) {
-    let Area(x, y, w, h) = a;
-    let inset = if selected { 2 } else { 1 };
-    f.fill(
-        a,
-        11,
-        if selected {
-            SKY
-        } else {
-            mix(TILE, FAINT, 0.19)
-        },
-    );
-    f.fill(
-        Area(x + inset, y + inset, w - 2 * inset, h - 2 * inset),
-        11 - inset,
-        if selected { mix(TILE, SKY, 0.13) } else { TILE },
-    );
+    if selected {
+        f.card(a, 10, 0x0e1c2b | RESOLVED, SKY);
+    } else {
+        f.card(a, 10, CARD_HI, BORDER_1);
+    }
 }
 
 impl Creator {
     fn paint(&self, f: &mut Frame) {
         f.text(Area(190, 62, 280, 32), "创建宠物", -17, WHITE);
-        f.button(Area(558, 62, 84, 30), "取消", FAINT, TILE, cmd(42));
-        f.fill(Area(190, 108, 452, 348), 16, TILE);
+        f.button(Area(558, 62, 84, 30), "取消", FAINT, BTN, cmd(42));
+        f.card(Area(190, 108, 452, 348), 14, TILE, BORDER_1);
         f.text(Area(208, 124, 390, 24), "宠物名称", -14, WHITE);
-        f.fill(Area(206, 156, 418, 36), 8, BASE);
+        f.card(Area(206, 156, 418, 36), 9, INPUT, BORDER_2);
         let title = if self.name.is_empty() {
             "直接键入名称，或先选择图集".into()
         } else {
@@ -522,7 +511,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             TILE,
             Cmd::Pet,
         );
-        f.fill(Area(190, 89, 452, 126), 13, TILE);
+        f.card(Area(190, 89, 452, 126), 13, TILE, BORDER_1);
         for slot in 0..PER_PAGE {
             let i = state.page * PER_PAGE + slot;
             let (title, selected, source) = if i == 0 {
@@ -583,8 +572,8 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             12,
             FAINT,
         );
-        f.fill(Area(190, 243, 452, 221), 13, TILE);
-        f.fill(Area(199, 248, 434, 75), 8, BTN);
+        f.card(Area(190, 243, 452, 221), 13, TILE, BORDER_1);
+        f.card(Area(199, 248, 434, 75), 9, TRACK, BORDER_1);
         for (slot, i) in PREVIEW_ORDER.into_iter().enumerate() {
             let a = Area(
                 201 + (slot % 5) as i32 * 86,

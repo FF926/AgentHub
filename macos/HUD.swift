@@ -10,7 +10,13 @@ extension Color {
     /// Pure Black OLED + Pure Flat design tokens (`agenthub_motion_system.html`).
     static let shell = Color(rgb: 0x050507)
     static let card = Color(rgb: 0x0A0A0E)
+    static let track = Color(rgb: 0x07070B)
+    static let thumb = Color(rgb: 0x1C1F2A)
+    static let iconWell = Color(rgb: 0x12131B)
+    static let hairline = Color.white.opacity(0.09)
+    static let hairlineStrong = Color.white.opacity(0.16)
     static let dim = Color(rgb: 0x9AA3B5)
+    static let muted = Color(rgb: 0x6B7489)
     static let sky = Color(rgb: 0x38BDF8)
     static let honey = Color(rgb: 0xF59E0B)
     static let running = Color(rgb: 0x34B37E)
@@ -70,16 +76,18 @@ extension Session {
 
 struct Chip: ButtonStyle {
     var fg: Color = .primary
-    var bg: Color = Color.primary.opacity(0.10)
+    var bg: Color = Color(rgb: 0x13141C)
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return configuration.label
             .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 11).padding(.vertical, 7)
+            .padding(.horizontal, 11).padding(.vertical, 6)
             .foregroundColor(fg)
-            .background(bg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.primary.opacity(configuration.isPressed ? 0.18 : 0.07), lineWidth: 0.75))
-            .opacity(configuration.isPressed ? 0.72 : 1)
+            .background(bg, in: shape)
+            .overlay(shape.strokeBorder(
+                Color.white.opacity(configuration.isPressed ? 0.22 : 0.12),
+                lineWidth: 0.9))
+            .opacity(configuration.isPressed ? 0.78 : 1)
             .contentShape(Rectangle())
     }
 }
@@ -93,13 +101,17 @@ struct Tool: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
     var body: some View {
-        Button(action: action) {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(active ? .sky : (hovered ? .primary : .dim))
-                .frame(width: 29, height: 29)
-                .background(active ? Color.sky.opacity(0.16) : Color.primary.opacity(hovered ? 0.1 : 0), in: Circle())
-                .contentShape(Circle())
+                .frame(width: 28, height: 28)
+                .background(active ? Color.sky.opacity(0.15) : (hovered ? Color.thumb : Color.card), in: shape)
+                .overlay(shape.strokeBorder(
+                    active ? Color.sky.opacity(0.45) : (hovered ? Color.hairlineStrong : Color.hairline),
+                    lineWidth: 0.9))
+                .contentShape(shape)
         }
         .buttonStyle(.plain).help(text).accessibilityLabel(Text(text))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
@@ -601,11 +613,15 @@ private struct SessionCard: View {
 
     private var metadata: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: item.symbol).foregroundColor(item.tint)
-                Text(item.statusTitle)
-            }.fixedSize()
-            Text(byline).lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 4) {
+                Circle().fill(item.tint).frame(width: 5, height: 5)
+                Text(item.statusTitle).font(.system(size: 11, weight: .semibold)).foregroundColor(item.tint)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 2.5)
+            .background(item.tint.opacity(0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(item.tint.opacity(0.36), lineWidth: 0.8))
+            .fixedSize()
+            Text(byline).lineLimit(1).truncationMode(.middle).foregroundColor(.muted)
             Spacer(minLength: 0)
             if hasDraft && !item.channelBusy { Text("草稿").foregroundColor(.honey).fixedSize() }
             if item.total > 0 {
@@ -615,35 +631,51 @@ private struct SessionCard: View {
             }
         }
         .font(.system(size: 12, weight: .medium)).foregroundColor(.dim).lineLimit(1)
-        .padding(.trailing, canReturn ? 83 : 0)
+        .padding(.trailing, canReturn ? 88 : 0)
     }
 
     var body: some View {
         let title = item.panelTitle
         let detail = preview(title)
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let border = item.pending
+            ? item.tint.opacity(0.42)
+            : (hover ? Color.hairlineStrong : Color.hairline)
         return Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                AgentLogo(agent: item.agent, side: 27).padding(.top, 1)
-                VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 11) {
+                AgentLogo(agent: item.agent, side: 24)
+                    .frame(width: 34, height: 34)
+                    .background(Color.iconWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.hairline, lineWidth: 0.85))
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(title).font(.system(size: 15, weight: .semibold))
+                        Text(title).font(.system(size: 14, weight: .semibold))
                             .lineLimit(1).truncationMode(.tail).help(title)
                         Spacer(minLength: 0)
                         Text(item.lastUpdate).monospacedDigit().lineLimit(1).fixedSize()
-                            .font(.system(size: 11)).foregroundColor(.dim)
+                            .font(.system(size: 11)).foregroundColor(.muted)
                     }
-                    Text(detail).font(.system(size: 13)).lineLimit(1).help(detail)
+                    Text(detail).font(.system(size: 12.5)).lineLimit(1).help(detail)
                         .foregroundColor(deliveryNotice ? item.tint : (item.pending ? .honey : .dim))
                         .frame(height: 17, alignment: .leading)
-                    metadata.padding(.top, 2)
+                    metadata.padding(.top, 1)
                 }
             }
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: SessionWheel.row - 8)
-            .background(hover ? Color.primary.opacity(0.065) : .clear,
-                        in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .contentShape(Rectangle())
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: SessionWheel.row - 8)
+            .background(hover ? Color(rgb: 0x0F1017) : Color.card, in: cardShape)
+            .overlay(alignment: .leading) {
+                if item.pending {
+                    Capsule().fill(item.tint).frame(width: 3).padding(.vertical, 16).padding(.leading, 1.5)
+                }
+            }
+            .overlay(cardShape.strokeBorder(border, lineWidth: 0.9))
+            .contentShape(cardShape)
         }
         .buttonStyle(.plain).onHover { hover = $0 }
+        .padding(.horizontal, 4).padding(.vertical, 3)
         .help(item.cwd.isEmpty ? item.agent : item.cwd)
     }
 }
@@ -666,17 +698,15 @@ private struct SessionList: View {
                         Text("回到原会话")
                         Image(systemName: "arrow.up.right")
                     }
-                    .font(.system(size: 12, weight: .medium)).foregroundColor(.dim)
-                    .frame(width: 78, height: 27).contentShape(Rectangle())
+                    .font(.system(size: 11, weight: .semibold)).foregroundColor(.sky)
+                    .padding(.horizontal, 8).frame(height: 23)
+                    .background(Color.sky.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.sky.opacity(0.36), lineWidth: 0.8))
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).padding(.trailing, 7).padding(.bottom, 12)
+                .buttonStyle(.plain).padding(.trailing, 14).padding(.bottom, 12)
                 .accessibilityLabel(Text("回到原会话，" + row.panelTitle))
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if !last {
-                Color.primary.opacity(0.10).frame(height: 0.75)
-                    .padding(.leading, 51).padding(.trailing, 12)
             }
         }
         .contextMenu {
@@ -815,8 +845,8 @@ private struct ReplyEditor: View {
         }
         .padding(.leading, 11).padding(.trailing, 8)
         .padding(.vertical, 8)
-        .background(Color.card, in: edge)
-        .overlay(edge.strokeBorder(focused ? Color.sky.opacity(0.7) : Color.primary.opacity(0.11),
+        .background(Color(rgb: 0x0E0F15), in: edge)
+        .overlay(edge.strokeBorder(focused ? Color.sky.opacity(0.75) : Color.hairlineStrong,
                                    lineWidth: 1))
     }
 }
@@ -1482,11 +1512,15 @@ private struct AgentUsage: View {
 
     private var heading: some View {
         let active = hub.snapshot.refreshingAll == true || hub.snapshot.refreshingAgent == item.agent
+        let badgeTint: Color = hub.snapshot.demo ? .honey : (item.available == true ? .running : .dim)
         return HStack(spacing: 6) {
             AgentLogo(agent: item.agent, side: 18)
             Text(item.agent).font(.system(size: 14, weight: .semibold))
             Text(hub.snapshot.demo ? "演示" : (active ? "刷新中…" : item.subtitle))
-                .font(.system(size: 11)).foregroundColor(item.available == true ? .running : .dim)
+                .font(.system(size: 10.5, weight: .semibold)).foregroundColor(badgeTint)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(badgeTint.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(badgeTint.opacity(0.35), lineWidth: 0.8))
                 .lineLimit(1).minimumScaleFactor(0.85)
             Spacer(minLength: 2)
             if let price = item.price {
@@ -1541,9 +1575,10 @@ private struct AgentUsage: View {
                 }
             }
         }
-        .padding(.horizontal, 9).padding(.vertical, 9)
-        .background(hub.usageAnchor == item.agent ? Color.primary.opacity(0.05) : .clear,
-                    in: RoundedRectangle(cornerRadius: 11))
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(hub.usageAnchor == item.agent ? Color.sky.opacity(0.5) : Color.hairline, lineWidth: 0.9))
     }
 }
 
@@ -1593,14 +1628,13 @@ private struct UsageView: View {
     private var accountList: some View {
         ScrollViewReader { scroller in
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
                     if hub.snapshot.stripAgents.isEmpty { Text("暂无已接入的智能体").foregroundStyle(.secondary).padding() }
                     ForEach(hub.snapshot.visibleAgents) { item in
                         AgentUsage(hub: hub, item: item).id(item.agent)
-                        Divider().padding(.horizontal, 8)
                     }
                     if !hub.snapshot.sorted.isEmpty { TokenBreakdown(hub: hub) }
-                }.padding(.bottom, 10)
+                }.padding(.horizontal, 6).padding(.bottom, 10)
             }
             .onAppear {
                 if let agent = hub.usageAnchor { scroller.scrollTo(agent, anchor: .top) }
@@ -1840,6 +1874,8 @@ private struct DesktopSetup: View {
         }
         .font(.system(size: 12)).padding(12)
         .background(Color.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.hairline, lineWidth: 0.9))
         .disabled(hub.configuringDesktop)
     }
 }
@@ -1854,18 +1890,25 @@ struct SettingsPane: View {
 
     private func tab(_ i: Int) -> some View {
         let selected = section == i
-        let fill = Color.white.opacity(0.12)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let ink = Color(rgb: 0xF5F7FA)
         return Button { section = i } label: {
             HStack(spacing: 9) {
-                Image(systemName: icons[i]).font(.system(size: 15))
-                    .frame(width: 25, height: 25).opacity(selected ? 1 : 0.70)
+                Image(systemName: icons[i]).font(.system(size: 14))
+                    .foregroundColor(selected ? .sky : .muted)
+                    .frame(width: 24, height: 24)
                 Text(names[i]).fontWeight(selected ? .semibold : .regular)
                 Spacer()
             }
             .foregroundColor(selected ? ink : hub.theme.secondaryInk)
-            .padding(7).contentShape(Rectangle())
-            .background(selected ? fill : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 9).padding(.vertical, 7).contentShape(Rectangle())
+            .background(selected ? Color(rgb: 0x0F1824) : .clear, in: shape)
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule().fill(Color.sky).frame(width: 3, height: 16).padding(.leading, 3)
+                }
+            }
+            .overlay(shape.strokeBorder(selected ? Color.sky.opacity(0.4) : .clear, lineWidth: 0.9))
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1876,7 +1919,8 @@ struct SettingsPane: View {
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 22).frame(width: 172)
-            .background(Color(rgb: 0x08080C).ignoresSafeArea())
+            .background(Color.track.ignoresSafeArea())
+            .overlay(alignment: .trailing) { Color.hairline.frame(width: 1).ignoresSafeArea() }
             VStack(alignment: .leading,spacing: 14) {
                 Text(names[section]).font(.title2.bold())
                 Preferences(section: section, hub: hub).id(section)
@@ -1913,7 +1957,10 @@ struct StripControls: View {
             SettingSlider(title: "呼吸周期", value: $period, limits: 1...6, step: 0.1,
                           readout: String(format: "%.1f 秒", period))
             DisplayChoices(hub: hub, section: 0)
-        }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .padding(14)
+        .background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.hairline, lineWidth: 0.9))
     }
 }
 
@@ -1936,7 +1983,10 @@ private struct Preferences: View {
                             .help("智能体使用应用图标，你的消息使用当前桌宠。")
                         SettingSwitch(title: "高级动画", isOn: $advancedMotion)
                             .help("平滑展开弹窗、滚动会话和定位执行过程。低功耗及减少动态时自动停用。")
-                    }.padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+                    .padding(14)
+                    .background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.hairline, lineWidth: 0.9))
                     StripControls(hub: hub)
                 }
                 if section < 0 || section == 1 { DisplayChoices(hub: hub, section: 1) }
@@ -2059,30 +2109,33 @@ private struct SessionFilters: View {
 
     private func tab(_ title: String, value: Int, count: Int) -> some View {
         let selected = hub.filter == value
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
             if !selected {
                 hub.filter = value
                 hub.open(.list)
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                Text(String(count)).monospacedDigit().font(.system(size: 12))
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                if count > 0 {
+                    Text(String(count)).monospacedDigit().font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(selected ? hub.theme.ink : (value == 1 ? .honey : .muted))
+                }
             }
             .lineLimit(1).minimumScaleFactor(0.83)
-            .padding(.horizontal, 9).frame(height: 27)
+            .padding(.horizontal, 10).frame(height: 26)
             .foregroundColor(selected || hovered == value ? hub.theme.ink : .dim)
             .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.14))
+                    shape.fill(Color.thumb)
+                        .overlay(shape.strokeBorder(Color.hairlineStrong, lineWidth: 0.85))
                         .matchedGeometryEffect(id: "selectedFilter", in: selection)
-                } else {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(hovered == value ? 0.10 : 0.05))
+                } else if hovered == value {
+                    shape.fill(Color.white.opacity(0.06))
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -2094,11 +2147,15 @@ private struct SessionFilters: View {
 
     var body: some View {
         let rows = hub.scopedRows
-        return HStack(spacing: 5) {
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 2) {
             tab("待处理", value: 1, count: rows.filter { $0.pending }.count)
             tab("运行中", value: 2, count: rows.filter { $0.status == "running" }.count)
             tab("全部", value: 0, count: rows.count)
         }
+        .padding(3)
+        .background(Color.track, in: trackShape)
+        .overlay(trackShape.strokeBorder(Color.hairline, lineWidth: 0.9))
         .animation(reduceMotion || MotionPolicy.current(hub.snapshot.pet) != .normal
                    ? nil : .easeInOut(duration: 0.17), value: hub.filter)
         .accessibilityElement(children: .contain)

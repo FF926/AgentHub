@@ -708,7 +708,8 @@ struct SettingSegments<Value: Hashable>: View {
             .frame(maxWidth: .infinity, minHeight: 26)
             .background {
                 if selected {
-                    shape.fill(Color.white.opacity(0.16))
+                    shape.fill(Color(rgb: 0x1C1F2A))
+                        .overlay(shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.85))
                         .matchedGeometryEffect(id: "selection", in: highlight)
                 } else if hover == value {
                     shape.fill(Color.white.opacity(0.06))
@@ -724,7 +725,8 @@ struct SettingSegments<Value: Hashable>: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 10) {
             Text(title).fixedSize().accessibilityHidden(true)
             Spacer(minLength: 0)
             HStack(spacing: 2) {
@@ -733,7 +735,8 @@ struct SettingSegments<Value: Hashable>: View {
             .padding(3)
             .frame(maxWidth: options.count == 2 ? 168 : 340)
             .layoutPriority(1)
-            .background(Color(rgb: 0x050507), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Color(rgb: 0x07070B), in: trackShape)
+            .overlay(trackShape.strokeBorder(Color.white.opacity(0.09), lineWidth: 0.9))
             .animation(motion && !reduceMotion ? .easeOut(duration: 0.15) : nil, value: selection)
             .onMoveCommand { direction in
                 guard let index = options.firstIndex(where: { $0.0 == selection }),

@@ -1,6 +1,5 @@
 use super::*;
 
-const BLUE: u32 = RESOLVED | 0x0a84ff;
 const SECTION: [&str; 4] = ["全部", "人物", "生物", "物品"];
 fn cmd(i: usize) -> Cmd {
     Cmd::Preference("gallery", i)
@@ -29,15 +28,25 @@ fn get(f: &mut Frame, b: &Browser, i: usize, area: Area, detail: bool) {
     } else {
         "获取"
     };
-    let ink = if busy {
-        FAINT
+    if busy {
+        f.card(area, area.3 / 2, NEUTRAL_BG, NEUTRAL_BD);
     } else if selected && !detail {
-        MINT
+        f.card(area, area.3 / 2, ALLOW_BG, ALLOW_BD);
     } else {
-        WHITE
-    };
-    f.fill(area, area.3 / 2, mix(TILE, WHITE, 0.075));
-    f.center(area, label, -12, ink);
+        f.card(area, area.3 / 2, SKY_BG, SKY_BD);
+    }
+    f.center(
+        area,
+        label,
+        -12,
+        if busy {
+            MUTED
+        } else if selected && !detail {
+            ALLOW_FG
+        } else {
+            SKY_FG
+        },
+    );
     if b.fetching.is_none() && (!selected || detail) {
         if let Some(a) = clipped(area) {
             f.hit(a, cmd(GET + i))
@@ -70,25 +79,22 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
             f.button(
                 area,
                 *name,
-                if row == b.action { ON_COLOR } else { WHITE },
-                if row == b.action { BLUE } else { BTN },
+                if row == b.action { ON_PRIMARY } else { WHITE },
+                if row == b.action { PRIMARY } else { BTN },
                 cmd(20 + row),
             );
             pos += 1;
         }
         let a = Area(205, 418, 424, 38);
-        f.fill(a, 10, BTN);
+        f.card(a, 10, BTN, BORDER_1);
         f.text(Area(219, 418, 280, 38), "将当前动作设为空闲动作", 13, WHITE);
-        f.fill(
-            Area(577, 427, 39, 20),
-            10,
-            if b.pin { BLUE } else { SELECTED },
-        );
-        f.fill(
-            Area(if b.pin { 598 } else { 579 }, 429, 16, 16),
-            8,
-            ON_COLOR,
-        );
+        if b.pin {
+            f.card(Area(577, 427, 39, 20), 10, MINT, ALLOW_BD);
+            f.fill(Area(598, 429, 16, 16), 8, ON_COLOR);
+        } else {
+            f.card(Area(577, 427, 39, 20), 10, SWITCH_OFF, BORDER_2);
+            f.fill(Area(579, 429, 16, 16), 8, FAINT);
+        }
         f.hit(a, cmd(5));
         get(f, b, i, Area(352, 479, 128, 34), true);
     } else {
@@ -96,20 +102,20 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
     }
 }
 pub(super) fn paint(f: &mut Frame, b: &Browser) {
-    let panel = mix(BASE, TILE, 0.72);
-    f.fill(Area(180, 55, 472, 498), 16, panel);
+    let panel = TILE;
+    f.card(Area(180, 55, 472, 498), 14, panel, BORDER_1);
     if let Some(i) = b.inspect {
         detail(f, b, i);
     } else {
         for (i, y) in b.visible() {
             let e = &b.index.entries[i];
             let icon = Area(195, y + 8, 46, 47);
-            f.fill(icon, 9, mix(panel, WHITE, 0.055));
+            f.card(icon, 9, ICON_WELL, BORDER_1);
             if let Some(thumb) = b.thumb(i) {
                 f.ops
                     .push(Op::Sprite(Area(196, y + 9, 44, 45), thumb.icon.clone()));
             } else {
-                f.glyph(Area(207, y + 20, 22, 22), "pet", mix(panel, WHITE, 0.24));
+                f.glyph(Area(207, y + 20, 22, 22), "pet", MUTED);
             }
             f.text(Area(253, y + 9, 294, 23), &e.name, -14, WHITE);
             f.text(Area(253, y + 32, 294, 21), author(e), 12, FAINT);
@@ -117,35 +123,36 @@ pub(super) fn paint(f: &mut Frame, b: &Browser) {
                 f.hit(a, cmd(INSPECT + i));
             }
             get(f, b, i, Area(561, y + 17, 72, 28), false);
-            f.fill(Area(252, y + ROW - 1, 381, 1), 0, mix(panel, WHITE, 0.075));
+            f.fill(Area(252, y + ROW - 1, 381, 1), 0, BORDER_SOFT);
         }
         // Clip partial rows at both ends without scaling their sprites or
         // moving their text baselines. Hit bounds above use the same viewport.
         f.fill(Area(185, 56, 453, TOP - 56), 0, panel);
         f.fill(Area(185, TOP + HEIGHT, 453, 10), 0, panel);
         f.fill(Area(185, 553, 453, 9), 0, BASE);
+        f.stroke(Area(180, 55, 472, 498), 14, BORDER_1);
         if let Some(a) = b.handle() {
-            f.fill(a, 2, mix(panel, WHITE, 0.26))
+            f.fill(a, 2, BORDER_2)
         }
         f.text(Area(195, 60, 258, 32), "浏览宠物", -16, WHITE);
-        f.fill(Area(194, 96, 444, 30), 8, search::BACKGROUND);
+        f.card(Area(194, 96, 444, 30), 9, search::BACKGROUND, BORDER_2);
         f.glyph(Area(201, 102, 17, 17), "search", FAINT);
         if !b.query.is_empty() {
             f.glyph(Area(614, 102, 17, 17), "close", FAINT);
             f.hit(Area(609, 97, 28, 28), cmd(4));
         }
-        f.fill(Area(194, 132, 444, 29), 8, BTN);
+        f.card(Area(194, 132, 444, 29), 9, super::super::TRACK, BORDER_1);
         for (i, label) in SECTION.iter().enumerate() {
             let a = Area(196 + i as i32 * 110, 134, 110, 25);
             let current = i == b.category;
             if current {
-                f.fill(a, 7, BLUE);
+                f.card(a, 7, THUMB, BORDER_2);
             }
             f.center(
                 a,
                 *label,
                 if current { -13 } else { 13 },
-                if current { ON_COLOR } else { FAINT },
+                if current { WHITE } else { FAINT },
             );
             f.hit(a, cmd(10 + i));
         }
@@ -171,7 +178,7 @@ pub(super) fn paint(f: &mut Frame, b: &Browser) {
         }
     }
     let done = Area(574, 62, 64, 28);
-    f.fill(done, 8, BLUE);
-    f.center(done, "完成", -13, ON_COLOR);
+    f.fill(done, 8, PRIMARY);
+    f.center(done, "完成", -13, ON_PRIMARY);
     f.hit(done, cmd(1));
 }

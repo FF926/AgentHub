@@ -144,15 +144,16 @@ impl Slider {
             Self::Channel(_, 0) => 0x4c99ff,
             _ => draw::control_accent(),
         };
-        f.fill(Area(start, cy - 2, length, 4), 2, mix(TILE, FAINT, 0.28));
+        f.card(Area(start, cy - 2, length, 5), 2, SWITCH_OFF, BORDER_1);
         if amount > 0 {
-            f.fill(Area(start, cy - 2, amount, 4), 2, ink);
+            f.fill(Area(start, cy - 2, amount.max(4), 5), 2, ink);
         }
         let thumb = start + amount;
-        f.fill(Area(thumb - 9, cy - 8, 18, 18), 9, mix(BASE, FAINT, 0.36));
-        f.fill(Area(thumb - 8, cy - 8, 16, 16), 8, ON_COLOR);
+        f.card(Area(thumb - 8, cy - 8, 16, 16), 8, ON_COLOR, BORDER_2);
         f.fill(Area(thumb - 3, cy - 3, 6, 6), 3, ink);
-        f.center(Area(x + w - 88, y, 82, h), self.label(value), -13, WHITE);
+        let readout = Area(x + w - 84, cy - 12, 72, 24);
+        f.card(readout, 7, TRACK, BORDER_1);
+        f.center(readout, self.label(value), -12, WHITE);
         f.hit(track, Cmd::Slider(self));
     }
 }
@@ -204,8 +205,8 @@ impl App {
             bits | u32::from(Slider::Channel(index, shift).preview(self)) << shift
         });
         let label = ["背景颜色", "按钮颜色", "文字颜色"][index];
-        f.fill(Area(x + 16, y, 452, 246), 12, TILE);
-        f.fill(Area(x + 32, y + 16, 36, 36), 10, color | draw::RESOLVED);
+        f.card(Area(x + 16, y, 452, 246), 12, TILE, BORDER_1);
+        f.card(Area(x + 32, y + 16, 36, 36), 10, color | draw::RESOLVED, BORDER_2);
         f.text(Area(x + 80, y + 14, 115, 40), label, -15, WHITE);
         f.text(
             Area(x + 196, y + 14, 113, 40),
