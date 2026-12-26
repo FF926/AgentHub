@@ -419,7 +419,9 @@ impl Hub {
         for (_, k) in keys.into_iter().take(remove) {
             self.timeline.forget(&k);
             self.desktop.forget(&k);
-            self.items.remove(&k);
+            if let Some(source) = self.items.remove(&k).and_then(|entry| entry.key) {
+                self.codex_inputs.remove(&source);
+            }
         }
     }
     // Account objects contain only small, normalized provider fields.
@@ -510,6 +512,7 @@ impl Hub {
         self.items
             .retain(|_, v| v.key.is_none() && v.row["watchBound"] != true);
         self.hidden_children.clear();
+        self.codex_inputs.clear();
         self.queued.clear();
         self.cancel_refresh();
         self.inventory.accounts.clear();
@@ -1089,12 +1092,7 @@ pub fn observed(key: &str, delta: Value) {
                     .collect::<Vec<_>>();
                 if !active.is_empty() {
                     row["inputSignal"] = json!(true);
-                    if h.codex_inputs.len() >= 256 {
-                        h.codex_inputs.retain(|_, ids| !ids.is_empty());
-                        if let Some(old) = h.codex_inputs.keys().next().cloned() {
-                            h.codex_inputs.remove(&old);
-                        }
-                    }
+                    // Entries have the same lifetime as the bounded observed rows.
                     h.codex_inputs.insert(key.to_owned(), active);
                 }
             }

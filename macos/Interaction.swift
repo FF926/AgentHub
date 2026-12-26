@@ -64,7 +64,6 @@ extension Session {
             amount += height(interactionNote, size: 13, inset: 68) + (status == "approval" ? 27 : 9)
         }
         if status == "question" {
-            if canSkipQuestion { amount += 9 + height(skipExplanation, size: 12, inset: 68) }
             for n in options.indices {
                 amount += 26 + height(options[n], size: 14, inset: 102)
                 let description = explanation(n)
@@ -194,7 +193,7 @@ private struct AnswerOption: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 AnswerRadio(selected: selected)
             }
-            .padding(.horizontal, 13).padding(.vertical, 10)
+            .padding(.horizontal, 13).padding(.vertical, 8)
             .background(selected ? accent.opacity(0.10) : (hovered ? Color.iconWell : Color.card), in: surface)
             .overlay(surface.strokeBorder(selected ? accent : (hovered ? Color.hairlineStrong : Color.hairline)))
             .contentShape(surface)
@@ -351,10 +350,6 @@ struct InteractionCard: View {
                     .padding(.horizontal, 6)
             }
         }
-        if row.canSkipQuestion {
-            Text(row.skipExplanation).font(.system(size: 12)).foregroundColor(.honey)
-                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 6)
-        }
     }
 
     private var editor: some View {
@@ -405,7 +400,7 @@ struct InteractionCard: View {
     private var contents: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: approval ? 9 : 8) {
                     heading
                     note
                     if !approval { answers }
@@ -469,6 +464,9 @@ private struct DecisionFooter: View {
         let valid = hub.answer(for: row) != nil
         let remaining = row.remainingSeconds(at: now)
         let enabled = ready && !hub.panelAsleep && remaining != 0
+        let permit: Color = highRisk ? .coral : .success
+        let mutedRed = Color(rgb: 0xE89A97)
+        let mutedGreen = Color(rgb: 0x92D4A9)
         return HStack(spacing: 8) {
             if let remaining {
                 Text(remaining == 0 ? "已到期" : "剩余 \(remaining) 秒")
@@ -478,7 +476,7 @@ private struct DecisionFooter: View {
             } else if hub.panelWidth >= 580 {
                 Text(row.cwd.isEmpty ? "#" + row.threadTag : row.cwd)
                     .lineLimit(1).truncationMode(.middle).font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(.muted)
+                    .foregroundColor(.muted).layoutPriority(-1)
             }
             Spacer(minLength: 0)
             if hub.panelWidth >= 560 {
@@ -487,27 +485,38 @@ private struct DecisionFooter: View {
             }
             Group {
                 if row.canReturn == true {
-                    Button("交回原客户端") { hub.returnNative(key) }.buttonStyle(Chip())
+                    Button("交回原客户端") { hub.returnNative(key) }.buttonStyle(Chip(fg: enabled ? .primary : .dim))
                         .help("由原客户端处理，此处不提交允许或拒绝")
                 }
                 if approval {
                     Button("拒绝") { hub.submit(key, allow: false) }
-                        .buttonStyle(Chip(fg: .coral, bg: Color.coral.opacity(0.14)))
+                        .buttonStyle(Chip(fg: enabled ? .coral : mutedRed, bg: Color.coral.opacity(enabled ? 0.14 : 0.08)))
                     Button(highRisk ? "允许本次…" : "仅允许本次") { hub.submit(key, allow: true) }
-                        .buttonStyle(Chip(fg: highRisk ? .white : .onAccent, bg: highRisk ? .coral : .success))
+                        .buttonStyle(Chip(fg: enabled ? .onAccent : (highRisk ? mutedRed : mutedGreen),
+                                          bg: enabled ? permit : permit.opacity(0.12)))
                         .help(highRisk ? "再次核对高危操作后确认" : "仅允许当前请求")
                 } else {
                     if row.canSkipQuestion {
-                        Button("跳过") { hub.skip(key) }.buttonStyle(Chip()).help(row.skipExplanation)
+                        HStack(spacing: 7) {
+                            if hub.panelWidth >= 580 {
+                                Text(row.skipExplanation).font(.system(size: 11)).foregroundColor(.dim)
+                                    .lineLimit(2).multilineTextAlignment(.trailing)
+                                    .frame(maxWidth: 150, alignment: .trailing).help(row.skipExplanation)
+                            }
+                            Button("跳过") { hub.skip(key) }
+                                .buttonStyle(Chip(fg: enabled ? .primary : .dim)).fixedSize()
+                                .help(row.skipExplanation).accessibilityHint(Text(row.skipExplanation))
+                        }
                     }
                     if !row.options.isEmpty || row.canText {
                         Button("提交回答") { hub.submit(key) }
-                            .buttonStyle(Chip(fg: .white, bg: .actionBlue))
+                            .buttonStyle(Chip(fg: enabled && valid ? .white : Color(rgb: 0xA4C7EA),
+                                              bg: enabled && valid ? .actionBlue : Color.actionBlue.opacity(0.18)))
                             .help(writing ? "回车提交" : "数字或方向键选择，回车提交")
                             .disabled(!valid)
                     }
                 }
-            }.disabled(!enabled).opacity(enabled ? 1 : 0.5)
+            }.disabled(!enabled)
         }.font(.system(size: 12)).frame(height: 55)
         // A quick reopen can reuse the same card during its exit animation.
         .task(id: !hub.expanded || hub.panelAsleep ? nil : row.deadlineMs) {

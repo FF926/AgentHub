@@ -918,6 +918,47 @@ private struct SessionList: View {
     }
 }
 
+// On macOS TextEditor can reserve a full-height track even for a single
+// line. Leave the system's scrolling and input method intact, and hide only
+// the unused scroller of the editable text view beneath this background.
+@MainActor
+private struct EditorScroller: NSViewRepresentable {
+    final class Probe: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            // SwiftUI may install the editor after its background.
+            DispatchQueue.main.async { [weak self] in self?.configure() }
+        }
+
+        override func layout() {
+            super.layout()
+            configure()
+        }
+
+        private func configure() {
+            guard let host = window?.contentView, !bounds.isEmpty else { return }
+            let center = NSPoint(x: bounds.midX, y: bounds.midY)
+            func editor(in view: NSView) -> NSScrollView? {
+                guard view.bounds.contains(view.convert(center, from: self)) else { return nil }
+                if let scroll = view as? NSScrollView,
+                   let text = scroll.documentView as? NSTextView, text.isEditable { return scroll }
+                for child in view.subviews {
+                    if let scroll = editor(in: child) { return scroll }
+                }
+                return nil
+            }
+            guard let scroll = editor(in: host) else { return }
+            if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
+            if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
+        }
+    }
+    func makeNSView(context: Context) -> Probe { Probe(frame: .zero) }
+    func updateNSView(_ probe: Probe, context: Context) {}
+}
+
 @MainActor
 private struct ReplyEditor: View {
     @ObservedObject var hub: HubState
@@ -952,7 +993,8 @@ private struct ReplyEditor: View {
                             hub.replyFocus = active ? hub.focusedConversation?.panelIdentity : nil
                         }
                         .onDisappear { if focused { hub.replyFocus = nil } }
-                        .font(.system(size: 14)).scrollContentBackground(.hidden).scrollIndicators(.hidden)
+                        .font(.system(size: 14)).scrollContentBackground(.hidden)
+                        .background(EditorScroller())
                         .accessibilityLabel(Text(placeholder))
                         .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
                     if text.isEmpty {
@@ -1085,6 +1127,7 @@ struct AgyReview: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TextEditor(text: $message).font(.system(size: 14)).scrollContentBackground(.hidden)
+                    .background(EditorScroller())
                     .onChange(of: message) { text in
                         guard hub.reviewKey == row.key else { return }
                         hub.review = (row.key, AgyDraft(directory: draft.directory, text: text, withContext: draft.withContext))
@@ -1093,16 +1136,13 @@ struct AgyReview: View {
                     .accessibilityLabel("独立会话的消息，发送前可修改")
                     .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
             }
-            HStack {
+            HStack(spacing: 12) {
                 Text(message.utf8.count > 32768 ? "文本过长，请缩短后再试。" : "通过本机 agy 发送，可能消耗额度。")
-                Spacer()
+                    .font(.system(size: 12)).foregroundColor(message.utf8.count > 32768 ? .honey : .dim)
+                Spacer(minLength: 0)
                 Text("\(message.utf8.count) / 32768 字节").monospacedDigit()
-            }
-            .foregroundColor(message.utf8.count > 32768 ? .honey : .dim)
-            .font(.system(size: 12))
-            HStack {
-                Button("返回对话") { back() }.buttonStyle(Chip())
-                Spacer()
+                    .font(.system(size: 12)).foregroundColor(message.utf8.count > 32768 ? .honey : .dim)
+                    .fixedSize()
                 Button(reviewing ? "确认新建并发送  ↵" : "审阅全文  →") {
                     if let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.hasMarkedText() { return }
                     if reviewing { hub.launchAgy(row, directory: draft.directory, text: message) }
@@ -1269,7 +1309,7 @@ private struct Detail: View {
                 Button("新建独立会话…") { prepareIndependent(row, withContext: false) }
                     .buttonStyle(Chip()).fixedSize()
             }
-            if row.canOpenOriginal && !hub.snapshot.demo && hub.panelWidth >= 565 {
+            if row.canOpenOriginal && row.nativePending != true && !hub.snapshot.demo && hub.panelWidth >= 565 {
                 Button { hub.openOriginal(row) } label: {
                     Label("回到原会话", systemImage: "arrow.up.right")
                 }
@@ -1524,6 +1564,7 @@ private struct Detail: View {
                 HStack {
                     if row.canOpenOriginal && !hub.snapshot.demo {
                         Button("回到原会话作答") { hub.openOriginal(row) }
+                            .keyboardShortcut("o", modifiers: .command)
                             .modifier(HubPrimary())
                     }
                     Button("问答接入设置") { hub.openConnectionSettings() }.buttonStyle(Chip())
@@ -1631,7 +1672,8 @@ private struct Detail: View {
                             .padding(.horizontal, 8).padding(.bottom, 7)
                     }
                     HStack(alignment: .top, spacing: 15) {
-                        if showEarlierTurns || (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
+                        if showEarlierTurns || (row.nativePending == true && row.history?.isEmpty == false) ||
+                            (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
                             ConversationPane(hub: hub, row: row, jump: jump &+ hub.replyScroll, source: source)
                         } else {
                             ScrollView {
@@ -1783,11 +1825,11 @@ private struct AgentUsage: View {
                 if let price = item.price { Text(price).monospacedDigit() }
                 if let source = item.source, !source.isEmpty { Text(source).lineLimit(1) }
                 if let at = AgentInfo.time(item.updatedAt) {
-                    Text("\(at) 更新")
+                    Text("\(at) 更新").lineLimit(1).minimumScaleFactor(0.88)
                 }
                 Spacer(minLength: 0)
                 if let tokens = item.tokens, tokens > 0 {
-                    Text("\(tokens.formatted()) tokens").monospacedDigit()
+                    Text("\(tokens.formatted()) tokens").monospacedDigit().fixedSize()
                 }
             }.font(.system(size: 11)).foregroundColor(.dim)
             if let detail = item.detail, more || item.leading == nil {
@@ -1805,8 +1847,8 @@ private struct AgentUsage: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-        .padding(13)
+        .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+        .padding(12)
         .background(Color.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
             .strokeBorder(hub.usageAnchor == item.agent ? Color.sky.opacity(0.5) : Color.hairline, lineWidth: 0.9))
@@ -1880,7 +1922,9 @@ private struct UsageView: View {
                     if warningsOnly && warnings.isEmpty {
                         Text("目前没有额度预警").foregroundColor(.dim).padding(16)
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 236), spacing: 10, alignment: .top)], spacing: 10) {
+                    let visibleCount = warningsOnly ? warnings.count : accounts.count
+                    let minimum: CGFloat = visibleCount == 4 && hub.panelWidth >= 660 ? 275 : 236
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: 10, alignment: .top)], spacing: 10) {
                         ForEach(warningsOnly ? warnings : accounts) { item in
                             AgentUsage(hub: hub, item: item).id(item.agent)
                         }
@@ -2531,6 +2575,7 @@ private struct StartView: View {
             step("3. 任务提示词")
             TextEditor(text: prompt)
                 .focused($editing).font(.system(size: 14)).scrollContentBackground(.hidden)
+                .background(EditorScroller())
                 .padding(9).frame(height: 118)
                 .background(Color.card, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(editing ? Color.actionBlue : Color.hairline))

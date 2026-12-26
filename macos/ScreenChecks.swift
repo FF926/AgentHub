@@ -16,7 +16,9 @@ enum ScreenChecks {
         guard host.bounds.size == size else { throw fail }
         guard FeedbackChecks.useSnapshot,
               let preview = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { return }
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.14))
+        // The production interaction guard temporarily disables approval.
+        let settled = name == "03-approval" || name == "04-question"
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: settled ? 0.55 : 0.14))
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
         host.cacheDisplay(in: host.bounds, to: rep)
@@ -49,6 +51,7 @@ enum ScreenChecks {
             try card(demo, in: panel, name: name)
         }
         demo.collapse()
+        demo.rimMotionAllowed = true
         for (index, name) in [(3, "08-pet"), (0, "09-settings"), (1, "12-motion")] {
             demo.settingsSection = index
             try capture(SettingsPane(hub: demo), size: CGSize(width: 970, height: 640), in: panel, name: name)
@@ -57,6 +60,16 @@ enum ScreenChecks {
                     in: panel, name: "10-notice")
         let compact = demo.placement.vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         try capture(HUD(hub: demo), size: compact, in: panel, name: "11-compact")
-        print("AgentHub macOS checked all 11 native surfaces and motion controls")
+        demo.open(.interaction(question.key))
+        let flow = demo.rimController
+        guard flow.active, flow.mode == .expand, flow.state == .question else {
+            throw HubClient.Failure(message: "原生问答界面未触发同色流光。")
+        }
+        // Prime the open card midway through the same path used on screen.
+        flow.stop()
+        flow.trigger(.expand, startProgress: 0.32)
+        try card(demo, in: panel, name: "13-question-rim")
+        flow.stop()
+        print("AgentHub macOS checked all 11 native surfaces, motion controls and question rim")
     }
 }

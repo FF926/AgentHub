@@ -384,6 +384,19 @@ impl Record {
         self.plan = (done, rows.len());
     }
 
+    fn remember_question(&mut self, call: &Value, at: u64, asynchronous: bool) -> bool {
+        let Some(call) = call.as_str().filter(|s| (1..=512).contains(&s.len())) else {
+            return false;
+        };
+        let key = hash(&call);
+        self.questions.retain(|&(id, _, _)| id != key);
+        if self.questions.len() == 8 {
+            self.questions.pop_front();
+        }
+        self.questions.push_back((key, at, asynchronous));
+        true
+    }
+
     fn codex(
         &mut self,
         ty: &str,
@@ -394,6 +407,20 @@ impl Record {
         let kind = p["type"].as_str()?;
         if ty == "event_msg" {
             match kind {
+                // Desktop can persist this typed item after the tool call has
+                // fallen outside the tail scan. Its text goes through preview's
+                // normal redaction. The item itself conveys no write authority.
+                "item_completed"
+                    if p["item"]["type"] == "AgentMessage"
+                        && p["item"]["delivery"] == "async"
+                        && p["item"]["questions"]
+                            .as_array()
+                            .is_some_and(|qs| !qs.is_empty()) =>
+                {
+                    if self.remember_question(&p["item"]["id"], at, true) {
+                        return Some(("running", "正在处理请求"));
+                    }
+                }
                 "user_message" => self.questions.retain(|&(_, _, asynchronous)| !asynchronous),
                 "task_complete" | "turn_complete" | "turn_completed" | "turn_aborted"
                 | "task_cancelled" | "turn_cancelled" | "task_canceled" | "turn_canceled"
@@ -500,16 +527,7 @@ impl Record {
                     }
                     Some("request_user_input" | "request_user_input_async") => {
                         let asynchronous = p["name"] == "request_user_input_async";
-                        if let Some(call) = p["call_id"]
-                            .as_str()
-                            .filter(|s| (1..=512).contains(&s.len()))
-                        {
-                            let key = hash(&call);
-                            self.questions.retain(|&(id, _, _)| id != key);
-                            if self.questions.len() == 8 {
-                                self.questions.pop_front();
-                            }
-                            self.questions.push_back((key, at, asynchronous));
+                        if self.remember_question(&p["call_id"], at, asynchronous) {
                             return Some(("running", "正在处理请求"));
                         }
                         return Some(("stale", "发现提问记录，请在原窗口确认"));
@@ -780,7 +798,17 @@ mod tests {
         let ask = json!({"type":"function_call","name":"request_user_input_async","call_id":"private-1","arguments":"private-data"});
         let ack = json!({"type":"function_call_output","call_id":"private-1","output":"{\"accepted\":true}"});
         let item = "response_item";
+        let delivery = json!({"type":"item_completed","item":{
+            "type":"AgentMessage","id":"private-1","delivery":"async",
+            "questions":[{"title":"private-args","options":["one","two"]}],
+            "content":[{"type":"Text","text":"请选择导出格式\n- PDF\n- HTML"}]
+        }});
+        let tail = event(&mut r, "event_msg", delivery.clone());
+        assert_eq!(tail["inputSignal"], true);
+        assert_eq!(tail["lastAssistant"], "请选择导出格式\n- PDF\n- HTML");
         assert_eq!(event(&mut r, item, ask.clone())["inputSignal"], true);
+        let delivered = event(&mut r, "event_msg", delivery);
+        assert_eq!(delivered["inputIds"].as_array().unwrap().len(), 1);
         assert_eq!(event(&mut r, item, ack)["inputSignal"], true);
         assert_eq!(
             event(

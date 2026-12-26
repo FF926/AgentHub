@@ -775,6 +775,7 @@ struct PetPreferences: View {
     }
     @State private var modal: Modal?
     @State private var tab = 0
+    @State private var split = true
     @Environment(\.accessibilityReduceMotion) private var reduceTabMotion
     @State private var mood = PetMood.idle
     @State private var installed: [InstalledPet] = []
@@ -1037,14 +1038,20 @@ struct PetPreferences: View {
 
     var body: some View {
         if let pet = hub.snapshot.pet {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 18) {
-                    stage(pet).frame(width: 252)
-                    library(pet).frame(minWidth: 424)
-                }
-                VStack(spacing: 15) {
-                    stage(pet)
-                    library(pet)
+            // The horizontal skin scroller has an unbounded ideal width. Use
+            // the allocated viewport, so adding skins never moves the stage.
+            let layout = split ? AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+                               : AnyLayout(VStackLayout(spacing: 15))
+            layout {
+                stage(pet).frame(width: split ? 270 : nil)
+                library(pet)
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background {
+                GeometryReader { bounds in
+                    Color.clear
+                        .onAppear { split = bounds.size.width >= 680 }
+                        .onChange(of: bounds.size.width) { split = $0 >= 680 }
                 }
             }
             .sheet(item: $modal) { item in

@@ -4,6 +4,32 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[test]
+fn desktop_assets_match_the_installed_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let market: Value = serde_json::from_str(include_str!(
+        "../integrations/zcode/.claude-plugin/marketplace.json"
+    ))
+    .unwrap();
+    let plugin: Value = serde_json::from_str(include_str!(
+        "../integrations/zcode/plugins/agenthub-zcode/.zcode-plugin/plugin.json"
+    ))
+    .unwrap();
+    assert_eq!(market["plugins"][0]["version"], version);
+    assert_eq!(plugin["version"], version);
+    assert!(
+        include_str!("../integrations/zcode/plugins/agenthub-zcode/extension.mjs")
+            .contains(&format!("const VERSION = '{version}';"))
+    );
+    let rc = include_str!("../assets/AgentHub.rc");
+    let numeric = version.replace('.', ",");
+    for field in ["FileVersion", "ProductVersion"] {
+        assert!(rc.contains(&format!("{} {numeric},0", field.to_uppercase())));
+        assert!(rc.contains(&format!(r#"VALUE "{field}", "{version}""#)));
+    }
+}
+
 fn snap() -> Value {
     request(json!({"op":"snapshot"}))
 }

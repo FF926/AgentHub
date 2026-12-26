@@ -256,7 +256,7 @@ def check_async(call, wait, root, file, emit, reply):
     while observed()["transcriptRevision"] == before and time.monotonic() < until:
         time.sleep(.05)
     assert observed()["transcriptRevision"] != before and not observed().get("inputSignal")
-    print("PASS Codex asynchronous question, metadata-only discovery, early replay, exact resolution and stale log suppression.")
+    print("PASS Codex non-blocking questionnaire RPC, metadata-only discovery, early replay, exact resolution and stale log suppression.")
 
 
 def mock_control(listener, call, wait, root):

@@ -72,6 +72,7 @@ impl Hub {
             }
         }
         self.hidden_children.insert(key.into(), now());
+        self.codex_inputs.remove(key);
         let retired: Vec<_> = self
             .items
             .iter()

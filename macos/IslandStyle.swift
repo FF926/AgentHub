@@ -25,8 +25,6 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     var tertiaryInk: Color { Color(rgb: 0x858DA0) }
     var controlTint: Color { .actionBlue }
     var settingsFill: Color { Color(rgb: self == .oled ? 0x0D0D12 : 0x29292C) }
-    var detailWidth: CGFloat { 840 }
-    func detailHeight(width: CGFloat, session: Session) -> CGFloat { 565 }
 }
 
 // MARK: - 2. Single Color Truth (`STATE_PALETTE`) & Monotonic Zero-Tail-Flash Envelope

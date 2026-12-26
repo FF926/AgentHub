@@ -38,9 +38,18 @@ Windows 和 macOS 都直接连接 `CODEX_HOME/app-server-control/app-server-cont
 
 ### 问卷发现与失效
 
-连接器参考 [Codex 原生请求重放测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/thread_replay_tests.rs)。先检查已加载列表和线程元数据。阻塞式问题或审批需要服务端明确的等待状态。对 `request_user_input_async`，模型可以在提问后继续工作。此时仅用日志提供的线程、回合、工作目录定位主会话，额外通过 `thread/turns/list` 核对最新进行中的回合，不读取该回合的消息。无等待标记的订阅仅接收对应回合的 `item/tool/requestUserInput` 且 `isBlocking=false` 的原始请求。不会据此开放命令审批。
+连接器参考 [Codex 原生请求重放测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/thread_replay_tests.rs)。常规问卷和审批按服务端等待状态发现。若观察到提问而模型仍在工作，连接器仅用日志提供的线程、回合、工作目录定位主会话，通过 `thread/turns/list` 核对最新进行中的回合，不读取该回合的消息。无等待标记的订阅仅接收该回合中带真实请求号且明确标记 `isBlocking=false` 的 `item/tool/requestUserInput`。不会据此开放命令审批。
 
-订阅使用 `thread/resume` 的 `excludeTurns=true`，不指定新的模型、权限或目录。收到 `accepted` 或工具完成事件时，异步问题仍可能待答。收到 `serverRequest/resolved` 才确认该请求已解决。同一请求再次出现时不会重复提交。回合结束或连接断开会使现有答题入口失效，重新接入后仍需由原服务重放有效请求。
+订阅使用 `thread/resume` 的 `excludeTurns=true`，不指定新的模型、权限或目录。收到 `serverRequest/resolved` 才确认该请求已解决。同一请求再次出现时不会重复提交。回合结束或连接断开会使现有答题入口失效，重新接入后仍需由原服务重放有效请求。
+
+有选项的消息也可能没有可回填的请求。在 Windows Codex 桌面版附带的 CLI `0.180.0-alpha.5.1` 隔离测试中，两种提问表现如下。
+
+| 工具 | 原客户端收到的事件 | 在 AgentHub 中处理 |
+| --- | --- | --- |
+| `request_user_input` | 带请求号的 `item/tool/requestUserInput`。即便 `isBlocking=false`，线程也可能标记为 `waitingOnUserInput`。 | 原服务重放请求并核对通过后可作答。 |
+| `request_user_input_async` | 带 `delivery=async` 和 `questions` 的 `agentMessage`，没有答题请求号。工具返回的 `accepted` 只表示已受理。 | 只读提示，请回原窗口处理。 |
+
+`turn/steer` 只能指定回合，无法绑定具体问题编号。AgentHub 不会用普通补充消息代替问卷答复。
 
 ## 可选的单次命令与文件审批
 
@@ -53,4 +62,13 @@ Windows 和 macOS 都直接连接 `CODEX_HOME/app-server-control/app-server-cont
 
 ## 验证范围
 
-运行 `python3 scripts/verify-codex-external.py --hub target/debug/agenthub`。Windows 可用 `python scripts/verify-codex-external.py --hub target/debug/agenthub.exe`，按实际构建目录调整路径。脚本在隔离用户目录中通过真实本机套接字模拟共享服务，覆盖阻塞及异步问卷、订阅确认前的重放、重复提交、过期回合和子会话过滤、解决后日志重现、同一回合连续补充、回执不匹配、断线状态、审批钩子与关闭观察。测试不使用个人账号、历史或模型。桌面版能否共享某个实际请求仍取决于原客户端版本和启动方式。
+运行 `python3 scripts/verify-codex-external.py --hub target/debug/agenthub`。Windows 可用 `python scripts/verify-codex-external.py --hub target/debug/agenthub.exe`，按实际构建目录调整路径。脚本在隔离用户目录中通过真实本机套接字模拟共享服务，覆盖阻塞及非阻塞问卷 RPC、订阅确认前的重放、重复提交、过期回合和子会话过滤、解决后日志重现、同一回合连续补充、回执不匹配、断线状态、审批钩子与关闭观察。
+
+还可用本机 Codex 可执行文件运行真实共享服务测试。Windows 的 PowerShell 示例使用桌面应用附带的 CLI，请按实际安装和构建路径调整。
+
+```powershell
+$codex = Join-Path (Get-AppxPackage -Name OpenAI.Codex).InstallLocation 'app\resources\codex.exe'
+python scripts/verify-codex-shared.py --hub target/debug/agenthub.exe --codex $codex --async-notice
+```
+
+脚本用独立客户端接收问卷，再启动 AgentHub，检查原客户端收到相同请求号的解决通知、合成答案仅送达一次，以及原回合正常结束。支持异步提问模型目录的版本可加 `--async-notice`，另启临时服务验证纯消息保持只读。两套脚本都无需登录，不使用个人对话或远程模型。独立 CLI 测试无法证明现有 Windows 桌面版的独占会话可以直接回填。
