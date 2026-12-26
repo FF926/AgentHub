@@ -47,6 +47,22 @@ def workspace(prefix):
                 time.sleep(.04)
 
 
+def compile_peer(stub, exe):
+    # A Windows toolchain may build the app with a different native ABI or
+    # linker from rustc's default. Reuse the current Cargo target in that case.
+    args = ["rustc", "--edition=2021", stub, "-o", exe]
+    target = os.environ.get("CARGO_BUILD_TARGET", "")
+    if os.name == "nt" and "-windows-" in target:
+        args += ["--target", target]
+        prefix = "CARGO_TARGET_" + target.upper().replace("-", "_")
+        linker = os.environ.get(prefix + "_LINKER")
+        if linker:
+            args += ["-C", "linker=" + linker]
+        args += os.environ.get(prefix + "_RUSTFLAGS", "").split()
+    subprocess.run(args, check=True, cwd=stub.parent, timeout=60,
+                   env=dict(os.environ, FIXTURE_PYTHON=sys.executable))
+
+
 @lru_cache(maxsize=1)
 def windows_launcher():
     # Claude and OpenCode require .exe files. Build once per test suite, then
@@ -66,8 +82,7 @@ fn main() {
     process::exit(status.code().unwrap_or(1));
 }
 """, encoding="utf8")
-    subprocess.run(["rustc", "--edition=2021", stub, "-o", exe], check=True, cwd=root,
-                   env=dict(os.environ, FIXTURE_PYTHON=sys.executable), timeout=60)
+    compile_peer(stub, exe)
     return exe
 
 

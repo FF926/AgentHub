@@ -77,8 +77,9 @@ jobs:
           done
           "$python_bin" -B scripts/verify-agent-matrix.py --hub target/debug/agenthub
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            "$python_bin" -B scripts/verify-native-resume.py --hub target/debug/agenthub
-            "$python_bin" -B scripts/verify-pi-rpc.py --hub target/debug/agenthub
+            for test in claude-resume acp agy-resume; do
+              "$python_bin" -B "scripts/verify-$test.py" --hub target/debug/agenthub
+            done
           fi
       - name: Test authenticated desktop delivery and Markdown with isolated client fixtures
         shell: bash

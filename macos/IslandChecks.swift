@@ -5,7 +5,161 @@ import AppKit
 /// Only --smoke-test calls this, with in-memory demonstration sessions.
 @MainActor
 enum IslandChecks {
+    // Mirror tests/agent_state_matrix.rs. These are synthetic capabilities,
+    // not a claim that every adapter actually emits every request type.
+    private static let sources = [
+        "Codex", "Claude Code", "Antigravity", "ZCode", "OpenCode",
+        "Gemini CLI", "Qwen Code", "CodeBuddy", "TRAE CLI", "Kiro CLI",
+        "Devin CLI", "Cursor", "Copilot CLI", "Kimi Code", "Mistral Vibe",
+        "Cline", "Qoder", "Qoder CN", "CodeWhale", "Droid",
+        "Oh My Pi", "Gajae Code", "DeepSeek Harness", "Grok Build", "Kilo Code",
+        "Auggie", "MiniMax Code", "MiMo Code", "Goose", "Hermes",
+        "Pi", "Step Code", "WorkBuddy", "WorkBuddy AI", "OpenClaw",
+        "Raft", "Cindy", "Roo Code", "Amp", "TRAE",
+        "TRAE CN", "QoderWork", "QwenWork", "iFlow CLI",
+    ]
+
+    private static func session(_ agent: String, _ status: String, request: String = "q",
+                                fields: [String: Any] = [:]) throws -> Session {
+        var values: [String: Any] = [
+            "id": "s", "sourceId": agent + ":same", "agent": agent, "project": "same",
+            "cwd": "/Projects/Example", "request": request, "status": status, "readonly": true,
+            "liveHook": true, "summary": "确认目标", "detail": "map", "options": ["是", "否"],
+            "canText": true, "canReply": true, "step": 1, "total": 3,
+            "quota": 63, "tokens": 0, "updated": 1
+        ]
+        values.merge(fields) { _, replacement in replacement }
+        return try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: values))
+    }
+
+    private static func frame(_ agent: String, _ rows: [Session], events: [HubAlert] = [],
+                              sequence: UInt64 = 0) -> Snapshot {
+        Snapshot(sessions: rows, notice: "", revision: sequence, demo: false, watching: true,
+                 providers: [AgentInfo(agent: agent, quota: 63)], alerts: events, alertSeq: sequence)
+    }
+
+    private static func checkReadOnly(_ agent: String) throws {
+        let hub = HubState(muted: true)
+        let states: [(String, AgentVisualState)] = [
+            ("idle", .idle), ("running", .running), ("question", .question), ("approval", .pending),
+            ("done", .done), ("error", .error), ("stale", .idle)
+        ]
+        for (status, state) in states {
+            let fail = HubClient.Failure(message: "\(agent) 只读会话的筛选或状态错误 \(status)")
+            let row = try session(agent, status)
+            let visible = status != "stale"
+            let waiting = status == "approval" || status == "question"
+            hub.receive(frame(agent, [row]), alert: false)
+            hub.filter = 0
+            let expected: [RequestKey] = visible ? [row.key] : []
+            guard hub.listRows.map(\.key) == expected, hub.strip.sessions.map(\.key) == expected,
+                  hub.sections(for: hub.listRows).flatMap(\.rows).map(\.key) == expected,
+                  hub.strip.agents.contains(where: { $0.agent == agent }) == visible,
+                  hub.visualState(for: row) == state, !row.editable, !row.interactive,
+                  hub.snapshot.requests.isEmpty, hub.snapshot.nextWaiting == nil else { throw fail }
+            hub.choices[row.key] = 0
+            hub.drafts[row.key] = "只读草稿"
+            guard hub.answer(for: row) == nil else { throw fail }
+            hub.filter = 1
+            guard hub.listRows.count == (waiting ? 1 : 0) else { throw fail }
+            hub.filter = 2
+            guard hub.listRows.count == (status == "running" ? 1 : 0) else { throw fail }
+            if visible {
+                hub.previewSlot(row, inside: true)
+                hub.settlePreview()
+                guard hub.hoveredSession == row.key, hub.preview?.agent == agent else { throw fail }
+                hub.previewSlot(row, inside: false)
+                hub.settlePreview()
+            } else {
+                hub.openSlot(row)
+                guard !hub.expanded else { throw fail }
+            }
+        }
+        let offline = try session(agent, "stale", fields: ["liveHook": false])
+        guard AgentVisualState.from(session: offline) == .error else {
+            throw HubClient.Failure(message: "\(agent) 断开状态错误")
+        }
+    }
+
+    private static func checkRequests(_ agent: String) throws {
+        let hub = HubState(muted: true)
+        for status in ["approval", "question"] {
+            let fail = HubClient.Failure(message: "\(agent) 原端或可交互请求分派错误 \(status)")
+            let native = try session(agent, status, fields: ["nativePending": true, "canOpen": true, "nativeKey": "origin"])
+            hub.receive(frame(agent, [native]), alert: false)
+            guard native.canOpenOriginal, !native.interactive, native.activeWaiting,
+                  hub.snapshot.requests.isEmpty, hub.snapshot.nextWaiting?.key == native.key,
+                  hub.badge.count == 1, hub.badge.waiting else { throw fail }
+            let live = try session(agent, status, request: "live", fields: ["readonly": false])
+            hub.receive(frame(agent, [live]), alert: false)
+            hub.openSlot(native)
+            guard !hub.expanded, live.interactive, hub.snapshot.requests.map(\.key) == [live.key] else { throw fail }
+            hub.openSlot(live)
+            guard hub.page == .interaction(live.key), hub.expanded,
+                  hub.preferredPanelSize == CGSize(width: 690, height: status == "question" ? 515 : 480)
+            else { throw fail }
+            if status == "question" {
+                hub.selectInteraction(live.key, choice: 1)
+                guard hub.answer(for: live) == "否", hub.foregroundVisualState == .question else { throw fail }
+                hub.selectInteraction(live.key, choice: live.options.count)
+                hub.drafts[live.key] = "自定义"
+                guard hub.answer(for: live) == "自定义" else { throw fail }
+            } else {
+                guard hub.foregroundVisualState == .pending, hub.answer(for: live) == nil else { throw fail }
+                let high = try session(agent, status, request: "live", fields: ["readonly": false, "highRisk": true])
+                let changed = try session(agent, status, request: "live",
+                                          fields: ["readonly": false, "highRisk": true, "detail": "map --changed"])
+                hub.receive(frame(agent, [high]), alert: false)
+                guard hub.foregroundVisualState == .highRisk, high.matchesHighRiskApproval(high),
+                      !changed.matchesHighRiskApproval(high), !live.matchesHighRiskApproval(high) else { throw fail }
+            }
+            hub.openAllSessions()
+            hub.collapse()
+        }
+    }
+
+    private static func checkReadReceipts(_ agent: String) throws {
+        let fail = HubClient.Failure(message: "\(agent) 通知去重、未读或重连错误")
+        let hub = HubState(muted: true)
+        let done = try session(agent, "done")
+        let event = HubAlert(id: done.id, request: done.request, kind: "done", seq: 1)
+        let original = frame(agent, [done], events: [event], sequence: 1)
+        hub.receive(frame(agent, []), alert: false)
+        hub.receive(original, alert: false)
+        hub.receive(original, alert: false)
+        hub.filter = 1
+        guard hub.unread == [done.key], hub.visualState(for: done) == .unread,
+              hub.listRows.map(\.key) == [done.key], hub.badge.count == 1, !hub.badge.waiting else { throw fail }
+        hub.receive(frame(agent, [], sequence: 1), alert: false)
+        guard hub.unread.isEmpty, hub.strip.sessions.isEmpty else { throw fail }
+        hub.receive(original, alert: false)
+        guard hub.unread.isEmpty else { throw fail }
+        let fresh = try session(agent, "done", request: "new")
+        let stale = HubAlert(id: done.id, request: done.request, kind: "done", seq: 2)
+        hub.receive(frame(agent, [fresh], events: [stale], sequence: 2), alert: false)
+        guard stale.resolve(hub.snapshot) == nil, hub.unread.isEmpty else { throw fail }
+        let next = HubAlert(id: fresh.id, request: fresh.request, kind: "done", seq: 3)
+        hub.receive(frame(agent, [fresh], events: [next], sequence: 3), alert: false)
+        guard hub.unread == [fresh.key] else { throw fail }
+        hub.markViewed(fresh.key)
+        guard hub.visualState(for: fresh) == .done, hub.unread.isEmpty, hub.listRows.isEmpty else { throw fail }
+    }
+
+    private static func checkSources() throws {
+        guard sources.count == 44, Set(sources).count == 44,
+              Set(AgentInfo.names).isSubset(of: Set(sources)) else {
+            throw HubClient.Failure(message: "智能体来源清单缺少条目或存在重复。")
+        }
+        for agent in sources {
+            try checkReadOnly(agent)
+            try checkRequests(agent)
+            try checkReadReceipts(agent)
+        }
+        print("AgentHub macOS verified 44 synthetic sources, routing, read-only states, high-risk changes and unread replay")
+    }
+
     static func run(_ demo: Snapshot) throws {
+        try checkSources()
         let fail = HubClient.Failure(message: "灵动岛状态、点击目标或移入预览异常。")
         guard demo.demo, let question = demo.nextWaiting,
               let first = IslandActivity(demo), first.phase == .question,

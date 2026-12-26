@@ -1,6 +1,6 @@
 # AgentHub · 桌面智能体助手
 
-**0.13.0 Alpha** 按智能体查看消息，支持本机观察、会话搜索、原会话回复、刘海或胶囊外形和桌宠。[计划与验收](docs/plan-0.12.0.md) · [验证记录](docs/test-report.md)
+**0.14.0 Alpha** 按智能体查看消息，支持本机观察、会话搜索、原会话回复、刘海或胶囊外形和桌宠。[计划与验收](docs/plan-0.12.0.md) · [验证记录](docs/test-report.md)
 
 支持向已连接的 Antigravity App 和 ZCode 桌面原会话发送消息。列表显示项目、对话标题和最近消息，详情支持 Markdown。悬浮条参考 Agent HUD。Windows 使用 Win32，macOS 使用 AppKit 与 SwiftUI，两端共用 Rust 核心。
 

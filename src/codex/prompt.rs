@@ -425,6 +425,30 @@ mod tests {
     }
 
     #[test]
+    fn async_question_requires_a_typed_mode_and_keeps_the_original_rpc() {
+        let mut msg = json!({"id":77,"method":"item/tool/requestUserInput","params":{
+            "isBlocking":false,"questions":[{"id":"topic","question":"主题"}]}});
+        for mode in [json!(true), json!(false)] {
+            msg["params"]["isBlocking"] = mode;
+            let mut p = Prompt::parse(&msg, &HashMap::new()).unwrap();
+            p.token = "one".into();
+            assert_eq!(
+                p.answer(&Action::Send {
+                    request: "one".into(),
+                    text: "地图".into()
+                }),
+                Some(Step::Reply(
+                    json!({"id":77,"result":{"answers":{"topic":{"answers":["地图"]}}}})
+                ))
+            );
+        }
+        for mode in [json!(null), json!("false"), json!(0)] {
+            msg["params"]["isBlocking"] = mode;
+            assert!(Prompt::parse(&msg, &HashMap::new()).is_err());
+        }
+    }
+
+    #[test]
     fn one_rpc_per_questionnaire_and_no_replay_on_the_next_page() {
         let mut m = json!({"id":"req-8","method":"item/tool/requestUserInput","params":{"questions":[
             {"id":"action","question":"选择操作","header":"组件","options":[{"label":"保留","description":"保留应用"},{"label":"退出","description":"退出应用"}]},

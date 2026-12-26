@@ -18,6 +18,7 @@ import tempfile
 import time
 from threading import Timer
 
+from fixture_cli import compile_peer
 
 APP = "18223fee-6a14-4250-8008-185ad1acf5d2"
 IDE = "0a22a0ef-19a0-4510-9832-f22b0df8a572"
@@ -58,7 +59,7 @@ fn main() {
 }
 """, encoding="utf-8")
     exe = root / ("test.exe" if os.name == "nt" else "test-api")
-    subprocess.run(["rustc", "--edition=2021", stub, "-o", exe], check=True, cwd=root, timeout=60)
+    compile_peer(stub, exe)
     if os.name == "nt":
         # Real Windows App releases generate this UTF-8 LF wrapper with
         # an absolute path. There is intentionally no agentapi.exe here.

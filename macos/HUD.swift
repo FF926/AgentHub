@@ -409,20 +409,35 @@ private struct Ring: View {
 }
 
 @MainActor
+private func slotBreathRadius(_ hub: HubState, _ state: AgentVisualState) -> CGFloat? {
+    let mode = hub.option("breath_when")
+    switch state {
+    case .pending, .question, .unread, .highRisk: guard mode == 1 || mode == 3 else { return nil }
+    case .running, .thinking: guard mode == 2 || mode == 3 else { return nil }
+    default: return nil
+    }
+    return CGFloat(hub.adjustment(.radius))
+}
+
+@MainActor
+private struct SlotReading: View {
+    let item: AgentInfo
+    var body: some View {
+        if let value = item.stripValue {
+            Text(value).font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundColor(readingTint(item.leading)).lineLimit(1).minimumScaleFactor(0.78)
+                .frame(maxWidth: 43).padding(.horizontal, 3).padding(.vertical, 1)
+                .background(Color.shell, in: Capsule()).offset(x: 4, y: 3)
+        }
+    }
+}
+
+@MainActor
 struct Quota: View {
     @ObservedObject var hub: HubState
     let item: AgentInfo
     let width: CGFloat
     @State private var hover = false
-    private func breathing(_ state: AgentVisualState) -> CGFloat? {
-        let mode = hub.option("breath_when")
-        switch state {
-        case .pending, .question, .unread, .highRisk: guard mode == 1 || mode == 3 else { return nil }
-        case .running, .thinking: guard mode == 2 || mode == 3 else { return nil }
-        default: return nil
-        }
-        return CGFloat(hub.adjustment(.radius))
-    }
     private func openQuota() {
         hub.openMeter(item.agent)
     }
@@ -434,7 +449,9 @@ struct Quota: View {
                      phaseStart: hub.phaseStartFor(item.agent),
                      doneStart: hub.doneStartFor(item.agent),
                      allowMotion: hub.allowsRim,
-                     breathRadius: breathing(slotState))
+                     breathRadius: slotBreathRadius(hub, slotState))
+                    .scaleEffect(width == 44 ? 1.5 : 1)
+                    .frame(width: width == 44 ? 44 : 26, height: width == 44 ? 44 : 26)
                     // Layer 4 unclipped bottom-right badge with 2pt #050507 cutout border.
                     .overlay(alignment: .bottomTrailing) {
                         let info = hub.countFor(item.agent)
@@ -443,6 +460,8 @@ struct Quota: View {
                             MeterBadge(count: info.0, waiting: info.1, numbers: hub.snapshot.options.showCounts,
                                        pulse: hub.cueFor(item.agent), state: badgeState)
                                 .offset(x: 3, y: 3)
+                        } else if width == 44 && hub.snapshot.options.showUsage {
+                            SlotReading(item: item)
                         }
                     }
                 if width >= 52, hub.snapshot.options.showUsage, let value = item.stripValue {
@@ -451,7 +470,7 @@ struct Quota: View {
                         .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .frame(width: width, height: 32)
+            .frame(width: width, height: width == 44 ? 44 : 32)
             .background(hover ? Color.white.opacity(0.08) : .clear, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -528,18 +547,15 @@ struct SessionSlot: View {
         return Button { hub.openSlot(row) } label: {
             Ring(item: account, state: state,
                  phaseStart: hub.phaseStartFor(row.agent), doneStart: hub.doneStartFor(row.agent),
-                 allowMotion: hub.allowsRim && state != .done, breathRadius: nil)
+                 allowMotion: hub.allowsRim && state != .done, breathRadius: slotBreathRadius(hub, state))
                 .scaleEffect(compact ? 1 : 1.5)
                 .frame(width: side, height: side)
                 .overlay(alignment: .bottomTrailing) {
                     if hub.needsAttention(row) {
                         MeterBadge(count: 1, waiting: row.pending, numbers: hub.snapshot.options.showCounts,
                                    pulse: hub.cueFor(row.agent), state: state)
-                    } else if !compact, hub.snapshot.options.showUsage, let percent = account.leading?.percent {
-                        Text("\(percent)%").font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .foregroundColor(readingTint(account.leading))
-                            .padding(.horizontal, 3).padding(.vertical, 1)
-                            .background(Color.shell, in: Capsule()).offset(x: 4, y: 3)
+                    } else if !compact && hub.snapshot.options.showUsage {
+                        SlotReading(item: account)
                     }
                 }
                 .contentShape(Rectangle())
@@ -1069,6 +1085,10 @@ struct AgyReview: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TextEditor(text: $message).font(.system(size: 14)).scrollContentBackground(.hidden)
+                    .onChange(of: message) { text in
+                        guard hub.reviewKey == row.key else { return }
+                        hub.review = (row.key, AgyDraft(directory: draft.directory, text: text, withContext: draft.withContext))
+                    }
                     .padding(9).background(Color.card, in: RoundedRectangle(cornerRadius: 12))
                     .accessibilityLabel("独立会话的消息，发送前可修改")
                     .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
@@ -1124,7 +1144,7 @@ private struct AgyComposer: View {
                 Button(copied ? "已复制" : "复制草稿") { copy() }.disabled(!ready)
             }
             if row.agyOrigin == "app" && !hub.snapshot.demo {
-                Button("设置原会话回复") { hub.open(.settings) }
+                Button("设置原会话回复") { hub.openConnectionSettings() }
             } else if !hub.canCreateAgy(row) && !row.verifying {
                 Button("查看接入") { hub.usageAnchor = row.agent; hub.open(.usage) }
             }
@@ -1453,7 +1473,7 @@ private struct Detail: View {
                 if desktop?.zcodeConnected == true {
                     Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
                 }
-                Button("接入设置…") { hub.open(.settings) }
+                Button("接入设置…") { hub.openConnectionSettings() }
             } label: {
                 Image(systemName: "ellipsis.circle").font(.system(size: 15))
             }
@@ -1506,7 +1526,7 @@ private struct Detail: View {
                         Button("回到原会话作答") { hub.openOriginal(row) }
                             .modifier(HubPrimary())
                     }
-                    Button("问答接入设置") { hub.open(.settings) }.buttonStyle(Chip())
+                    Button("问答接入设置") { hub.openConnectionSettings() }.buttonStyle(Chip())
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         } else if row.zQueued {
@@ -1580,7 +1600,7 @@ private struct Detail: View {
                         if row.agent == "ZCode" && hub.snapshot.desktop?.zcodeConnected == true {
                             Button("重新核对") { _ = hub.perform("desktopRecheck", ["id": row.id]) }
                         }
-                        Button("设置原会话回复") { hub.open(.settings) }
+                        Button("设置原会话回复") { hub.openConnectionSettings() }
                     } else if row.readonly {
                         Button("检查接入状态") {
                             hub.usageAnchor = row.agent
@@ -1669,10 +1689,8 @@ private struct Detail: View {
         }
         .onDisappear {
             resetCopy?.cancel()
-            if hub.reviewKey == key { hub.review = nil }
         }
-        .onChange(of: key) { newKey in
-            if hub.reviewKey != newKey { hub.review = nil }
+        .onChange(of: key) { _ in
             copied = false
             copiedDraft = false
             confirmZHooks = false

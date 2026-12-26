@@ -48,7 +48,11 @@ impl Stream {
             }
             let init = Winsock;
             let raw = WSASocketW(
-                AF_UNIX.into(), SOCK_STREAM, 0, std::ptr::null(), 0,
+                AF_UNIX.into(),
+                SOCK_STREAM,
+                0,
+                std::ptr::null(),
+                0,
                 WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED,
             );
             if raw == INVALID_SOCKET {
@@ -57,12 +61,24 @@ impl Stream {
             let socket = OwnedSocket::from_raw_socket(raw as _);
             let timeout = 4000u32;
             if setsockopt(
-                raw, SOL_SOCKET, SO_SNDTIMEO,
-                (&raw const timeout).cast(), size_of::<u32>() as i32,
-            ) != 0 || connect(raw, (&raw const addr).cast(), size_of::<SOCKADDR_UN>() as i32) != 0 {
+                raw,
+                SOL_SOCKET,
+                SO_SNDTIMEO,
+                (&raw const timeout).cast(),
+                size_of::<u32>() as i32,
+            ) != 0
+                || connect(
+                    raw,
+                    (&raw const addr).cast(),
+                    size_of::<SOCKADDR_UN>() as i32,
+                ) != 0
+            {
                 return None;
             }
-            Some(Self(Arc::new(Connection { socket, _init: init })))
+            Some(Self(Arc::new(Connection {
+                socket,
+                _init: init,
+            })))
         }
     }
 

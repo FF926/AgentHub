@@ -248,12 +248,20 @@ enum HUDAdjustment: String {
         }
     }
     @Published var settingsSection = 0
+    func openConnectionSettings() {
+        settingsSection = 4
+        open(.settings)
+    }
     func openPetSettings() {
         settingsSection = 3
         open(.settings)
     }
 
-    @Published private(set) var page = Page.list
+    @Published private(set) var page = Page.list {
+        didSet {
+            if let reviewKey, page != .detail(reviewKey) { review = nil }
+        }
+    }
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false {
         didSet {
@@ -649,6 +657,14 @@ enum HUDAdjustment: String {
         defer { finishVerifiedSend() }
         let prior = snapshot
         let continuous = loaded && prior.demo == next.demo
+        if let reviewKey {
+            let old = prior.find(reviewKey)
+            let fresh = next.find(reviewKey)
+            if !continuous || fresh?.externalAgy != true || old?.sourceId != fresh?.sourceId ||
+                old?.agyOrigin != fresh?.agyOrigin || old?.cwd != fresh?.cwd {
+                review = nil
+            }
+        }
         // A manual refresh or history fetch may consume the revision before
         // the asynchronous wake. Consume sequence numbers on either path.
         let events: [HubAlert]
@@ -779,7 +795,7 @@ enum HUDAdjustment: String {
             available = (!followingReply || sameDetail || active.map { row.sameConversation(as: $0) } == true) &&
                 replyFocus == nil && pendingSend == nil && choices[current] == nil &&
                 drafts[current]?.isEmpty != false && waitingReceipt[current.id] == nil &&
-                (sameDetail || (active?.activeWaiting != true && active?.channelBusy != true))
+                review == nil && (sameDetail || (active?.activeWaiting != true && active?.channelBusy != true))
         } else {
             available = page == .list && !listScrolling && !searching
         }

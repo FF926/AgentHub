@@ -6,7 +6,7 @@ Windows 和 macOS 的普通回复按回车发送，Shift + 回车换行。中文
 
 开启弹窗通知时，任务完成、等待回答或审批会进入对应的会话页。思考过程不触发通知。正在写另一条回复时保留当前输入。
 
-对仍在思考的主会话，AgentHub 优先连接已运行的本机 Codex 共享服务，核对会话编号、工作目录、最新活动回合和待处理状态，使用 [`turn/steer`](https://learn.chatgpt.com/docs/app-server) 向指定回合追加输入。只有收到对应回合的回执才算成功。回合已切换、请求待审批或发送结果不明时，不自动重试。
+对仍在思考的主会话，AgentHub 优先连接已运行的本机 Codex 共享服务，核对会话编号、工作目录、最新活动回合和待处理状态，使用 [`turn/steer`](https://developers.openai.com/codex/app-server/) 向指定回合追加输入。只有收到对应回合的回执才算成功。回合已切换、请求待审批或发送结果不明时，不自动重试。
 
 如果发送前发现没有可用的共享连接，原客户端支持队列时使用已核对的队列，否则按本机续聊条件处理。排队的消息可能要等本轮结束。
 
@@ -19,9 +19,28 @@ AgentHub 只把答案交给仍在等待的原始请求。发送普通消息、�
 3. 在弹窗选择、填写或跳过。一次表单最多 8 题，逐题处理，最后一次性返回。原窗口若已回答、关闭请求或结束本轮，旧操作随即失效。不要在两端同时提交。共享订阅选择「交回原客户端」后，AgentHub 不发送答题或审批 RPC，原窗口继续持有请求。托管会话没有此按钮。
 4. 命令审批限定本次请求，拒绝优先使用 `decline`。若原客户端仅允许 `cancel`，卡片会标明「拒绝将取消本轮」。这会结束当前回合。
 
-[CodeIsland 的说明](https://github.com/wxtsky/CodeIsland/blob/main/README.zh-CN.md)提到部分 macOS 桌面版可通过 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 选择共享通道。它是版本相关的内部选项，可能没有效果。AgentHub 不会修改操作系统环境、启动守护进程或接管其他进程。单独的 stdio 进程、独占连接、独立账号目录或旧版客户端没有共享通道时，需要在原窗口答题。Windows 需要支持 `codex app-server proxy` 的运行程序，优先使用桌面端附带的版本，配置目录须位于当前用户目录下。
+### 判断当前会话能否答题
 
-连接器参考[CodeIsland 的订阅方式](https://github.com/wxtsky/CodeIsland/blob/main/Sources/CodeIsland/CodexDesktopQuestionSubscriptions.swift)和 [Codex 原生请求重放测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/thread_replay_tests.rs)。仅在本机已有控制套接字时连接。先检查已加载列表和线程元数据，只对处于等待状态的主会话调用不含历史的 `thread/resume`，不向服务端指定新的模型、权限或目录。只有收到真实的请求，且线程、工作目录与请求标识可核实时才提供答题。关闭观察会关闭连接。
+| 连接状态 | 含义 |
+| --- | --- |
+| `disabled` | 本机观察已关闭，或正在演示。 |
+| `connecting` | 正在检查本地连接和服务协议。 |
+| `connected` | 共享服务已响应，并返回已加载会话列表。具体对话还要由同一个服务持有，并提供可验证的问卷请求。 |
+| `unavailable` | 没有可用的共享服务，或连接中断。启用观察时约每 12 秒重试。 |
+
+Windows 和 macOS 都直接连接 `CODEX_HOME/app-server-control/app-server-control.sock`。Windows 要求配置目录位于当前用户目录下，使用系统原生 AF_UNIX，无需启动命令行代理。残留的套接字文件不能证明服务仍在运行。关闭观察会释放连接。
+
+如果原客户端使用独占的 `stdio://`，请在原窗口答题。日志中的工具调用只能提示“有提问”，无法提供回传通道。额外运行一个共享服务也无法接管已在另一个进程中的回合。Windows 桌面版没有可确认的官方开关能把现有独占会话转成共享连接。AgentHub 不会修改客户端配置、删除套接字、启动守护进程或重启原应用。
+
+### 在独立 CLI 会话中验证共享连接
+
+适用于支持 [Codex App Server 本机传输](https://developers.openai.com/codex/app-server/) 的 CLI。在独立测试用户目录中，让 AgentHub 和两个终端使用相同的 `CODEX_HOME`，确认该目录没有运行中的共享服务。第一个终端运行 `codex app-server --listen unix://`，第二个终端运行 `codex --remote unix://`。在 AgentHub 开启观察，确认共享服务已连接。只有这个客户端收到真实问卷，并由服务端重放给 AgentHub 后，才能测试选项或文字回复。测试完后退出客户端并关闭测试服务。
+
+### 问卷发现与失效
+
+连接器参考 [Codex 原生请求重放测试](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/thread_replay_tests.rs)。先检查已加载列表和线程元数据。阻塞式问题或审批需要服务端明确的等待状态。对 `request_user_input_async`，模型可以在提问后继续工作。此时仅用日志提供的线程、回合、工作目录定位主会话，额外通过 `thread/turns/list` 核对最新进行中的回合，不读取该回合的消息。无等待标记的订阅仅接收对应回合的 `item/tool/requestUserInput` 且 `isBlocking=false` 的原始请求。不会据此开放命令审批。
+
+订阅使用 `thread/resume` 的 `excludeTurns=true`，不指定新的模型、权限或目录。收到 `accepted` 或工具完成事件时，异步问题仍可能待答。收到 `serverRequest/resolved` 才确认该请求已解决。同一请求再次出现时不会重复提交。回合结束或连接断开会使现有答题入口失效，重新接入后仍需由原服务重放有效请求。
 
 ## 可选的单次命令与文件审批
 
@@ -34,4 +53,4 @@ AgentHub 只把答案交给仍在等待的原始请求。发送普通消息、�
 
 ## 验证范围
 
-运行 `python3 scripts/verify-codex-external.py --hub target/debug/agenthub`，在隔离用户目录验证审批钩子与关闭观察。Unix 运行器还模拟共享服务的握手、同一回合连续补充、回执不匹配、待处理请求重放、重复提交、过期请求与子会话过滤。该测试不读取个人账号或历史。桌面版是否实际开放了共享接口取决于原客户端版本和启动方式。
+运行 `python3 scripts/verify-codex-external.py --hub target/debug/agenthub`。Windows 可用 `python scripts/verify-codex-external.py --hub target/debug/agenthub.exe`，按实际构建目录调整路径。脚本在隔离用户目录中通过真实本机套接字模拟共享服务，覆盖阻塞及异步问卷、订阅确认前的重放、重复提交、过期回合和子会话过滤、解决后日志重现、同一回合连续补充、回执不匹配、断线状态、审批钩子与关闭观察。测试不使用个人账号、历史或模型。桌面版能否共享某个实际请求仍取决于原客户端版本和启动方式。
