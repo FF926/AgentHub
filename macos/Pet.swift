@@ -635,10 +635,12 @@ private struct ClipPreview: View {
 @MainActor
 private struct MoodPicker: View {
     @Binding var selection: PetMood
+    var moods: [PetMood] = PetMood.sequence
+    var columns = 5
 
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 5), spacing: 5) {
-            ForEach(PetMood.sequence, id: \.self) { item in
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: columns), spacing: 5) {
+            ForEach(moods, id: \.self) { item in
                 let selected = selection == item
                 let rounded = RoundedRectangle(cornerRadius: 7, style: .continuous)
                 Button { selection = item } label: {
@@ -768,12 +770,11 @@ struct PetPreferences: View {
     static let refresh = Notification.Name("AgentHub.refreshInstalledPets")
     @ObservedObject var hub: HubState
     private enum Modal: Int, Identifiable {
-        case gallery, create, preview
+        case create, preview
         var id: Int { rawValue }
     }
     @State private var modal: Modal?
     @State private var tab = 0
-    @Namespace private var tabSelection
     @Environment(\.accessibilityReduceMotion) private var reduceTabMotion
     @State private var mood = PetMood.idle
     @State private var installed: [InstalledPet] = []
@@ -900,7 +901,6 @@ struct PetPreferences: View {
                 }.padding(.bottom, 4)
             }.frame(height: 108)
             HStack(spacing: 8) {
-                Button { modal = .gallery } label: { Label("浏览宠物…", systemImage: "square.grid.2x2") }
                 Button { modal = .create } label: { Label("创建宠物…", systemImage: "square.and.pencil") }
                 Spacer(minLength: 0)
                 Menu("导入与导出") {
@@ -984,33 +984,71 @@ struct PetPreferences: View {
         }
     }
 
+    private func stage(_ pet: PetStatus) -> some View {
+        let animate = !reduceTabMotion && MotionPolicy.current(pet) == .normal
+        return VStack(spacing: 15) {
+            Text(choices.first { $0.path == selection }?.name ?? character)
+                .font(.headline).lineLimit(1)
+            ZStack {
+                Circle().fill(mood.ink.opacity(0.07)).frame(width: 162, height: 162)
+                if let row = CompanionSheet.selectedRow(mood) {
+                    ClipPreview(index: row, playing: animate && (mood != .sleep || CompanionSheet.animatedSleep),
+                                sleeping: mood == .sleep)
+                        .id(CompanionSheet.revision)
+                        .frame(width: 130, height: 130)
+                } else if let still = PetArtwork.native(6, 0) {
+                    Image(nsImage: still).resizable().interpolation(.none).scaledToFit()
+                        .frame(width: 130, height: 130)
+                }
+            }
+            MoodTag(mood: mood)
+            MoodPicker(selection: $mood, moods: [.idle, .working, .waiting, .approval, .done, .failed], columns: 2)
+            Button { modal = .preview } label: { Label("预览全部动作", systemImage: "play.circle") }
+                .buttonStyle(.link).font(.callout)
+        }
+        .padding(16).frame(maxWidth: .infinity)
+        .background(hub.theme.cardSurface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color.hairline))
+    }
+
+    private func library(_ pet: PetStatus) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("桌宠设置", selection: $tab) {
+                Text("已安装").tag(0)
+                Text("社区图库").tag(1)
+                Text("动作与功耗").tag(2)
+            }.labelsHidden().pickerStyle(.segmented)
+            switch tab {
+            case 1:
+                SkinGallery(installed: choices, current: selection, embedded: true) { pack, pin in
+                    select(pack, idle: pin)
+                    tab = 0
+                }.clipShape(RoundedRectangle(cornerRadius: 12))
+            case 2:
+                animations
+                options(pet)
+            default:
+                chooser
+                Text("点击角色即可切换。可导入本机的 Codex 与 AgentPet 角色，也可在社区图库中预览更多宠物。")
+                    .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+            }
+        }.frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
     var body: some View {
         if let pet = hub.snapshot.pet {
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 8) {
-                    UnderlineTab(title: "选择宠物", selected: tab == 0, selection: tabSelection) { tab = 0 }
-                    UnderlineTab(title: "动作绑定", selected: tab == 1, selection: tabSelection) { tab = 1 }
-                    UnderlineTab(title: "配色与动效", selected: tab == 2, selection: tabSelection) { tab = 2 }
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 18) {
+                    stage(pet).frame(width: 252)
+                    library(pet).frame(minWidth: 424)
                 }
-                .animation(reduceTabMotion || MotionPolicy.current(pet) != .normal
-                           ? nil : .easeInOut(duration: 0.17), value: tab)
-                .accessibilityElement(children: .contain).accessibilityLabel("桌宠设置")
-                switch tab {
-                case 1: animations
-                case 2: options(pet)
-                default: chooser
-                }
-                Divider()
-                HStack {
-                    Button { modal = .preview } label: { Label("实时预览", systemImage: "sparkles") }
-                        .buttonStyle(.borderedProminent)
-                    Text(mood == .upgrade ? "升级动作仅在预览中播放。" : "从当前状态开始预览，空闲 45 秒后入睡。")
-                        .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 15) {
+                    stage(pet)
+                    library(pet)
                 }
             }
             .sheet(item: $modal) { item in
                 switch item {
-                case .gallery: SkinGallery(installed: choices, current: selection) { pack, pin in select(pack, idle: pin) }
                 case .create: CreatePet { select($0) }
                 case .preview: LivePetPreview(initial: mood)
                 }

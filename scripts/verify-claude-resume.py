@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Check the external Claude reply route on Linux with an isolated, simulated CLI."""
+"""Check the external Claude reply route with an isolated, simulated CLI."""
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -61,11 +60,9 @@ def run(hub, root):
                            uuid=str(uuid.uuid4()), message=message)
                 out.write(json.dumps(row) + "\n")
 
-    cli = root / "claude"
-    cli.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text(encoding="utf8"), encoding="utf8")
-    cli.chmod(0o700)
-    env = dict(HOME=str(root), PATH=str(root), PYTHONUTF8="1", CLAUDE_CONFIG_DIR=str(root / ".claude"),
-               AGENTHUB_CLAUDE=str(cli), OTHER_SESSION=other)
+    from fixture_cli import peer_env
+    env = peer_env(root, "claude", __file__)
+    env.update(CLAUDE_CONFIG_DIR=str(root / ".claude"), OTHER_SESSION=other)
     with subprocess.Popen([str(hub), "--stdio"], cwd=root, env=env, text=True, encoding="utf8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         watchdog = threading.Timer(30, child.kill)
@@ -140,7 +137,8 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
-        with tempfile.TemporaryDirectory(prefix="agenthub-claude-resume-") as tmp:
-            run(parser.parse_args().hub.resolve(strict=True), Path(tmp).resolve())
+        from fixture_cli import hub_path, workspace
+        with workspace("ah-claude-") as tmp:
+            run(hub_path(parser.parse_args().hub), tmp)
         print("PASS simulated Claude CLI: same-project sessions, multi-question reply, exact UUID resume, duplicate and "
               "foreign responses rejected, one card per thread, no new thread or fork.")

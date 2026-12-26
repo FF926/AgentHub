@@ -51,6 +51,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check native Swift interfaces before building the Rust core
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        run: |
+          xcrun --sdk macosx swiftc -swift-version 5 -typecheck -target arm64-apple-macosx13.0 \
+            -import-objc-header macos/Hub.h macos/*.swift
       - name: Select stable Rust
         shell: bash
         run: |
@@ -70,6 +75,11 @@ jobs:
           for test in observed log-history extra-history; do
             "$python_bin" "scripts/verify-$test.py" --hub target/debug/agenthub
           done
+          "$python_bin" -B scripts/verify-agent-matrix.py --hub target/debug/agenthub
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            "$python_bin" -B scripts/verify-native-resume.py --hub target/debug/agenthub
+            "$python_bin" -B scripts/verify-pi-rpc.py --hub target/debug/agenthub
+          fi
       - name: Test authenticated desktop delivery and Markdown with isolated client fixtures
         shell: bash
         env:
@@ -141,16 +151,16 @@ jobs:
           python3 - <<'PY'
           import subprocess
           subprocess.run(["dist/AgentHub.app/Contents/MacOS/AgentHub", "--smoke-test"],
-                         timeout=45, check=True)
+                         timeout=90, check=True)
           PY
 
-      - name: Save macOS OLED preview
+      - name: Save macOS native UI screenshots
         if: runner.os == 'macOS' && matrix.arch == 'arm64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: agenthub-mac-themes
-          path: dist/agenthub-mac-oled.png
-          if-no-files-found: warn
+          name: agenthub-mac-views
+          path: dist/agenthub-mac-*.png
+          if-no-files-found: error
           retention-days: 7
           overwrite: true
 

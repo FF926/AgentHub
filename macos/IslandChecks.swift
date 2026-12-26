@@ -64,13 +64,18 @@ enum IslandChecks {
         many.providers = labelled.agents + extra
         let crowded = StripMetrics(many)
         guard crowded.agents.count == 6, Set(crowded.agents.map(\.agent)).count == 6,
-              crowded.width <= 478, many.visibleAgents.count == 7,
+              crowded.sessions.count <= 6, many.visibleAgents.count == 7,
               crowded.agents.contains(where: { $0.agent == question.agent }) else { throw fail }
         var disabled = labelled
         disabled.notifications?.island = false
         let classic = StripMetrics(disabled)
-        guard classic.activity == nil, classic.width < shown.width, shown.width <= 478,
-              classic.railHeight < shown.railHeight, shown.agents.count == 4 else { throw fail }
+        guard classic.activity == nil, classic.sessions.isEmpty,
+              classic.notchWidths.count == classic.agents.count,
+              shown.agents.count == 4, !shown.sessions.isEmpty,
+              shown.sessions.map(\.key) == labelled.sorted.prefix(6).map(\.key),
+              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.sessions.count),
+              StripMetrics.horizontalSize == CGSize(width: 468, height: 62),
+              StripMetrics.verticalSize == CGSize(width: 64, height: 368) else { throw fail }
 
         for (state, expectedPose) in [("running", 1), ("approval", 7), ("question", 4), ("done", 5)] {
             guard let row = demo.sessions.first(where: { $0.status == state }) else { throw fail }
@@ -83,7 +88,8 @@ enum IslandChecks {
             let metrics = StripMetrics(data)
             guard let activity = metrics.activity, activity.key == row.key,
                   activity.phase.rawValue == state, activity.agent == row.agent,
-                  metrics.width == shown.width, metrics.railHeight == shown.railHeight else { throw fail }
+                  metrics.sessions.map(\.key) == shown.sessions.map(\.key),
+                  metrics.notchWidths == shown.notchWidths else { throw fail }
             for mode in 0...3 {
                 let active = (state == "running" && [2, 3].contains(mode)) ||
                     (["question", "approval"].contains(state) && [1, 3].contains(mode))
@@ -99,7 +105,7 @@ enum IslandChecks {
             tiny.notifications?.showUsage = false
             tiny.notifications?.showCounts = false
             let compact = StripMetrics(tiny)
-            guard compact.width < metrics.width, compact.railWidth < metrics.railWidth,
+            guard !compact.showUsage, metrics.showUsage, compact.notchWidths == metrics.notchWidths,
                   compact.activity?.fraction == nil, compact.activity?.progress == activity.progress,
                   compact.agents.count == metrics.agents.count else { throw fail }
             var stale = data

@@ -241,40 +241,44 @@ struct NoticeView: View {
 
     var body: some View {
         let color: Color = event.resolve(hub.snapshot).map { hub.visualState(for: $0).palette.color } ?? .dim
-        let surface = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let surface = RoundedRectangle(cornerRadius: 13, style: .continuous)
         return Group {
             if let row = event.resolve(hub.snapshot) {
-                HStack(spacing: 10) {
-                    Button { hub.openCompact(event) } label: {
-                        HStack(spacing: 10) {
-                            AgentLogo(agent: row.agent, side: 23)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 5) {
-                                    Text(row.agent).foregroundColor(hub.theme.ink)
-                                    Circle().fill(color).frame(width: 6, height: 6)
-                                    Text(event.waiting ? row.statusTitle : hub.visualState(for: row).palette.label)
-                                        .foregroundColor(color)
-                                }.font(.system(size: 13, weight: .semibold))
-                                let hint = openError.isEmpty ? (row.nativeHint ?? "") : openError
-                                Text(hint.isEmpty ? row.conversationTitle : hint)
-                                    .foregroundColor(hint.isEmpty ? .dim : .honey)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .font(.system(size: 12))
-                            }
-                            Spacer(minLength: 0)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("打开此会话")
-                    if row.canOpenOriginal && !hub.snapshot.demo {
-                        Button("回原会话") {
-                            guard hub.compact == event else { return }
-                            openError = hub.openOriginal(row) ? "" : hub.message
-                        }.buttonStyle(Chip(fg: .sky)).fixedSize()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 7) {
+                        AgentLogo(agent: row.agent, side: 16)
+                        Text(row.agent).foregroundColor(hub.theme.ink)
+                            .font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        SessionStatus(item: row, state: hub.visualState(for: row))
+                        Spacer(minLength: 0)
+                        Tool(system: "xmark", text: "关闭提醒", borderless: true) { hub.closeCompact(event) }
                     }
-                    Tool(system: "xmark", text: "关闭提醒") { hub.closeCompact(event) }
+                    let hint = openError.isEmpty ? (row.nativeHint ?? "") : openError
+                    Button { hub.openCompact(event) } label: {
+                        Text(hint.isEmpty ? row.conversationTitle : hint)
+                            .font(.system(size: 12)).foregroundColor(hint.isEmpty ? hub.theme.ink : .honey)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("打开此会话")
+                    HStack(spacing: 6) {
+                        Text(row.project.isEmpty ? "#" + row.threadTag : row.project)
+                            .font(.system(size: 10.5, design: .monospaced)).foregroundColor(.muted)
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if row.canOpenOriginal && !hub.snapshot.demo {
+                            Button("↗ 回到原会话") {
+                                guard hub.compact == event else { return }
+                                openError = hub.openOriginal(row) ? "" : hub.message
+                            }.buttonStyle(Chip()).fixedSize()
+                        }
+                        Button("打开会话") { hub.openCompact(event) }
+                            .buttonStyle(Chip(fg: .white, bg: .actionBlue)).fixedSize()
+                    }
                 }
-                .padding(.leading, 14).padding(.trailing, 8)
+                .padding(.leading, 16).padding(.trailing, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent)))
+                .overlay(alignment: .leading) { Rectangle().fill(color).frame(width: 4) }
                 .environment(\.materialAlpha, cardAlpha)
                 .clipShape(surface)
                 .overlay(surface.strokeBorder(color.opacity(hovering ? 0.60 : 0.23)))

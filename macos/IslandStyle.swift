@@ -1,43 +1,32 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 1. Pure Black OLED Single Theme (Legacy 4-Theme Switcher Removed)
-
-/// Single unified Pure Black OLED + Pure Flat Zero-Shadow aesthetic
-/// ported directly from `agenthub_motion_system.html`.
+// Both dark surfaces use the same status colours and rim geometry.
 enum HubTheme: Int, CaseIterable, Identifiable {
-    case oled = 0
+    case oled = 0, nativeDark
 
     var id: Int { rawValue }
-    static let storageKey = "appearanceThemeV1"
-    static func saved(in defaults: UserDefaults = .standard) -> HubTheme { .oled }
+    static let storageKey = "appearanceThemeV2"
+    static func saved(in defaults: UserDefaults = .standard) -> HubTheme {
+        HubTheme(rawValue: defaults.integer(forKey: storageKey)) ?? .oled
+    }
 
-    var name: String { "纯黑 OLED" }
+    var name: String { self == .oled ? "纯黑 OLED" : "原生暗黑" }
     var scheme: ColorScheme { .dark }
     var buttonInk: Color { Color(rgb: 0x050507) }
     var customBase: Color? { nil }
-    var backdrop: Color { Color(rgb: 0x050507) }
-    var base: Color { Color(rgb: 0x000000) }
-    var cardSurface: Color { Color(rgb: 0x0D0D12) }
-    var inputSurface: Color { Color(rgb: 0x15151D) }
+    var backdrop: Color { Color(rgb: self == .oled ? 0x050507 : 0x1C1C1E) }
+    var base: Color { Color(rgb: self == .oled ? 0x000000 : 0x1C1C1E) }
+    var cardSurface: Color { Color(rgb: self == .oled ? 0x0D0D12 : 0x28282B) }
+    var inputSurface: Color { Color(rgb: self == .oled ? 0x15151D : 0x323236) }
     var send: Color { Color(rgb: 0xFFFFFF) }
     var ink: Color { Color(rgb: 0xF5F7FA) }
     var secondaryInk: Color { Color(rgb: 0x9FA8B8) }
     var tertiaryInk: Color { Color(rgb: 0x858DA0) }
     var controlTint: Color { .actionBlue }
-    var settingsFill: Color { Color(rgb: 0x0D0D12) }
-    var detailWidth: CGFloat { 560 }
-
-    func detailHeight(width: CGFloat, session: Session) -> CGFloat {
-        let concise = session.history?.count == 1 &&
-            (session.history?.first?.text.utf8.count ?? 1024) <= 500 && !session.pending
-        if concise {
-            let rows = session.history?.first?.md?.tables?.reduce(0) { $0 + $1.count } ?? 0
-            let tableRoom = min(80, CGFloat(rows) * 16)
-            return 404 + tableRoom
-        }
-        return 500
-    }
+    var settingsFill: Color { Color(rgb: self == .oled ? 0x0D0D12 : 0x29292C) }
+    var detailWidth: CGFloat { 840 }
+    func detailHeight(width: CGFloat, session: Session) -> CGFloat { 565 }
 }
 
 // MARK: - 2. Single Color Truth (`STATE_PALETTE`) & Monotonic Zero-Tail-Flash Envelope

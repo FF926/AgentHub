@@ -558,35 +558,28 @@ struct IslandActivity: Equatable {
     }
 }
 
-/// Use the same measurements for NSPanel and SwiftUI. The compact format
-/// never drops a provider or changes width between active states.
+/// Keep a stable silhouette across activity and label changes. Only real
+/// camera displays measure individual slots to clear the hardware cutout.
 struct StripMetrics {
     static let islandWidth: CGFloat = 114
+    static let horizontalSize = CGSize(width: 468, height: 62)
+    static let verticalSize = CGSize(width: 64, height: 368)
+    let sessions: [Session]
     let agents: [AgentInfo]
     let activity: IslandActivity?
     let showUsage: Bool
-    let width, railWidth, railHeight: CGFloat
-    private let limit: CGFloat
-
-    init(_ snapshot: Snapshot) {
-        let items = snapshot.stripAgents
-        let activity = snapshot.options.island ? IslandActivity(snapshot) : nil
-        let labels = snapshot.options.showUsage
-        let gaps = CGFloat(max(0, items.count - 1)) * 5
-        let base: CGFloat = 22 + gaps + (activity == nil ? 0 : Self.islandWidth + 5)
-        let limit = floor((478 - base) / CGFloat(max(1, items.count)))
-        agents = items
-        self.activity = activity
-        showUsage = labels
-        self.limit = limit
-        width = items.isEmpty && activity == nil ? 52 : base + items.reduce(CGFloat(0)) { $0 + (labels ? min(limit, $1.stripWidth) : 30) }
-        railWidth = labels ? 112 : 52
-        railHeight = 22 + CGFloat(max(1,items.count) * 40) + (activity == nil ? 0 : 41)
+    var notchWidths: [CGFloat] {
+        if !sessions.isEmpty { return Array(repeating: 34, count: sessions.count) }
+        return agents.map { showUsage ? $0.stripWidth : 30 }
     }
 
-    func quotaWidth(_ item: AgentInfo, vertical: Bool) -> CGFloat {
-        guard showUsage else { return 30 }
-        return vertical ? item.stripWidth : min(item.stripWidth, limit)
+    init(_ snapshot: Snapshot) {
+        // Each visible slot owns a request key. Two conversations in the
+        // same client stay independently reachable, including on the notch.
+        sessions = snapshot.options.island ? Array(snapshot.sorted.prefix(6)) : []
+        agents = snapshot.stripAgents
+        activity = snapshot.options.island ? IslandActivity(snapshot) : nil
+        showUsage = snapshot.options.showUsage
     }
 }
 
@@ -597,7 +590,7 @@ struct Snapshot: Decodable {
         let zcodeWritable: Int?
         let agyReviewInstalled, zReviewInstalled: Bool?
         let zcodeInline, zReplyInstalled, zReviewLegacy: Bool?
-        let codexHookConfig: String?
+        let codexHookConfig, codexLive: String?
     }
     let sessions: [Session]
     let notice: String

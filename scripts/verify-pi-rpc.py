@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Offline Pi/Step Code RPC smoke test for the Linux --stdio bridge."""
+"""Offline Pi/Step Code RPC smoke test for the --stdio bridge."""
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -64,12 +63,14 @@ def serve(root, cli):
         record(req.get("type"))
         if req["type"] == "get_state":
             check(req == {"id": "verify", "type": "get_state"}, "wrong state request")
+            if mode == "disconnect":
+                return
             if mode == "raced":
                 append(path, *turn("q2", "a2", "a", "different", "new reply"))
             emit(type="response", command="get_state", id=req["id"], success=True, data=dict(
                 sessionId="other" if mode == "id" else SID,
                 sessionFile=str(path.parent / "other.jsonl" if mode == "file" else path),
-                isStreaming=mode == "busy", isCompacting=False, pendingMessageCount=0, messageCount=2))
+                isStreaming=mode == "busy", isCompacting=False, pendingMessageCount=int(mode == "waiting"), messageCount=2))
             continue
         check(mode == "ok" and req == {"id": "reply", "type": "prompt", "message": PROMPT},
               "unexpected, duplicate or misdirected prompt")
@@ -94,23 +95,19 @@ def run(hub, root, cli, mode):
     (root / "mode").write_text(mode)
     trace = root / "trace"
     trace.touch()
-    peer = root / cli
-    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text(encoding="utf8").split("\n", 1)[1],
-                    encoding="utf8")
-    peer.chmod(0o700)
-    env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8", PYTHONUTF8="1")
-    env["AGENTHUB_" + cli.upper()] = str(peer)
+    from fixture_cli import peer_env
+    env = peer_env(root, cli, __file__)
     with subprocess.Popen([str(hub), "--stdio"], cwd=root, env=env, text=True, encoding="utf8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         timer = threading.Timer(25, proc.kill)
         timer.start()
 
-        def call(op, **data):
+        def call(op, success=True, **data):
             print(json.dumps(dict(op=op, **data)), file=proc.stdin, flush=True)
             line = proc.stdout.readline()
             check(line and "FORBIDDEN_" not in line, (agent, mode, "no response or thought leak"))
             reply = json.loads(line)
-            check(reply["ok"], (agent, mode, op, reply.get("error")))
+            check(reply["ok"] == success, (agent, mode, op, reply.get("error")))
             return reply
 
         def wait(predicate):
@@ -127,6 +124,7 @@ def run(hub, root, cli, mode):
             card = wait(lambda r: r.get("relay") == "resume" and r.get("canReply"))
             check(not trace.stat().st_size, "Discovery launched CLI")
             call("send", id=card["id"], request=card["request"], text=PROMPT)
+            call("send", success=False, id=card["id"], request=card["request"], text=PROMPT)
             if mode == "ok":
                 wait(lambda r: r["status"] == "done" and ANSWER in (r.get("detail"), r.get("lastAssistant")))
             else:
@@ -147,17 +145,18 @@ if __name__ == "__main__":
     script = Path(__file__).resolve()
     if script.name in CLIENTS:
         try:
-            serve(script.parent, script.name)
+            serve(script.parent.parent, script.name)
         except Exception as exc:
-            (script.parent / "failure").write_text(str(exc))
+            (script.parent.parent / "failure").write_text(str(exc))
             raise
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--hub", required=True, type=Path)
-        hub = parser.parse_args().hub.resolve(strict=True)
-        check(sys.platform.startswith("linux"), "This fixture uses Linux executables")
+        binary = parser.parse_args().hub
+        from fixture_cli import hub_path, workspace
+        hub = hub_path(binary)
         for cli in CLIENTS:
-            for mode in ("ok", "id", "file", "busy", "raced"):
-                with tempfile.TemporaryDirectory(prefix="agenthub-pi-") as tmp:
-                    run(hub, Path(tmp).resolve(), cli, mode)
+            for mode in ("ok", "id", "file", "busy", "waiting", "raced", "disconnect"):
+                with workspace("ah-pi-") as tmp:
+                    run(hub, tmp, cli, mode)
         print("PASS Pi and Step Code RPC restore, exact targeting and refusal cases.")

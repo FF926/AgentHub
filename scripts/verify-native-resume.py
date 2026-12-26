@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -177,6 +176,8 @@ def serve(root, cli):
         args = req["params"]
         if method == "initialize":
             check(args["protocolVersion"] == 1, "Wrong ACP protocol")
+            if mode == "disconnect":
+                return
             # Gemini advertises loadSession without session/list.
             caps = {"loadSession": True} if cli == "gemini" else {"sessionCapabilities": {"list": {}}}
             if mode == "load":
@@ -190,6 +191,8 @@ def serve(root, cli):
                     "cwd": str(root) if mode == "directory" else cwd}
             if mode == "busy":
                 item["busy"] = True
+            if mode == "waiting":
+                item["status"] = "waiting"
             result = {"sessions": [item]}
         elif method in {"session/load", "session/resume"}:
             check(args == {"sessionId": SID, "cwd": cwd, "mcpServers": []}, "Wrong restore payload")
@@ -202,10 +205,27 @@ def serve(root, cli):
                     print(json.dumps(dict(type="user", sessionId=SID, cwd=cwd, uuid="q2",
                                           message=dict(parts=[dict(text="another turn")]))), file=log)
             result = {"sessionId": OTHER} if mode == "mismatch" else {}
+            if mode in {"waiting", "busy"}:
+                result["status"] = mode
         elif method == "session/prompt":
             check(mode in {"resume", "load"}, "Prompt after failure")
             check(args["sessionId"] == SID and args["prompt"] == [{"type": "text", "text": PROMPT}],
                   "Wrong prompt or ID")
+            for rid, risky, expected in ((41, True, "no"), (42, False, "yes")):
+                emit(id=rid, method="session/request_permission", params=dict(
+                    sessionId=SID, toolCall=dict(toolCallId=str(rid), title="Read map.txt",
+                        highRisk=risky, kind="read", status="pending", rawInput=dict(path="map.txt")),
+                    options=[dict(optionId="yes", name="Allow once", kind="allow_once"),
+                             dict(optionId="no", name="Reject once", kind="reject_once")]))
+                decision = json.loads(next(sys.stdin))
+                check(decision["id"] == rid and decision["result"]["outcome"] ==
+                      {"outcome": "selected", "optionId": expected}, "Incorrect permission reply")
+            emit(id="layer", method="elicitation/create", params=dict(
+                sessionId=SID, mode="form", message="请指定一个图层",
+                requestedSchema=dict(type="object", properties=dict(layer=dict(type="string")), required=["layer"])))
+            answer = json.loads(next(sys.stdin))
+            check(answer["id"] == "layer" and answer["result"] ==
+                  dict(action="accept", content=dict(layer="地图")), "Incorrect form reply")
             chunk(ANSWER)
             result = {"stopReason": "end_turn"}
         else:
@@ -220,13 +240,8 @@ def run(hub, root, cli, mode):
     (root / "mode").write_text(mode)
     trace = root / "trace"
     trace.touch()
-    peer = root / cli
-    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text(encoding="utf8").split("\n", 1)[1],
-                    encoding="utf8")
-    peer.chmod(0o700)
-    env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8",
-               PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-    env["AGENTHUB_" + cli.upper()] = str(peer)
+    from fixture_cli import peer_env
+    env = peer_env(root, cli, __file__)
     label = f"{agent}/{mode}"
     with subprocess.Popen([str(hub), "--stdio"], cwd=root, env=env, text=True, encoding="utf8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -270,6 +285,15 @@ def run(hub, root, cli, mode):
             call("send", **send)
             call("send", success=False, **send)
             if mode in {"resume", "load"}:
+                for risky in (True, False):
+                    row = wait_for(lambda r: r["status"] == "approval" and r.get("highRisk", False) == risky)
+                    decision = dict(id=row["id"], request=row["request"], allow=not risky)
+                    call("approve", **decision)
+                    call("approve", success=False, **decision)
+                row = wait_for(lambda r: r["status"] == "question")
+                response = dict(id=row["id"], request=row["request"], text="地图")
+                call("send", **response)
+                call("send", success=False, **response)
                 current = wait_for(lambda r: r["status"] == "done" and r.get("detail") == ANSWER)
                 check(current.get("canReply"), (label, "Restored session closed"))
                 call("history", id=current["id"], limit=32)
@@ -284,14 +308,11 @@ def run(hub, root, cli, mode):
             timer.cancel()
             if (root / "failure").exists():
                 raise AssertionError((root / "failure").read_text())
-            methods = trace.read_text().splitlines()
-            check("session/new" not in methods, (label, "Unexpected new session", methods))
-            check(methods.count("session/prompt") == int(mode in {"resume", "load"}),
-                  (label, "Duplicate or invalid submission", methods))
+        methods = trace.read_text().splitlines()
         expected = ["launch", "initialize"]
-        if cli != "gemini" and mode != "unsupported":
+        if cli != "gemini" and mode not in {"unsupported", "disconnect"}:
             expected.append("session/list")
-        if mode in {"load", "resume", "mismatch", "raced"}:
+        if mode in {"load", "resume", "mismatch", "raced"} or (cli == "gemini" and mode in {"busy", "waiting"}):
             expected.append("session/load" if mode == "load" or cli == "gemini" else "session/resume")
         if mode in {"resume", "load"}:
             expected.append("session/prompt")
@@ -304,21 +325,25 @@ if __name__ == "__main__":
         if script.name == "kilo":
             SID = "ses_" + SID
         try:
-            serve(script.parent, script.name)
+            serve(script.parent.parent, script.name)
         except Exception as exc:
-            (script.parent / "failure").write_text(str(exc), encoding="utf8")
+            (script.parent.parent / "failure").write_text(str(exc), encoding="utf8")
             raise
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--hub", type=Path, required=True)
         options = parser.parse_args()
-        check(sys.platform.startswith("linux"), "Run this isolated fixture on Linux.")
-        hub = options.hub.resolve(strict=True)
-        cases = {"gemini": ["load", "mismatch"],
-                 "qwen": ["resume", "mismatch", "busy", "absent", "directory", "unsupported", "raced"],
-                 "auggie": ["load"], "codebuddy": ["load"], "cursor": ["load"], "devin": ["load"]}
+        from fixture_cli import hub_path, workspace
+        hub = hub_path(options.hub)
+        total = 0
         for cli in CLIENTS:
-            for mode in cases.get(cli, ["resume"]):
-                with tempfile.TemporaryDirectory(prefix="agenthub-native-") as folder:
-                    run(hub, Path(folder).resolve(), cli, mode)
-        print(f"PASS offline native ACP restore across {len(CLIENTS)} profiles plus refusal checks.")
+            restore = "load" if cli in {"gemini", "auggie", "codebuddy", "cursor", "devin"} else "resume"
+            modes = [restore, "mismatch", "busy", "waiting", "disconnect"]
+            if cli == "qwen":
+                modes.extend(["absent", "directory", "unsupported", "raced"])
+            for mode in modes:
+                with workspace("ah-native-") as folder:
+                    run(hub, folder, cli, mode)
+                    total += 1
+            print("PASS", CLIENTS[cli][0], *modes, flush=True)
+        print(f"PASS {total} native ACP cases across {len(CLIENTS)} profiles.")

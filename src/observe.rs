@@ -51,7 +51,7 @@ enum Source {
     Claude,
 }
 
-fn hash(v: &impl Hash) -> u64 {
+pub(crate) fn hash(v: &impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
     h.finish()

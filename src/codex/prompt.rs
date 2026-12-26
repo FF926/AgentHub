@@ -136,7 +136,12 @@ impl Prompt {
             return Err(UNSUPPORTED);
         }
         let (card, kind) = match msg["method"].as_str().unwrap_or_default() {
-            "item/tool/requestUserInput" => questions(&p["questions"])?,
+            "item/tool/requestUserInput" => {
+                if p.get("isBlocking").is_some_and(|v| !v.is_boolean()) {
+                    return Err(UNSUPPORTED);
+                }
+                questions(&p["questions"])?
+            }
             "item/commandExecution/requestApproval" => {
                 if (!p["kind"].is_null()
                     && !matches!(p["kind"].as_str(), Some("command" | "humanCommand")))

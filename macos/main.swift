@@ -813,11 +813,14 @@ private func signalChange() { changes.add(data: 1) }
         try ThemePictures.smokeCheck()
         let fail = HubClient.Failure(message: "纯黑 OLED 主题、无阴影壳体或会话草稿校验异常。")
         guard hub.snapshot.demo, hub.page == .detail(key),
-              HubTheme.allCases == [.oled], !panel.hasShadow else { throw fail }
+              HubTheme.allCases == [.oled, .nativeDark], !panel.hasShadow else { throw fail }
         let previous = hub.snapshot
         let priorSize = NSSize(width: hub.panelWidth, height: hub.cardHeight)
         let priorDraft = hub.drafts[key]
+        let priorTheme = hub.theme
         defer {
+            hub.review = nil
+            hub.chooseTheme(priorTheme, persist: false)
             hub.panelWidth = priorSize.width
             hub.cardHeight = priorSize.height
             hub.receive(previous, alert: false)
@@ -856,32 +859,27 @@ private func signalChange() { changes.add(data: 1) }
                     alert: false)
         let draft = "把变化最明显的区域标在地图上。"
         hub.drafts[key] = draft
-        let host = HUDHost(rootView: HUD(hub: hub))
-        host.usePanelGeometry()
-        panel.contentView = host
-        let theme = HubTheme.oled
-        hub.chooseTheme(theme, persist: false)
-        hub.panelWidth = min(610, theme.detailWidth)
-        hub.cardHeight = theme.detailHeight(width: hub.panelWidth, session: row)
-        panel.appearance = NSAppearance(named: .darkAqua)
-        panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
-        host.layoutSubtreeIfNeeded()
-        guard host.bounds.width == hub.panelWidth, hub.theme == .oled, hub.expanded,
-              hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
-        if FeedbackChecks.useSnapshot,
-           let file = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.09))
-            host.layoutSubtreeIfNeeded()
-            if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                host.cacheDisplay(in: host.bounds, to: rep)
-                let path = URL(fileURLWithPath: file).deletingLastPathComponent()
-                    .appendingPathComponent("agenthub-mac-oled.png")
-                if let bytes = rep.representation(using: .png, properties: [:]) {
-                    try? bytes.write(to: path, options: .atomic)
-                }
-            }
-        }
-        print("AgentHub macOS Pure Black OLED single theme, zero shadow and draft continuity passed")
+        hub.chooseTheme(.oled, persist: false)
+        try ScreenChecks.card(hub, in: panel, name: "02-detail")
+        hub.chooseTheme(.nativeDark, persist: false)
+        guard hub.theme == .nativeDark, hub.expanded, hub.page == .detail(key),
+              hub.drafts[key] == draft else { throw fail }
+        hub.chooseTheme(.oled, persist: false)
+        var external = fields
+        let directory = "/Users/demo/Projects/Lake"
+        external["cwd"] = directory
+        external["agyOrigin"] = "app"
+        external["relay"] = "agyUnsupported"
+        external["readonly"] = true
+        external["canReply"] = false
+        external["canText"] = false
+        let original = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: external))
+        hub.receive(Snapshot(sessions: [original], notice: "", revision: previous.revision, demo: true, watching: false),
+                    alert: false)
+        hub.review = (key, AgyDraft(directory: directory, text: "对话摘录\n\n" + summary + "\n\n新任务\n\n" + draft, withContext: true))
+        guard original.externalAgy, hub.reviewKey == key else { throw fail }
+        try ScreenChecks.card(hub, in: panel, name: "05-agy-review")
+        print("AgentHub macOS dark surfaces, independent review and draft continuity passed")
     }
 
     /// Verify Pure Black OLED disables system frosted glass blur and window shadows.
@@ -954,22 +952,22 @@ private func signalChange() { changes.add(data: 1) }
         let preview = HUDHost(rootView: NoticeView(hub: sampleHub, event: event))
         preview.sizingOptions = []
         panel.contentView = preview
-        panel.setContentSize(NSSize(width: 365, height: 72))
+        panel.setContentSize(NSSize(width: 365, height: 108))
         preview.layoutSubtreeIfNeeded()
         guard preview.bounds.width > 0, preview.bounds.height > 0,
               preview.acceptsFirstMouse(for: nil) else { throw fail }
         for scale: CGFloat in [1, 2] {
-            let rect = aligned(NSRect(x: -21.45, y: 14.7, width: 365, height: 72), scale: scale)
+            let rect = aligned(NSRect(x: -21.45, y: 14.7, width: 365, height: 108), scale: scale)
             guard (rect.minX * scale).rounded() == rect.minX * scale,
                   (rect.minY * scale).rounded() == rect.minY * scale,
-                  rect.width == 365, rect.height == 72 else { throw fail }
+                  rect.width == 365, rect.height == 108 else { throw fail }
         }
         print("AgentHub macOS compact notice layout and backing grid passed")
         let quotaProbe = try checkUsage()
         let quotaView = NSHostingView(rootView: HUD(hub: quotaProbe))
         quotaView.sizingOptions = []
         panel.contentView = quotaView
-        panel.setContentSize(NSSize(width: quotaProbe.panelWidth, height: quotaProbe.cardHeight + 56))
+        panel.setContentSize(NSSize(width: quotaProbe.panelWidth, height: quotaProbe.cardHeight))
         quotaView.layoutSubtreeIfNeeded()
         guard quotaView.bounds.width > 0 else { throw fail }
         if let provider = hub.snapshot.stripAgents.first {
@@ -1000,7 +998,7 @@ private func signalChange() { changes.add(data: 1) }
         let conversation = NSHostingView(rootView: HUD(hub: hub))
         conversation.sizingOptions = []
         panel.contentView = conversation
-        panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
+        panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight))
         conversation.layoutSubtreeIfNeeded()
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(x: 0, y: 0, width: 420, height: 160)
@@ -1024,6 +1022,8 @@ private func signalChange() { changes.add(data: 1) }
         // TextKit layout and switching between rendered and source text.
         try checkTableRendering(scroll, renderer, document)
         try checkThemes(agy.key, in: panel)
+        try ScreenChecks.run(hub.snapshot, question: question, approval: approval, in: panel,
+                             notice: sampleHub, event: event)
         print("AgentHub macOS Markdown formatting and source round trip passed")
         hub.collapse()
         let cleared = try HubClient.snapshot()
@@ -1034,7 +1034,7 @@ private func signalChange() { changes.add(data: 1) }
             let host = NSHostingView(rootView: HUD(hub: hub))
             host.sizingOptions = []
             panel.contentView = host
-            panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight + 56))
+            panel.setContentSize(NSSize(width: hub.panelWidth, height: hub.cardHeight))
             host.layoutSubtreeIfNeeded()
             guard host.bounds.width > 0 && host.bounds.height > 0 else { throw fail }
         }

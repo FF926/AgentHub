@@ -63,6 +63,8 @@ struct Hub {
     desktop: desktop::State,
     queued: HashMap<String, PendingReply>,
     hidden_children: HashMap<String, u64>,
+    codex_inputs: HashMap<String, Vec<u64>>,
+    codex_resolved: std::collections::VecDeque<u64>,
     refresh: refresh::Queue,
     initialized: bool,
 
@@ -180,21 +182,37 @@ fn invalidate(row: &mut Value) {
 pub(crate) fn explicit_high_risk(input: &Value) -> bool {
     input["highRisk"] == true
         || ["risk", "severity"].iter().any(|field| {
-            input[*field].as_str().is_some_and(|v| v.eq_ignore_ascii_case("high"))
+            input[*field]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("high"))
         })
 }
 
 #[test]
 fn risk_belongs_only_to_the_current_approval() {
     let mut row = json!({});
-    for marker in [json!({"highRisk":true}), json!({"severity":"HIGH"}), json!({"risk":"high"})] {
+    for marker in [
+        json!({"highRisk":true}),
+        json!({"severity":"HIGH"}),
+        json!({"risk":"high"}),
+    ] {
         let mut request = marker;
         request["status"] = json!("approval");
         merge(&mut row, &request, "a".into(), false);
         assert_eq!(row["highRisk"], true);
-        merge(&mut row, &json!({"status":"approval","urgent":true}), "b".into(), false);
+        merge(
+            &mut row,
+            &json!({"status":"approval","urgent":true}),
+            "b".into(),
+            false,
+        );
         assert!(row.get("highRisk").is_none());
-        merge(&mut row, &json!({"status":"question","highRisk":true}), "c".into(), false);
+        merge(
+            &mut row,
+            &json!({"status":"question","highRisk":true}),
+            "c".into(),
+            false,
+        );
         assert!(row.get("highRisk").is_none());
     }
 }
@@ -693,24 +711,34 @@ struct Continuation {
 }
 pub(crate) fn native_current(target: &crate::acp::native::Target) -> bool {
     let h = guard();
-    !h.stopping && !h.testing && h.watch.is_some()
-        && h.items.get(&target.id).is_some_and(|e|
+    !h.stopping
+        && !h.testing
+        && h.watch.is_some()
+        && h.items.get(&target.id).is_some_and(|e| {
             e.key.as_deref() == Some(target.source.as_str())
-                && crate::acp::native::Target::from_row(&e.row).as_ref() == Some(target))
+                && crate::acp::native::Target::from_row(&e.row).as_ref() == Some(target)
+        })
 }
 
 fn route(row: &Value) -> &'static str {
+    if row["inputSignal"] == true {
+        return "";
+    }
     if crate::acp::native::Target::from_row(row).is_some() {
         return "resume";
     }
     let sid = row["sessionId"].as_str().unwrap_or_default();
     match row["agent"].as_str() {
         Some("Antigravity") => return antigravity::channel(row),
-        Some("OpenCode") if status(row) == "done" && sid.starts_with("ses_")
-            && row["sourceId"] == format!("opencode:{sid}")
-            && row["turnId"].as_str().is_some_and(|v| !v.is_empty())
-            && std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute()
-            => return "resume",
+        Some("OpenCode")
+            if status(row) == "done"
+                && sid.starts_with("ses_")
+                && row["sourceId"] == format!("opencode:{sid}")
+                && row["turnId"].as_str().is_some_and(|v| !v.is_empty())
+                && std::path::Path::new(row["cwd"].as_str().unwrap_or_default()).is_absolute() =>
+        {
+            return "resume"
+        }
         Some("Codex") if original::target(row).is_some() => {
             if !is_uuid(sid) || status(row) == "stale" {
                 return "verify";
@@ -737,7 +765,10 @@ fn active_turn(r: &Value) -> Option<String> {
         .find_map(|k| r[k].as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 fn set_route(row: &mut Value, relay: &str, request: String) {
-    let editable = matches!(relay, "queue" | "resume" | "enqueue" | "delivered" | "agyResume");
+    let editable = matches!(
+        relay,
+        "queue" | "resume" | "enqueue" | "delivered" | "agyResume"
+    );
     row["readonly"] = json!(!editable);
     row["canReply"] = json!(editable);
     row["canText"] = json!(editable);
@@ -761,16 +792,25 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
         }
         "queue" => "本轮正常结束后在本机续聊。可在发送前取消。",
         "resume" if row["agent"] == "OpenCode" => "发送时通过本机 OpenCode 核对原会话和工作目录。",
-        "resume" if row["agent"] == "Pi" || row["agent"] == "Step Code" => "在原会话回复，工具和扩展已禁用。",
-        "resume" if crate::acp::native::Target::from_row(row).is_some() => "发送时核对客户端版本、原会话和工作目录。",
+        "resume" if row["agent"] == "Pi" || row["agent"] == "Step Code" => {
+            "在原会话回复，工具和扩展已禁用。"
+        }
+        "resume" if crate::acp::native::Target::from_row(row).is_some() => {
+            "发送时核对客户端版本、原会话和工作目录。"
+        }
         "resume" => "在本机继续同一会话，结果在这里显示。",
         "queued" => "消息已排队，尚未发送。关闭观察或退出将取消。",
         _ if row["agent"] == "ZCode" => "可复制草稿，到 ZCode 原任务粘贴发送。",
         _ if row["agent"] == "OpenCode" => "仅可在已完成且支持恢复的本机 OpenCode 会话中回复。",
-        _ if row["agent"] == "MiMo Code" || row["agent"] == "Kilo Code" =>
-            "本机只读会话，请在原客户端回复。",
-        _ if row["sourceId"].as_str().is_some_and(|k| k.starts_with("local:") || k.starts_with("hermes:") || k.starts_with("goose:")) =>
-            "本机只读会话，请在原客户端回复。",
+        _ if row["agent"] == "MiMo Code" || row["agent"] == "Kilo Code" => {
+            "本机只读会话，请在原客户端回复。"
+        }
+        _ if row["sourceId"].as_str().is_some_and(|k| {
+            k.starts_with("local:") || k.starts_with("hermes:") || k.starts_with("goose:")
+        }) =>
+        {
+            "本机只读会话，请在原客户端回复。"
+        }
         _ if status(row) == "stale" => "现有窗口状态未确认，请在原客户端处理。",
         _ => "无法核对本机会话标识或工作目录，请回原客户端。",
     };
@@ -871,7 +911,9 @@ impl Hub {
                 && crate::acp::native::Target::from_row(r).is_none()
             {
                 if agent == "Codex" {
-                    return Err("未找到本机 Codex 运行程序。请检查桌面版并刷新用量。消息未发送。".into());
+                    return Err(
+                        "未找到本机 Codex 运行程序。请检查桌面版并刷新用量。消息未发送。".into(),
+                    );
                 }
                 return Err(format!(
                     "未找到 {agent} CLI。请安装并登录后刷新用量，再重试。消息未发送。"
@@ -904,6 +946,44 @@ impl Hub {
         Ok(continuation)
     }
 }
+// Match a live resolution only to the same thread, turn and tool call.
+// The log may trail the server; a replay must not reopen an answered card.
+fn input_key(source: &str, turn: &str, call: u64) -> u64 {
+    crate::observe::hash(&(source, turn, call))
+}
+
+pub(crate) fn codex_resolved(sid: &str, turn: &str, item: &str) {
+    if !is_uuid(sid) || !is_uuid(turn) || item.is_empty() {
+        return;
+    }
+    let source = format!("codex:{sid}");
+    let key = input_key(&source, turn, crate::observe::hash(&item));
+    mutate(|h| {
+        if h.codex_resolved.len() == 256 {
+            h.codex_resolved.pop_front();
+        }
+        h.codex_resolved.push_back(key);
+        let Some(active) = h.codex_inputs.get_mut(&source) else {
+            return;
+        };
+        active.retain(|&v| v != key);
+        if !active.is_empty() {
+            return;
+        }
+        h.codex_inputs.remove(&source);
+        if let Some(e) = h
+            .items
+            .values_mut()
+            .find(|e| e.key.as_ref() == Some(&source))
+        {
+            if e.row["turnId"] == turn && e.row["inputSignal"] == true {
+                e.row.as_object_mut().unwrap().remove("inputSignal");
+                h.changed();
+            }
+        }
+    });
+}
+
 // A registry entry or a folder rename can bump session.time_updated. Only a
 // real message in this observation period enables a new read-only card.
 fn zcode_activity(key: &str, delta: &Value, started: u64, at: u64) -> bool {
@@ -996,6 +1076,40 @@ pub fn observed(key: &str, delta: Value) {
             }
         }
         merge(row, &delta, String::new(), true);
+        if key.starts_with("codex:") {
+            h.codex_inputs.remove(key);
+            row.as_object_mut().unwrap().remove("inputSignal");
+            if let Some(ids) = delta["inputIds"].as_array() {
+                let turn = row["turnId"].as_str().unwrap_or_default();
+                let active = ids
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|call| input_key(key, turn, call))
+                    .filter(|v| !h.codex_resolved.contains(v))
+                    .collect::<Vec<_>>();
+                if !active.is_empty() {
+                    row["inputSignal"] = json!(true);
+                    if h.codex_inputs.len() >= 256 {
+                        h.codex_inputs.retain(|_, ids| !ids.is_empty());
+                        if let Some(old) = h.codex_inputs.keys().next().cloned() {
+                            h.codex_inputs.remove(&old);
+                        }
+                    }
+                    h.codex_inputs.insert(key.to_owned(), active);
+                }
+            }
+            if row["inputSignal"] == true && !in_use && row["identityProbe"] != true {
+                if let (Some(sid), Some(turn), Some(cwd)) = (
+                    row["sessionId"].as_str(),
+                    row["turnId"].as_str(),
+                    row["cwd"].as_str(),
+                ) {
+                    if key.strip_prefix("codex:") == Some(sid) && is_uuid(sid) && is_uuid(turn) {
+                        crate::codex::question_hint(sid, turn, cwd);
+                    }
+                }
+            }
+        }
         if key.starts_with("zcode:") {
             row["zLocalActivity"] = json!(local_activity);
         }

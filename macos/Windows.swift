@@ -536,7 +536,7 @@ struct PanelPresentation: ViewModifier {
     private var preferences: NSWindow?
     private func showSettings() {
         if preferences == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 790, height: 610),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 970, height: 640),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
             window.title = "AgentHub 设置"
@@ -792,47 +792,16 @@ struct PanelPresentation: ViewModifier {
         stripReturn = nil
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
-        let band = top && hub.option("notch") == 1 ?
+        let hardwareNotch = screen.safeAreaInsets.top > 0 || screen.auxiliaryTopLeftArea != nil
+        let band = top && hardwareNotch && hub.option("notch") == 1 ?
             TopBand(screen: screen, strip: hub.strip, focused: hub.focusedConversation) : nil
         // Pure Flat Zero Shadow across all 6 adaptive forms.
         if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }
-        let available = visible.width - (vertical ? 136 : 18)
-        var width = min(available, 560)
-        var desired: CGFloat = 492
-        switch hub.page {
-        case .interaction(let key):
-            width = min(available, 560)
-            desired = hub.snapshot.find(key)?.interactionHeight(width: width) ?? 225
-        case .list:
-            let rows = hub.listRows
-            let groups = hub.sections(for: rows)
-            let height = CGFloat(rows.count) * SessionWheel.row + CGFloat(groups.count) * SessionWheel.heading
-            // Keep search fixed while results change. The list may scroll under the header.
-            desired = hub.searching ? 520 : (rows.isEmpty ? 356 : min(550, 134 + height))
-        case .detail(let key):
-            width = min(available, hub.theme.detailWidth)
-            if let item = hub.snapshot.find(key) {
-                let user = item.lastUser ?? "", assistant = item.lastAssistant ?? ""
-                if item.externalAgy || item.originalDesktop || item.history?.isEmpty == false || item.historyLoading == true {
-                    desired = hub.theme.detailHeight(width: width, session: item)
-                } else if user.isEmpty, assistant.isEmpty, !item.pending, item.detail.count < 100 {
-                    desired = (item.readonly && !item.canVerify && !item.verifying) ? 386 : 438
-                } else { desired = 512 }
-            }
-        case .settings:
-            width = min(available, 690)
-            desired = 566
-        case .start: desired = 540
-        case .usage: break
-        }
-        if !hub.message.isEmpty || !hub.snapshot.notice.isEmpty {
-            desired = min(550, desired + 50)
-        }
-        let scale = CGFloat(UserDefaults.standard.object(forKey:"popupScale") as? Double ?? 1)
-        width = min(available,max(420,width * scale))
-        desired *= scale
-        let height = min(max(240, visible.height - 88), desired)
+        let sheet = hub.preferredPanelSize
+        let scale = CGFloat(UserDefaults.standard.object(forKey: "popupScale") as? Double ?? 1)
+        let width = min(max(340, visible.width - 36), max(420, sheet.width * scale))
+        let height = min(max(240, visible.height - 42), max(345, sheet.height * scale))
         let backing = max(1, screen.backingScaleFactor)
         let size = aligned(CGRect(x: 0, y: 0, width: width, height: height), scale: backing).size
         if hub.panelWidth != size.width { hub.panelWidth = size.width }
@@ -840,33 +809,35 @@ struct PanelPresentation: ViewModifier {
 
         // Keep the pill centered and stationary when a tooltip appears. The
         // transparent window is otherwise no larger than its interactive views.
-        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 300, height: 96) : nil)
-        let strip = hub.strip
+        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 300, height: 122) : nil)
+        let compact = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         let layout: HUDLayout
-        if vertical {
-            layout = HUDLayout.vertical(in: visible, right: hub.placement == .right,
-                                        size: CGSize(width: strip.railWidth, height: strip.railHeight),
-                                        card: card, scale: backing)
-        } else if let band {
+        if let band {
             layout = band.layout(in: screen.frame, card: card, scale: backing)
-        } else if hub.placement == .bottom {
-            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
-            layout = HUDLayout.bottom(in: visible, anchorX: visible.midX,
-                                      size: CGSize(width: barWidth, height: 52),
-                                      card: card, scale: backing)
-        } else if hub.placement == .floating {
-            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
-            let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
-            layout = HUDLayout.freeFloating(in: visible, center: anchor,
-                                            size: CGSize(width: barWidth, height: 52),
-                                            card: card, scale: backing)
         } else {
-            let safeTop = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top) - 12
-            let topCenter = NSPoint(x: visible.midX, y: safeTop)
-            let barWidth = hub.focusedConversation == nil ? strip.width : min(330, size.width - 12)
-            layout = HUDLayout.horizontal(in: visible.insetBy(dx: 4, dy: 4), anchor: topCenter,
-                                          size: CGSize(width: barWidth, height: 52),
-                                          card: card, scale: backing)
+            let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
+            let merged = hub.expanded
+            // The compact strip and expanded content occupy one shell. Only
+            // the passive hover card gets its own rectangle beside the strip.
+            let preview = merged ? nil : card
+            let bounds = merged ? size : compact
+            let position: HUDLayout
+            if vertical {
+                position = HUDLayout.vertical(in: visible, right: hub.placement == .right,
+                                              size: bounds, card: preview, scale: backing)
+            } else if hub.placement == .bottom {
+                position = HUDLayout.bottom(in: visible, anchorX: visible.midX,
+                                            size: bounds, card: preview, scale: backing)
+            } else if hub.placement == .floating {
+                position = HUDLayout.freeFloating(in: visible, center: anchor,
+                                                  size: bounds, card: preview, scale: backing)
+            } else {
+                let inset: CGFloat = hub.option("notch") == 1 ? 0 : 20
+                position = HUDLayout.horizontal(in: visible,
+                    anchor: NSPoint(x: visible.midX, y: visible.maxY - inset),
+                    size: bounds, card: preview, scale: backing)
+            }
+            layout = merged ? position.expanding(from: compact, at: hub.placement, scale: backing) : position
         }
         // Above the menu bar only for the attached strip. Floating windows
         // and side rails respect menu items and the Dock's visible work area.
@@ -904,7 +875,7 @@ struct PanelPresentation: ViewModifier {
         var area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
         area.size.height = max(0, min(area.maxY, screen.frame.maxY - screen.safeAreaInsets.top - 16) - area.minY)
         let w = min(365, area.width)
-        let h: CGFloat = 72
+        let h: CGFloat = 108
         // Pick a free corner. Never place a toast over the user's draft.
         let candidates = [area.maxX - w, area.minX].flatMap { x in
             [area.maxY - h, area.minY].map { y in NSRect(x: x, y: y, width: w, height: h) }

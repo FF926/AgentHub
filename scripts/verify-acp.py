@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -151,14 +150,10 @@ def run(hub, root):
     project.mkdir()
     home = root / "home"
     home.mkdir()
-    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-           "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    body = Path(__file__).read_text(encoding="utf-8").split("\n", 1)[1]
+    from fixture_cli import isolated_env, make_peer
+    env = isolated_env(home)
     for variable, command, _ in CLIENTS.values():
-        script = root / command
-        script.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
-        script.chmod(0o700)
-        env[variable] = str(script)
+        env[variable] = make_peer(root / command, __file__)
     proc = subprocess.Popen([hub, "--stdio"], text=True, encoding="utf-8", env=env, cwd=root,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     watchdog = threading.Timer(30, proc.kill)
@@ -271,6 +266,6 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--hub", default="target/debug/agenthub")
         opts = parser.parse_args()
-        check(sys.platform.startswith("linux"), "Run this fixture on Linux")
-        with tempfile.TemporaryDirectory(prefix="agenthub-acp-") as folder:
-            run(Path(opts.hub).resolve(strict=True), Path(folder).resolve())
+        from fixture_cli import hub_path, workspace
+        with workspace("ah-acp-") as folder:
+            run(hub_path(opts.hub), folder)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Linux fixture. Emulates an ACP peer, not a real agy account.
+"""Offline ACP fixture. No real agy account is needed.
 
 Run python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
 """
@@ -9,7 +9,6 @@ import sqlite3
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -114,15 +113,13 @@ def run(hub, root, mode):
                dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", content=BEFORE[1])]
     log = folder / "transcript.jsonl"
     log.write_text("".join(json.dumps(r) + "\n" for r in entries))
-    peer = root / "agy"
-    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text().split("\n", 1)[1])
-    peer.chmod(0o700)
+    from fixture_cli import isolated_env, make_peer
+    env = isolated_env(home)
+    env["AGENTHUB_AGY"] = make_peer(root / "agy", __file__)
     state = root / "mode"
     state.write_text("resume" if mode == "changed" else mode)
     trace = root / "trace"
     trace.touch()
-    env = dict(HOME=str(home), PATH="/usr/bin:/bin", LANG="C.UTF-8", PYTHONUTF8="1",
-               PYTHONDONTWRITEBYTECODE="1", AGENTHUB_AGY=str(peer))
     with subprocess.Popen([str(hub), "--stdio"], env=env, text=True, encoding="utf8",
                           cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         watchdog = threading.Timer(22, proc.kill)
@@ -259,13 +256,11 @@ def run_opencode(hub, root, mode):
     db.commit()
     db.close()
     (root / "mode").write_text(mode)
-    peer = root / "opencode"
-    peer.write_text(f"#!{sys.executable}\n" + Path(__file__).read_text().split("\n", 1)[1])
-    peer.chmod(0o700)
+    from fixture_cli import isolated_env, make_peer
+    env = isolated_env(root)
+    env["AGENTHUB_OPENCODE"] = make_peer(root / "opencode", __file__)
     trace = root / "trace"
     trace.touch()
-    env = dict(HOME=str(root), PATH="/usr/bin:/bin", LANG="C.UTF-8", PYTHONUTF8="1",
-               PYTHONDONTWRITEBYTECODE="1", AGENTHUB_OPENCODE=str(peer))
     with subprocess.Popen([str(hub), "--stdio"], env=env, text=True, encoding="utf8",
                           cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         timer = threading.Timer(18, proc.kill)
@@ -316,17 +311,18 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--hub", type=Path, default=Path("target/debug/agenthub"))
         options = parser.parse_args()
-        check(sys.platform.startswith("linux"), "Run this isolated fixture on Linux.")
+        from fixture_cli import hub_path, workspace
+        options.hub = hub_path(options.hub)
         for script in ("verify-native-resume.py", "verify-pi-rpc.py"):
             subprocess.run([sys.executable, str(Path(__file__).with_name(script)),
-                            "--hub", str(options.hub.resolve(strict=True))], check=True)
+                            "--hub", str(options.hub)], check=True)
         for case in ("ok", "wrong", "raced", "child"):
-            with tempfile.TemporaryDirectory(prefix="agenthub-oc-") as test:
-                run_opencode(options.hub.resolve(strict=True), Path(test).resolve(), case)
+            with workspace("ah-oc-") as test:
+                run_opencode(options.hub, test, case)
         print("PASS OpenCode ACP exact resume, rejected mismatched directory, newer turn, subagent and duplicate.")
         for case in ("resume", "load", "missing", "mismatch", "changed", "busy", "absent",
                      "permission", "app", "ide"):
-            with tempfile.TemporaryDirectory(prefix="agenthub-agy-") as test:
-                run(options.hub.resolve(strict=True), Path(test).resolve(), case)
+            with workspace("ah-agy-") as test:
+                run(options.hub, test, case)
         print("PASS offline Antigravity ACP fixture: exact paginated ID, restore, 2 turns, "
               "merged history, no replay leaks, busy/changed/missing/App/IDE sessions rejected.")

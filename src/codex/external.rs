@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc,
+        mpsc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,71 @@ use std::{
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 const BOUND: usize = 32;
 const RETRY: Duration = Duration::from_secs(12);
+const HINT_TTL: Duration = Duration::from_secs(90);
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(8);
+const QUESTION: &str = "item/tool/requestUserInput";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hint {
+    sid: String,
+    turn: String,
+    cwd: String,
+    at: Instant,
+}
+struct Probe {
+    hint: Hint,
+    tries: u8,
+    next: Instant,
+}
+struct Monitor {
+    status: &'static str,
+    hints: VecDeque<Hint>,
+}
+static MONITOR: Mutex<Monitor> = Mutex::new(Monitor {
+    status: "disabled",
+    hints: VecDeque::new(),
+});
+fn monitor() -> std::sync::MutexGuard<'static, Monitor> {
+    MONITOR.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub(crate) fn live_status() -> &'static str {
+    monitor().status
+}
+
+// Called under the bridge lock. Only enqueue identity hints here. Never
+// inspect a project, write to the socket, or call the bridge from this lock.
+pub(crate) fn question_hint(session: &str, turn: &str, cwd: &str) {
+    if !is_thread_id(session) || !is_thread_id(turn) || cwd.len() > 4096
+        || resume::local_dir(cwd).is_none() {
+        return;
+    }
+    let mut m = monitor();
+    if m.status == "disabled" || m.hints.iter().any(|h| h.sid == session && h.turn == turn) {
+        return;
+    }
+    m.hints.retain(|h| h.sid != session);
+    if m.hints.len() == BOUND {
+        m.hints.pop_front();
+    }
+    m.hints.push_back(Hint {
+        sid: session.to_owned(), turn: turn.to_owned(), cwd: cwd.to_owned(), at: Instant::now(),
+    });
+}
+
+fn clear_hint(sid: &str, turn: &str) {
+    monitor().hints.retain(|h| h.sid != sid || h.turn != turn);
+}
+
+fn publish(epoch: u64, status: &'static str) {
+    {
+        let mut m = monitor();
+        if !enabled(epoch) || m.status == status {
+            return;
+        }
+        m.status = status;
+    }
+    bridge::ipc_changed();
+}
 fn enabled(epoch: u64) -> bool {
     epoch & 1 == 1 && EPOCH.load(Ordering::Acquire) == epoch
 }
@@ -50,20 +115,29 @@ pub(crate) fn observe(on: bool) {
         return;
     }
     let epoch = old.wrapping_add(1);
-    EPOCH.store(epoch, Ordering::Release);
+    {
+        let mut m = monitor();
+        EPOCH.store(epoch, Ordering::Release);
+        m.status = if on { "connecting" } else { "disabled" };
+        m.hints.clear();
+    }
     if on {
-        let _ = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("codex-live".into())
             .spawn(move || {
                 while enabled(epoch) {
                     if let Some(io) = local::Socket::open() {
                         let _ = serve(&io, epoch);
                     }
+                    publish(epoch, "unavailable");
                     if enabled(epoch) {
                         thread::sleep(RETRY)
                     }
                 }
             });
+        if worker.is_err() {
+            monitor().status = "unavailable";
+        }
     }
 }
 
@@ -98,6 +172,10 @@ fn serve(io: &local::Socket, epoch: u64) -> Option<()> {
         if !enabled(epoch) {
             break;
         }
+        if connection.pages != 0 {
+            publish(epoch, "connected");
+            connection.poll_hints(epoch);
+        }
         connection.advance()?;
     }
     None
@@ -107,11 +185,14 @@ enum Call {
     Hello,
     Loaded(Option<String>),
     Read(String),
+    Confirm { hint: Hint, cwd: String },
     Join {
         sid: String,
         cwd: String,
         lease: resume::Lease,
         ended: bool,
+        only_turn: Option<String>,
+        early: Vec<Value>,
     },
     // Keep the lease until the daemon has actually detached this connection.
     Leave {
@@ -124,6 +205,26 @@ struct Bound {
     cwd: String,
     _lease: resume::Lease,
     changes: HashMap<(String, String), String>,
+    // A log-triggered subscription may only accept an actual asynchronous
+    // questionnaire on the exact turn confirmed by the daemon.
+    only_turn: Option<String>,
+    since: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Approval,
+    Blocking,
+    Async,
+}
+fn kind(msg: &Value) -> Kind {
+    if msg["method"] != QUESTION {
+        Kind::Approval
+    } else if msg["params"]["isBlocking"] == false {
+        Kind::Async
+    } else {
+        Kind::Blocking
+    }
 }
 
 struct Live {
@@ -131,6 +232,7 @@ struct Live {
     turn: String,
     item: String,
     rpc: Value,
+    kind: Kind,
     conn: bridge::Connection,
     state: Delivery,
 }
@@ -157,6 +259,8 @@ struct Connection {
     pages: usize,
     calls: HashMap<u64, (Instant, Call)>,
     inspect: VecDeque<String>,
+    probes: HashMap<String, Probe>,
+    next_poll: Option<Instant>,
     bound: HashMap<String, Bound>,
     requests: Vec<Live>,
     out: VecDeque<Value>,
@@ -186,6 +290,42 @@ fn eligible(thread: &Value, sid: &str) -> bool {
 }
 
 impl Connection {
+    fn poll_hints(&mut self, epoch: u64) {
+        let now = Instant::now();
+        if self.next_poll.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next_poll = Some(now + Duration::from_millis(500));
+        // Leave recent hints available for a reconnect. The lock must be
+        // released before any request, filesystem check or bridge callback.
+        let hints = {
+            let m = monitor();
+            if !enabled(epoch) {
+                return;
+            }
+            m.hints.iter().filter(|h| h.at.elapsed() < HINT_TTL).cloned().collect::<Vec<_>>()
+        };
+        self.probes.retain(|_, p| hints.contains(&p.hint));
+        for hint in hints {
+            let sid = hint.sid.clone();
+            let p = self.probes.entry(sid.clone()).or_insert(Probe { hint, tries: 0, next: now });
+            if p.tries < 3 && now >= p.next && !self.bound.contains_key(&sid) {
+                p.tries += 1;
+                p.next = now + RETRY;
+                self.schedule(&sid);
+            }
+        }
+    }
+    fn join(&mut self, sid: String, cwd: String, only_turn: Option<String>) {
+        if self.bound.len() + self.calls.values().filter(|(_, c)| matches!(c, Call::Join { .. })).count() >= BOUND {
+            return;
+        }
+        if let Ok(lease) = resume::Lease::claim(&sid) {
+            self.call(Call::Join {
+                sid, cwd, lease, ended: false, only_turn, early: Vec::new(),
+            });
+        }
+    }
     fn call(&mut self, call: Call) {
         let (name, params) = match &call {
             Call::Hello => (
@@ -196,6 +336,9 @@ impl Connection {
             ),
             Call::Loaded(cursor) => ("thread/loaded/list", json!({"limit":64,"cursor":cursor})),
             Call::Read(sid) => ("thread/read", json!({"threadId":sid,"includeTurns":false})),
+            Call::Confirm { hint, .. } => ("thread/turns/list", json!({
+                "threadId":hint.sid,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"
+            })),
             Call::Join { sid, .. } => {
                 ("thread/resume", json!({"threadId":sid,"excludeTurns":true}))
             }
@@ -214,7 +357,7 @@ impl Connection {
             && !self
                 .calls
                 .values()
-                .any(|(_, c)| matches!(c,Call::Read(id)|Call::Join { sid: id, ended: false, .. } if id==sid))
+                .any(|(_, c)| matches!(c,Call::Read(id)|Call::Confirm {hint:Hint{sid:id,..}, ..}|Call::Join { sid: id, ended: false, .. } if id==sid))
         {
             self.inspect.push_back(sid.into());
         }
@@ -226,6 +369,7 @@ impl Connection {
         // Preserve that RPC id for cleanup without ever admitting its requests.
         self.calls.retain(|_, (_, call)| match call {
             Call::Read(id) => id != sid,
+            Call::Confirm { hint, .. } => hint.sid != sid,
             Call::Join { sid: id, ended, .. } if id == sid => {
                 *ended = true;
                 true
@@ -246,6 +390,13 @@ impl Connection {
             .any(|(t, _)| t.elapsed() > Duration::from_secs(20))
         {
             return None;
+        }
+        let expired = self.bound.iter().filter(|(sid, b)| {
+            b.only_turn.is_some() && b.since.elapsed() > REPLAY_TIMEOUT
+                && !self.requests.iter().any(|r| &r.thread == *sid)
+        }).map(|(sid, _)| sid.clone()).collect::<Vec<_>>();
+        for sid in expired {
+            self.forget(&sid);
         }
         while self.calls.len() < 6 {
             // Unsubscribe is keyed only by thread. Never let the previous
@@ -276,12 +427,16 @@ impl Connection {
                 // The original client owns the outstanding RPC. Never send
                 // a decline, a skip, or a partially filled questionnaire.
                 if !request.is_empty() && request == &prompt.token {
+                    if r.kind != Kind::Approval {
+                        clear_hint(&r.thread, &r.turn);
+                    }
                     bridge::closed(&r.conn.id);
                     r.state = Delivery::Returned;
                 }
                 continue;
             }
-            match prompt.answer(&action)? {
+            let Some(step) = prompt.answer(&action) else { continue };
+            match step {
                 Step::Next => {
                     prompt.card["canReturn"] = json!(true);
                     prompt.token = bridge::update(&r.conn.id, prompt.card.clone());
@@ -330,15 +485,20 @@ impl Connection {
             }
             Call::Read(sid) => {
                 let t = &result["thread"];
-                if eligible(t, &sid) && self.bound.len() < BOUND {
-                    if let Ok(lease) = resume::Lease::claim(&sid) {
-                        self.call(Call::Join {
-                            sid,
-                            cwd: t["cwd"].as_str()?.into(),
-                            lease,
-                            ended: false,
-                        });
+                if eligible(t, &sid) {
+                    self.join(sid, t["cwd"].as_str()?.into(), None);
+                } else if let Some(p) = self.probes.get(&sid) {
+                    if p.hint.at.elapsed() < HINT_TTL && steer::check_active(t, &sid, &p.hint.cwd).is_ok() {
+                        self.call(Call::Confirm { hint: p.hint.clone(), cwd: t["cwd"].as_str()?.into() });
                     }
+                }
+            }
+            Call::Confirm { hint, cwd } => {
+                if hint.at.elapsed() < HINT_TTL
+                    && self.probes.get(&hint.sid).is_some_and(|p| p.hint == hint)
+                    && steer::current_turn(result) == Ok(hint.turn.as_str())
+                {
+                    self.join(hint.sid, cwd, Some(hint.turn));
                 }
             }
             Call::Join {
@@ -346,14 +506,21 @@ impl Connection {
                 cwd,
                 lease,
                 ended,
+                only_turn,
+                early,
             } => {
                 if result.is_null() {
                     // RPC error. No subscription was established.
                     return Some(());
                 }
                 let thread = &result["thread"];
+                let eligible = if only_turn.is_some() {
+                    steer::check_active(thread, &sid, &cwd).is_ok() || eligible(thread, &sid)
+                } else {
+                    eligible(thread, &sid)
+                };
                 if ended
-                    || !eligible(thread, &sid)
+                    || !eligible
                     || thread["cwd"] != cwd
                     || (!result["cwd"].is_null() && result["cwd"] != cwd)
                 {
@@ -361,13 +528,18 @@ impl Connection {
                     return Some(());
                 }
                 self.bound.insert(
-                    sid,
+                    sid.clone(),
                     Bound {
                         cwd,
                         _lease: lease,
                         changes: HashMap::new(),
+                        only_turn,
+                        since: Instant::now(),
                     },
                 );
+                for msg in early {
+                    self.request(&msg, &sid);
+                }
             }
             // On an RPC error, close this connection instead of guessing
             // whether it is safe to admit requests for the next turn.
@@ -406,10 +578,41 @@ impl Connection {
         }
         match method {
             "thread/status/changed" if waiting(&p["status"]) => self.schedule(sid),
-            "thread/status/changed" | "thread/closed" | "turn/completed" => self.forget(sid),
-            "serverRequest/resolved" => self
-                .requests
-                .retain(|r| r.thread != sid || r.rpc != p["requestId"]),
+            "thread/status/changed" if p["status"]["type"] == "active"
+                && p["status"]["activeFlags"].as_array().is_some_and(Vec::is_empty) => {
+                // Non-blocking inputs stay live while the model keeps working.
+                self.requests.retain(|r| r.thread != sid || r.kind == Kind::Async);
+                if let Some(bound) = self.bound.get_mut(sid) {
+                    if bound.only_turn.is_none() {
+                        bound.only_turn = self.requests.iter().find(|r| r.thread == sid).map(|r| r.turn.clone());
+                        if bound.only_turn.is_none() {
+                            self.forget(sid);
+                        }
+                    }
+                }
+            }
+            "thread/status/changed" | "thread/closed" | "turn/completed" => {
+                if let Some(probe) = self.probes.remove(sid) {
+                    clear_hint(sid, &probe.hint.turn);
+                }
+                self.forget(sid);
+            }
+            "serverRequest/resolved" => {
+                if let Some(index) = self.requests.iter().position(|r| r.thread == sid && r.rpc == p["requestId"]) {
+                    let resolved = self.requests.remove(index);
+                    if resolved.kind != Kind::Approval {
+                        clear_hint(sid, &resolved.turn);
+                        bridge::codex_resolved(sid, &resolved.turn, &resolved.item);
+                    }
+                    if self.bound.get(sid).is_some_and(|b| b.only_turn.is_some())
+                        && !self.requests.iter().any(|r| r.thread == sid) {
+                        self.forget(sid);
+                    }
+                }
+                if let Some(early) = self.early(sid) {
+                    early.retain(|q| q["id"] != p["requestId"]);
+                }
+            }
             "item/started" | "item/completed" => {
                 if let (Some(bound), Some(turn), Some(item)) = (
                     self.bound.get_mut(sid),
@@ -420,7 +623,7 @@ impl Connection {
                     if method == "item/completed" {
                         bound.changes.remove(&key);
                         self.requests
-                            .retain(|r| r.thread != sid || r.turn != turn || r.item != item);
+                            .retain(|r| r.thread != sid || r.turn != turn || r.item != item || r.kind == Kind::Async);
                     } else if p["item"]["type"] == "fileChange"
                         && bound.changes.len() < 8
                         && p["item"]["changes"]
@@ -433,16 +636,26 @@ impl Connection {
                         }
                     }
                 }
+                if method == "item/completed" {
+                    if let Some(early) = self.early(sid) {
+                        early.retain(|q| kind(q) == Kind::Async || q["params"]["turnId"] != p["turnId"]
+                            || q["params"]["itemId"] != p["item"]["id"]);
+                    }
+                }
             }
             _ => {}
         }
         Some(())
     }
 
+    fn early(&mut self, sid: &str) -> Option<&mut Vec<Value>> {
+        self.calls.values_mut().find_map(|(_, call)| match call {
+            Call::Join { sid: id, early, ended: false, .. } if id == sid => Some(early),
+            _ => None,
+        })
+    }
+
     fn request(&mut self, msg: &Value, sid: &str) {
-        let Some(bound) = self.bound.get(sid) else {
-            return;
-        };
         let p = &msg["params"];
         let (Some(turn), Some(item)) = (p["turnId"].as_str(), p["itemId"].as_str()) else {
             return;
@@ -454,6 +667,25 @@ impl Connection {
                 r.rpc == msg["id"] || (r.thread == sid && r.turn == turn && r.item == item)
             })
         {
+            return;
+        }
+        let Some(bound) = self.bound.get(sid) else {
+            // Codex can replay a request before acknowledging thread/resume.
+            // Buffer only validated questionnaires. They cannot reach the UI
+            // until the server has also confirmed the subscription identity.
+            if msg["method"] == QUESTION {
+                if let Some(early) = self.early(sid) {
+                    if early.len() < 8 && !early.iter().any(|q| q["id"] == msg["id"])
+                        && msg.to_string().len() <= 65536 && Prompt::parse(msg, &HashMap::new()).is_ok()
+                    {
+                        early.push(msg.clone());
+                    }
+                }
+            }
+            return;
+        };
+        let kind = kind(msg);
+        if bound.only_turn.as_deref().is_some_and(|t| t != turn || kind != Kind::Async) {
             return;
         }
         let mut changes = HashMap::new();
@@ -484,6 +716,7 @@ impl Connection {
             turn: turn.into(),
             item: item.into(),
             rpc: prompt.rpc.clone(),
+            kind,
             conn,
             state: Delivery::Pending(Box::new(prompt)),
         });
@@ -573,6 +806,7 @@ mod tests {
                 turn: "turn".into(),
                 item: "item".into(),
                 rpc: prompt.rpc.clone(),
+                kind: kind(&msg),
                 conn: bridge::Connection {
                     id: "test-only".into(),
                     rx,

@@ -115,6 +115,34 @@ def verify(hub):
                     check(row["canReply"] == (expected == "queue"), "Unverified thread is editable")
                 codex = next(p for p in snapshot["providers"] if p["agent"] == "Codex")
                 check((codex["quota"], codex["weekly"]) == (87, 86), "Incorrect HUD quotas")
+                # A desktop async question remains pending after its tool acknowledgement
+                # and unrelated background work. No request channel means no text route.
+                thread = next(iter(threads))
+                source = "codex:" + thread
+                log = next((root / ".codex" / "sessions").rglob(f"rollout-*-{thread}_*.jsonl"))
+
+                def append(*payloads):
+                    with log.open("ab") as f:
+                        for payload in payloads:
+                            f.write((json.dumps(dict(type="response_item", payload=payload)) + "\n").encode())
+
+                def wait_for(status):
+                    for _ in range(140):
+                        row = next((r for r in call("snapshot")["sessions"] if r["sourceId"] == source), {})
+                        if row.get("status") == status:
+                            return row
+                        time.sleep(0.05)
+                    raise AssertionError(f"Expected {status}, got {row.get('status')}")
+
+                append(dict(type="function_call", name="request_user_input_async", call_id="a1", arguments="TOOL_SECRET"),
+                       dict(type="function_call_output", call_id="a1", output='{"accepted":true}'),
+                       dict(type="function_call", name="exec_command", call_id="other"))
+                row = wait_for("question")
+                check(row["nativePending"] and row["readonly"] and not row["canReply"] and
+                      not row["canText"] and not row["relay"] and not row["request"] and
+                      "inputIds" not in row and "Codex" in row["replyHint"], "Unsafe desktop question")
+                append(dict(type="message", role="user", content=[dict(type="input_text", text="yes")]))
+                check(wait_for("running")["relay"] == "queue", "Answer did not restore the original route")
                 call("watch", enabled=False)
                 check(not call("snapshot")["sessions"], "Disabling observation should clear previews")
                 call("shutdown")

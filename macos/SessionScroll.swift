@@ -52,7 +52,7 @@ import SwiftUI
 /// remaining distance in the current direction only. A reversal starts at
 /// the displayed position, so a fast down/up does not coast the wrong way.
 struct SessionWheel {
-    static let row: CGFloat = 86
+    static let row: CGFloat = 62
     static let heading: CGFloat = 34
     static var advanced: Bool { UserDefaults.standard.object(forKey:"advancedMotion") as? Bool ?? true }
     static let duration: UInt64 = 190_000_000

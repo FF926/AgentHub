@@ -18,6 +18,9 @@ const MAX_MESSAGES: usize = 256;
 pub(super) struct Record {
     id: String,
     turn_id: String,
+    // A non-blocking request is acknowledged before the human answers.
+    // Retain only bounded identifiers, never the question or its arguments.
+    questions: VecDeque<(u64, u64, bool)>,
     turn_started_ms: Option<(String, u64)>,
     turn_duration_sec: Option<u64>,
     transcript_revision: u64,
@@ -200,6 +203,9 @@ impl Record {
             }
         }
         let said = self.preview.update(source, &v);
+        if source == Source::Codex && said == Some(Role::User) {
+            self.questions.retain(|&(_, _, asynchronous)| !asynchronous);
+        }
         // Two equal prompts can arrive in the same second and turn. Their
         // preview is identical, but the open transcript must still advance.
         if said.is_some() {
@@ -317,6 +323,7 @@ impl Record {
         let kind = payload["type"].as_str().unwrap_or_default();
         let start = ty == "event_msg" && matches!(kind, "task_started" | "turn_started");
         if start {
+            self.questions.clear();
             self.turn_id.clear();
         }
         let id = match ty {
@@ -330,6 +337,9 @@ impl Record {
         if let Some(id) = id {
             if self.turn_id.is_empty() || ty == "turn_context" {
                 if !self.turn_id.eq_ignore_ascii_case(id) {
+                    if !self.turn_id.is_empty() {
+                        self.questions.clear();
+                    }
                     self.turn_duration_sec = None;
                     if self
                         .turn_started_ms
@@ -382,6 +392,15 @@ impl Record {
         timestamp: &Value,
     ) -> Option<(&'static str, &'static str)> {
         let kind = p["type"].as_str()?;
+        if ty == "event_msg" {
+            match kind {
+                "user_message" => self.questions.retain(|&(_, _, asynchronous)| !asynchronous),
+                "task_complete" | "turn_complete" | "turn_completed" | "turn_aborted"
+                | "task_cancelled" | "turn_cancelled" | "task_canceled" | "turn_canceled"
+                | "task_failed" | "error" | "turn_paused" | "task_paused" => self.questions.clear(),
+                _ => {}
+            }
+        }
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
                 self.turn_started_ms = p["turn_id"]
@@ -479,14 +498,38 @@ impl Record {
                     Some("read_file" | "list_dir" | "grep_files" | "view_image" | "web_search") => {
                         "正在查阅项目文件"
                     }
-                    Some("request_user_input") => {
-                        return Some(("stale", "发现提问记录，请在原窗口确认"))
+                    Some("request_user_input" | "request_user_input_async") => {
+                        let asynchronous = p["name"] == "request_user_input_async";
+                        if let Some(call) = p["call_id"]
+                            .as_str()
+                            .filter(|s| (1..=512).contains(&s.len()))
+                        {
+                            let key = hash(&call);
+                            self.questions.retain(|&(id, _, _)| id != key);
+                            if self.questions.len() == 8 {
+                                self.questions.pop_front();
+                            }
+                            self.questions.push_back((key, at, asynchronous));
+                            return Some(("running", "正在处理请求"));
+                        }
+                        return Some(("stale", "发现提问记录，请在原窗口确认"));
                     }
                     _ => "正在调用工具",
                 };
                 Some(("running", text))
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                if let Some(call) = p["call_id"].as_str().filter(|_| !self.questions.is_empty()) {
+                    let key = hash(&call);
+                    // Only the explicit async acknowledgement leaves the question open.
+                    let accepted = p["output"]
+                        .as_str()
+                        .filter(|s| s.len() <= 512)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .is_some_and(|v| v["accepted"] == true && v.get("answers").is_none());
+                    self.questions
+                        .retain(|&(id, _, asynchronous)| id != key || asynchronous && accepted);
+                }
                 Some(("running", "已收到工具结果"))
             }
             ("response_item", "web_search_call") => Some(("running", "正在检索资料")),
@@ -672,6 +715,18 @@ impl Record {
         row["lastAssistant"] = json!(self.preview.assistant);
         if source == Source::Codex {
             row["maintenance"] = json!(self.maintenance);
+            if status == "running" && !self.questions.is_empty() {
+                let active = self
+                    .questions
+                    .iter()
+                    .filter(|&&(_, at, _)| now.saturating_sub(at) < RUNNING_TTL)
+                    .map(|&(id, _, _)| id)
+                    .collect::<Vec<_>>();
+                if !active.is_empty() {
+                    row["inputSignal"] = json!(true);
+                    row["inputIds"] = json!(active);
+                }
+            }
         }
         if let Some(total) = self.cost {
             row["costUsd"] = json!(total);
@@ -699,6 +754,89 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_questions_survive_async_acknowledgements_not_answers_or_turn_changes() {
+        fn event(r: &mut Record, kind: &str, payload: Value) -> Value {
+            r.line(
+                Source::Codex,
+                json!({"type":kind,"payload":payload})
+                    .to_string()
+                    .as_bytes(),
+                1000,
+                false,
+            );
+            let row = r.snapshot(Source::Codex, 1000).unwrap().1;
+            assert!(!row.to_string().contains("private"));
+            row
+        }
+        let mut r = Record::default();
+        r.line(
+            Source::Codex,
+            br#"{"type":"session_meta","payload":{"id":"test","cwd":"/example"}}"#,
+            999,
+            false,
+        );
+        let ask = json!({"type":"function_call","name":"request_user_input_async","call_id":"private-1","arguments":"private-data"});
+        let ack = json!({"type":"function_call_output","call_id":"private-1","output":"{\"accepted\":true}"});
+        let item = "response_item";
+        assert_eq!(event(&mut r, item, ask.clone())["inputSignal"], true);
+        assert_eq!(event(&mut r, item, ack)["inputSignal"], true);
+        assert_eq!(
+            event(
+                &mut r,
+                item,
+                json!({"type":"function_call","name":"exec_command"})
+            )["inputSignal"],
+            true
+        );
+        let sync =
+            json!({"type":"function_call","name":"request_user_input","call_id":"private-2"});
+        assert_eq!(
+            event(&mut r, item, sync.clone())["inputIds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let answer =
+            json!({"type":"function_call_output","call_id":"private-2","output":"private-answer"});
+        assert_eq!(event(&mut r, item, answer.clone())["inputSignal"], true);
+        assert!(event(
+            &mut r,
+            item,
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"ok"}]})
+        )["inputSignal"]
+            .is_null());
+        event(&mut r, item, sync);
+        assert!(event(&mut r, item, answer)["inputSignal"].is_null());
+        for output in [
+            "error",
+            "{}",
+            "{\"accepted\":false}",
+            "{\"accepted\":true,\"answers\":[]}",
+        ] {
+            event(&mut r, item, ask.clone());
+            assert!(event(
+                &mut r,
+                item,
+                json!({"type":"function_call_output","call_id":"private-1","output":output})
+            )["inputSignal"]
+                .is_null());
+        }
+        for kind in [
+            "task_started",
+            "turn_aborted",
+            "task_complete",
+            "task_failed",
+            "user_message",
+        ] {
+            event(&mut r, item, ask.clone());
+            assert!(event(&mut r, "event_msg", json!({"type":kind}))["inputSignal"].is_null());
+        }
+        event(&mut r, item, ask);
+        assert!(r.snapshot(Source::Codex, 1000 + RUNNING_TTL).unwrap().1["inputSignal"].is_null());
+    }
 
     #[test]
     fn codex_duration_prefers_reported_ms_and_never_uses_file_time_or_previous_turn() {

@@ -160,16 +160,16 @@ enum HUDAdjustment: String {
 
 @MainActor final class HubState: ObservableObject {
     @Published private(set) var snapshot = Snapshot.empty
-    @Published private(set) var theme: HubTheme = .oled
+    @Published private(set) var theme: HubTheme = .saved()
     let rimController = RimFlowController()
     @Published private(set) var slotStates: [String: AgentVisualState] = [:]
     private var debouncer = StateDebouncer()
     private var debounceWork: DispatchWorkItem?
 
     func chooseTheme(_ choice: HubTheme, persist: Bool = true) {
-        if persist { UserDefaults.standard.set(HubTheme.oled.rawValue, forKey: HubTheme.storageKey) }
-        guard theme != .oled else { return }
-        theme = .oled
+        if persist { UserDefaults.standard.set(choice.rawValue, forKey: HubTheme.storageKey) }
+        guard theme != choice else { return }
+        theme = choice
         layout()
     }
     func stateFor(_ agent: String) -> AgentVisualState { slotStates[agent] ?? .idle }
@@ -247,6 +247,12 @@ enum HUDAdjustment: String {
             rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange, animated: allowsRim)
         }
     }
+    @Published var settingsSection = 0
+    func openPetSettings() {
+        settingsSection = 3
+        open(.settings)
+    }
+
     @Published private(set) var page = Page.list
     @Published private(set) var placement = Placement(rawValue: UserDefaults.standard.string(forKey: "placement") ?? "") ?? .top
     @Published private(set) var expanded = false {
@@ -415,12 +421,39 @@ enum HUDAdjustment: String {
         !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     @Published private(set) var hoverAgent: String?
+    @Published private(set) var hoveredSession: RequestKey?
+    var reviewKey: RequestKey? { review?.key }
+    @Published var review: (key: RequestKey, draft: AgyDraft)? {
+        didSet {
+            if oldValue?.key != reviewKey && expanded {
+                replayRim()
+                layout()
+            }
+        }
+    }
+    func account(for row: Session) -> AgentInfo {
+        if let item = snapshot.providers?.first(where: { $0.agent == row.agent }) { return item }
+        return AgentInfo(agent: row.agent, quota: (0...100).contains(row.quota) ? row.quota : nil)
+    }
     @Published var topBand: TopBand?
+    var preferredPanelSize: CGSize {
+        switch page {
+        case .interaction(let key):
+            return CGSize(width: 690, height: snapshot.find(key)?.status == "question" ? 515 : 480)
+        case .detail(let key) where reviewKey == key:
+            return CGSize(width: 690, height: 565)
+        default:
+            return CGSize(width: 840, height: 565)
+        }
+    }
     @Published var cardHeight: CGFloat = 480
     @Published var panelWidth: CGFloat = 482
     var coverHeight: CGFloat { min(132, max(82, cardHeight * 0.23)) }
     var preview: AgentInfo? {
         guard !expanded, let name = hoverAgent else { return nil }
+        if let key = hoveredSession, let row = snapshot.find(key), row.agent == name {
+            return account(for: row)
+        }
         return snapshot.stripAgents.first { $0.agent == name }
     }
     var focusedConversation: Session? {
@@ -428,7 +461,7 @@ enum HUDAdjustment: String {
         return snapshot.find(key)
     }
     var strip: StripMetrics { StripMetrics(snapshot) }
-    var stripWidth: CGFloat { strip.width }
+    var stripWidth: CGFloat { StripMetrics.horizontalSize.width }
     var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
     // Set only while a reply TextEditor has focus in the floating panel.
@@ -1041,6 +1074,20 @@ enum HUDAdjustment: String {
         if expanded && pinned { collapse() } else { open(page) }
     }
 
+    func openAllSessions() {
+        if searching { searchSessions(false) }
+        scope = nil
+        filter = 0
+        open(.list)
+    }
+
+    func openSlot(_ item: Session) {
+        guard !panelAsleep, let row = snapshot.find(item.key), snapshot.visibleSession(row) else { return }
+        scope = nil
+        filter = 0
+        openSession(row)
+    }
+
     func openSession(_ item: Session) {
         guard let row = snapshot.find(item.key) else { return }
         if row.interactive {
@@ -1141,11 +1188,22 @@ enum HUDAdjustment: String {
         previewWork = nil
         hoveredMeter = nil
         if hoverAgent != nil { hoverAgent = nil }
+        if hoveredSession != nil { hoveredSession = nil }
     }
 
     // One intent per crossing. Skimming the bar should never resize the
     // panel. Between adjacent meters, keep the current preview mounted and
     // replace its contents without passing through a zero-height frame.
+    func previewSlot(_ row: Session, inside: Bool) {
+        guard !expanded, !panelAsleep, !closingHUD else { return }
+        if inside {
+            hoveredSession = row.key
+        } else if hoveredSession != row.key {
+            return
+        }
+        previewQuota(row.agent, inside: inside)
+    }
+
     func previewQuota(_ agent: String, inside: Bool) {
         if closingHUD && inside { return }
         guard !expanded, !panelAsleep else { return }
@@ -1173,6 +1231,7 @@ enum HUDAdjustment: String {
         guard !expanded, !panelAsleep else { return }
         let wasVisible = preview != nil
         if hoverAgent != hoveredMeter { hoverAgent = hoveredMeter }
+        if hoveredMeter == nil && hoveredSession != nil { hoveredSession = nil }
         if wasVisible != (preview != nil) { layout() }
         if hovering && hoveredMeter == nil { scheduleExpand() }
     }
@@ -1183,7 +1242,7 @@ enum HUDAdjustment: String {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.hovering, !self.expanded, !self.panelAsleep,
                   self.hoveredMeter == nil, self.hoverAgent == nil else { return }
-            if self.page == .list { self.preferList(nil) }
+            if self.page == .list { self.scope = nil; self.filter = 0 }
             self.expanded = true
             if case .detail(let key) = self.page { self.markViewed(key) }
             self.syncHistory()

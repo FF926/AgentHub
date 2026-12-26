@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -15,6 +16,40 @@ import time
 
 SID = "019ba000-0000-7000-8888-afaafbfcfdfe"
 CHILD = "019ba000-0000-7000-8888-afaafbfcfdf0"
+
+
+def control_socket(path):
+    if os.name == "nt":
+        # Python on Windows lacks the sockaddr_un codec. Bind a real local
+        # AF_UNIX endpoint through Winsock and keep socket ownership in Python.
+        import ctypes
+        ws = ctypes.WinDLL("ws2_32")
+        listener = socket.socket(1, socket.SOCK_STREAM)
+        encoded = str(path).encode("utf-8")
+        assert len(encoded) < 108, "Choose a shorter temporary directory for AF_UNIX"
+        addr = struct.pack("H108s", 1, encoded)
+        if ws.bind(ctypes.c_size_t(listener.fileno()), addr, len(addr)):
+            raise ctypes.WinError(ws.WSAGetLastError())
+    else:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(path))
+        path.chmod(0o600)
+    listener.listen(4)
+    return listener
+
+
+def accept_local(listener):
+    if not select.select([listener], [], [], 15)[0]:
+        raise TimeoutError("No connection to the isolated Codex control socket")
+    if os.name == "nt":
+        import ctypes
+        ws = ctypes.WinDLL("ws2_32")
+        ws.accept.restype = ctypes.c_size_t
+        fd = ws.accept(ctypes.c_size_t(listener.fileno()), None, None)
+        if fd == ctypes.c_size_t(-1).value:
+            raise ctypes.WinError(ws.WSAGetLastError())
+        return socket.socket(1, socket.SOCK_STREAM, fileno=fd)
+    return listener.accept()[0]
 
 
 def read_rpc(file):
@@ -31,7 +66,7 @@ def read_rpc(file):
 
 @contextmanager
 def mock_rpc(listener):
-    sock, _ = listener.accept()
+    sock = accept_local(listener)
     with sock, sock.makefile("rb") as file:
         sock.settimeout(10)
         assert file.readline().startswith(b"GET / HTTP/")
@@ -160,6 +195,70 @@ def check_steering(listener, call, root):
     print("PASS Codex consecutive inputs on the same active turn, duplicate suppression and mismatched receipt rejection.")
 
 
+def check_async(call, wait, root, file, emit, reply):
+    sid, turn, item = LIVE_SID, LIVE_TURN, "call_async"
+    path, = (root / "sessions").rglob("rollout-*.jsonl")
+    start = dict(type="function_call", name="request_user_input_async", call_id=item,
+                 arguments='{"private":"log only"}')
+    ack = dict(type="function_call_output", call_id=item, output='{"accepted":true}')
+
+    def append_signal():
+        with path.open("a") as output:
+            for payload in (start, ack):
+                output.write(json.dumps(dict(type="response_item", payload=payload)) + "\n")
+
+    def observed():
+        return next(r for r in call("snapshot")["sessions"] if r["sourceId"] == "codex:" + sid)
+
+    append_signal()
+    meta = dict(id=sid, cwd=str(root), source="appServer", ephemeral=False,
+                status=dict(type="active", activeFlags=[]))
+    read = read_rpc(file)
+    assert read["method"] == "thread/read" and read["params"] == dict(threadId=sid, includeTurns=False)
+    notice = observed()
+    assert notice["inputSignal"] and not notice.get("canReply") and not notice.get("liveHook")
+    assert "log only" not in json.dumps(notice)
+    emit(dict(id=read["id"], result=dict(thread=meta)))
+    page = reply("thread/turns/list", dict(data=[dict(id=turn, status="inProgress")]))
+    assert page == dict(threadId=sid, sortDirection="desc", limit=1, itemsView="notLoaded")
+    join = read_rpc(file)
+    assert join["method"] == "thread/resume" and join["params"] == dict(threadId=sid, excludeTurns=True)
+    question = dict(threadId=sid, turnId=turn, itemId=item, isBlocking=False,
+                    questions=[dict(id="async-1", question="是否继续？")])
+    # None of these invalid requests may produce a live card.
+    emit(dict(id=100, method="item/tool/requestUserInput", params=dict(question, turnId="stale")))
+    emit(dict(id=101, method="item/tool/requestUserInput", params=dict(question, isBlocking=True)))
+    emit(dict(id=102, method="item/commandExecution/requestApproval",
+              params=dict(threadId=sid, turnId=turn, itemId="cmd", command="echo hi", cwd=str(root))))
+    event = dict(id=103, method="item/tool/requestUserInput", params=question)
+    emit(event)
+    wait(None)
+    emit(dict(id=join["id"], result=dict(thread=meta)))
+    emit(event)
+    emit(dict(method="item/completed", params=dict(threadId=sid, turnId=turn, item=dict(id=item))))
+    emit(dict(method="thread/status/changed", params=dict(threadId=sid, status=meta["status"])))
+    row = wait("question")
+    assert row["turnId"] == turn and row["summary"] == "是否继续？" and row["canText"]
+    send = dict(id=row["id"], request=row["request"], text="继续")
+    call("send", **send)
+    call("send", ok=False, **send)
+    assert read_rpc(file) == dict(id=103, result={"answers": {"async-1": {"answers": ["继续"]}}})
+    emit(dict(method="serverRequest/resolved", params=dict(threadId=sid, requestId=103)))
+    assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=sid)
+    wait(None)
+    assert not observed().get("inputSignal")
+    before = observed()["transcriptRevision"]
+    append_signal()
+    with path.open("a") as output:
+        marker = dict(type="message", role="assistant", content=[dict(type="output_text", text="下一步")])
+        output.write(json.dumps(dict(type="response_item", payload=marker)) + "\n")
+    until = time.monotonic() + 6
+    while observed()["transcriptRevision"] == before and time.monotonic() < until:
+        time.sleep(.05)
+    assert observed()["transcriptRevision"] != before and not observed().get("inputSignal")
+    print("PASS Codex asynchronous question, metadata-only discovery, early replay, exact resolution and stale log suppression.")
+
+
 def mock_control(listener, call, wait, root):
     with mock_rpc(listener) as (file, emit, reply):
         reply("thread/loaded/list", dict(data=[SID, CHILD], nextCursor=None))
@@ -215,6 +314,8 @@ def mock_control(listener, call, wait, root):
         emit(dict(method="thread/status/changed", params=dict(threadId=SID, status=dict(type="idle"))))
         assert reply("thread/unsubscribe", dict(status="unsubscribed")) == dict(threadId=SID)
         check_steering(listener, call, root)
+        assert call("snapshot")["desktop"]["codexLive"] == "connected"
+        check_async(call, wait, root, file, emit, reply)
         print("PASS Codex late subscription cleanup, pending replay, exact reply, duplicate/child/stale suppression.")
 
 
@@ -224,17 +325,10 @@ def check(hub, root):
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "CODEX_HOME"):
         env[key] = str(root)
     env["AGENTHUB_CODEX"] = str(root / "missing.exe")
-    listener = None
-    if os.name == "posix":
-        seed_steering(root)
-        directory = root / "app-server-control"
-        directory.mkdir(mode=0o700)
-        path = directory / "app-server-control.sock"
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(path))
-        path.chmod(0o600)
-        listener.listen(1)
-        listener.settimeout(12)
+    seed_steering(root)
+    directory = root / "app-server-control"
+    directory.mkdir(mode=0o700)
+    listener = control_socket(directory / "app-server-control.sock")
     config = json.loads(subprocess.check_output([hub, "--codex-hook"], env=env, cwd=root, timeout=6))
     cmd = config["hooks"]["PermissionRequest"][0]["hooks"][0]
     assert cmd["command"].endswith(" hook codex") and cmd["timeout"] == 90
@@ -260,9 +354,12 @@ def check(hub, root):
 
         try:
             call("watch", enabled=True)
-            if listener:
-                with listener:
-                    mock_control(listener, call, wait, root)
+            with listener:
+                mock_control(listener, call, wait, root)
+            until = time.monotonic() + 3
+            while call("snapshot")["desktop"]["codexLive"] != "unavailable" and time.monotonic() < until:
+                time.sleep(.03)
+            assert call("snapshot")["desktop"]["codexLive"] == "unavailable"
             event = dict(hook_event_name="PermissionRequest", session_id=SID, turn_id="t1",
                          tool_name="Bash", tool_input={"command": "echo hello"}, cwd=str(root))
             wait(None)
@@ -280,6 +377,7 @@ def check(hub, root):
                         call("skip", ok=False, **fields)
                         if allow is None:
                             call("watch", enabled=False)
+                            assert call("snapshot")["desktop"]["codexLive"] == "disabled"
                         elif allow == "native":
                             call("returnNative", **fields)
                             call("returnNative", ok=False, **fields)

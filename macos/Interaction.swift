@@ -142,6 +142,31 @@ extension HubState {
     }
 }
 
+private struct AnswerIndex: View {
+    let index: Int
+    let selected: Bool
+    var body: some View {
+        Text("\(index + 1)")
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .foregroundColor(selected ? Color.onAccent : Color.dim)
+            .frame(width: 22, height: 22)
+            .background(selected ? AgentVisualState.question.palette.color : Color.iconWell,
+                        in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct AnswerRadio: View {
+    let selected: Bool
+    var body: some View {
+        let accent = AgentVisualState.question.palette.color
+        Circle().strokeBorder(selected ? accent : Color.hairlineStrong, lineWidth: 1.5)
+            .frame(width: 16, height: 16)
+            .overlay { if selected { Circle().fill(accent).frame(width: 8, height: 8) } }
+            .accessibilityHidden(true)
+    }
+}
+
 @MainActor
 private struct AnswerOption: View {
     let index: Int
@@ -153,23 +178,10 @@ private struct AnswerOption: View {
 
     var body: some View {
         let surface = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let keycap = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let accent = AgentVisualState.question.palette.color
         return Button(action: action) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Group {
-                    if selected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.onAccent)
-                    } else {
-                        Text("\(index + 1)")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.dim)
-                    }
-                }
-                .frame(width: 22, height: 22)
-                .background(selected ? AgentVisualState.question.palette.color : Color(rgb: 0x13141C), in: keycap)
-                .overlay(keycap.strokeBorder(selected ? Color.clear : Color.white.opacity(0.14), lineWidth: 0.85))
+            HStack(spacing: 11) {
+                AnswerIndex(index: index, selected: selected)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(.primary)
                     if !description.isEmpty {
@@ -180,10 +192,11 @@ private struct AnswerOption: View {
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                AnswerRadio(selected: selected)
             }
-            .padding(.horizontal, 11).padding(.vertical, 10)
-            .background(selected ? Color(rgb: 0x0E1D2C) : (hovered ? Color(rgb: 0x11121A) : Color.card), in: surface)
-            .overlay(surface.strokeBorder(selected ? AgentVisualState.question.palette.color : Color.white.opacity(hovered ? 0.16 : 0.09), lineWidth: 1))
+            .padding(.horizontal, 13).padding(.vertical, 10)
+            .background(selected ? accent.opacity(0.10) : (hovered ? Color.iconWell : Color.card), in: surface)
+            .overlay(surface.strokeBorder(selected ? accent : (hovered ? Color.hairlineStrong : Color.hairline)))
             .contentShape(surface)
         }.buttonStyle(.plain).onHover { hovered = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -215,32 +228,54 @@ struct InteractionCard: View {
 
     private var header: some View {
         let pending = hub.snapshot.requests
-        return HStack(spacing: 6) {
-            Button {
-                hub.open(.detail(key))
-            } label: {
-                HStack(spacing: 8) {
+        let compact = hub.panelWidth < 580
+        return HStack(spacing: 8) {
+            Button { hub.open(.list) } label: {
+                if compact { Image(systemName: "arrow.left") }
+                else { Label("会话列表", systemImage: "arrow.left") }
+            }.buttonStyle(Chip()).fixedSize().accessibilityLabel("会话列表")
+            Button { hub.open(.detail(key)) } label: {
+                HStack(spacing: 7) {
                     AgentLogo(agent: row.agent, side: 18)
-                    Text(row.agent).fontWeight(.semibold).fixedSize()
-                    if !row.project.isEmpty && row.project != row.agent {
-                        Text(row.project).foregroundColor(.dim).lineLimit(1).truncationMode(.middle)
-                    }
-                    Image(systemName: "arrow.up.right.square").foregroundColor(.dim)
+                    Text(row.agent).fontWeight(.semibold).lineLimit(1)
+                    SessionStatus(item: row, state: hub.visualState(for: row))
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help("查看会话详情和聊天记录")
+            if pending.count > 1, let i = pending.firstIndex(where: { $0.key == key }) {
+                HStack(spacing: 1) {
+                    Tool(system: "chevron.left", text: "上一条待办", borderless: true) { hub.turnInteraction(key, delta: -1) }
+                    Text("\(i + 1) / \(pending.count)").monospacedDigit().foregroundColor(.dim).fixedSize()
+                    Tool(system: "chevron.right", text: "下一条待办", borderless: true) { hub.turnInteraction(key, delta: 1) }
+                }
+                .font(.system(size: 11)).background(Color.card, in: RoundedRectangle(cornerRadius: 8))
+            }
             Spacer(minLength: 0)
             if hub.snapshot.demo { Text("演示").foregroundColor(.honey) }
             if row.canOpenOriginal && !hub.snapshot.demo {
-                Button("回原会话") { hub.openOriginal(row) }
-                    .buttonStyle(Chip(fg: .sky)).fixedSize()
+                Button { hub.openOriginal(row) } label: {
+                    if compact { Image(systemName: "arrow.up.right") }
+                    else { Label("回到原会话", systemImage: "arrow.up.right") }
+                }.buttonStyle(Chip(fg: .sky, bg: Color.actionBlue.opacity(0.12)))
+                    .fixedSize().accessibilityLabel("回到原会话")
             }
-            if pending.count > 1, let i = pending.firstIndex(where: { $0.key == key }) {
-                Tool(system: "chevron.left", text: "上一条待办") { hub.turnInteraction(key, delta: -1) }
-                Text("\(i + 1) / \(pending.count)").monospacedDigit().foregroundColor(.dim).fixedSize()
-                Tool(system: "chevron.right", text: "下一条待办") { hub.turnInteraction(key, delta: 1) }
+        }.frame(height: 52)
+    }
+
+    @ViewBuilder private var progress: some View {
+        if let index = row.questionIndex, let total = row.questionCount, total > 1, (1...total).contains(index) {
+            let accent = AgentVisualState.question.palette.color
+            if total <= 12 {
+                HStack(spacing: 3) {
+                    ForEach(1...total, id: \.self) { step in
+                        Capsule().fill(step < index ? Color.success : (step == index ? accent : Color.hairlineStrong))
+                            .frame(width: 14, height: 3)
+                    }
+                }.accessibilityHidden(true)
+            } else {
+                ProgressView(value: Double(index), total: Double(total)).tint(accent).frame(width: 68)
             }
-            Tool(system: "list.bullet", text: "会话列表") { hub.filter = 0; hub.open(.list) }
-        }.padding(.leading, 5).frame(height: 41)
+            Text("第 \(index)/\(total) 题").monospacedDigit().font(.system(size: 11)).foregroundColor(.dim)
+        }
     }
 
     private var heading: some View {
@@ -254,12 +289,7 @@ struct InteractionCard: View {
                     Text(tag).font(.system(size: 12)).lineLimit(1).help(tag)
                 }
                 Spacer(minLength: 4)
-                if let index = row.questionIndex, let total = row.questionCount,
-                   total > 1, (1...total).contains(index) {
-                    ProgressView(value: Double(index), total: Double(total))
-                        .progressViewStyle(.linear).tint(accent).frame(width: 68)
-                    Text("第 \(index)/\(total) 题").monospacedDigit().font(.system(size: 11)).foregroundColor(.dim)
-                }
+                progress
             }
             Text(row.summary).font(.system(size: 16, weight: .semibold)).lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -270,21 +300,44 @@ struct InteractionCard: View {
     }
 
     private func metadata(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Text(label).font(.system(size: 12)).foregroundColor(.dim).fixedSize()
-            Text(verbatim: value).font(.system(size: 13, design: .monospaced))
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.system(size: 11)).foregroundColor(.muted)
+            Text(verbatim: value).font(.system(size: 12, design: .monospaced))
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        }.padding(.horizontal, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Color.card, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.hairline))
     }
 
     @ViewBuilder private var note: some View {
         if approval {
-            metadata("操作对象", row.interactionTarget)
-            if !row.cwd.isEmpty { metadata("工作目录", row.cwd) }
+            VStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    metadata("智能体", row.agent)
+                    metadata("工作目录", row.cwd.isEmpty ? "未提供" : row.cwd)
+                }
+                HStack(alignment: .top, spacing: 8) {
+                    metadata("操作对象", row.interactionTarget)
+                    metadata("会话编号", "#" + row.threadTag)
+                }
+            }
         }
         if !row.interactionNote.isEmpty {
             if approval {
-                Text("完整参数").font(.system(size: 12)).foregroundColor(.dim).padding(.leading, 6)
+                HStack {
+                    Text("完整参数").font(.system(size: 12)).foregroundColor(.dim)
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        if !NSPasteboard.general.setString(row.interactionNote, forType: .string) {
+                            hub.message = "无法复制，请选中参数按 ⌘C。"
+                        }
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }.buttonStyle(.plain).font(.system(size: 11)).foregroundColor(.sky)
+                }.padding(.horizontal, 3)
                 Text(verbatim: row.interactionNote).font(.system(size: 13, design: .monospaced)).lineSpacing(2)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -305,25 +358,39 @@ struct InteractionCard: View {
     }
 
     private var editor: some View {
-        HStack(spacing: 8) {
-            if !row.options.isEmpty {
-                Text("\(row.options.count + 1).").foregroundColor(AgentVisualState.question.palette.color).monospacedDigit()
-                Text("其他").foregroundColor(.dim)
+        let accent = AgentVisualState.question.palette.color
+        return HStack(spacing: 11) {
+            if !row.options.isEmpty { AnswerIndex(index: row.options.count, selected: custom) }
+            VStack(alignment: .leading, spacing: 7) {
+                if !row.options.isEmpty {
+                    HStack {
+                        Text("其他自定义方案").font(.system(size: 13, weight: .medium))
+                        Text("输入即选中").foregroundColor(.muted).font(.system(size: 11))
+                    }
+                }
+                TextField("输入你的回答…", text: text)
+                    .textFieldStyle(.plain).font(.system(size: 14)).focused($writing)
+                    .padding(.horizontal, 9).frame(height: 29)
+                    .background(Color.track, in: RoundedRectangle(cornerRadius: 6))
+                    .onChange(of: writing) { active in
+                        if active && !custom { hub.selectInteraction(key, choice: row.options.count) }
+                    }
+                    .onSubmit {
+                        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+                        if ready && custom && hub.answer(for: row) != nil { hub.submit(key) }
+                    }
             }
-            TextField("输入你的回答…", text: text)
-                .textFieldStyle(.plain).font(.system(size: 14)).focused($writing)
-                .onChange(of: writing) { active in
-                    if active && !custom { hub.selectInteraction(key, choice: row.options.count) }
-                }
-                .onSubmit {
-                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-                    if ready && custom && hub.answer(for: row) != nil { hub.submit(key) }
-                }
-                .simultaneousGesture(TapGesture().onEnded { hub.activateEditor() })
+            if !row.options.isEmpty { AnswerRadio(selected: custom) }
         }
-        .padding(.horizontal, 12).frame(height: 43)
-        .background(Color.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AgentVisualState.question.palette.color.opacity(writing || custom ? 0.76 : 0.22)))
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(custom ? accent.opacity(0.1) : Color.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(writing || custom ? accent : Color.hairline))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded {
+            hub.activateEditor()
+            if !custom { hub.selectInteraction(key, choice: row.options.count) }
+            writing = true
+        })
     }
 
     @ViewBuilder private var answers: some View {
@@ -338,7 +405,7 @@ struct InteractionCard: View {
     private var contents: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 9) {
                     heading
                     note
                     if !approval { answers }
@@ -361,15 +428,17 @@ struct InteractionCard: View {
                         DragSurface(click: {}, moved: { hub.moveHUD(false) })
                     }
                 }
-            contents
+            Divider()
+            contents.padding(.vertical, 12)
             let notice = hub.message.isEmpty ? (row.nativeHint ?? "") : hub.message
             if !notice.isEmpty {
                 Text(notice).font(.system(size: 12)).foregroundColor(.honey)
                     .lineLimit(2).help(notice).padding(.top, 5)
             }
+            Divider()
             DecisionFooter(hub: hub, row: row, ready: ready, writing: writing)
         }
-        .padding(.horizontal, 13)
+        .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(shape)
         .simultaneousGesture(TapGesture().onEnded {
@@ -406,10 +475,16 @@ private struct DecisionFooter: View {
                     .monospacedDigit().foregroundColor(remaining <= 10 ? .coral : .honey)
             } else if approval {
                 Text("以原端为准").foregroundColor(.honey).help("原客户端未提供截止时间")
+            } else if hub.panelWidth >= 580 {
+                Text(row.cwd.isEmpty ? "#" + row.threadTag : row.cwd)
+                    .lineLimit(1).truncationMode(.middle).font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.muted)
             }
             Spacer(minLength: 0)
-            Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
-                .help("保留待办与草稿（Esc）")
+            if hub.panelWidth >= 560 {
+                Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
+                    .help("保留待办与草稿（Esc）")
+            }
             Group {
                 if row.canReturn == true {
                     Button("交回原客户端") { hub.returnNative(key) }.buttonStyle(Chip())
@@ -417,10 +492,9 @@ private struct DecisionFooter: View {
                 }
                 if approval {
                     Button("拒绝") { hub.submit(key, allow: false) }
-                        .buttonStyle(Chip())
+                        .buttonStyle(Chip(fg: .coral, bg: Color.coral.opacity(0.14)))
                     Button(highRisk ? "允许本次…" : "仅允许本次") { hub.submit(key, allow: true) }
-                        .buttonStyle(Chip(fg: highRisk ? .coral : .honey,
-                                          bg: (highRisk ? Color.coral : Color.honey).opacity(0.14)))
+                        .buttonStyle(Chip(fg: highRisk ? .white : .onAccent, bg: highRisk ? .coral : .success))
                         .help(highRisk ? "再次核对高危操作后确认" : "仅允许当前请求")
                 } else {
                     if row.canSkipQuestion {
@@ -428,13 +502,13 @@ private struct DecisionFooter: View {
                     }
                     if !row.options.isEmpty || row.canText {
                         Button("提交回答") { hub.submit(key) }
-                            .buttonStyle(Chip(fg: .onAccent, bg: AgentVisualState.question.palette.color))
+                            .buttonStyle(Chip(fg: .white, bg: .actionBlue))
                             .help(writing ? "回车提交" : "数字或方向键选择，回车提交")
                             .disabled(!valid)
                     }
                 }
             }.disabled(!enabled).opacity(enabled ? 1 : 0.5)
-        }.font(.system(size: 12)).frame(height: 48)
+        }.font(.system(size: 12)).frame(height: 55)
         // A quick reopen can reuse the same card during its exit animation.
         .task(id: !hub.expanded || hub.panelAsleep ? nil : row.deadlineMs) {
             guard let deadline = row.deadlineMs, deadline > 0 else { return }

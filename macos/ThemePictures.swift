@@ -12,7 +12,7 @@ final class ThemePictures: ObservableObject {
     private init() {}
 
     static func smokeCheck() throws {
-        guard HubTheme.allCases == [.oled] else {
+        guard HubTheme.allCases == [.oled, .nativeDark] else {
             throw HubClient.Failure(message: "Pure Black OLED 主题配置异常。")
         }
     }

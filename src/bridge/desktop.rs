@@ -309,6 +309,11 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     out["desktop"]["zReplyInstalled"] = json!(d.z_reply);
     out["desktop"]["zcodeInline"] = json!(d.z_inline);
     out["desktop"]["agyReviewInstalled"] = json!(d.agy_review);
+    out["desktop"]["codexLive"] = json!(if h.testing || h.watch.is_none() {
+        "disabled"
+    } else {
+        crate::codex::live_status()
+    });
     static CONFIG: OnceLock<String> = OnceLock::new();
     out["desktop"]["codexHookConfig"] = json!(CONFIG
         .get_or_init(

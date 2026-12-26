@@ -59,7 +59,7 @@ pub(in crate::codex) struct ActiveTurn {
     pub(in crate::codex) turn: String,
 }
 
-fn check_active(thread: &Value, session: &str, cwd: &str) -> Result<(), &'static str> {
+pub(super) fn check_active(thread: &Value, session: &str, cwd: &str) -> Result<(), &'static str> {
     resume::check_identity(thread, session, cwd)?;
     if thread["status"]["type"] != "active"
         || !matches!(
@@ -78,7 +78,7 @@ fn check_active(thread: &Value, session: &str, cwd: &str) -> Result<(), &'static
     Ok(())
 }
 
-fn current_turn(page: &Value) -> Result<&str, &'static str> {
+pub(super) fn current_turn(page: &Value) -> Result<&str, &'static str> {
     let [last] = page["data"].as_array().ok_or(CHANGED)?.as_slice() else {
         return Err(CHANGED);
     };

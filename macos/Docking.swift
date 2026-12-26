@@ -76,7 +76,7 @@ struct TopBand: Equatable {
         self.init(frame: screen.frame, safeTop: screen.safeAreaInsets.top,
                   leftWidth: screen.auxiliaryTopLeftArea?.width,
                   rightWidth: screen.auxiliaryTopRightArea?.width,
-                  meters: strip.agents.map { strip.showUsage ? $0.stripWidth : 30 },
+                  meters: strip.notchWidths,
                   active: strip.activity != nil, focus: focus)
     }
 
@@ -110,6 +110,23 @@ struct HUDLayout: Equatable {
 
     func contains(_ point: CGPoint, expanded: Bool = true) -> Bool {
         bar.contains(point) || (expanded && card?.contains(point) == true)
+    }
+
+    /// Preserve the point of attachment as the silhouette grows. The small
+    /// bounds also drive pointer re-entry detection during a closing animation.
+    func expanding(from compact: CGSize, at placement: Placement, scale: CGFloat) -> Self {
+        let w = min(compact.width, bar.width)
+        let h = min(compact.height, bar.height)
+        var x = Self.snap(bar.midX - w / 2, scale)
+        var y = Self.snap(bar.midY - h / 2, scale)
+        switch placement {
+        case .left: x = bar.minX
+        case .right: x = bar.maxX - w
+        case .top: y = bar.maxY - h
+        case .bottom: y = bar.minY
+        case .floating: break
+        }
+        return Self(bar: CGRect(x: x, y: y, width: w, height: h), card: bar)
     }
 
     private static func snap(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
@@ -249,8 +266,10 @@ struct NotchStrip: View {
     }
 
     var body: some View {
-        let agents = hub.strip.agents
-        let split = min(band.split, agents.count)
+        let metrics = hub.strip
+        let agents = metrics.agents
+        let sessions = metrics.sessions
+        let split = min(band.split, sessions.isEmpty ? agents.count : sessions.count)
         let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
@@ -265,8 +284,14 @@ struct NotchStrip: View {
                     .accessibilityAction { hub.collapse() }
                 } else {
                     status
-                    ForEach(Array(agents.prefix(split))) { item in
-                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
+                    if sessions.isEmpty {
+                        ForEach(Array(agents.prefix(split))) { item in
+                            Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
+                        }
+                    } else {
+                        ForEach(Array(sessions.prefix(split)), id: \.key) { row in
+                            SessionSlot(hub: hub, row: row, compact: true)
+                        }
                     }
                 }
             }
@@ -278,12 +303,18 @@ struct NotchStrip: View {
                         .font(.system(size: 12, weight: .medium)).foregroundColor(row.tint)
                         .lineLimit(1).padding(.leading, 9)
                 } else {
-                    ForEach(Array(agents.dropFirst(split))) { item in
-                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
+                    if sessions.isEmpty {
+                        ForEach(Array(agents.dropFirst(split))) { item in
+                            Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
+                        }
+                    } else {
+                        ForEach(Array(sessions.dropFirst(split)), id: \.key) { row in
+                            SessionSlot(hub: hub, row: row, compact: true)
+                        }
                     }
                 }
-                Button { hub.openList(nil) } label: {
-                    Image(systemName: "list.bullet").font(.system(size: 13, weight: .semibold))
+                Button { hub.openAllSessions() } label: {
+                    Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.primary.opacity(0.78)).frame(width: 32,height: 26)
                 }.buttonStyle(.plain).help("全部智能体")
             }
@@ -359,6 +390,23 @@ enum DockChecks {
             }
             let safe = screen.insetBy(dx: 0, dy: 30)
             for scale: CGFloat in [1, 2] {
+                // The collapsed hit region remains inside the same expanded
+                // shell for every docking position, across both pixel scales.
+                let full = CGRect(x: safe.midX - 420, y: safe.midY - 282.5, width: 840, height: 565)
+                for edge: Placement in [.top, .left, .right, .bottom, .floating] {
+                    let geometry = HUDLayout(bar: full, card: nil)
+                    let compact = edge == .left || edge == .right ? StripMetrics.verticalSize : StripMetrics.horizontalSize
+                    let layout = geometry.expanding(from: compact, at: edge, scale: scale)
+                    guard layout.frame == full, layout.card == full, full.contains(layout.bar),
+                          layout.bar.size == compact else { throw fail }
+                    switch edge {
+                    case .top: guard layout.bar.maxY == full.maxY else { throw fail }
+                    case .bottom: guard layout.bar.minY == full.minY else { throw fail }
+                    case .left: guard layout.bar.minX == full.minX else { throw fail }
+                    case .right: guard layout.bar.maxX == full.maxX else { throw fail }
+                    case .floating: guard abs(layout.bar.midY - full.midY) <= 0.5 / scale else { throw fail }
+                    }
+                }
                 let size = CGSize(width: 151, height: 52)
                 let popup = CGSize(width: 503.25, height: 460.7)
                 for x in [safe.minX + 20, safe.midX, safe.maxX - 20] {
@@ -398,7 +446,7 @@ enum DockChecks {
         let strip = hub.strip
         let band = TopBand(frame: CGRect(x:0,y:0,width:1512,height:982), safeTop:37,
                            leftWidth:666,rightWidth:666,
-                           meters:strip.agents.map { strip.showUsage ? $0.stripWidth : 30 },
+                           meters:strip.notchWidths,
                            active:strip.activity != nil)
         guard hub.snapshot.demo, hub.strip.agents.count == 4 else { throw fail }
         let previous = hub.topBand

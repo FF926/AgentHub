@@ -102,7 +102,10 @@ fn socket() -> Option<PathBuf> {
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
-type Stream = std::process::Child;
+#[path = "windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::Stream;
 
 struct Guard(Stream);
 impl Drop for Guard {
@@ -110,10 +113,7 @@ impl Drop for Guard {
         #[cfg(unix)]
         let _ = self.0.shutdown(std::net::Shutdown::Both);
         #[cfg(windows)]
-        {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+        self.0.shutdown();
     }
 }
 
@@ -138,25 +138,8 @@ impl Socket {
         };
         #[cfg(windows)]
         let (guard, input, mut output) = {
-            use std::{
-                os::windows::process::CommandExt,
-                process::{Command, Stdio},
-            };
-            // The Codex proxy is a raw stdio relay to the existing local
-            // socket. No shell, remote default, or fallback to app-server.
-            let mut proxy = Guard(super::super::transport::with_runtime(|exe| {
-                Command::new(exe)
-                    .args(["app-server", "proxy", "--sock"])
-                    .arg(&path)
-                    .creation_flags(0x0800_0000)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()
-            })?);
-            let (input, output) = (proxy.0.stdout.take()?, proxy.0.stdin.take()?);
-            (proxy, input, output)
+            let stream = Stream::connect(&path)?;
+            (Guard(stream.clone()), stream.clone(), stream)
         };
         let (tx, rx) = mpsc::sync_channel(16);
         let (out, write) = mpsc::sync_channel::<(u8, Vec<u8>)>(16);

@@ -1,7 +1,8 @@
-"""Minimal current-profile stores for the Linux native reply integration test."""
+"""Minimal current-profile stores for the native reply integration test."""
 
 import base64
 import json
+import os
 import sqlite3
 import time
 
@@ -10,8 +11,9 @@ def seed_db(root, cli, sid):
     path = root / {"kilo": ".local/share/kilo/kilo.db",
                    "mcode": ".minimax/v2/sqlite/runtime-state.sqlite",
                    "mimo": ".local/share/mimocode/mimocode.db",
-                   "hermes": ".hermes/state.db",
-                   "goose": ".local/share/goose/sessions/sessions.db"}[cli]
+                   "hermes": "hermes/state.db" if os.name == "nt" else ".hermes/state.db",
+                   "goose": ("Block/goose/data/sessions/sessions.db" if os.name == "nt"
+                             else ".local/share/goose/sessions/sessions.db")}[cli]
     path.parent.mkdir(parents=True)
     cwd = str(root / "work")
     now = int(time.time()) - 1

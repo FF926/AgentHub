@@ -235,8 +235,8 @@ enum FeedbackChecks {
               glide == glide.sorted(), glide.last == 220,
               again.target == 220, up.target == current - 30, up.position(at: 16_000_000) < current,
               top.target == 0, bottom.target == 100,
-              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 198,
-              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 26,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["x", "a", "b", "c"]) == 112 + SessionWheel.row,
+              SessionWheel.anchor(y: 112, old: ["a", "b", "c"], new: ["a", "c"]) == 112 - SessionWheel.row,
               SessionWheel.anchor(y: 140, old: ["a", "b"], new: ["a", "b"],
                                   oldOffsets: [34, 120], newOffsets: [34, 154]) == 174,
               SessionWheel.anchor(y: 0, old: ["a"], new: ["b", "a"]) == nil else { throw fail }

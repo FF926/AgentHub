@@ -1,6 +1,7 @@
 //! Managed Codex threads. A private stdio process is the only authority for a
 //! connection. Completed external threads can be resumed via the same CLI.
 pub(crate) mod external;
+pub(crate) use external::{live_status, question_hint};
 mod observed;
 mod prompt;
 mod resume;

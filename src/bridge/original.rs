@@ -21,7 +21,10 @@ fn nonempty<'a>(r: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 pub(super) fn target(row: &Value) -> Option<&str> {
-    if row["agent"] != "Codex" || !matches!(status(row), "running" | "done" | "stale") {
+    if row["agent"] != "Codex"
+        || row["inputSignal"] == true
+        || !matches!(status(row), "running" | "done" | "stale")
+    {
         return None;
     }
     let uuid = nonempty(row, "sourceId")?.strip_prefix("codex:")?;

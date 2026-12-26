@@ -339,6 +339,7 @@ private actor GalleryThumbnails {
 
 @MainActor struct SkinGallery: View {
     private let index: GalleryIndex
+    private let embedded: Bool
     private let current: String?
     private let apply: (InstalledPet, Int?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -358,8 +359,9 @@ private actor GalleryThumbnails {
         let pin: Int?
     }
 
-    init(installed: [InstalledPet], current: String?, apply: @escaping (InstalledPet, Int?) -> Void) {
+    init(installed: [InstalledPet], current: String?, embedded: Bool = false, apply: @escaping (InstalledPet, Int?) -> Void) {
         let aliases = UserDefaults.standard.dictionary(forKey: GalleryIndex.key) as? [String: String] ?? [:]
+        self.embedded = embedded
         index = GalleryIndex(installed, aliases: aliases)
         self.current = current
         self.apply = apply
@@ -374,12 +376,14 @@ private actor GalleryThumbnails {
 
     private var header: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("浏览宠物").font(.headline)
-                Spacer()
-                Button("完成") { dismiss() }
-            }.padding(12)
-            Divider()
+            if !embedded {
+                HStack {
+                    Text("浏览宠物").font(.headline)
+                    Spacer()
+                    Button("完成") { dismiss() }
+                }.padding(12)
+                Divider()
+            }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundColor(.secondary)
                 TextField("搜索宠物", text: $query).textFieldStyle(.plain)
@@ -448,7 +452,7 @@ private actor GalleryThumbnails {
                 }
             }
         }
-        .frame(width: 460, height: 580)
+        .frame(width: embedded ? nil : 460, height: embedded ? 450 : 580)
         .background(Color(nsColor: .windowBackgroundColor))
         .foregroundColor(.primary).environment(\.colorScheme, .dark).preferredColorScheme(.dark)
         .task(id: retry) {

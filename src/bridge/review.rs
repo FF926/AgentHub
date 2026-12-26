@@ -74,7 +74,14 @@ pub(super) fn order(rows: &mut Value) {
         r["status"] = Value::from("question");
         r["nativePending"] = Value::Bool(true);
         r["readonly"] = Value::Bool(true);
-        r["replyHint"] = Value::from("原客户端正在等待输入，请在原窗口回答。");
+        if r["agent"] == "Codex" {
+            r["summary"] = Value::from("Codex 有提问，请在原会话确认");
+        }
+        r["replyHint"] = Value::from(if r["agent"] == "Codex" {
+            "尚未接到实时问卷，请回 Codex 确认。"
+        } else {
+            "原客户端正在等待输入，请在原窗口回答。"
+        });
     }
     // First sort by arrival for live prompts, then by recency for activity.
     // Deterministic id tie-break for earlier data without an arrival sequence.
