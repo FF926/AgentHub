@@ -9,6 +9,7 @@ use crate::bridge::{self, Action, Connection};
 pub use restore::{resolve_agy, resume_agy, resume_opencode};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -291,7 +292,72 @@ fn permission_card(tool: &Value) -> Option<Value> {
         "approvalTarget":crate::claude::approval_target(operation, object)}))
 }
 
-fn permit(c: &Connection, p: &Value) -> Value {
+// A peer may finish a prompt or close its pipe while a local card is open.
+// Replay intervening frames in wire order after the card relinquishes its nonce.
+struct PromptInput<'a> {
+    rx: &'a Receiver<Value>,
+    id: u64,
+    pending: VecDeque<String>,
+    bytes: usize,
+    ended: bool,
+}
+
+impl PromptInput<'_> {
+    fn next(&mut self, deadline: Instant) -> ResultA<Value> {
+        if let Some(msg) = self.pending.pop_front() {
+            self.bytes -= msg.len() + std::mem::size_of::<String>();
+            return serde_json::from_str(&msg).map_err(|_| FAIL);
+        }
+        if self.ended {
+            return Err(FAIL);
+        }
+        self.rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| FAIL)
+    }
+
+    fn wait(&mut self, c: &Connection, deadline: Instant) -> Option<Action> {
+        let mut action = None;
+        loop {
+            // Check the wire even after waking for a click. A terminal frame
+            // already received takes priority over that local decision.
+            match self.rx.try_recv() {
+                Ok(msg) => {
+                    self.ended = !msg["method"].is_string() && msg["id"] == self.id;
+                    // Limit buffered data by size, not by the number of small
+                    // chunks a streaming agent sends. Fail closed on overflow.
+                    let frame = msg.to_string();
+                    self.bytes += frame.len() + std::mem::size_of::<String>();
+                    if self.bytes > 4 * MAX as usize {
+                        self.ended = true;
+                        return None;
+                    }
+                    self.pending.push_back(frame);
+                    if self.ended {
+                        return None;
+                    }
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ended = true;
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if action.is_some() || left.is_zero() {
+                return action;
+            }
+            match c.rx.recv_timeout(left.min(Duration::from_millis(40))) {
+                Ok(a) => action = Some(a),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
+fn permit(c: &Connection, p: &Value, input: &mut PromptInput<'_>) -> Value {
     let cancel = json!({"outcome":{"outcome":"cancelled"}});
     let Some(options) = p["options"].as_array() else {
         return cancel;
@@ -322,17 +388,21 @@ fn permit(c: &Connection, p: &Value) -> Value {
     if request.is_empty() {
         return cancel;
     }
-    match c
-        .rx
-        .recv_timeout(until.saturating_duration_since(Instant::now()))
-    {
-        Ok(Action::Approve { allow, request: id }) if id == request && Instant::now() < until => {
+    match input.wait(c, until) {
+        Some(Action::Approve { allow, request: id }) if id == request && Instant::now() < until => {
             json!({"outcome":{"outcome":"selected","optionId":if allow{yes}else{no}}})
         }
         _ => cancel,
     }
 }
 fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> ResultA<Value> {
+    let mut input = PromptInput {
+        rx: &w.rx,
+        id,
+        pending: VecDeque::new(),
+        bytes: 0,
+        ended: false,
+    };
     let mut buffer = String::new();
     let mut planning = false;
     let mut remaining_chars = 16384usize;
@@ -341,9 +411,7 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     loop {
-        let msg =
-            w.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| FAIL)?;
+        let msg = input.next(deadline)?;
         let p = &msg["params"];
         let Some(method) = msg["method"].as_str() else {
             if msg["id"] != id {
@@ -359,6 +427,9 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
             return Ok(msg["result"].clone());
         };
         if msg.get("id").is_some() {
+            if input.ended {
+                continue;
+            }
             if !msg["id"].is_string() && !msg["id"].is_number() {
                 return Err(FAIL);
             }
@@ -369,14 +440,14 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
                 continue;
             }
             let result = match method {
-                "session/request_permission" => permit(c, p),
+                "session/request_permission" => permit(c, p, &mut input),
                 "elicitation/create" => {
                     if !buffer.is_empty() {
                         bridge::chat(&c.id, "assistant", &buffer);
                         buffer.clear();
                         remaining_chars = 16384;
                     }
-                    form::answer(c, p, agent)
+                    form::answer(c, p, agent, &mut input)
                 }
                 _ => {
                     w.send(json!({"id":msg["id"],"error":{"code":-32601,"message":"unsupported capability"}}))?;
@@ -384,10 +455,17 @@ fn received(w: &Wire, c: &Connection, session: &str, id: u64, agent: &str) -> Re
                 }
             };
             planning = false;
+            let summary = if input.ended { "本轮交互已结束" } else { "已返回处理结果，等待客户端…" };
             bridge::update(
                 &c.id,
-                json!({"status":"running","summary":"已返回处理结果，等待客户端…","detail":buffer}),
+                json!({"status":"running","summary":summary,"detail":buffer}),
             );
+            if input.ended {
+                // The old nonce is invalid and no follow-up is enabled yet.
+                // Discard the single click that could have raced completion.
+                let _ = c.rx.try_recv();
+                continue;
+            }
             w.send(json!({"id":msg["id"],"result":result}))?;
             continue;
         }

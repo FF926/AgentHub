@@ -349,7 +349,7 @@ enabled = false
                 check(resumed["thread"]["id"] == tid, "Reopened wrong Codex thread")
                 other.rpc(3, "thread/unsubscribe", dict(threadId=tid))
 
-        def find(predicate):
+        def find(predicate, *, rejected_id=None):
             until = time.monotonic() + 30
             rows = []
             while time.monotonic() < until:
@@ -359,7 +359,8 @@ enabled = false
                 for row in rows:
                     if row.get("sourceId") != origin:
                         continue
-                    check(row["status"] != "error", "Resume error: " + row["summary"])
+                    check(row["status"] != "error" or row["id"] == rejected_id,
+                          "Resume error: " + row["summary"])
                     if predicate(row):
                         return row
                 time.sleep(0.05)
@@ -523,7 +524,19 @@ enabled = false
         idle = find(lambda r: r["status"] == "done" and r.get("relay") == "resume")
         hub.hub("send", id=idle["id"], request=idle["request"], text=FAILED)
         check(fixture.failed.wait(15), "Failed turn did not reach the synthetic model")
-        find(lambda r: r["id"] == idle["id"] and (r.get("verifyError") or r.get("relay") in ("queue", "verify", "resume")))
+        # When the CLI persists the failed turn before the observer handoff,
+        # the same card is already a read-only error, not a verification hint.
+        def rejected(row):
+            if row["id"] != idle["id"]:
+                return False
+            if row["status"] == "error":
+                check(row["readonly"] and not row["canReply"] and not row.get("request"),
+                      "Rejected turn retained a writable action")
+                return True
+            return row.get("verifyError") or row.get("relay") in ("queue", "verify", "resume")
+
+        find(rejected, rejected_id=idle["id"])
+        hub.hub("send", ok=False, id=idle["id"], request=idle["request"], text=FAILED)
         reopen()
         print("PASS: original client could immediately reopen a rejected turn.")
         hub.hub("shutdown")

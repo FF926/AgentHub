@@ -92,6 +92,7 @@ jobs:
           "$python_bin" scripts/verify-sidecar.py --hub target/debug/agenthub || failures=$((failures+1))
           "$python_bin" scripts/verify-agy-interaction.py --hub target/debug/agenthub || failures=$((failures+1))
           "$python_bin" scripts/verify-codex-external.py --hub target/debug/agenthub || failures=$((failures+1))
+          "$python_bin" scripts/verify-codex-order.py --hub target/debug/agenthub || failures=$((failures+1))
           "$python_bin" scripts/verify-zreview.py --hub target/debug/agenthub || failures=$((failures+1))
           node scripts/verify-zhost.mjs || failures=$((failures+1))
           node scripts/verify-zplugin.mjs --hub target/debug/agenthub || failures=$((failures+1))

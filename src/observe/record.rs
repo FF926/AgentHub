@@ -486,7 +486,7 @@ impl Record {
                 if (!p["error"].is_null() && p["error"] != "")
                     || matches!(p["status"].as_str(), Some("failed" | "error"))
                 {
-                    Some(("error", "本轮执行失败，排队消息未发送"))
+                    Some(("error", "本轮执行失败，请在原窗口查看详情"))
                 } else if matches!(
                     p["status"].as_str(),
                     Some("interrupted" | "cancelled" | "canceled" | "aborted")

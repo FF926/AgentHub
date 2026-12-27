@@ -375,7 +375,7 @@ struct ExpandedBand: View {
         return (
             [Metric("bubble.left.and.bubble.right.fill", "会话 \(rows.count)", .dim),
              Metric("waveform", "活跃 \(active)", active > 0 ? .actionBlue : .muted)],
-            [Metric("tray.full.fill", "待处理 \(pending)", pending > 0 ? .honey : .muted),
+            [Metric("tray.full.fill", "待回应 \(pending)", pending > 0 ? .honey : .muted),
              Metric("envelope.fill", "未读 \(unread)", unread > 0 ? AgentVisualState.unread.palette.color : .muted)]
         )
     }

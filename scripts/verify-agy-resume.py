@@ -17,6 +17,7 @@ SID = "60e9d6a1-9261-441d-96fe-fc68291e5cad"
 OTHER = "86866a18-28a2-426e-ad89-2900291e5cad"
 BEFORE = ["上一轮检查了哪些图层？", "已核对底图和标注。"]
 MESSAGES = ["沿用原上下文，补查道路。", "道路已核对。", "继续检查水系。", "水系已核对。"]
+PENDING = ("permission_cancel", "form_disconnect", "form_end", "permission_ordered")
 
 
 def check(ok, why):
@@ -101,6 +102,43 @@ def serve(root):
     prompt_id, body = request("session/prompt")
     check(body["sessionId"] == SID and body["prompt"] == [
         {"type": "text", "text": MESSAGES[2*i]}], "Wrong conversation or prompt")
+    if mode in PENDING and i == 0:
+        def ask():
+            emit(id="q", method="elicitation/create", params={
+                "sessionId": SID, "mode": "form", "message": "查询哪个图层？",
+                "requestedSchema": {"type": "object", "properties": {"layer": {"type": "string"}}}})
+
+        if mode.startswith("permission"):
+            emit(id="p", method="session/request_permission", params={
+                "sessionId": SID, "toolCall": {"title": "读取图层", "rawInput": {"path": "map.json"}},
+                "options": [{"kind": "allow_once", "optionId": "yes"},
+                            {"kind": "reject_once", "optionId": "no"}]})
+        else:
+            ask()
+        if mode == "permission_ordered":
+            ask()
+        say(SID, MESSAGES[1][:2])
+        if mode == "form_end":
+            for _ in range(100):
+                say(SID, "FORBIDDEN_THOUGHT", "agent_thought_chunk")
+        say(OTHER, "FORBIDDEN_FOREIGN")
+        say(SID, MESSAGES[1][2:])
+        if mode == "permission_ordered":
+            answer = receive()
+            check(answer["id"] == "p" and answer["result"] == {
+                "outcome": {"outcome": "selected", "optionId": "yes"}}, "Wrong permission")
+            answer = receive()
+            check(answer["id"] == "q" and answer["result"] == {
+                "action": "accept", "content": {"layer": "道路"}}, "Wrong answer")
+        else:
+            end = time.monotonic() + 6
+            while not (root / "release").exists() and time.monotonic() < end:
+                time.sleep(.01)
+            if mode == "form_disconnect":
+                return
+        emit(id=prompt_id, result={"stopReason": "cancelled" if mode == "permission_cancel" else "end_turn"})
+        receive()
+        raise AssertionError("Reply after prompt ended")
     say(OTHER, "FORBIDDEN_FOREIGN")
     say(SID, "FORBIDDEN_THOUGHT", "agent_thought_chunk")
     answer = MESSAGES[2*i+1]
@@ -148,8 +186,8 @@ def run(hub, root, mode):
         def act(kind, row, **kw):
             op(kind, id=row["id"], request=row["request"], **kw)
 
-        def wait(condition):
-            end = time.monotonic() + 8
+        def wait(condition, timeout=8):
+            end = time.monotonic() + timeout
             while time.monotonic() < end:
                 rows = op("snapshot")["sessions"]
                 for row in rows:
@@ -187,6 +225,33 @@ def run(hub, root, mode):
                 state.write_text("changed")
             act("send", resolved, text=MESSAGES[0])
             act("send", resolved, text=MESSAGES[0], success=False)
+            if mode in PENDING:
+                permission = mode.startswith("permission")
+                expected = "approval" if permission else "question"
+                pending = wait(lambda r: r["status"] == expected)
+                if mode == "permission_ordered":
+                    act("approve", pending, allow=True)
+                    question = wait(lambda r: r["status"] == "question")
+                    act("send", question, text="道路")
+                else:
+                    (root / "release").touch()
+                if mode in {"form_end", "permission_ordered"}:
+                    finished = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[1], 3)
+                else:
+                    wait(lambda r: r["id"] == card["id"] and r.get("relay") == "agyCheck", 3)
+                if permission:
+                    act("approve", pending, allow=True, success=False)
+                else:
+                    act("send", pending, text="道路", success=False)
+                from fixture_cli import assert_peer_exited
+                assert_peer_exited(root)
+                if mode == "form_end":
+                    act("send", finished, text=MESSAGES[2])
+                    wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[3])
+                    assert_peer_exited(root)
+                check(trace.read_text().count("unsolicited reply") == (2 if mode == "permission_ordered" else 0),
+                      "Unexpected RPC reply")
+                return
             if mode in {"changed", "missing", "mismatch", "permission", "load_raced"}:
                 error = wait(lambda r: r["status"] == "error" or r.get("verifyError")
                              or "session/prompt" in trace.read_text())
@@ -352,8 +417,9 @@ if __name__ == "__main__":
                 run_opencode(options.hub, test, case)
         print("PASS OpenCode ACP exact resume, rejected mismatched directory, newer turn, subagent and duplicate.")
         for case in ("resume", "load", "load_raced", "missing", "mismatch", "changed", "busy", "absent",
-                     "permission", "app", "ide"):
+                     "permission", "app", "ide", *PENDING):
             with workspace("ah-agy-") as test:
                 run(options.hub, test, case)
         print("PASS offline Antigravity ACP fixture: exact paginated ID, restore, 2 turns, "
-              "merged history, no replay leaks, busy/changed/missing/App/IDE sessions rejected.")
+              "ordered replies, cancellation and EOF while waiting for input, merged history, "
+              "no replay leaks, busy/changed/missing/App/IDE sessions rejected.")

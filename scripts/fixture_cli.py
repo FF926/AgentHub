@@ -45,7 +45,7 @@ def assert_peer_exited(root):
             os.kill(pid, 0)  # existence check only
         except ProcessLookupError:
             return
-    raise AssertionError(f"Idle external ACP peer {pid} still holds the session")
+    raise AssertionError(f"Idle external peer {pid} still holds the session")
 
 
 def hub_path(path):

@@ -406,8 +406,11 @@ struct Decoration {
 unsafe fn process_rect(hwnd: HWND, item: &Span, dpi: i32) -> RECT {
     let a = char_point(hwnd, item.start);
     let b = char_point(hwnd, item.time_end);
+    // RichEdit line height varies with fallback fonts and zoom. Keep the
+    // disclosure out of the next paragraph, including an expanded summary.
+    let next = char_point(hwnd, item.time_end + 1);
     RECT { left: a.x - px(dpi, 4), top: a.y - px(dpi, 2),
-        right: b.x + px(dpi, 21), bottom: b.y + px(dpi, 21) }
+        right: b.x + px(dpi, 21), bottom: (b.y + px(dpi, 21)).min(next.y) }
 }
 fn inside(rect: RECT, pt: POINT) -> bool {
     pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
@@ -1280,6 +1283,14 @@ mod tests {
                     top: point(mine.start).y, bottom: point(mine.end+1).y };
                 fit_bubble(chat.hwnd, mine, dpi, &mut rect);
                 assert!(rect.left < point(mine.start).x && rect.left > px(dpi, 260));
+                // Exercise compact line metrics even when the local fallback font is taller.
+                chat.select(item.start, item.time_end);
+                chat.set_paragraph(ParaFormat {mask: 0x80 | 0x100, rule: 4,
+                    line_spacing: 14 * 15, ..ParaFormat::default()});
+                let compact = process_rect(chat.hwnd, item, dpi);
+                assert!(inside(compact, point(item.time_end)));
+                assert!(!inside(compact, point(item.body)), "dpi={dpi}, header bottom={}, body y={}",
+                    compact.bottom, point(item.body).y);
             }
             chat.hide();
             DestroyWindow(host);

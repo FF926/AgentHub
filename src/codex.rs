@@ -211,6 +211,56 @@ enum Session {
     Finished(Value),
 }
 
+// A very short turn can finish before turn/start is acknowledged. Keep only
+// public answer text and the terminal status until the response binds an id.
+// Never expose a speculative turn or let another turn's end release the writer.
+#[derive(Default)]
+struct EarlyTurn {
+    answer: Option<String>,
+    terminal: Option<Value>,
+}
+
+#[derive(Default)]
+struct Starting(HashMap<String, EarlyTurn>);
+
+impl Starting {
+    fn notice(&mut self, msg: &Value) -> Result<(), Failure> {
+        let p = &msg["params"];
+        let id = match msg["method"].as_str() {
+            Some("turn/completed") => identifier(&p["turn"]["id"])?,
+            Some("item/completed")
+                if p["item"]["type"] == "agentMessage"
+                    && !crate::history::compaction_output(msg)
+                    && !crate::history::compaction_output(p)
+                    && displayed_answer(&p["item"]).is_some() =>
+            {
+                identifier(&p["turnId"])?
+            }
+            _ => return Ok(()),
+        };
+        if self.0.len() >= 4 && !self.0.contains_key(&id) {
+            return Err(BAD_REPLY);
+        }
+        let early = self.0.entry(id).or_default();
+        if early.terminal.is_none() {
+            if msg["method"] == "turn/completed" {
+                let turn = &p["turn"];
+                early.terminal = Some(json!({
+                    "status":identifier(&turn["status"])?,
+                    "durationMs":turn["durationMs"].as_u64()
+                }));
+            } else {
+                early.answer = displayed_answer(&p["item"]).map(str::to_owned);
+            }
+        }
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, id: &str) -> EarlyTurn {
+        std::mem::take(&mut self.0).remove(id).unwrap_or_default()
+    }
+}
+
 struct Driver<'a> {
     id: &'a str,
     cwd: &'a str,
@@ -227,6 +277,7 @@ struct Driver<'a> {
     serial: u64,
     waiting: Option<Rpc>,
     steer: Option<String>,
+    starting: Starting,
     completed: Option<Value>,
     deadline: Instant,
     reply: Option<String>,
@@ -253,6 +304,7 @@ impl<'a> Driver<'a> {
             serial: 0,
             waiting: None,
             steer: None,
+            starting: Starting::default(),
             completed: None,
             deadline: Instant::now(),
             reply: None,
@@ -477,9 +529,16 @@ impl<'a> Driver<'a> {
                 if r["turn"]["status"] != "inProgress" || self.previous.as_ref() == Some(&id) {
                     return Err(BAD_REPLY);
                 }
+                let early = self.starting.acknowledge(&id);
                 self.turn_id = Some(id);
                 // Only show a submitted input once Codex has acknowledged the turn.
                 bridge::chat(self.id, "user", &std::mem::take(&mut self.pending_text));
+                if let Some(text) = early.answer {
+                    self.item(&json!({"type":"agentMessage","text":text}), true)?;
+                }
+                if let Some(done) = early.terminal {
+                    return self.complete(&done, false);
+                }
                 self.ready("Codex 已开始处理…")
             }
             Rpc::Steer => unreachable!(),
@@ -610,6 +669,9 @@ impl<'a> Driver<'a> {
             return Err(transport::DISCONNECTED);
         }
         if self.turn_id.is_none() {
+            if matches!(self.waiting, Some(Rpc::Turn)) {
+                return self.starting.notice(msg);
+            }
             return Ok(());
         }
         if m == "turn/completed" {
@@ -768,6 +830,36 @@ fn displayed_answer(item: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_completion_binds_to_the_acknowledged_turn_only() {
+        let mut pending = Starting::default();
+        for (id, status) in [("previous", "failed"), ("current", "completed")] {
+            pending
+                .notice(&json!({"method":"item/completed","params":{
+                    "turnId":id,"item":{"type":"agentMessage","text":id}
+                }}))
+                .unwrap();
+            pending
+                .notice(&json!({"method":"turn/completed","params":{
+                    "turn":{"id":id,"status":status,"durationMs":318,"items":["private"]}
+                }}))
+                .unwrap();
+        }
+        let current = pending.acknowledge("current");
+        assert_eq!(current.answer.as_deref(), Some("current"));
+        assert_eq!(
+            current.terminal,
+            Some(json!({"status":"completed","durationMs":318}))
+        );
+        assert!(pending.acknowledge("previous").terminal.is_none());
+        pending
+            .notice(&json!({"method":"turn/completed","params":{
+                "turn":{"id":"old","status":"completed"}
+            }}))
+            .unwrap();
+        assert!(pending.acknowledge("new").terminal.is_none());
+    }
+
     #[test]
     fn typed_context_is_not_live_chat_or_the_last_answer() {
         let text = "## Active task\n界面检查";

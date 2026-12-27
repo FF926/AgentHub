@@ -1,7 +1,7 @@
 //! ACP v1 elicitation/create. Only the caller in received() owns the RPC ID.
 //! Keep one form in memory, bind each page to a fresh Hub nonce, and deliver
 //! one typed result back on that same session's wire.
-use super::{bridge, text, Action, Connection, Duration, Instant, Value};
+use super::{bridge, text, Action, Connection, Duration, Instant, PromptInput, Value};
 use serde_json::json;
 
 struct Field<'a> {
@@ -233,7 +233,7 @@ fn parse<'a>(p: &'a Value, agent: &str) -> Option<Vec<Field<'a>>> {
     Some(fields)
 }
 
-pub(super) fn answer(c: &Connection, p: &Value, agent: &str) -> Value {
+pub(super) fn answer(c: &Connection, p: &Value, agent: &str, input: &mut PromptInput<'_>) -> Value {
     let Some(fields) = parse(p, agent) else {
         return json!({"action":"decline"});
     };
@@ -251,19 +251,16 @@ pub(super) fn answer(c: &Connection, p: &Value, agent: &str) -> Value {
         if req.is_empty() || Instant::now() >= deadline {
             return cancel;
         }
-        match c
-            .rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+        match input.wait(c, deadline) {
             _ if Instant::now() >= deadline => return cancel,
-            Ok(Action::Send { request, text }) if request == req && !text.trim().is_empty() => {
+            Some(Action::Send { request, text }) if request == req && !text.trim().is_empty() => {
                 let Some((key, value)) = item.value(&text) else {
                     return cancel;
                 };
                 bridge::chat_ephemeral(&c.id, "user", &text);
                 content.insert(key.to_owned(), value);
             }
-            Ok(Action::Skip { request }) if request == req && !item.required => {}
+            Some(Action::Skip { request }) if request == req && !item.required => {}
             _ => return cancel,
         }
     }
