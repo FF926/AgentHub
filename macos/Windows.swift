@@ -794,16 +794,16 @@ struct PanelPresentation: ViewModifier {
     private var stripReturn: Task<Void, Never>?
 
     private func watchStripReturn() {
-        guard stripReturn == nil, let bar = motion.layout?.bar else { return }
+        guard stripReturn == nil, let layout = motion.layout else { return }
         stripReturn = Task { @MainActor [weak self] in
             // An explicit click to collapse while already on the strip
             // must not open it again until there is a fresh entry.
-            var wasInside = bar.contains(NSEvent.mouseLocation)
+            var wasInside = layout.contains(NSEvent.mouseLocation, expanded: false)
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 16_000_000) }
                 catch { return }
                 guard let self, self.motion.holdingFrame, !self.asleep else { return }
-                let inside = bar.contains(NSEvent.mouseLocation)
+                let inside = layout.contains(NSEvent.mouseLocation, expanded: false)
                 guard inside != wasInside else { continue }
                 wasInside = inside
                 self.hub.closingHUD = false

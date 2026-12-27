@@ -350,6 +350,9 @@ enum DockChecks {
                       joined.contains(CGPoint(x: band.lens, y: resting.bar.minY - 2)),
                       !joined.contains(CGPoint(x: shell.minX + 8, y: shell.midY)),
                       !joined.contains(CGPoint(x: shell.maxX - 8, y: shell.midY)),
+                      joined.contains(CGPoint(x: band.lens, y: resting.bar.midY), expanded: false),
+                      !joined.contains(CGPoint(x: resting.bar.minX + 4, y: resting.bar.midY), expanded: false),
+                      !joined.contains(CGPoint(x: resting.bar.maxX - 4, y: resting.bar.midY), expanded: false),
                       !resting.contains(CGPoint(x: resting.bar.minX + 4, y: resting.bar.midY)) else { throw fail }
                 let bounds = CGRect(origin: .zero, size: shell.size)
                 for progress: CGFloat in [0, 0.25, 0.5, 0.75, 1] {

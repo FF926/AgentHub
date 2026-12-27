@@ -126,20 +126,28 @@ enum ScreenChecks {
             let panel = windows.panel
             let resting = panel.frame
             hub.openAllSessions()
-            if hub.placement == .top, hub.option("notch") == 1 {
+            let attached = hub.placement == .top && hub.option("notch") == 1
+            if !attached && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+                throw HubClient.Failure(message: "默认刘海模式未启用，无法核对原生窗口。")
+            }
+            if attached {
                 RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.6))
                 guard let content = panel.contentView, let band = hub.topBand,
                       let screen = panel.screen, resting.maxY == screen.frame.maxY,
                       panel.frame.maxY == resting.maxY, panel.isVisible,
                       abs(panel.frame.midX - band.lens) <= 0.5,
-                      panel.frame.height == hub.cardHeight + band.height else { throw fail }
+                      panel.frame.height == hub.cardHeight + band.height else {
+                    throw HubClient.Failure(message: "刘海窗口偏离顶边或摄像头。收起 \(resting) 展开 \(panel.frame) 目标内容高度 \(hub.cardHeight)")
+                }
                 hub.rimController.stop()
                 try snapshotView(content, name: "21-notch-window")
                 print("AgentHub macOS native HUD at display lip", resting, panel.frame)
             }
             hub.open(.settings)
             guard let visible = windows.preferences, visible.isVisible, panel.frame == resting,
-                  hub.preferencesVisible(), !hub.expanded, !hub.closingHUD else { throw fail }
+                  hub.preferencesVisible(), !hub.expanded, !hub.closingHUD else {
+                throw HubClient.Failure(message: "打开设置未收回主面板。预期 \(resting) 实际 \(panel.frame)")
+            }
             window = visible
             hub.hover(true)
             RunLoop.current.run(until: Date(timeIntervalSinceNow: hub.enterDelay + 0.08))
