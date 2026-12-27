@@ -18,7 +18,6 @@ struct DragSurface: NSViewRepresentable {
         var moved: () -> Void = {}
         private var start = NSPoint.zero
         private var origin = NSPoint.zero
-        private var dragged = false
         private var pressAction: (() -> Void)?
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -27,28 +26,19 @@ struct DragSurface: NSViewRepresentable {
             pressAction = clicked
             start = NSEvent.mouseLocation
             origin = window?.frame.origin ?? .zero
-            dragged = false
         }
         override func mouseDragged(with event: NSEvent) {
             let point = NSEvent.mouseLocation
-            let dx = point.x - start.x, dy = point.y - start.y
-            guard dragged || hypot(dx, dy) >= 5 else { return }
-            dragged = true
-            (window as? FloatingPanel)?.draggingHUD = true
-            var target = NSPoint(x: origin.x + dx, y: origin.y + dy)
-            if let win = window, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? win.screen {
-                let safe = screen.visibleFrame.insetBy(dx: 8, dy: 8)
-                target.x = max(safe.minX - win.frame.width * 0.4, min(safe.maxX - win.frame.width * 0.6, target.x))
-                target.y = max(safe.minY, min(safe.maxY - min(win.frame.height, 52), target.y))
-            }
-            window?.setFrameOrigin(target)
+            guard pressAction != nil, hypot(point.x - start.x, point.y - start.y) >= 5,
+                  let panel = window as? FloatingPanel else { return }
+            pressAction = nil
+            panel.beginDrag(start: start, origin: origin, moved: moved)
+            panel.trackDrag(to: point)
         }
         override func mouseUp(with event: NSEvent) {
             let action = pressAction
             pressAction = nil
-            (window as? FloatingPanel)?.draggingHUD = false
-            if dragged { moved() } else { action?() }
-            dragged = false
+            action?()
         }
     }
 }
@@ -96,10 +86,76 @@ struct DragSurface: NSViewRepresentable {
     }
 
 
-    var draggingHUD = false
+    // A session button can disappear during a refresh. Once the threshold
+    // is crossed the window owns the gesture, including its release callback.
+    private struct Drag {
+        let start, origin: NSPoint
+        let moved: () -> Void
+    }
+    private var drag: Drag?
+    private var releaseWatch: Task<Void, Never>?
+    var draggingHUD: Bool { drag != nil }
+    var onDragBegan: ((NSPoint) -> Void)?
+    var onDragCancelled: (() -> Void)?
+
+    func beginDrag(start: NSPoint, origin: NSPoint, moved: @escaping () -> Void) {
+        guard drag == nil else { return }
+        drag = Drag(start: start, origin: origin, moved: moved)
+        onDragBegan?(start)
+        // AppKit may divert mouseUp to a modal event loop or another app.
+        releaseWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 100_000_000) }
+                catch { return }
+                guard let self, self.draggingHUD, !Task.isCancelled else { return }
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    self.endDrag()
+                    return
+                }
+            }
+        }
+    }
+
+    func trackDrag(to point: NSPoint) {
+        guard let drag else { return }
+        var target = NSPoint(x: drag.origin.x + point.x - drag.start.x,
+                             y: drag.origin.y + point.y - drag.start.y)
+        if let display = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? screen {
+            let safe = display.visibleFrame.insetBy(dx: 8, dy: 8)
+            target.x = max(safe.minX - frame.width * 0.4, min(safe.maxX - frame.width * 0.6, target.x))
+            target.y = max(safe.minY, min(safe.maxY - min(frame.height, 52), target.y))
+        }
+        setFrameOrigin(target)
+    }
+
+    func endDrag(cancelled: Bool = false) {
+        guard let active = drag else { return }
+        drag = nil
+        releaseWatch?.cancel()
+        releaseWatch = nil
+        if cancelled {
+            setFrameOrigin(active.origin)
+            onDragCancelled?()
+        } else {
+            active.moved()
+        }
+    }
+
     var handleInteractionKey: ((NSEvent) -> Bool)?
     weak var listScroll: ListScrollProbe?
     override func sendEvent(_ event: NSEvent) {
+        if draggingHUD {
+            switch event.type {
+            case .leftMouseDragged: trackDrag(to: NSEvent.mouseLocation); return
+            case .leftMouseUp:
+                super.sendEvent(event)
+                endDrag()
+                return
+            case .keyDown where event.keyCode == 53: endDrag(cancelled: true); return
+            case .leftMouseDown: endDrag(cancelled: true)
+            default: break
+            }
+        }
         if event.type == .scrollWheel && listScroll?.handle(event) == true { return }
         if event.type == .leftMouseDown || event.type == .rightMouseDown { listScroll?.stopWheel() }
         if event.type == .keyDown && isKeyWindow && handleInteractionKey?(event) == true { return }
@@ -517,10 +573,21 @@ struct PanelPresentation: ViewModifier {
                  onSettled: @escaping () -> Void) {
         defer { hasEndpoint = true }
         var next = target
+        // Carry the compact contour into the reveal, including a partially
+        // grown rail. A second snapshot must not replace it mid-flight.
+        if animated, moving, revealed, hasEndpoint, target.card != nil,
+           let prior = layout, prior.notched == target.notched, prior.edgeForm == target.edgeForm {
+            let source = prior.card == nil ? (glide?.rect(at: now) ?? prior.bar) : prior.bar
+            next = HUDLayout(bar: source, card: target.card, notched: target.notched,
+                             edgeForm: target.edgeForm)
+        }
+        // At the end of a collapse, glide any pending strip change from
+        // the compact endpoint that the closing animation actually reached.
+        if !revealed, layout?.card != nil { cancelGlide() }
         if animated, hasEndpoint, let prior = layout,
            prior.notched == target.notched, prior.edgeForm == target.edgeForm,
-           (prior.card != nil) == revealed, (target.card != nil) == revealed {
-            let old = prior.card ?? prior.bar
+           (!revealed || prior.card != nil), (target.card != nil) == revealed {
+            let old = revealed ? (prior.card ?? prior.bar) : prior.bar
             let destination = target.card ?? target.bar
             if old != destination {
                 // Reserve both endpoints while the visible contour moves.
@@ -605,6 +672,7 @@ struct PanelPresentation: ViewModifier {
     private var noticePanel: FloatingPanel?
     private var presented: HubAlert?
     private var preferredScreen: NSScreen?
+    private var railGrip: CGFloat?
     private var freeCenter: NSPoint? = {
         let d = UserDefaults.standard
         guard d.object(forKey: "freeAnchorX") != nil, d.object(forKey: "freeAnchorY") != nil else { return nil }
@@ -700,6 +768,15 @@ struct PanelPresentation: ViewModifier {
         view.acceptsScreenPoint = { [weak self] point in self?.hitsHUD(point) ?? true }
         view.usePanelGeometry()
         panel.contentView = view
+        panel.onDragBegan = { [weak self] start in
+            guard let self else { return }
+            self.railGrip = self.motion.visibleLayout(at: ProcessInfo.processInfo.systemUptime)?.railGrip(at: start)
+        }
+        panel.onDragCancelled = { [weak self] in
+            guard let self else { return }
+            self.railGrip = nil
+            if !self.asleep { self.place() }
+        }
         hub.showPreferences = { [weak self] in self?.showSettings() }
         hub.preferencesVisible = { [weak self] in
             guard let window = self?.preferences else { return false }
@@ -756,10 +833,15 @@ struct PanelPresentation: ViewModifier {
         let rawX = panel.frame.minX + (anchor?.midX ?? panel.frame.width / 2)
         let rawY = panel.frame.maxY - (anchor?.midY ?? panel.frame.height / 2)
         motion.settle(hub.expanded)
-        let clamped = NSPoint(x: max(safe.minX, min(safe.maxX, rawX)),
-                              y: max(safe.minY, min(safe.maxY, rawY)))
-        freeCenter = clamped
         let next = EdgeDock.snap(cursor: mouse, in: screen.visibleFrame)
+        var clamped = NSPoint(x: max(safe.minX, min(safe.maxX, rawX)),
+                              y: max(safe.minY, min(safe.maxY, rawY)))
+        if next == .floating, let railGrip {
+            clamped = HUDLayout.detachedCenter(grip: railGrip, cursor: mouse, in: screen.visibleFrame,
+                                               strip: hub.strip, scale: max(1, screen.backingScaleFactor))
+        }
+        railGrip = nil
+        freeCenter = clamped
         if next == .floating {
             UserDefaults.standard.set(Double(clamped.x), forKey: "freeAnchorX")
             UserDefaults.standard.set(Double(clamped.y), forKey: "freeAnchorY")
@@ -869,6 +951,8 @@ struct PanelPresentation: ViewModifier {
         watchOutsideClicks()
         hub.panelAsleep = asleep
         if asleep {
+            panel.endDrag(cancelled: true)
+            companion?.endDrag(cancelled: true)
             motion.settle(hub.expanded)
             stripReturn?.cancel()
             stripReturn = nil

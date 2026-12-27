@@ -322,6 +322,22 @@ struct HUDLayout: Equatable {
         area.insetBy(dx: min(16, area.width * 0.1), dy: min(16, area.height * 0.1))
     }
 
+    // Ring order runs top-to-bottom on a rail and left-to-right in a row.
+    // Record the grab before dragging, while the old orientation is valid.
+    func railGrip(at point: CGPoint) -> CGFloat? {
+        guard card == nil, let form = edgeForm, form.isVertical else { return nil }
+        let body = form.bodyRect(in: bar)
+        return min(1, max(0, (body.maxY - point.y) / max(1, body.height)))
+    }
+
+    static func detachedCenter(grip: CGFloat, cursor: CGPoint, in area: CGRect,
+                               strip: StripMetrics, scale: CGFloat) -> CGPoint {
+        let width = strip.size(for: .freeFloat, limit: floatingArea(in: area).width).width
+        let center = CGPoint(x: cursor.x + (0.5 - grip) * width, y: cursor.y)
+        let fitted = docked(in: area, form: .freeFloat, center: center, strip: strip, card: nil, scale: scale)
+        return CGPoint(x: fitted.bar.midX, y: fitted.bar.midY)
+    }
+
     /// Free Floating non-edge anchor: clamps safely inside screen margins and positions
     /// expanded card symmetrically around the anchor center.
     static func freeFloating(in area: CGRect, center: CGPoint, size: CGSize,
@@ -586,6 +602,19 @@ enum DockChecks {
 
     static func run(_ hub: HubState, panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "顶部灵动岛或侧边吸附位置不正确。")
+        let probe = FloatingPanel(name: "Drag check")
+        let handle = DragSurface.Handle(frame: probe.frame)
+        probe.contentView = handle
+        var drops = 0
+        probe.beginDrag(start: .zero, origin: probe.frame.origin) { drops += 1 }
+        probe.contentView = nil
+        guard probe.draggingHUD, handle.window == nil else { throw fail }
+        probe.endDrag()
+        probe.endDrag()
+        guard !probe.draggingHUD, drops == 1 else { throw fail }
+        probe.beginDrag(start: .zero, origin: probe.frame.origin) { drops += 1 }
+        probe.endDrag(cancelled: true)
+        guard !probe.draggingHUD, drops == 1 else { throw fail }
         // Non-centered camera on an external screen with a negative desktop
         // origin, and a panel wide enough to be clamped to that screen.
         let edgeScreen = CGRect(x: -1000, y: 40, width: 1000, height: 800)
@@ -651,6 +680,26 @@ enum DockChecks {
                           safe.contains(layout.frame), closed.contains(point), layout.contains(point, expanded: false),
                           !closed.contains(CGPoint(x: bar.minX + 1, y: bar.minY + 1))
                     else { throw fail }
+                    if form.isVertical {
+                        let body = form.bodyRect(in: bar)
+                        for fraction: CGFloat in [0.15, 0.85] {
+                            let grab = CGPoint(x: bar.midX, y: body.maxY - body.height * fraction)
+                            guard let grip = closed.railGrip(at: grab), abs(grip - fraction) < 0.001,
+                                  layout.railGrip(at: grab) == nil else { throw fail }
+                            for x in [safe.minX + 44, safe.midX, safe.maxX - 44] {
+                                let cursor = CGPoint(x: x, y: safe.midY)
+                                let center = HUDLayout.detachedCenter(grip: grip, cursor: cursor, in: safe,
+                                                                     strip: metrics, scale: scale)
+                                let row = HUDLayout.docked(in: safe, form: .freeFloat, center: center,
+                                                           strip: metrics, card: nil, scale: scale)
+                                guard safe.contains(row.bar), row.contains(cursor),
+                                      abs(row.bar.midY - cursor.y) <= 0.5 else { throw fail }
+                                if x == safe.midX, abs(row.bar.minX + grip * row.bar.width - x) > 0.5 {
+                                    throw fail
+                                }
+                            }
+                        }
+                    }
                     switch form {
                     case .notch: guard bar.maxY == safe.maxY else { throw fail }
                     case .topFloat: guard bar.maxY == safe.maxY - 20 else { throw fail }

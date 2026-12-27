@@ -116,6 +116,9 @@ impl PetClock {
 pub(super) struct HoverExit(Option<Instant>);
 
 impl HoverExit {
+    pub fn pending(&self) -> bool {
+        self.0.is_some()
+    }
     #[cfg(test)]
     pub fn arm(&mut self, now: Instant, crossing: bool) -> u32 {
         let delay = if crossing { 680 } else { 340 };

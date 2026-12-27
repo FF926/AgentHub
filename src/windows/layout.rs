@@ -307,6 +307,13 @@ fn top_strip_stays_centred_at_fractional_dpi_across_notifications_and_popup_zoom
     }
 }
 
+#[derive(Clone, Copy)]
+struct HostAnchor {
+    center: i32,
+    up: bool,
+    free_top: Option<i32>,
+}
+
 // The island's size is independent of the open work panel. Unknown providers
 // stay accessible from Usage without occupying an empty numeric slot.
 impl App {
@@ -338,7 +345,7 @@ impl App {
             let left = clamp(slot.x, r.left, r.right-w);
             let top = slot.y-px(d,MAX_HEIGHT-CAPSULE_HEIGHT);
             let center = (slot.x-left)*96/d + slot.width/2;
-            let frame = self.compose(d, Some((center, true)), deck);
+            let frame = self.compose(d, Some(HostAnchor { center, up: true, free_top: None }), deck);
             return (frame,RECT{left,top,right:left+w,bottom:top+h});
         }
         // Use the other side of the anchor if a free-floating strip was
@@ -373,7 +380,13 @@ impl App {
         } else {
             deck / 2
         };
-        let mut frame = self.compose(d, Some((center, up)), deck);
+        // In the middle of a short display neither side of the drop point
+        // may fit a complete panel. Clamp the card, not the collapsed strip.
+        let free_top = (self.dock == Dock::Free).then(|| {
+            let local = clamp(self.position.y - y, 0, h);
+            clamp((local * 96 + d / 2) / d, 0, MAX_HEIGHT - H)
+        });
+        let mut frame = self.compose(d, Some(HostAnchor { center, up, free_top }), deck);
         let x = if matches!(self.dock, Dock::Top | Dock::Bottom) {
             center_strip(&mut frame, w);
             top_host_left(r, w)
@@ -394,7 +407,7 @@ impl App {
         self.compose(d, None, if self.dock == Dock::Taskbar { W } else { LIST_WIDTH })
     }
 
-    fn compose(&self, d: i32, anchor: Option<(i32, bool)>, deck: i32) -> Frame {
+    fn compose(&self, d: i32, anchor: Option<HostAnchor>, deck: i32) -> Frame {
         let side = matches!(self.dock, Dock::Right | Dock::Left);
         let open = self.expanded && !self.hidden;
         let data = filtered(&self.snapshot, 0);
@@ -473,15 +486,21 @@ impl App {
             } else {
                 card.map_or(extent, |(w, _)| w.max(extent))
             };
-            let (center, up) = anchor.unwrap_or((width / 2, false));
+            let HostAnchor { center, up, free_top } = anchor.unwrap_or(HostAnchor {
+                center: width / 2, up: false, free_top: None,
+            });
             let x = |w| if capsule && self.band.slot.is_none() { 0 } else { clamp(center - w / 2, 0, width - w) };
             // Explorer anchors the child at the start of the available
             // slot. Keep that exact origin when the popup takes its place.
             let start = if capsule && anchor.is_some() { x(capacity) } else { x(extent) };
             let height = if capsule { CAPSULE_HEIGHT } else { H };
-            let strip = Area(start, if up { MAX_HEIGHT - height } else { 0 }, extent, height);
+            let top = free_top.unwrap_or(if up { MAX_HEIGHT - height } else { 0 });
+            let strip = Area(start, top, extent, height);
             let gap = if capsule { height + GAP } else { 0 };
-            let panel = card.map(|(w, h)| Area(x(w), if up { MAX_HEIGHT - gap - h } else { gap }, w, h));
+            let panel = card.map(|(w, h)| {
+                let y = if up { top + height - h - gap } else { top + gap };
+                Area(x(w), clamp(y, 0, MAX_HEIGHT - h), w, h)
+            });
             (strip, panel, 0, 0)
         };
         // The backing bitmap only needs the painted extent. In particular a
@@ -1746,25 +1765,30 @@ impl App {
         f.card(Area(10, 10, 162, HEIGHT - 20), 12, RESOLVED | 0x0a0a0f, BORDER_1);
         f.text(Area(26, 16, 94, 30), "AgentHub", -15, WHITE);
         f.text(Area(132, 16, 32, 30), "设置", 12, MUTED);
-        let pages = [
-            ("通用", "gear", 0x636366),
-            ("外观与动效", "sliders", 0x0a84ff),
-            ("弹窗与聊天", "bubble", 0x5ac8fa),
-            ("通知与声音", "bell", 0x30d158),
-            ("桌面宠物", "pet", 0xff9f0a),
-            ("会话与问答接入", "pulse", 0xbf5af2),
-            ("快捷键与关于", "question", 0x5e5ce6),
+        // Keep the existing route IDs for sliders, previews and pet tools.
+        let titles = [
+            "通用", "外观与动效", "弹窗与聊天", "通知与声音",
+            "桌面宠物", "会话与问答接入", "快捷键与关于",
         ];
-        let tab = self.prefs.tab.min(pages.len() - 1);
-        for (i, (label, icon, tint)) in pages.into_iter().enumerate() {
+        let sidebar = [
+            (0, "gear", 0x636366),
+            (1, "sliders", 0x0a84ff),
+            (3, "bell", 0x30d158),
+            (4, "pet", 0xff9f0a),
+            (5, "pulse", 0xbf5af2),
+            (6, "question", 0x5e5ce6),
+        ];
+        let tab = self.prefs.tab.min(titles.len() - 1);
+        let selected = self.prefs.sidebar_tab();
+        for (i, (route, icon, tint)) in sidebar.into_iter().enumerate() {
             let y = 58 + i as i32 * 36;
             let a = Area(18, y, 146, 34);
-            let active = i == tab;
+            let active = route == selected;
             if active { f.fill(a, 8, preferences::SELECTION_BLUE); }
             f.fill(Area(26, y + 6, 22, 22), 6, tint | RESOLVED);
             f.glyph(Area(29, y + 9, 16, 16), icon, ON_COLOR);
-            f.text(Area(57, y, 103, 34), label, if active { -14 } else { 14 }, if active { ON_COLOR } else { WHITE });
-            f.hit(a, Cmd::Preference("section", i));
+            f.text(Area(57, y, 103, 34), titles[route], if active { -14 } else { 14 }, if active { ON_COLOR } else { WHITE });
+            f.hit(a, Cmd::Preference("section", route));
         }
         f.fill(Area(24, HEIGHT - 50, 134, 1), 0, BORDER_1);
         let (status, color) = if self.demo() { ("演示模式", AMBER) }
@@ -1777,9 +1801,23 @@ impl App {
         } else if tab == 4 && studio::more() {
             "动作与功耗"
         } else {
-            pages[tab].0
+            titles[tab]
         };
-        f.text(Area(190, 14, 265, 34), title, -19, WHITE);
+        let title_left = if tab == 2 {
+            let back = preferences::POPUP_BACK;
+            f.glyph(Area(back.0, back.1 + 8, 16, 16), "back", SKY);
+            f.center(Area(back.0 + 16, back.1, 36, back.3), "返回", -13, SKY);
+            f.hit(back, Cmd::Preference("section", selected));
+            back.0 + back.2 + 8
+        } else { 190 };
+        let title_right = if matches!(tab, 0 | 1) && self.prefs.color_editor.is_none() {
+            let open = preferences::OPEN_POPUP;
+            f.center(Area(open.0, open.1, open.2 - 16, open.3), titles[2], -13, SKY);
+            f.glyph(Area(open.0 + open.2 - 17, open.1 + 9, 14, 14), "right", SKY);
+            f.hit(open, Cmd::Preference("section", 2));
+            open.0 - 8
+        } else { preferences::RESET_SLIDERS.0 - 8 };
+        f.text(Area(title_left, 14, title_right - title_left, 34), title, -19, WHITE);
         if matches!(tab, 1 | 2) && self.prefs.color_editor.is_none() {
             let reset = preferences::RESET_SLIDERS;
             f.center(reset, "重置滑块", -13, SKY);

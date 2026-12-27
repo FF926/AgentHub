@@ -438,6 +438,20 @@ impl App {
                     let frame = self.layout(d);
                     let Area(x, y, w, h) = frame.strip;
                     let work = RECT { left: 0, top: 0, right: px(d, 640), bottom: px(d, 950) };
+                    if dock == Dock::Free && n == 3 {
+                        let saved = self.position;
+                        let short = RECT { bottom: px(d, 680), ..work };
+                        for offset in [80, 280, 410, 590] {
+                            self.position = POINT { x: px(d, 320), y: px(d, offset) };
+                            let (floating, host) = self.anchored_layout(d, short);
+                            let grip = floating.strip.scaled(d);
+                            if (host.top + grip.top - self.position.y).abs() > 1
+                                || (host.left + (grip.left + grip.right) / 2 - self.position.x).abs() > 1 {
+                                return smoke_failure();
+                            }
+                        }
+                        self.position = saved;
+                    }
                     let live = self.anchored_layout(d, work).0.strip;
                     if (w, h) != size || (live.2, live.3) != size || frame.panel.is_some() {
                         return smoke_failure();

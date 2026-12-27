@@ -82,6 +82,25 @@ fn free_anchor_path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(root).join("AgentHub").join("free-anchor-v1"))
 }
 
+/// The transparent host also reserves space for the expanded conversation.
+/// Only constrain the visible grip. Its local origin changes at each edge.
+pub(super) fn drag_origin(desired: POINT, grip: RECT, work: RECT, margin: i32) -> POINT {
+    let center = (grip.left + grip.right) / 2;
+    POINT {
+        x: clamp(desired.x, work.left + margin - center, work.right - margin - center),
+        y: clamp(desired.y, work.top - grip.top, work.bottom - grip.bottom),
+    }
+}
+
+/// Preserve the grab position along the row when rotating a rail to floating.
+pub(super) fn horizontal_drop(at: POINT, grab: i32, length: i32, width: i32, height: i32) -> POINT {
+    let span = length.max(1);
+    POINT {
+        x: at.x + width / 2 - (grab.clamp(0, span) * width + span / 2) / span,
+        y: at.y - height / 2,
+    }
+}
+
 /// Clamp a Free Floating anchor point strictly inside the monitor's safe work-area margins.
 pub(super) fn clamp_free_anchor(pt: POINT, wa: RECT, margin: i32) -> POINT {
     let mx = margin.max(0).min(((wa.right - wa.left) / 4).max(0));
@@ -553,6 +572,30 @@ mod tests {
         assert_eq!(fit(6,1100,96,&mut [(0,940)]),Some((940,MIN_WIDTH)));
         assert_eq!(fit(6,1100,144,&mut [(0,900)]),None);
         assert_eq!(fit(-1600,-150,144,&mut [(-1600,-1270),(-950,-150)]),Some((-1270,COMPACT)));
+    }
+
+    #[test]
+    fn drag_bounds_follow_the_grip_even_on_a_negative_monitor() {
+        for d in [96, 120, 144, 192] {
+            let work = RECT { left: -px(d, 1440), top: 0, right: 0, bottom: px(d, 900) };
+            let cursor = POINT { x: work.left + px(d, 80), y: px(d, 120) };
+            for grip in [Area(776, 92, 64, 329), Area(267, 562, 339, 62), Area(0, 260, 64, 64)] {
+                let grip = grip.scaled(d);
+                let center = (grip.left + grip.right) / 2;
+                let desired = POINT { x: cursor.x - center, y: cursor.y - grip.top };
+                let origin = drag_origin(desired, grip, work, px(d, 8));
+                assert_eq!((origin.x + center, origin.y + grip.top), (cursor.x, cursor.y));
+            }
+            let width = px(d, 339);
+            let height = px(d, 62);
+            for grab in [0, 164, 329] {
+                let anchor = horizontal_drop(cursor, px(d, grab), px(d, 329), width, height);
+                assert_eq!(anchor.y + height / 2, cursor.y);
+                let offset = cursor.x - (anchor.x - width / 2);
+                assert!((0..=width).contains(&offset));
+                assert!((offset - px(d, grab) * width / px(d, 329)).abs() <= 1);
+            }
+        }
     }
 
     #[test]

@@ -1199,6 +1199,13 @@ impl App {
             && deadline_left(row, wall_ms()) != Some(0)
     }
     unsafe fn refresh(&mut self) {
+        // A snapshot or quota expiry must not snap a captured drag back
+        // to its saved edge. Mouse-up refreshes with the latest snapshot.
+        if !self.hidden && self.press.as_ref().is_some_and(|p| {
+            p.drag && p.hwnd == self.hwnd && GetCapture() == self.hwnd
+        }) {
+            return;
+        }
         self.sync_band();
         self.watch_outside();
         self.paint_settings();
@@ -1775,7 +1782,10 @@ impl App {
                 self.reset_list();
                 self.page(Page::Tasks);
             }
-            Cmd::Open(key) | Cmd::SessionMeter(key) => {
+            Cmd::Open(key) => self.page(Page::Detail(key)),
+            Cmd::SessionMeter(key) => {
+                self.scope_list(None);
+                self.tab = 0;
                 self.page(Page::Detail(key));
             }
             Cmd::Jump(link) => {
@@ -2112,6 +2122,8 @@ impl App {
                         actionable(t) && t["status"] == "question" && j < choices(t).len()
                     })
                 {
+                    self.cancel_exit();
+                    self.pinned = true;
                     self.choice = Some(j);
                     self.choice_base = j / layout::GROUP * layout::GROUP;
                     SetFocus(self.hwnd);
@@ -2122,6 +2134,8 @@ impl App {
                     && resolve(&self.snapshot, &k)
                         .is_some_and(|t| actionable(t) && t["status"] == "question" && can_edit(t))
                 {
+                    self.cancel_exit();
+                    self.pinned = true;
                     self.choice = None;
                 }
             }
@@ -3804,13 +3818,6 @@ impl App {
                             && f.panel.is_some_and(|p| Area(p.0, p.1, p.2, 50).contains(lx, ly))
                             && matches!(c, Cmd::Toggle)
                     });
-                let drag_only = !pet && hit().is_none() && self.dock == Dock::Free && VIEW.with(|view| {
-                    let f = view.borrow();
-                    f.dpi > 0 && f.panel.is_some_and(|p| {
-                        Area(p.0, p.1, p.2, 50).contains(x * 96 / f.dpi, y * 96 / f.dpi)
-                    })
-                });
-                let _ = drag_only;
                 self.focused = None;
                 self.press = Some(Press {
                     point: cursor(),
@@ -3846,17 +3853,21 @@ impl App {
                     if p.draggable && (dist >= thresh || p.drag) {
                         p.drag = true;
                         let wa = work(at);
-                        let win_w = p.origin.right - p.origin.left;
-                        let margin = px(self.dpi, 8);
-                        let nx = clamp(
-                            p.origin.left + dx,
-                            wa.left - win_w / 2 + margin,
-                            wa.right - win_w / 2 - margin,
-                        );
-                        let ny = clamp(
-                            p.origin.top + dy,
-                            wa.top,
-                            (wa.bottom - px(self.dpi, layout::H)).max(wa.top),
+                        let grip = if pet {
+                            RECT {
+                                left: 0, top: 0,
+                                right: p.origin.right - p.origin.left,
+                                bottom: p.origin.bottom - p.origin.top,
+                            }
+                        } else {
+                            VIEW.with(|view| {
+                                let frame = view.borrow();
+                                frame.strip.scaled(frame.dpi)
+                            })
+                        };
+                        let POINT { x: nx, y: ny } = taskbar::drag_origin(
+                            POINT { x: p.origin.left + dx, y: p.origin.top + dy },
+                            grip, wa, px(self.dpi, 8),
                         );
                         SetWindowPos(
                             m.hwnd,
@@ -3912,28 +3923,36 @@ impl App {
                             y: pos.top,
                         };
                     } else {
-                        // Preserve the actual strip anchor clamped inside safe screen margins.
-                        let raw_anchor = VIEW.with(|view| {
+                        let old_side = matches!(self.dock, Dock::Left | Dock::Right);
+                        let sr = VIEW.with(|view| {
                             let f = view.borrow();
-                            let sr = f.strip.scaled(f.dpi);
-                            POINT {
-                                x: pos.left + (sr.left + sr.right) / 2,
-                                y: pos.top + sr.top,
-                            }
+                            f.strip.scaled(f.dpi)
                         });
-                        let margin = px(self.dpi, 16);
-                        self.position = taskbar::clamp_free_anchor(raw_anchor, r, margin);
-                        self.dock = if at.y <= r.top + 24 {
+                        let snap = px(self.dpi, 24);
+                        self.dock = if at.y <= r.top + snap {
                             Dock::Top
-                        } else if at.y >= r.bottom - 24 {
+                        } else if at.y >= r.bottom - snap {
                             Dock::Bottom
-                        } else if at.x <= r.left + 24 {
+                        } else if at.x <= r.left + snap {
                             Dock::Left
-                        } else if at.x >= r.right - 24 {
+                        } else if at.x >= r.right - snap {
                             Dock::Right
                         } else {
                             Dock::Free
                         };
+                        let raw_anchor = if old_side && self.dock == Dock::Free {
+                            let row = self.anchored_layout(self.dpi, r).0.strip.scaled(self.dpi);
+                            taskbar::horizontal_drop(
+                                at, p.point.y - p.origin.top - sr.top, sr.bottom - sr.top,
+                                row.right - row.left, row.bottom - row.top,
+                            )
+                        } else {
+                            POINT {
+                                x: pos.left + (sr.left + sr.right) / 2,
+                                y: pos.top + sr.top,
+                            }
+                        };
+                        self.position = taskbar::clamp_free_anchor(raw_anchor, r, px(self.dpi, 16));
                         taskbar::persist(self.dock, self.prefs.smoke);
                         if self.dock == Dock::Free {
                             taskbar::persist_free_anchor(self.position, self.prefs.smoke);
@@ -4290,6 +4309,16 @@ impl App {
                 if down && !self.outside_held {self.outside_at(cursor());}
                 self.outside_held=down;
                 self.track_reply_exit();
+                // A native child (transcript or editor) may be the last
+                // surface under the pointer. The parent gets no second LEAVE.
+                if self.can_auto_fold() && self.press.is_none() && !self.hidden
+                    && !self.hover_exit.pending() && !self.motion.panel.moving() {
+                    let pt = cursor();
+                    let dest = WindowFromPoint(pt);
+                    if dest != self.hwnd && IsChild(self.hwnd, dest) == 0 {
+                        self.pointer_left(pt, dest);
+                    }
+                }
             }
             WM_INPUT if m.hwnd == self.hwnd => {
                 self.outside_input(m);

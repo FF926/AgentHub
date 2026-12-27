@@ -90,6 +90,7 @@ pub(super) fn preview_glass(_value: u8) {
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
+    popup_parent: usize,
     pub values: [u8; sliders::DEFAULTS.len()],
     pub drag: Option<sliders::Drag>,
     pub color_editor: Option<usize>,
@@ -125,6 +126,8 @@ pub(super) const WIDTH: i32 = 664;
 pub(super) const HEIGHT: i32 = 562;
 pub(super) const MINIMIZE: Area = Area(570, 12, 38, 36);
 pub(super) const CLOSE: Area = Area(610, 12, 38, 36);
+pub(super) const OPEN_POPUP: Area = Area(348, 14, 104, 32);
+pub(super) const POPUP_BACK: Area = Area(190, 14, 64, 32);
 pub(super) const RESET_SLIDERS: Area = Area(464, 14, 92, 32);
 
 fn scale(dpi: i32, screen: RECT) -> i32 {
@@ -143,6 +146,8 @@ fn caption(dpi: i32, p: POINT) -> bool {
         && !inside(MINIMIZE)
         && !inside(CLOSE)
         && !inside(RESET_SLIDERS)
+        // A navigation link occupies the title bar only on its own page.
+        && !CONTENT.with(|v| v.try_borrow().is_ok_and(|frame| frame.at(p.x, p.y).is_some()))
 }
 
 unsafe fn pet_timer(hwnd: HWND) {
@@ -249,6 +254,18 @@ unsafe extern "system" fn settings_proc(
 }
 
 impl Preferences {
+    pub(super) fn sidebar_tab(&self) -> usize {
+        if self.tab == 2 { self.popup_parent } else { self.tab }
+    }
+
+    fn select_section(&mut self, tab: usize) {
+        if tab == 2 && matches!(self.tab, 0 | 1) {
+            self.popup_parent = self.tab;
+        }
+        self.tab = tab;
+        self.color_editor = None;
+    }
+
     pub(super) fn preview_state(&self) -> attention::AgentState {
         self.silk_state
     }
@@ -275,6 +292,7 @@ impl Preferences {
         Self {
             hwnd: null_mut(),
             tab: 0,
+            popup_parent: 0,
             values,
             smoke,
             silk_state: attention::AgentState::Running,
@@ -577,7 +595,15 @@ impl App {
             return true;
         }
         if m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE as usize {
+            if m.lParam & (1 << 30) != 0 {
+                return true;
+            }
             if self.prefs.color_editor.take().is_some() {
+                self.paint_settings();
+                return true;
+            }
+            if self.prefs.tab == 2 {
+                self.prefs.select_section(self.prefs.sidebar_tab());
                 self.paint_settings();
                 return true;
             }
@@ -677,8 +703,7 @@ impl App {
             }
             Cmd::Preference("section", i) => {
                 close_pets(m.hwnd);
-                self.prefs.tab = i;
-                self.prefs.color_editor = None;
+                self.prefs.select_section(i);
                 if i == 4 && !self.prefs.smoke {
                     studio::open();
                 }
@@ -808,6 +833,21 @@ mod theme_tests {
     }
 
     #[test]
+    fn popup_settings_preserve_the_invoking_section_and_slider_values() {
+        let mut prefs = Preferences::new(true);
+        let values = prefs.values;
+        for parent in [1, 0] {
+            prefs.select_section(parent);
+            prefs.select_section(2);
+            assert_eq!(prefs.tab, 2);
+            assert_eq!(prefs.sidebar_tab(), parent);
+            prefs.select_section(prefs.sidebar_tab());
+            assert_eq!(prefs.tab, parent);
+            assert_eq!(prefs.values, values);
+        }
+    }
+
+    #[test]
     fn the_title_drags_except_for_its_controls_at_each_scale() {
         for dpi in [72, 96, 120, 144, 192, 240] {
             let point = |x, y| POINT {
@@ -819,6 +859,16 @@ mod theme_tests {
             assert!(!caption(dpi, point(90, 62)));
             for button in [MINIMIZE, CLOSE, RESET_SLIDERS] {
                 assert!(!caption(dpi, point(button.0 + 10, button.1 + 10)));
+            }
+            for (button, route) in [(OPEN_POPUP, 2), (POPUP_BACK, 1)] {
+                let mut frame = Frame::with_size(dpi, WIDTH, HEIGHT, Area::default(), None);
+                frame.hit(button, Cmd::Preference("section", route));
+                let saved = CONTENT.replace(frame);
+                let center = point(button.0 + button.2 / 2, button.1 + button.3 / 2);
+                assert!(!caption(dpi, center));
+                assert!(caption(dpi, point(458, 30)));
+                CONTENT.replace(saved);
+                assert!(caption(dpi, center));
             }
         }
     }

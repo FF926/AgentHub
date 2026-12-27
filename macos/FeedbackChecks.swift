@@ -385,6 +385,18 @@ enum FeedbackChecks {
         guard panel.glide?.from == live.bar, passes == [.expand, .collapse] else { throw fail }
         panel.present(shortBar, animated: false, at: 1.06, onResize: record) {}
         guard panel.glide == nil, panel.layout == shortBar else { throw fail }
+        panel.present(longBar, animated: true, at: 2) {}
+        guard let opening = panel.visibleLayout(at: 2.05), opening.bar != longBar.bar else { throw fail }
+        let expandedRail = HUDLayout(bar: longBar.bar, card: tall, edgeForm: .left)
+        panel.update(expanded: true, animated: true, sideDocked: true) {}
+        panel.present(expandedRail, animated: true, at: 2.05) {}
+        guard panel.glide == nil, panel.layout?.bar == opening.bar,
+              panel.layout?.card == tall else { throw fail }
+        panel.present(expandedRail, animated: true, at: 2.10) {}
+        guard panel.layout?.bar == opening.bar else { throw fail }
+        panel.settle(true)
+        panel.present(expandedRail, animated: true, at: 2.60) {}
+        guard panel.layout == expandedRail else { throw fail }
     }
 
     private static func scrollChecks() throws {
