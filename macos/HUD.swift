@@ -642,6 +642,22 @@ private struct SessionHeader: View {
     }
 }
 
+/// Same five strokes as the Windows pulse glyph. An inactive panel can
+/// recolor template symbols, so draw the strokes in the actual status ink.
+private struct ActiveWave: View {
+    private let heights: [CGFloat] = [4.33, 9.67, 13.67, 7.0, 4.33]
+    var body: some View {
+        HStack(spacing: 1.33) {
+            ForEach(0..<5, id: \.self) { i in
+                Capsule().fill(Color.actionBlue)
+                    .frame(width: 1.67, height: heights[i])
+            }
+        }
+        .frame(width: 20, height: 16)
+        .accessibilityElement(children: .ignore).accessibilityLabel("任务正在执行")
+    }
+}
+
 struct SessionStatus: View {
     let item: Session
     let state: AgentVisualState
@@ -650,8 +666,7 @@ struct SessionStatus: View {
         let title = state == .unread ? "未读回复" : item.statusTitle
         HStack(spacing: 5) {
             if state == .running && title == state.palette.label {
-                Image(systemName: "waveform").font(.system(size: 12, weight: .semibold))
-                    .frame(width: 18).accessibilityLabel("任务正在执行")
+                ActiveWave()
             } else {
                 Circle().fill(accent).frame(width: 6, height: 6)
                 Text(title).font(.system(size: 11, weight: .semibold))
@@ -912,7 +927,9 @@ private struct SessionList: View {
 // the unused scroller of the editable text view beneath this background.
 @MainActor
 private struct EditorScroller: NSViewRepresentable {
+    var compact = false
     final class Probe: NSView {
+        var compact = false
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
@@ -940,11 +957,19 @@ private struct EditorScroller: NSViewRepresentable {
                 return nil
             }
             guard let scroll = editor(in: host) else { return }
+            // Legacy "Always show scroll bars" reserves a gray track even
+            // on a one-line reply. Only remove its knob and track. The
+            // clip view still scrolls for gestures and caret movement.
+            if compact && scroll.hasVerticalScroller { scroll.hasVerticalScroller = false }
             if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
             if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
         }
     }
-    func makeNSView(context: Context) -> Probe { Probe(frame: .zero) }
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe(frame: .zero)
+        probe.compact = compact
+        return probe
+    }
     func updateNSView(_ probe: Probe, context: Context) {}
 }
 
@@ -995,14 +1020,18 @@ private struct ReplyEditor: View {
                         }
                         .onDisappear { if focused { hub.replyFocus = nil } }
                         .font(.system(size: 14)).scrollContentBackground(.hidden)
-                        .background(EditorScroller())
+                        .scrollIndicators(.hidden)
+                        .background(EditorScroller(compact: true))
+                        .overlay(alignment: .topLeading) {
+                            if text.isEmpty {
+                                Text(placeholder).font(.system(size: 14)).foregroundColor(.dim)
+                                    .lineLimit(1).padding(.horizontal, 5).padding(.top, 1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
                         .accessibilityLabel(Text(placeholder))
                         .simultaneousGesture(TapGesture().onEnded { focusEditor() })
-                    if text.isEmpty {
-                        Text(placeholder).font(.system(size: 14)).foregroundColor(.dim)
-                            .lineLimit(1).padding(.horizontal, 5).padding(.top, 1)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                    }
                 }
                 .padding(.vertical, 6)
             Button { perform() } label: {
@@ -1621,7 +1650,7 @@ private struct Detail: View {
                     if row.canOpenOriginal && !hub.snapshot.demo {
                         Button("回到原会话作答") { hub.openOriginal(row) }
                             .keyboardShortcut("o", modifiers: .command)
-                            .modifier(HubPrimary())
+                            .buttonStyle(Chip(fg: .white, bg: .actionBlue))
                     }
                     if row.nativeQuestion != nil && (showEarlierTurns || row.history?.isEmpty == false) {
                         Button(showEarlierTurns ? "返回当前请求" : "历史记录") { showEarlierTurns.toggle() }
@@ -2454,8 +2483,7 @@ struct StripControls: View {
         return HStack(spacing: 12) {
             HStack(spacing: 6) {
                 if previewState == .running {
-                    Image(systemName: "waveform").foregroundColor(.actionBlue)
-                        .accessibilityLabel("任务正在执行")
+                    ActiveWave()
                 } else {
                     Circle().fill(previewState.palette.color).frame(width: 8, height: 8)
                     Text(previewState.palette.label).font(.system(size: 12, weight: .medium))
