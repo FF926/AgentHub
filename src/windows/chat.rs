@@ -3,6 +3,19 @@
 //! by interpreting user/model output as RTF, HTML or commands.
 use super::*;
 mod tables;
+mod reader;
+pub(super) enum TranscriptAction {
+    Copy(String),
+    Expand(Vec<Vec<String>>),
+}
+
+pub(super) fn reader_owns(hwnd: HWND) -> bool {
+    reader::owns(hwnd)
+}
+
+pub(super) unsafe fn open_table(parent: HWND, rows: Vec<Vec<String>>) -> bool {
+    reader::open(parent, rows, false)
+}
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -159,6 +172,7 @@ impl Mark {
 
 #[derive(Clone, Copy)]
 struct Span {
+    slot: usize,
     start: i32,
     end: i32, // Exclusive. A CR and a dedicated footer follow each RichEdit body.
     breaks: usize,
@@ -262,7 +276,8 @@ fn project(
                 }
             }
         }
-        let row=&rows[i.max(skip)];
+        let slot = i.max(skip);
+        let row=&rows[slot];
         if skip>i { skip+=1; }
         let mine = match s(row, "role") {
             "user" => true,
@@ -329,6 +344,7 @@ fn project(
             tables::reflow(md, width, &mut text, base, &mut marks, first, &mut tabs);
         }
         spans.push(Span {
+            slot,
             start,
             end: text.len() as i32,
             breaks: text[base..].iter().filter(|&&unit| unit == 13).count(),
@@ -373,7 +389,8 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
 thread_local! {
     static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
     static DECOR:RefCell<Option<Decoration>>=const {RefCell::new(None)};
-    static LAST_HOVER:Cell<Option<(i32,bool)>>=const {Cell::new(None)};
+    static LAST_HOVER:Cell<Option<Hover>>=const {Cell::new(None)};
+    static SMOKE_MOUSE:Cell<Option<POINT>>=const {Cell::new(None)};
     static CHAT_BUF:RefCell<Option<draw::ChatBackbuf>>=const {RefCell::new(None)};
 }
 
@@ -383,6 +400,7 @@ struct Decoration {
     dpi: i32,
     avatar: Avatar,
     rules: Vec<(i32, bool)>,
+    tables: Vec<tables::Tabs>,
 }
 
 unsafe fn process_rect(hwnd: HWND, item: &Span, dpi: i32) -> RECT {
@@ -395,30 +413,58 @@ fn inside(rect: RECT, pt: POINT) -> bool {
     pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
 }
 
-/// Compute which message row (if any) and whether the work disclosure is under `mouse`,
-/// so `WM_MOUSEMOVE` never invalidates the RichEdit when hover state hasn't changed.
-unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<(i32, bool)> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Hover {
+    Fold(usize),
+    Message(usize, bool),
+    Table(usize, u8), // 0 = table, 1 = copy, 2 = expand
+}
+
+unsafe fn table_buttons(hwnd: HWND, tab: &tables::Tabs, right: i32, dpi: i32) -> [RECT; 2] {
+    let top = char_point(hwnd, tab.start).y + px(dpi, 2);
+    let edge = px(dpi, 25);
+    let rect = |x| RECT {left: x, top, right: x + edge, bottom: top + edge};
+    [rect(right - px(dpi, 61)), rect(right - px(dpi, 33))]
+}
+
+fn message_button(right: i32, bottom: i32, mine: bool, d: i32, pad: i32) -> RECT {
+    let left = if mine {right - pad - px(d, 22)} else {pad - px(d, 2)};
+    RECT {left, right: left + px(d, 22), top: bottom, bottom: bottom + px(d, FOOTER_DIP)}
+}
+
+// Recompute hit regions from native scroll positions on click. A stale
+// paint, an offscreen row or a changed owner can never select old text.
+unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<Hover> {
     DECOR.with(|v| {
         let Ok(state) = v.try_borrow() else { return None };
-        let Some(Decoration {spans, dpi, ..}) = state.as_ref() else { return None };
+        let Some(Decoration {spans, dpi, avatar, tables, ..}) = state.as_ref() else { return None };
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         if mouse.x < 0 || mouse.x >= client.right || mouse.y < 0 || mouse.y >= client.bottom {
             return None;
+        }
+        let pad = px(*dpi, avatar.inset());
+        for (i, tab) in tables.iter().enumerate() {
+            let [copy, expand] = table_buttons(hwnd, tab, client.right, *dpi);
+            if mouse.y < copy.top - px(*dpi, 2) {break}
+            if mouse.x >= pad && mouse.y < char_point(hwnd, tab.end + 1).y {
+                return Some(Hover::Table(i, if inside(copy, mouse) {1} else if inside(expand, mouse) {2} else {0}));
+            }
         }
         for (i, item) in spans.iter().enumerate() {
             let start = item.body_start();
             if item.end <= start { continue }
             let a = char_point(hwnd, start);
             if item.fold.is_some() && inside(process_rect(hwnd, item, *dpi), mouse) {
-                return Some((i as i32, true));
+                return Some(Hover::Fold(i));
             }
             if a.y >= client.bottom { break }
             let bottom = char_point(hwnd, item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
             if footer <= 0 || bottom <= a.y { continue }
             if mouse.y >= a.y && mouse.y < footer {
-                return Some((i as i32, false));
+                let button = message_button(client.right, bottom, item.mine, *dpi, pad);
+                return Some(Hover::Message(i, !item.process && inside(button, mouse)));
             }
         }
         None
@@ -507,6 +553,14 @@ unsafe fn fit_bubble(hwnd: HWND, item: &Span, dpi: i32, rect: &mut RECT) {
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
     if msg==WM_ERASEBKGND {
         return 1;
+    }
+    if msg == WM_SETCURSOR {
+        let mut pt = cursor();
+        ScreenToClient(hwnd, &mut pt);
+        if matches!(hover_key(hwnd, pt), Some(Hover::Fold(_) | Hover::Table(_,1|2) | Hover::Message(_,true))) {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            return 1;
+        }
     }
     if msg==WM_TIMER && w==CHAT_TIMER {
         if GLIDE.with(|v|v.borrow().as_ref().is_none_or(|g|g.remaining()==0)){
@@ -616,14 +670,14 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     ScreenToClient(hwnd, &mut mouse);
     let dc = w as HDC;
     if !dc.is_null() {
-        decorate(hwnd, dc, mouse);
+        decorate(hwnd, dc, SMOKE_MOUSE.get().unwrap_or(mouse));
     }
     result
 }
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some(Decoration {spans, agent, dpi, avatar, rules}) = state.as_ref() else {return};
+        let Some(Decoration {spans, agent, dpi, avatar, rules, tables}) = state.as_ref() else {return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
@@ -637,6 +691,12 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             FillRect(dc, &RECT {left: pad, right: client.right - px(*dpi, 8),
                 top: y, bottom: y + px(*dpi, 1).max(1)}, brush);
         }
+        if let Some(Hover::Table(index, active)) = hover_key(hwnd, mouse) {
+            let [copy, expand] = table_buttons(hwnd, &tables[index], client.right, *dpi);
+            draw::chat_button(dc, copy, *dpi, "copy", active == 1);
+            draw::chat_button(dc, expand, *dpi, "expand", active == 2);
+        }
+        let latest_answer = spans.iter().rposition(|item| !item.mine && !item.process);
         for (i,item) in spans.iter().enumerate(){
             let start = item.body_start();
             if item.end <= start {continue}
@@ -665,11 +725,13 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                 draw::message_surface(dc, bubble, *dpi, client.bottom);
             }
             let hover = mouse.x >= 0 && mouse.x < client.right && mouse.y >= a.y && mouse.y < footer;
-            if hover && !item.process {
+            if !item.process && (hover || latest_answer == Some(i)) {
+                let button = message_button(client.right, bottom, item.mine, *dpi, pad);
+                draw::chat_button(dc, button, *dpi, "copy", inside(button, mouse));
                 let line = local_stamp(item.epoch);
                 if !line.is_empty() {
-                    let mut r = RECT {left: if item.mine {0} else {pad},
-                        right: if item.mine {bubble.right - px(*dpi, 5)} else {client.right},
+                    let mut r = RECT {left: if item.mine {0} else {button.right + px(*dpi, 3)},
+                        right: if item.mine {button.left - px(*dpi, 3)} else {client.right},
                         top: bottom, bottom: footer};
                     let small=draw::font(*dpi,11);
                     let old=SelectObject(dc,small);
@@ -856,6 +918,31 @@ impl Chat {
         self.last_top = self.first();
         invalidate(self.hwnd);
     }
+    pub(super) unsafe fn action(&self, rows: &[Value], point: POINT) -> Option<TranscriptAction> {
+        if !self.rich {return None}
+        let hit = hover_key(self.hwnd, point)?;
+        let (item, table, expand) = match hit {
+            Hover::Message(index, true) => (self.spans.get(index)?, None, false),
+            Hover::Table(index, button @ (1 | 2)) => {
+                let (at, ordinal) = DECOR.with(|v| {
+                    let state = v.try_borrow().ok()?;
+                    let tab = state.as_ref()?.tables.get(index)?;
+                    Some((tab.start, tab.ordinal))
+                })?;
+                (self.spans.iter().find(|s| s.body <= at && s.end > at)?, Some(ordinal), button == 2)
+            }
+            _ => return None,
+        };
+        let row = rows.get(item.slot).filter(|r| fingerprint(r) == item.key)?;
+        if let Some(index) = table {
+            let values = tables::fields(&row["md"], index)?;
+            Some(if expand {TranscriptAction::Expand(values)}
+                else {TranscriptAction::Copy(tables::tsv(&values))})
+        } else {
+            Some(TranscriptAction::Copy(s(row, "text").into()))
+        }
+    }
+
     pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
         stop_glide(self.hwnd);
         let pt=POINT{x:l as i16 as i32,y:(l>>16) as i16 as i32};
@@ -897,6 +984,38 @@ impl Chat {
         let mut client = RECT::default();
         GetClientRect(self.hwnd, &mut client);
         inside(client, point) && self.toggle_process((point.x | (point.y << 16)) as LPARAM)
+    }
+
+    pub(super) unsafe fn smoke_table(&self, rows: &[Value], capture: impl FnOnce() -> bool) -> bool {
+        let mut client = RECT::default();
+        GetClientRect(self.hwnd, &mut client);
+        let Some([copy, expand]) = DECOR.with(|v| {
+            let state = v.borrow();
+            let decoration = state.as_ref()?;
+            Some(table_buttons(self.hwnd, decoration.tables.last()?, client.right, decoration.dpi))
+        }) else {return false};
+        let center = |r:RECT| POINT{x:(r.left+r.right)/2, y:(r.top+r.bottom)/2};
+        let Some(TranscriptAction::Copy(tsv)) = self.action(rows, center(copy)) else {return false};
+        let Some(TranscriptAction::Expand(values)) = self.action(rows, center(expand)) else {return false};
+        let Some(answer) = self.spans.iter().rfind(|item| !item.mine && !item.process) else {return false};
+        let bottom = char_point(self.hwnd, answer.end + 1).y;
+        let button = message_button(client.right, bottom, false, self.bounds.2, px(self.bounds.2, Avatar::Agent.inset()));
+        if !matches!(self.action(rows, center(button)), Some(TranscriptAction::Copy(raw))
+            if raw == s(&rows[answer.slot], "text") && raw.contains("**1.9")) {
+            return false;
+        }
+        let mut newer = rows.to_vec();
+        newer[answer.slot]["text"] = json!("新回复");
+        if [copy, expand, button].iter().any(|r| self.action(&newer, center(*r)).is_some()) {
+            return false;
+        }
+        if !tsv.starts_with("区域\t新增面积\t状态\n西岸\t0.7 km²\t已核实") || tsv != tables::tsv(&values) {
+            return false;
+        }
+        SMOKE_MOUSE.set(Some(center(expand)));
+        let ok = capture();
+        SMOKE_MOUSE.set(None);
+        ok && reader::open(GetParent(self.hwnd), values, true)
     }
 
     pub(super) unsafe fn show(
@@ -974,10 +1093,11 @@ impl Chat {
             self.select(0, -1);
             self.paragraphs(&[], 0);
             for tab in &tabs {
-                self.select(tab.start, tab.end);
+                if tab.stacked {continue}
+                self.select(tab.body, tab.end);
                 self.paragraphs(&tab.stops, 90);
                 let mut header = true;
-                for at in tab.start..tab.end {
+                for at in tab.body..tab.end {
                     if content[at as usize] == 13 {
                         rules.push((at + 1, header));
                         header = false;
@@ -1034,6 +1154,10 @@ impl Chat {
                     }
                 }
             }
+            // Restore a dedicated toolbar line after compacting blank paragraphs.
+            for tab in &tabs {
+                if tab.start < tab.body { self.spacer(tab.start, tab.body, 27) }
+            }
             for mark in marks {
                 self.select(mark.start, mark.end);
                 let fmt = mark.format();
@@ -1049,7 +1173,7 @@ impl Chat {
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
         DECOR.with(|v|*v.borrow_mut()=Some(Decoration { spans: spans.clone(),
-            agent: agent.to_owned(), dpi, avatar, rules }));
+            agent: agent.to_owned(), dpi, avatar, rules, tables: tabs }));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -1164,6 +1288,40 @@ mod tests {
     }
 
     #[test]
+    fn native_table_toolbar_has_its_own_line_when_stacked() {
+        let src = "简述\n\n|片区|备注|\n|---|---|\n|北岸|复核<br>完成|\n\n|姓名|数目|\n|---|---|\n|A|2|";
+        let rows = [json!({"role":"assistant","text":src,"md":agenthub::markdown(src)})];
+        unsafe {
+            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
+                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!host.is_null());
+            let mut chat = Chat::create(host);
+            let font = draw::font(96, 14);
+            for dpi in [96,120,144,192] {
+                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0));
+                DECOR.with(|state| {
+                    let state = state.borrow();
+                    let tables = &state.as_ref().unwrap().tables;
+                    assert_eq!(tables.len(), 2);
+                    assert!(tables[0].stacked && !tables[1].stacked);
+                    for (i, table) in tables.iter().enumerate() {
+                        let [copy, expand] = table_buttons(chat.hwnd, table, px(dpi, 380), dpi);
+                        if table.stacked {
+                            assert!(char_point(chat.hwnd, table.body).y + 1 >= copy.bottom);
+                        }
+                        let point = POINT{x:expand.left + 2, y:expand.top + 2};
+                        let Some(TranscriptAction::Expand(fields)) = chat.action(&rows, point) else {panic!()};
+                        assert_eq!(fields[0][0], ["片区", "姓名"][i]);
+                    }
+                });
+            }
+            chat.hide();
+            DestroyWindow(host);
+            DeleteObject(font);
+        }
+    }
+
+    #[test]
     fn anchors_follow_utf16_and_prepended_messages() {
         assert_eq!(size_of::<CharFormat>(), 116);
         assert_eq!(size_of::<ParaFormat>(), 188);
@@ -1255,6 +1413,17 @@ mod tests {
     }
 
     #[test]
+    fn table_actions_preserve_empty_cells_emoji_and_embedded_newlines() {
+        let src = "|片区|备注|\n|---|---|\n|🌙||\n|A\\|B|含\"引号\"<br>第二行|";
+        let md = agenthub::markdown(src);
+        let values = tables::fields(&md, 0).unwrap();
+        assert_eq!(tables::tsv(&values), "片区\t备注\n🌙\t\nA|B\t\"含\"\"引号\"\"\n第二行\"");
+        assert!(tables::fields(&md, 1).is_none());
+        let bad = json!({"text":"🌏", "tables":[[[[0,1]]]]});
+        assert!(tables::fields(&bad, 0).is_none());
+    }
+
+    #[test]
     fn tables_follow_the_viewport_and_keep_the_original_source() {
         let src = "|地区|面积|状态|\n|---|---|---|\n|北岸|1.2 km²|**已核实**|\n|🌏||待复核|\n\n**结尾**";
         let rows = [json!({"role":"assistant","text":src,"md":agenthub::markdown(src)})];
@@ -1265,7 +1434,7 @@ mod tests {
         assert!(body.contains("地区\t面积\t状态\r北岸\t1.2 km²\t已核实"));
         assert!(body.contains("🌏\t—\t待复核"));
         let (v, _, marks, tabs) = transcript(&rows, "Codex", true, false, 120);
-        assert!(tabs.is_empty());
+        assert!(tabs[0].stacked);
         let body = String::from_utf16(&v).unwrap();
         assert!(body.contains("状态\u{2002}待复核"));
         for value in ["结尾", "已核实"] {
@@ -1283,7 +1452,7 @@ mod tests {
         let src = format!("|名称|说明|\n|---|---|\n|A\\|B|{long}<br>第二行|");
         let rows = [json!({"role":"assistant","text":src,"md":agenthub::markdown(&src)})];
         let (v, _, _, tabs) = transcript(&rows, "Codex", true, false, 424);
-        assert!(tabs.is_empty());
+        assert!(tabs[0].stacked);
         let body = String::from_utf16(&v).unwrap();
         assert!(body.contains("名称\u{2002}A|B"));
         let expected = format!("说明\u{2002}{long}\r第二行");

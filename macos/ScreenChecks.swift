@@ -143,26 +143,39 @@ enum ScreenChecks {
             try capture(Bar(hub: task, vertical: false), size: CGSize(width: compact.width, height: compact.height),
                         in: panel, name: "25-camera-active")
         }
-        guard let completed = demo.snapshot.sessions.first(where: { $0.status == "done" }) else {
-            throw HubClient.Failure(message: "缺少已完成的演示会话，无法检查刘海详情。")
-        }
         let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
-                                       ("17-notch-approval", .interaction(approval.key)), ("28-notch-detail", .detail(completed.key))]
+                                       ("17-notch-approval", .interaction(approval.key))]
         for (name, page) in pages {
             demo.open(page)
-            let size = demo.preferredPanelSize
-            demo.panelWidth = size.width
-            demo.cardHeight = size.height
-            let layout = band.layout(in: screen, card: size, scale: 2)
-            let motion = PanelMotion(expanded: true)
-            motion.present(layout, animated: false, at: ProcessInfo.processInfo.systemUptime) {}
-            demo.rimController.stop()
-            if name.hasSuffix("-rim") {
-                demo.rimController.trigger(.expand, startProgress: 0.50, fixedFrame: true)
-            }
-            let camera = CGRect(x: band.lens - layout.frame.minX - band.gap / 2, y: 0, width: band.gap, height: band.height)
-            try capture(HUD(hub: demo, motion: motion), size: layout.frame.size, in: panel, name: name, camera: camera)
+            try joinedCard(demo, on: screen, band: band, in: panel, name: name)
         }
+    }
+
+    static func joinedDetail(_ hub: HubState, in panel: FloatingPanel, storage: UserDefaults) throws {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let band = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+                           meters: hub.strip.notchWidths)
+        let previous = hub.topBand
+        hub.topBand = band
+        defer { hub.topBand = previous }
+        try joinedCard(hub, on: screen, band: band, in: panel, name: "28-notch-detail", storage: storage)
+    }
+
+    private static func joinedCard(_ demo: HubState, on screen: CGRect, band: TopBand,
+                                   in panel: FloatingPanel, name: String, storage: UserDefaults = .standard) throws {
+        let size = demo.preferredPanelSize
+        demo.panelWidth = size.width
+        demo.cardHeight = size.height
+        let layout = band.layout(in: screen, card: size, scale: 2)
+        let motion = PanelMotion(expanded: true)
+        motion.present(layout, animated: false, at: ProcessInfo.processInfo.systemUptime) {}
+        demo.rimController.stop()
+        if name.hasSuffix("-rim") {
+            demo.rimController.trigger(.expand, startProgress: 0.50, fixedFrame: true)
+        }
+        let camera = CGRect(x: band.lens - layout.frame.minX - band.gap / 2, y: 0, width: band.gap, height: band.height)
+        try capture(HUD(hub: demo, motion: motion).defaultAppStorage(storage),
+                    size: layout.frame.size, in: panel, name: name, camera: camera)
     }
 
     private static func checkSettings(_ snapshot: Snapshot) throws {

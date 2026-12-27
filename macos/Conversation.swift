@@ -175,9 +175,10 @@ private struct WorkHeading: Equatable {
             if summaries.contains(i) {
                 symbol("terminal", in: NSRect(x: origin.x, y: rect.minY, width: 17, height: 17), tint: hintColor)
             }
-            // Use the gap between turns. No reflow or scroll jump on hover.
-            guard !steps.contains(i), let p = pointer, p.y >= frame.minY,
-                  p.y < frame.maxY + MessageSpacing.footer else { continue }
+            // Keep the latest answer's actions discoverable. Older messages
+            // reuse the same reserved space on hover, without reflow.
+            let hovered = pointer.map { $0.y >= frame.minY && $0.y < frame.maxY + MessageSpacing.footer } ?? false
+            guard !steps.contains(i), hovered || (!mine && i == messages.count - 1) else { continue }
             let buttonRect = NSRect(x: mine ? frame.maxX - 24 : origin.x - 3, y: frame.maxY - 2,
                                     width: 23, height: MessageSpacing.footer)
             button(.copyMessage(i), icon: "doc.on.doc", in: buttonRect)

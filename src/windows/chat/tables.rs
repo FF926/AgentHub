@@ -10,8 +10,32 @@ pub(super) const HEADER: u32 = 1024;
 
 pub(super) struct Tabs {
     pub start: i32,
+    pub body: i32,
     pub end: i32,
     pub stops: Vec<i32>,
+    pub stacked: bool,
+    pub ordinal: usize,
+}
+
+// Read the original cell offsets, never the display's em dashes, line breaks,
+// repeated headings or padding. One Markdown reply may contain several tables.
+pub(super) fn fields(md: &Value, ordinal: usize) -> Option<Vec<Vec<String>>> {
+    let table: Table = serde::Deserialize::deserialize(md.get("tables")?.get(ordinal)?).ok()?;
+    let text: Vec<_> = s(md, "text").encode_utf16().collect();
+    if !valid(&table, &text, 0) { return None; }
+    Some(table.iter().map(|row| row.iter().map(|&[a,b]| {
+        String::from_utf16_lossy(&text[a..b])
+    }).collect()).collect())
+}
+
+pub(super) fn tsv(rows: &[Vec<String>]) -> String {
+    rows.iter().map(|row| row.iter().map(|value| {
+        if value.contains(['\t', '\r', '\n', '"']) {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
 }
 
 fn valid(rows: &Table, text: &[u16], mut cursor: usize) -> bool {
@@ -104,7 +128,11 @@ impl Output {
 
     fn table(&mut self, rows: &Table, text: &[u16], marks: &[Mark], width: i32) -> bool {
         let start = self.text.len() as i32;
-        if let Some(stops) = stops(rows, text, width) {
+        let fit = stops(rows, text, width - 60);
+        if fit.is_none() {self.text.push(13)}
+        let body = self.text.len() as i32;
+        let ordinal = self.tabs.len();
+        if let Some(stops) = fit.or_else(|| stops(rows, text, width)) {
             for (i,row) in rows.iter().enumerate() {
                 if i > 0 {self.text.push(13)}
                 let style = if i==0 {HEADER} else {0};
@@ -117,15 +145,15 @@ impl Output {
                     }
                 }
             }
-            self.tabs.push(Tabs { start, end: self.text.len() as i32, stops });
+            self.tabs.push(Tabs { start, body, end: self.text.len() as i32, stops, stacked: false, ordinal });
         } else {
             let head = &rows[0];
             // Avoid unbounded expansion when a very long heading is repeated.
             let repeated = head.iter().map(|[a,b]|b-a+4).sum::<usize>()
                 .saturating_mul(rows.len().saturating_sub(1));
             if self.text.len().saturating_add(repeated)>65536 {return false}
-            let body = if rows.len()==1 { &rows[..] } else { &rows[1..] };
-            for (i,row) in body.iter().enumerate() {
+            let data = if rows.len()==1 { &rows[..] } else { &rows[1..] };
+            for (i,row) in data.iter().enumerate() {
                 if i>0 { self.text.extend([13,13]); }
                 for (j,&cell) in row.iter().enumerate() {
                     if j>0 { self.text.push(13); }
@@ -145,6 +173,7 @@ impl Output {
                     }
                 }
             }
+            self.tabs.push(Tabs { start, body, end: self.text.len() as i32, stops: vec![], stacked: true, ordinal });
         }
         true
     }
@@ -183,6 +212,7 @@ pub(super) fn reflow(
     for mut t in result.tabs {
         if tabs.len() >= 1024 {break}
         t.start += base as i32;
+        t.body += base as i32;
         t.end += base as i32;
         tabs.push(t);
     }

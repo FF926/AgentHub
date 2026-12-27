@@ -55,7 +55,8 @@ def serve(root):
     init, args = request("initialize")
     check(args["protocolVersion"] == 1, "Expected ACP 1")
     caps = {"list": {}}
-    if mode != "load":
+    loading = mode in {"load", "load_raced"}
+    if not loading:
         caps["resume"] = {}
     emit(id=init, result={"protocolVersion": 1, "agentCapabilities": {
         "loadSession": True, "sessionCapabilities": caps}})
@@ -70,7 +71,7 @@ def serve(root):
     emit(id=second, result={"sessions": [] if mode == "absent" else [item]})
 
     # A probe must disconnect after listing. Only a confirmed send reaches here.
-    restore, selected = request("session/load" if mode == "load" else "session/resume")
+    restore, selected = request("session/load" if loading else "session/resume")
     check(selected == {"cwd": str(project), "sessionId": SID, "mcpServers": []},
           "Wrong thread, cwd or MCP servers")
     if mode == "missing":
@@ -83,9 +84,16 @@ def serve(root):
             "options": [{"kind": "allow_once", "optionId": "yes"},
                         {"kind": "reject_once", "optionId": "no"}]})
     else:
-        if mode == "load":
+        if loading:
             say(SID, "FORBIDDEN_REPLAY_USER", "user_message_chunk")
             say(SID, "FORBIDDEN_REPLAY_REPLY")
+        if mode == "load_raced":
+            # The original CLI starts work while the successful load is pending.
+            time.sleep(.05)
+            log = root / "home/.gemini/antigravity-cli/brain" / SID / ".system_generated/logs/transcript.jsonl"
+            with log.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(dict(type="USER_INPUT", source="USER_EXPLICIT",
+                                             content="原客户端已开启新任务")) + "\n")
         emit(id=restore, result={})
     # Each prompt reconnects to the exact same session in a fresh peer.
     i = (root / "trace").read_text().count("session/prompt")
@@ -179,8 +187,9 @@ def run(hub, root, mode):
                 state.write_text("changed")
             act("send", resolved, text=MESSAGES[0])
             act("send", resolved, text=MESSAGES[0], success=False)
-            if mode in {"changed", "missing", "mismatch", "permission"}:
-                error = wait(lambda r: r["status"] == "error" or r.get("verifyError"))
+            if mode in {"changed", "missing", "mismatch", "permission", "load_raced"}:
+                error = wait(lambda r: r["status"] == "error" or r.get("verifyError")
+                             or "session/prompt" in trace.read_text())
                 if mode == "missing":
                     check("找不到" in str(error), "Did not identify -32002")
                 methods = trace.read_text()
@@ -188,6 +197,9 @@ def run(hub, root, mode):
                       "Prompt or tool approval escaped a failed restore")
                 if mode == "changed":
                     check("session/resume" not in methods, "Restored after cwd changed")
+                if mode == "load_raced":
+                    check(methods.count("session/load") == 1 and "正在使用" in str(error),
+                          "Failed to detect new CLI activity during load")
                 return
             active = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[1])
             check(active["sourceId"] == card["sourceId"], "Wrong restored identity")
@@ -242,8 +254,10 @@ def opencode_peer(root):
             result = {"sessionId": sid}
         elif method == "session/prompt":
             (root / "peer-pid").write_text(str(os.getpid()))
+            turn = (root / "trace").read_text().count("session/prompt")
+            prompt = "继续测试" if turn == 1 else "再次测试"
             check(mode == "ok" and args["sessionId"] == sid and
-                  args["prompt"] == [{"type": "text", "text": "继续测试"}], "wrong prompt")
+                  args["prompt"] == [{"type": "text", "text": prompt}], "wrong prompt")
             result = {"stopReason": "end_turn"}
         else:
             raise AssertionError("Unexpected method " + method)
@@ -295,13 +309,19 @@ def run_opencode(hub, root, mode):
             check(call("send", **send)["ok"], "exact session submit")
             check(not call("send", **send)["ok"], "duplicate submit")
             if mode == "ok":
-                wait_for(lambda r: r["id"] != first["id"] and r["status"] == "done" and r["canReply"])
+                current = wait_for(lambda r: r["id"] != first["id"] and r["status"] == "done" and r["canReply"])
                 from fixture_cli import assert_peer_exited
                 assert_peer_exited(root)
+                check(call("send", id=current["id"], request=current["request"], text="再次测试")["ok"],
+                      "follow-up rejected")
+                wait_for(lambda r: r["id"] == current["id"] and r["status"] == "done" and
+                         r["canReply"] and r["request"] != current["request"])
+                assert_peer_exited(root)
+                check(trace.read_text().count("session/resume") == 2, "second send did not reopen")
             else:
                 wait_for(lambda r: r.get("verifyError"))
             events = trace.read_text().splitlines()
-            check("session/new" not in events and events.count("session/prompt") == int(mode == "ok"),
+            check("session/new" not in events and events.count("session/prompt") == 2 * int(mode == "ok"),
                   (mode, events))
         finally:
             timer.cancel()
@@ -331,7 +351,7 @@ if __name__ == "__main__":
             with workspace("ah-oc-") as test:
                 run_opencode(options.hub, test, case)
         print("PASS OpenCode ACP exact resume, rejected mismatched directory, newer turn, subagent and duplicate.")
-        for case in ("resume", "load", "missing", "mismatch", "changed", "busy", "absent",
+        for case in ("resume", "load", "load_raced", "missing", "mismatch", "changed", "busy", "absent",
                      "permission", "app", "ide"):
             with workspace("ah-agy-") as test:
                 run(options.hub, test, case)

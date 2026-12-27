@@ -890,14 +890,14 @@ private func signalChange() { changes.add(data: 1) }
         let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells]]
         let prompt: [String: Any] = ["role": "user", "at": 0, "text": "对比两期影像，哪些区域变化最大？"]
         let step: [String: Any] = ["role": "assistant", "at": 0, "text": "我先对齐两期影像，再按区域统计新增水面。"]
-        let history: [String: Any] = ["role": "assistant", "at": 0, "text": summary, "md": md,
+        let history: [String: Any] = ["role": "assistant", "at": Date().timeIntervalSince1970, "text": summary, "md": md,
                                       "workSummary": "执行了 2 条命令，搜索了 3 次网页"]
         let fields: [String: Any] = [
-            "id": key.id, "request": key.request, "agent": "Antigravity", "project": "湖区变化监测",
+            "id": key.id, "request": key.request, "agent": "Codex", "project": "湖区变化监测",
             "title": "两期影像的水面变化", "status": "done", "cwd": "", "summary": "",
             "detail": "", "options": [], "history": [prompt, step, history], "turnDurationSec": 89,
             "canText": true, "canReply": true,
-            "readonly": false, "step": 0, "total": 0, "quota": 0, "tokens": 0, "updated": 0
+            "readonly": false, "step": 0, "total": 0, "quota": 84, "tokens": 0, "updated": 0
         ]
         let row = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
         hub.receive(Snapshot(sessions: [row], notice: "", revision: previous.revision, demo: true, watching: false),
@@ -933,6 +933,7 @@ private func signalChange() { changes.add(data: 1) }
             }
         }
         storage.set(true, forKey: "chatAvatars")
+        try ScreenChecks.joinedDetail(hub, in: panel, storage: storage)
         hub.drafts[key] = ""
         try ScreenChecks.card(hub, in: panel, name: "26-chat-empty", storage: storage)
         var activeFields = fields
@@ -951,6 +952,7 @@ private func signalChange() { changes.add(data: 1) }
         hub.chooseTheme(.oled, persist: false)
         var external = fields
         let directory = "/Users/demo/Projects/Lake"
+        external["agent"] = "Antigravity"
         external["cwd"] = directory
         external["agyOrigin"] = "app"
         external["relay"] = "agyUnsupported"

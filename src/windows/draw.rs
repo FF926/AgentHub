@@ -3056,6 +3056,16 @@ fn blend_linear(bg: u32, fg_lin: [f32; 3], alpha: f32) -> u32 {
             }
         };
         match name {
+            "copy" => {
+                line(&[(8.,9.),(9.,8.),(20.,8.),(21.,9.),(21.,20.),(20.,21.),(9.,21.),(8.,20.),(8.,9.)],1.8);
+                line(&[(5.,16.),(4.,16.),(3.,15.),(3.,4.),(4.,3.),(15.,3.),(16.,4.),(16.,5.)],1.8);
+            }
+            "expand" => {
+                line(&[(13.,4.),(20.,4.),(20.,11.)],1.9);
+                line(&[(12.,12.),(19.,5.)],1.9);
+                line(&[(4.,13.),(4.,20.),(11.,20.)],1.9);
+                line(&[(5.,19.),(12.,12.)],1.9);
+            }
             "search" => {
                 draw(10.,10.,10.,10.,6.8,2.);
                 draw(15.,15.,21.,21.,0.,2.);
@@ -3621,6 +3631,19 @@ impl TranscriptImage {
         BitBlt(target,0,dest,w,h-tail,next.0.dc,0,src,SRCCOPY);
         if tail>0 {BitBlt(target,0,old_dest,w,tail,self.0.dc,0,old_src,SRCCOPY);}
     }
+}
+
+pub(super) unsafe fn chat_button(dc:HDC, rect:RECT, d:i32, icon:&str, hot:bool) {
+    let (w,h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let Some(mut dst) = Dib::new(w, h, themed(CHAT_BASE)) else {return};
+    let mut surface = dst.surface();
+    if hot {
+        surface.round(RECT {left: 0, top: 0, right: w, bottom: h}, px(d,7), 0x333335);
+    }
+    let edge = px(d, 15);
+    let (left, top) = ((w-edge)/2, (h-edge)/2);
+    surface.glyph(RECT {left,top,right:left+edge,bottom:top+edge}, icon, themed(if hot {WHITE} else {FAINT}));
+    BitBlt(dc,rect.left,rect.top,w,h,dst.dc,0,0,SRCCOPY);
 }
 
 pub(super) unsafe fn process_arrow(dc:HDC,x:i32,y:i32,d:i32,open:bool,over:bool) {

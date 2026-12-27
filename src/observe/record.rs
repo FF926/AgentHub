@@ -62,7 +62,7 @@ fn identifier(id: &str) -> bool {
 
 // Only provider times belong in elapsed time. The observer's mtime fallback
 // can be the time an entire transcript was copied or synced.
-fn turn_time_ms(seconds: &Value, timestamp: &Value) -> Option<u64> {
+pub(super) fn turn_time_ms(seconds: &Value, timestamp: &Value) -> Option<u64> {
     if let Some(t) = seconds.as_u64().filter(|&n| n > 0 && n <= 253_402_300_799) {
         return Some(t * 1000);
     }
@@ -85,7 +85,7 @@ fn turn_time_ms(seconds: &Value, timestamp: &Value) -> Option<u64> {
     Some(whole * 1000 + ms)
 }
 
-fn duration_seconds(ms: u64) -> Option<u64> {
+pub(super) fn duration_seconds(ms: u64) -> Option<u64> {
     (ms > 0).then(|| (ms.saturating_add(500) / 1000).max(1))
 }
 

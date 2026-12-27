@@ -2921,6 +2921,10 @@ impl App {
         self.act(Cmd::ChatAvatar(key.clone(), chat::Avatar::Agent));
         self.chat.bottom();
         if !screenshot("agenthub-detail.bmp", true) { return false; }
+        let Some(row) = resolve(&self.snapshot, &key) else {return false};
+        if !self.chat.smoke_table(history(row), || screenshot("agenthub-detail-tools.bmp", true)) {
+            return smoke_failure();
+        }
         if !self.chat.smoke_work_toggle() {return smoke_failure()}
         self.refresh();
         if !screenshot("agenthub-detail-work.bmp", true) || !self.chat.smoke_work_toggle() {
@@ -4166,8 +4170,30 @@ impl App {
         if self.notice.owns(m.hwnd) {
             return self.notice_message(m);
         }
-        if m.hwnd==self.chat.hwnd && m.message==WM_LBUTTONDOWN && self.chat.toggle_process(m.lParam) {
-            self.refresh(); return true;
+        if chat::reader_owns(m.hwnd) {return false}
+        if m.hwnd == self.chat.hwnd && m.message == WM_LBUTTONDOWN {
+            let pt = POINT{x:m.lParam as i16 as i32, y:(m.lParam >> 16) as i16 as i32};
+            if let Some(action) = self.chat_target.as_ref()
+                .filter(|key| self.page == Page::Detail((*key).clone()) && self.expanded && !self.hidden)
+                .and_then(|key| resolve(&self.snapshot, key))
+                .and_then(|row| self.chat.action(history(row), pt)) {
+                match action {
+                    chat::TranscriptAction::Copy(text) => {
+                        self.copy_source(&text, Feedback::Markdown);
+                        self.refresh();
+                    }
+                    chat::TranscriptAction::Expand(values) => {
+                        if !chat::open_table(self.hwnd, values) {
+                            self.error = "无法展开表格，可复制后查看。".into();
+                            self.refresh();
+                        }
+                    }
+                }
+                return true;
+            }
+            if self.chat.toggle_process(m.lParam) {
+                self.refresh(); return true;
+            }
         }
         if self.band.child!=0 && m.hwnd as usize==self.band.child {return self.band_input(m)}
         if gallery::search::owns(m.hwnd) {return self.gallery_edit_message(m)}

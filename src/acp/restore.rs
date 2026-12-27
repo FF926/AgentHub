@@ -289,6 +289,11 @@ pub(super) fn reopen(agent: &str, session: &str, path: &Path, cwd: &str, turn: O
         Instant::now() + Duration::from_secs(45),
     )?;
     validate(&result, session, &dir)?;
+    // The original CLI can start another turn during load/resume, even
+    // when the ACP server reports success with an empty result.
+    if agent == "Antigravity" {
+        check_log(session)?;
+    }
     unchanged()?;
     Ok((wire, id))
 }

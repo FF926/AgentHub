@@ -197,6 +197,8 @@ fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -
 struct Work {
     reply: Option<usize>,
     seconds: Option<u64>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
     calls: HashSet<u64>,
     commands: usize,
     searches: usize,
@@ -229,11 +231,17 @@ impl Work {
         *counter += 1;
     }
 
-    fn finish(self, items: &mut [Value]) {
+    fn finish(self, items: &mut [Value], start: &Value) {
         let Some(reply) = self.reply.and_then(|i| items.get_mut(i)) else {
             return;
         };
-        if let Some(seconds) = self.seconds {
+        let duration = self.seconds.or_else(|| {
+            let begin = self.start_ms.or_else(|| {
+                record::turn_time_ms(&start["payload"]["started_at"], &start["timestamp"])
+            })?;
+            record::duration_seconds(self.end_ms?.checked_sub(begin)?)
+        });
+        if let Some(seconds) = duration {
             reply["workSeconds"] = seconds.into();
         }
         let mut summary = Vec::new();
@@ -313,7 +321,7 @@ impl Chat {
                     Some("task_started" | "turn_started") => {
                         if let Some(work) = self.work.take() {
                             if self.turn == turn_id() {
-                                work.finish(&mut self.items);
+                                work.finish(&mut self.items, &v);
                             }
                         }
                         self.turn = None;
@@ -327,6 +335,8 @@ impl Chat {
                             })
                             .map(|_| Work {
                                 seconds: record::reported_duration(&p["duration_ms"]),
+                                start_ms: record::turn_time_ms(&p["started_at"], &Value::Null),
+                                end_ms: record::turn_time_ms(&p["completed_at"], &v["timestamp"]),
                                 ..Work::default()
                             });
                     }
@@ -492,6 +502,27 @@ impl Chat {
             self.partial = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn work_time_uses_recorded_turn_boundaries_and_ignores_invalid_ranges() {
+    let id = "5d73e780-2b40-4619-bbe4-bb2a0039bc54";
+    for (end, want) in [
+        ("2026-12-23T08:52:00.210Z", Some(120)),
+        ("2026-12-23T08:49:00Z", None),
+        ("", None),
+    ] {
+        let mut chat = Chat::default();
+        for item in [
+            serde_json::json!({"type":"event_msg","timestamp":end,"payload":{"type":"task_complete","turn_id":id}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"done"}}),
+            serde_json::json!({"type":"event_msg","timestamp":"2026-12-23T08:50:00Z","payload":{"type":"task_started","turn_id":id}}),
+        ] {
+            chat.add(Source::Codex, id, item.to_string().as_bytes());
+        }
+        assert_eq!(chat.items[0]["workSeconds"].as_u64(), want);
     }
 }
 

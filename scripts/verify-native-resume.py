@@ -16,6 +16,7 @@ SID = "60e9d6a1-9261-441d-96fe-fc68291e5cad"
 OTHER = "86866a18-28a2-426e-ad89-2900291e5cad"
 PROMPT = "沿用原会话继续检查"
 ANSWER = "已检查完毕"
+FOLLOWUP = "再检查一次"
 CLIENTS = {
     "gemini": ("Gemini CLI", ["--acp"]),
     "qwen": ("Qwen Code", ["--acp"]),
@@ -210,6 +211,13 @@ def serve(root, cli):
                 result["status"] = mode
         elif method == "session/prompt":
             check(mode in {"resume", "load"}, "Prompt after failure")
+            if (root / "peer-pid").exists():
+                check(args["sessionId"] == SID and args["prompt"] == [{"type": "text", "text": FOLLOWUP}],
+                      "Wrong follow-up or ID")
+                (root / "peer-pid").write_text(str(os.getpid()))
+                chunk("复查完毕")
+                emit(id=req["id"], result={"stopReason": "end_turn"})
+                continue
             check(args["sessionId"] == SID and args["prompt"] == [{"type": "text", "text": PROMPT}],
                   "Wrong prompt or ID")
             for rid, risky, expected in ((41, True, "no"), (42, False, "yes")):
@@ -303,6 +311,11 @@ def run(hub, root, cli, mode):
                 call("history", id=current["id"], limit=32)
                 wait_for(lambda r: r["id"] == current["id"] and r.get("historyLoading") is False
                          and any(item["text"] == ANSWER for item in r.get("history", [])))
+                call("send", id=current["id"], request=current["request"], text=FOLLOWUP)
+                again = wait_for(lambda r: r["status"] == "done" and r.get("detail") == "复查完毕")
+                check(again["sourceId"] == first["sourceId"] and again["request"] != current["request"],
+                      (label, "Wrong session or stale follow-up token"))
+                assert_peer_exited(root)
             else:
                 wait_for(lambda r: r.get("verifyError"))
         finally:
@@ -320,6 +333,7 @@ def run(hub, root, cli, mode):
             expected.append("session/load" if mode == "load" or cli == "gemini" else "session/resume")
         if mode in {"resume", "load"}:
             expected.append("session/prompt")
+            expected *= 2
         check(methods == expected, (label, methods, expected))
 
 

@@ -348,8 +348,8 @@ struct ExpandedBand: View {
                 let project = row.project.prefix(160).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 let left = Metric("folder.fill", project.isEmpty ? row.agent : project, .sky)
                 var right = [Metric]()
-                if let agent = hub.snapshot.agents.first(where: { $0.agent == row.agent }),
-                   let value = agent.leading {
+                let agent = hub.account(for: row)
+                if let value = agent.leading {
                     let period = agent.primary == value ? agent.shortCaption : agent.longCaption
                     right.append(Metric("gauge.medium", "\(period) 余 \(value.text)", readingTint(value)))
                 }

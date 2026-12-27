@@ -339,7 +339,15 @@ fn append_live(log: &mut Vec<Value>, live: &[Value]) {
             j += 1;
         }
         if matches!(step(j), Step::Paired) {
-            log.push(live[j].clone());
+            // Preserve live forms and timestamps. Only the completed log
+            // contains the public work metadata for this exact reply.
+            let mut paired = live[j].clone();
+            for field in ["workSeconds", "workSummary"] {
+                if let Some(value) = message.get(field) {
+                    paired[field] = value.clone();
+                }
+            }
+            log.push(paired);
             j += 1;
         } else {
             log.push(message);
@@ -600,6 +608,20 @@ mod tests {
             10 + n as u64,
         )
         .unwrap()
+    }
+    #[test]
+    fn matching_reply_keeps_live_state_and_only_public_work_fields() {
+        let mut live = vec![sample(0), sample(1), sample(3)];
+        let mut log = vec![sample(0), sample(1)];
+        live[1]["form"] = json!(true);
+        live[1]["at"] = json!(13);
+        log[1]["workSeconds"] = json!(89);
+        log[1]["workSummary"] = json!("执行了 1 条命令");
+        log[1]["output"] = json!("private");
+        append_live(&mut log, &live);
+        live[1]["workSeconds"] = json!(89);
+        live[1]["workSummary"] = json!("执行了 1 条命令");
+        assert_eq!(log, live);
     }
     #[test]
     fn forms_merge_even_when_only_ordinary_messages_are_persisted() {
