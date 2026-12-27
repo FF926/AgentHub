@@ -573,12 +573,6 @@ struct SessionSlot: View {
 struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
-    var closingPage: Page? = nil
-    private var focused: Session? {
-        if let closingPage, case .detail(let key) = closingPage { return hub.snapshot.find(key) }
-        return hub.focusedConversation
-    }
-
     @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
         if !metrics.sessions.isEmpty {
             ForEach(metrics.sessions, id: \.key) { item in
@@ -612,7 +606,10 @@ struct Bar: View {
         let size = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         return Group {
             if let band = hub.topBand, hub.placement == .top {
-                NotchStrip(hub: hub, band: band, focused: focused)
+                let contour = FluidShellShape(form: .notch, earR: TopBand.compactEar, cornerR: 12, meniscusBow: 0)
+                NotchStrip(hub: hub, band: band)
+                    .background(Color.shell.clipShape(TopSilhouette()))
+                    .overlay(IslandRim(hub: hub, shell: contour).padding(.horizontal, TopBand.compactEar))
             } else {
                 Group {
                     if vertical {
@@ -2260,7 +2257,7 @@ struct SettingsPane: View {
         return VStack(spacing: 2) {
             // The top-left area belongs to the NSWindow's standard controls.
             Text("设置").font(.system(size: 10.5, weight: .medium)).foregroundColor(.muted)
-                .padding(.trailing, 6).frame(maxWidth: .infinity, minHeight: 30, alignment: .trailing)
+                .padding(.trailing, 6).frame(maxWidth: .infinity, minHeight: 38, alignment: .trailing)
             ForEach(pages.indices, id: \.self) { i in tab(i) }
             Spacer(minLength: 12)
             HStack(spacing: 7) {
@@ -2290,9 +2287,6 @@ struct SettingsPane: View {
                     Text(pages[section].name).font(.system(size: 16, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
-                    if section == 3 {
-                        Toggle("显示桌面宠物", isOn: $hub.pet).toggleStyle(.switch).controlSize(.small)
-                    }
                 }
                 .frame(minHeight: 22).padding(.horizontal, 22).padding(.top, 16)
                 Preferences(section: section, hub: hub).id(section)
@@ -2624,7 +2618,13 @@ private struct Preferences: View {
                 if section < 0 || section == 1 { StripControls(hub: hub) }
                 if section < 0 || section == 2 { NoticePreferences(hub: hub) }
                 if section < 0 || section == 3 {
-                    if section < 0 { SettingSwitch(title: "显示桌面宠物", isOn: $hub.pet) }
+                    if section < 0 {
+                        SettingSwitch(title: "显示桌面宠物", isOn: $hub.pet)
+                    } else {
+                        SettingsGroup(hub.theme) {
+                            SettingSwitch(title: "显示桌面宠物", isOn: $hub.pet).settingRow(first: true)
+                        }
+                    }
                     PetPreferences(hub: hub)
                 }
                 if section < 0 || section == 4 { connections }
@@ -3168,7 +3168,6 @@ private struct Cards: View {
         }
         .padding(.horizontal, hub.panelWidth >= 600 ? 20 : 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-
     }
 }
 
@@ -3177,9 +3176,7 @@ private struct HUDHitRegion: Shape {
     let expanded: Bool
     func path(in rect: CGRect) -> Path {
         guard let layout else { return Path(rect) }
-        var path = Path(layout.local(layout.bar))
-        if expanded, let card = layout.card { path.addRect(layout.local(card)) }
-        return path
+        return layout.hitPath(expanded: expanded)
     }
 }
 
@@ -3222,7 +3219,7 @@ struct HUD: View {
     }
 
     private var bar: some View {
-        Bar(hub: hub, vertical: hub.placement.vertical, closingPage: motion.closingPage)
+        Bar(hub: hub, vertical: hub.placement.vertical)
             .environment(\.materialAlpha, hub.topBand != nil ? 1 : stripAlpha)
             .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
     }
@@ -3242,6 +3239,20 @@ struct HUD: View {
                     let card = layout.local(popup)
                     attached.frame(width: card.width, height: card.height)
                         .offset(x: card.minX, y: card.minY)
+                }
+                // Only the compact icons dissolve across the first third of
+                // travel. The single underlying shell owns the fill and rim.
+                if layout.joinedNotch, motion.moving, let band = hub.topBand {
+                    TimelineView(.animation) { _ in
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let amount = motion.travel.position(at: now, layer: .content)
+                        NotchStrip(hub: hub, band: band)
+                            .opacity(min(1, max(0, 1 - Double(amount) * (motion.revealed ? 3 : 2.2))))
+                    }
+                    .frame(width: strip.width, height: strip.height)
+                    .offset(x: strip.minX, y: strip.minY)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
             .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)

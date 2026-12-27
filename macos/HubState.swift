@@ -361,6 +361,7 @@ enum HUDAdjustment: String {
     func openList(_ name: String?) {
         preferList(name)
         open(.list)
+        activateEditor()
     }
     func openMeter(_ name: String) {
         guard !panelAsleep, snapshot.stripAgents.contains(where: { $0.agent == name }) else { return }
@@ -373,6 +374,7 @@ enum HUDAdjustment: String {
             openSession(only)
         } else {
             open(.list)
+            activateEditor()
         }
     }
     func countFor(_ name: String) -> (Int, Bool) {
@@ -1046,7 +1048,8 @@ enum HUDAdjustment: String {
         }
         // The user chose a HUD destination (menu, banner, keyboard, etc.).
         // A background alert is filtered before it can reach this point.
-        if preferencesVisible() { hidePreferences() }
+        let leavingSettings = preferencesVisible()
+        if leavingSettings { hidePreferences() }
         replacement = nil
         resultWork?.cancel()
         switch target {
@@ -1076,6 +1079,7 @@ enum HUDAdjustment: String {
         message = ""
         syncHistory()
         layout()
+        if leavingSettings { activateEditor() }
         if !automatic, case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
            row.verifyError?.isEmpty != false {
             verify(key)
@@ -1110,6 +1114,7 @@ enum HUDAdjustment: String {
         scope = nil
         filter = 0
         open(.list)
+        activateEditor()
     }
 
     func openSlot(_ item: Session) {
@@ -1126,6 +1131,7 @@ enum HUDAdjustment: String {
             activateEditor()
         } else {
             open(.detail(row.key))
+            activateEditor()
         }
     }
 
@@ -1169,6 +1175,7 @@ enum HUDAdjustment: String {
         } else {
             // Navigation alone must not launch a verification or reply.
             open(.detail(row.key), automatic: true)
+            activateEditor()
         }
     }
 
@@ -1271,7 +1278,10 @@ enum HUDAdjustment: String {
         hoverWork?.cancel()
         guard !closingHUD && !expanded && !preferencesVisible() && hoveredMeter == nil else { return }
         let work = DispatchWorkItem { [weak self] in
+            // A press belongs to the clicked control until mouse-up. Do not
+            // unmount the control during a click or drag.
             guard let self, self.hovering, !self.expanded, !self.panelAsleep, !self.preferencesVisible(),
+                  NSEvent.pressedMouseButtons == 0,
                   self.hoveredMeter == nil, self.hoverAgent == nil else { return }
             if self.page == .list { self.scope = nil; self.filter = 0 }
             self.expanded = true

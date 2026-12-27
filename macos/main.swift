@@ -98,7 +98,6 @@ private func signalChange() { changes.add(data: 1) }
         if NSApp.isHidden { NSApp.unhide(nil) }
         guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
             hub.openList(nil)
-            hub.activateEditor()
             return
         }
         let menu = NSMenu()

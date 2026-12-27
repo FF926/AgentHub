@@ -432,6 +432,9 @@ struct PanelPresentation: ViewModifier {
                     // Only the controls fade. Keep the camera housing and
                     // the content on a single continuous material and path.
                     HubSurface(theme: theme).opacity(notch == nil ? siphonOpacity : 1)
+                    if notch != nil && progress < 1 {
+                        Color.shell.opacity(1 - Double(max(0, progress)))
+                    }
                 }
                 .overlay {
                     if strength > 0 && !liveArea.isEmpty && rimController.active {
@@ -545,7 +548,8 @@ struct PanelPresentation: ViewModifier {
 
 @MainActor final class Windows: NSObject, NSWindowDelegate {
     private let hub: HubState
-    private let panel = FloatingPanel(name: "AgentHub")
+    let panel = FloatingPanel(name: "AgentHub")
+    private let cameraBand: @MainActor (NSScreen, StripMetrics) -> TopBand?
     private let motion = PanelMotion()
     private let player = PetPlayer()
     private var companion: FloatingPanel?
@@ -558,7 +562,7 @@ struct PanelPresentation: ViewModifier {
         return NSPoint(x: d.double(forKey: "freeAnchorX"), y: d.double(forKey: "freeAnchorY"))
     }()
     private var petPosition: NSPoint?
-    private var preferences: NSWindow?
+    private(set) var preferences: NSWindow?
     static func settingsWindow(for hub: HubState) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 970, height: 640),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -566,6 +570,13 @@ struct PanelPresentation: ViewModifier {
         window.title = "AgentHub 设置"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
+        // AppKit centers the three native controls in the sidebar header.
+        // The compact, title-only bar would put them on its 10 pt border.
+        let toolbar = NSToolbar(identifier: "AgentHub.Settings")
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbarStyle = .unified
+        window.toolbar = toolbar
         window.titlebarSeparatorStyle = .none
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -635,8 +646,12 @@ struct PanelPresentation: ViewModifier {
     private var asleep: Bool { displayAsleep || NSApp.isHidden }
     var onChange: () -> Void = {}
 
-    init(_ hub: HubState) {
+    init(_ hub: HubState, cameraBand: @escaping @MainActor (NSScreen, StripMetrics) -> TopBand? = { screen, strip in
+        guard screen.safeAreaInsets.top > 0 || screen.auxiliaryTopLeftArea != nil else { return nil }
+        return TopBand(screen: screen, strip: strip)
+    }) {
         self.hub = hub
+        self.cameraBand = cameraBand
         super.init()
         let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
         view.usePanelGeometry()
@@ -655,9 +670,11 @@ struct PanelPresentation: ViewModifier {
             self.panel.makeKeyAndOrderFront(nil)
         }
         hub.resignEditor = { [weak self] in
-            guard let panel = self?.panel, panel.isKeyWindow else { return }
-            panel.makeFirstResponder(nil)
-            panel.resignKey()
+            guard let self, self.panel.isKeyWindow else { return }
+            self.panel.makeFirstResponder(nil)
+            // Escape clears the search editor first. The panel still owns
+            // the next Escape until the user actually closes it.
+            if !self.hub.expanded { self.panel.resignKey() }
         }
         panel.handleInteractionKey = { [weak self] event in
             guard let self, event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
@@ -669,7 +686,10 @@ struct PanelPresentation: ViewModifier {
             }
             if let editor, editor.isEditable, event.keyCode == 36 || event.keyCode == 76,
                self.hub.replyReturn(editor.string, repeated: event.isARepeat) { return true }
-            if self.motion.moving && editor?.isEditable != true { return true }
+            if self.motion.moving && editor?.isEditable != true {
+                if event.keyCode == 53 && self.hub.expanded { self.hub.collapse() }
+                return true
+            }
             let number = Int(event.charactersIgnoringModifiers ?? "")
             return self.hub.interactionKey(code: event.keyCode, number: number,
                                            editing: editor?.isEditable == true, repeated: event.isARepeat)
@@ -849,9 +869,7 @@ struct PanelPresentation: ViewModifier {
         stripReturn = nil
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
-        let hardwareNotch = screen.safeAreaInsets.top > 0 || screen.auxiliaryTopLeftArea != nil
-        let band = top && hardwareNotch && hub.option("notch") == 1 ?
-            TopBand(screen: screen, strip: hub.strip, focused: hub.focusedConversation) : nil
+        let band = top && hub.option("notch") == 1 ? cameraBand(screen, hub.strip) : nil
         // Pure Flat Zero Shadow across all 6 adaptive forms.
         if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }

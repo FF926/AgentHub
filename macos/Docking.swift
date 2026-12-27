@@ -15,7 +15,7 @@ struct TopBand: Equatable {
     var width: CGFloat { leftWing + gap + rightWing }
 
     init(frame: CGRect, safeTop: CGFloat, leftWidth: CGFloat?, rightWidth: CGFloat?,
-         meters: [CGFloat], active: Bool, focus: (agent: CGFloat, status: CGFloat)? = nil) {
+         meters: [CGFloat], active: Bool) {
         let w = frame.width
         let left = leftWidth ?? 0, right = rightWidth ?? 0
         let camera = w - left - right
@@ -43,50 +43,40 @@ struct TopBand: Equatable {
             }
             return best
         }
-        if let focus {
-            split = 0
-            slots = []
-            leftWing = min(room, 16 + focus.agent)
-            rightWing = min(room, 16 + focus.status + 4 + 32)
-        } else {
-            var widths = meters
-            var best = fit(widths)
-            if max(best.1, best.2) > room {
-                widths = Array(repeating: 30, count: meters.count)
-                best = fit(widths)
-            }
-            slots = widths
-            split = best.0
-            leftWing = best.1
-            rightWing = best.2
+        var widths = meters
+        var best = fit(widths)
+        if max(best.1, best.2) > room {
+            widths = Array(repeating: 30, count: meters.count)
+            best = fit(widths)
         }
+        slots = widths
+        split = best.0
+        leftWing = best.1
+        rightWing = best.2
         // The empty gap, not the bounding box, is centered on the lens.
         // An odd number of meters never needs a matching empty slot.
         lens = cameraCenter
         center = hardware ? cameraCenter + (rightWing - leftWing) / 2 : frame.midX
     }
 
-    @MainActor init(screen: NSScreen, strip: StripMetrics, focused: Session?) {
-        let focus = focused.map { row -> (agent: CGFloat, status: CGFloat) in
-            let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            let agent = (row.agent as NSString).size(withAttributes: [.font: font]).width
-            let status = (row.statusTitle as NSString).size(withAttributes: [.font: font]).width
-            return (ceil(agent) + 36, ceil(status) + 36)
-        }
+    // A details page and the list both collapse to the full meter row.
+    // Switching pages must not move the compact endpoint or its hit area.
+    @MainActor init(screen: NSScreen, strip: StripMetrics) {
         self.init(frame: screen.frame, safeTop: screen.safeAreaInsets.top,
                   leftWidth: screen.auxiliaryTopLeftArea?.width,
                   rightWidth: screen.auxiliaryTopRightArea?.width,
                   meters: strip.notchWidths,
-                  active: strip.activity != nil, focus: focus)
+                  active: strip.activity != nil)
     }
 
     static let compactEar: CGFloat = 16
     static let expandedEar: CGFloat = 24
 
     func layout(in screen: CGRect, card: CGSize?, scale: CGFloat, preview: Bool = false) -> HUDLayout {
-        let strip = HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
+        var strip = HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
                                          size: CGSize(width: width, height: height),
                                          card: preview ? card : nil, scale: scale, cardCenter: lens)
+        strip.notched = true
         guard let card, !preview else { return strip }
         // One shell reaches the display edge. The camera band is part of its
         // fill, but outside the content area. Reserve both concave shoulders
@@ -97,7 +87,7 @@ struct TopBand: Equatable {
         let h = min(screen.height, strip.bar.height + HUDLayout.snap(card.height, scale))
         let x = max(screen.minX, min(HUDLayout.snap(lens - w / 2, scale), screen.maxX - w))
         let shell = CGRect(x: x, y: screen.maxY - h, width: w, height: h)
-        return HUDLayout(bar: strip.bar, card: shell, joinedNotch: true)
+        return HUDLayout(bar: strip.bar, card: shell, notched: true)
     }
 }
 
@@ -107,7 +97,8 @@ struct TopBand: Equatable {
 struct HUDLayout: Equatable {
     let bar: CGRect
     let card: CGRect?
-    var joinedNotch = false
+    var notched = false
+    var joinedNotch: Bool { notched && card?.maxY == bar.maxY }
     var notchOrigin: CGRect? {
         guard joinedNotch, let card else { return nil }
         return bar.offsetBy(dx: -card.minX, dy: -bar.minY)
@@ -125,8 +116,20 @@ struct HUDLayout: Equatable {
                width: rect.width, height: rect.height)
     }
 
+    // Use the painted contour for both SwiftUI hover and AppKit outside
+    // clicks. The transparent space beside a shoulder belongs to the desktop.
+    func hitPath(expanded: Bool) -> Path {
+        if expanded, let card, let notchOrigin {
+            return PanelReveal(placement: .top, progress: 1, notch: notchOrigin).path(in: local(card))
+        }
+        var path = notched ? TopSilhouette().path(in: local(bar)) : Path(local(bar))
+        if expanded, let card { path.addRect(local(card)) }
+        return path
+    }
+
     func contains(_ point: CGPoint, expanded: Bool = true) -> Bool {
-        bar.contains(point) || (expanded && card?.contains(point) == true)
+        if !notched { return bar.contains(point) || (expanded && card?.contains(point) == true) }
+        return hitPath(expanded: expanded).contains(CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y))
     }
 
     /// Preserve the point of attachment as the silhouette grows. The small
@@ -204,15 +207,14 @@ struct HUDLayout: Equatable {
         let bw = snap(size.width, scale), bh = snap(size.height, scale)
         let cx = max(safe.minX + bw / 2, min(safe.maxX - bw / 2, center.x))
         let cy = max(safe.minY + bh / 2, min(safe.maxY - bh / 2, center.y))
-        guard let card else {
-            let bar = CGRect(x: clampX(cx, bw), y: snap(cy - bh / 2, scale), width: bw, height: bh)
-            return Self(bar: bar, card: nil)
-        }
+        let bar = CGRect(x: clampX(cx, bw), y: snap(cy - bh / 2, scale), width: bw, height: bh)
+        guard let card else { return Self(bar: bar, card: nil) }
+        // A quota preview must not move the hovered icon out from under
+        // the pointer. Flip the preview above near the bottom edge.
         let cw = snap(card.width, scale), ch = snap(card.height, scale)
-        let totalH = bh + 4 + ch
-        let topY = min(safe.maxY, max(safe.minY + totalH, snap(cy + totalH / 2, scale)))
-        let bar = CGRect(x: clampX(cx, bw), y: topY - bh, width: bw, height: bh)
-        let popup = CGRect(x: clampX(cx, cw), y: bar.minY - 4 - ch, width: cw, height: ch)
+        let below = bar.minY - 4 - ch
+        let y = below >= safe.minY ? below : min(safe.maxY - ch, bar.maxY + 4)
+        let popup = CGRect(x: clampX(cx, cw), y: y, width: cw, height: ch)
         return Self(bar: bar, card: popup)
     }
 }
@@ -250,7 +252,6 @@ struct TopSilhouette: Shape {
 struct NotchStrip: View {
     @ObservedObject var hub: HubState
     let band: TopBand
-    let focused: Session?
 
     private var status: some View {
         let state = hub.strip.activity
@@ -290,44 +291,27 @@ struct NotchStrip: View {
         let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
-                if let row = focused {
-                    HStack(spacing: 8) {
-                        AgentLogo(agent: row.agent, side: 19)
-                        Text(row.agent).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                status
+                if sessions.isEmpty {
+                    ForEach(Array(agents.prefix(split))) { item in
+                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
                     }
-                    .padding(.trailing, 9)
-                    .overlay(DragSurface(click: { hub.collapse() }, moved: { hub.moveHUD(false) }))
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAction { hub.collapse() }
                 } else {
-                    status
-                    if sessions.isEmpty {
-                        ForEach(Array(agents.prefix(split))) { item in
-                            Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
-                        }
-                    } else {
-                        ForEach(Array(sessions.prefix(split)), id: \.key) { row in
-                            SessionSlot(hub: hub, row: row, compact: true)
-                        }
+                    ForEach(Array(sessions.prefix(split)), id: \.key) { row in
+                        SessionSlot(hub: hub, row: row, compact: true)
                     }
                 }
             }
             .padding(.leading, 16).frame(width: band.leftWing,alignment: .trailing).clipped()
             Color.clear.frame(width: band.gap).allowsHitTesting(false)
             HStack(spacing: 4) {
-                if let row = focused {
-                    Label(row.statusTitle, systemImage: row.symbol)
-                        .font(.system(size: 12, weight: .medium)).foregroundColor(row.tint)
-                        .lineLimit(1).padding(.leading, 9)
+                if sessions.isEmpty {
+                    ForEach(Array(agents.dropFirst(split))) { item in
+                        Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
+                    }
                 } else {
-                    if sessions.isEmpty {
-                        ForEach(Array(agents.dropFirst(split))) { item in
-                            Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
-                        }
-                    } else {
-                        ForEach(Array(sessions.dropFirst(split)), id: \.key) { row in
-                            SessionSlot(hub: hub, row: row, compact: true)
-                        }
+                    ForEach(Array(sessions.dropFirst(split)), id: \.key) { row in
+                        SessionSlot(hub: hub, row: row, compact: true)
                     }
                 }
                 Button { hub.openAllSessions() } label: {
@@ -339,10 +323,8 @@ struct NotchStrip: View {
         }
         .scaleEffect(x: 1, y: min(1,band.height / 34), anchor: .center)
         .frame(width: band.width,height: band.height)
-        .background(Color(rgb: 0x050507).clipShape(TopSilhouette()))
         .foregroundColor(Color(rgb: 0xF5F7FA))
         .environment(\.colorScheme, .dark)
-        .overlay(IslandRim(hub: hub, shell: FluidShellShape(form: .notch, earR: TopBand.compactEar, cornerR: 12, meniscusBow: 0)))
         .contentShape(TopSilhouette())
     }
 }
@@ -365,7 +347,10 @@ enum DockChecks {
                       shell.height == resting.bar.height + HUDLayout.snap(size.height, scale),
                       abs(shell.midX - band.lens) <= 0.5 / scale,
                       aligned(joined.frame, scale: scale) == joined.frame,
-                      joined.contains(CGPoint(x: band.lens, y: resting.bar.minY - 2)) else { throw fail }
+                      joined.contains(CGPoint(x: band.lens, y: resting.bar.minY - 2)),
+                      !joined.contains(CGPoint(x: shell.minX + 8, y: shell.midY)),
+                      !joined.contains(CGPoint(x: shell.maxX - 8, y: shell.midY)),
+                      !resting.contains(CGPoint(x: resting.bar.minX + 4, y: resting.bar.midY)) else { throw fail }
                 let bounds = CGRect(origin: .zero, size: shell.size)
                 for progress: CGFloat in [0, 0.25, 0.5, 0.75, 1] {
                     let clip = PanelReveal(placement: .top, progress: progress,
@@ -421,9 +406,6 @@ enum DockChecks {
                     let active = TopBand(frame: screen, safeTop: 36, leftWidth: left, rightWidth: right,
                                          meters: [73, 30, 88], active: true)
                     try checkPixels(active, in: screen, lens: lens)
-                    let focused = TopBand(frame: screen, safeTop: 36, leftWidth: left, rightWidth: right,
-                                          meters: [], active: true, focus: (109, 84))
-                    try checkPixels(focused, in: screen, lens: lens)
                 }
             }
             let safe = screen.insetBy(dx: 0, dy: 30)
@@ -471,6 +453,15 @@ enum DockChecks {
                       EdgeDock.snap(cursor: CGPoint(x:safe.midX,y:safe.minY+10),in:safe) == .bottom,
                       EdgeDock.snap(cursor: CGPoint(x:safe.midX,y:safe.midY),in:safe) == .floating
                 else { throw fail }
+            }
+            for y in [safe.minY, safe.midY, safe.maxY] {
+                let anchor = CGPoint(x: safe.midX, y: y)
+                let strip = StripMetrics.horizontalSize
+                let rest = HUDLayout.freeFloating(in: safe, center: anchor, size: strip, card: nil, scale: 2)
+                let peek = HUDLayout.freeFloating(in: safe, center: anchor, size: strip,
+                                                  card: CGSize(width: 300, height: 122), scale: 2)
+                guard peek.bar == rest.bar, safe.contains(peek.frame),
+                      let popup = peek.card, !popup.intersects(peek.bar) else { throw fail }
             }
             let bot = HUDLayout.bottom(in: safe, anchorX: safe.midX, size: CGSize(width: 151, height: 52),
                                        card: CGSize(width: 480, height: 320), scale: 2)

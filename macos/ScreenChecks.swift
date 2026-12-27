@@ -112,13 +112,33 @@ enum ScreenChecks {
         hub.receive(snapshot, alert: false)
         let pages = [(0, "09-settings"), (1, "12-motion"), (2, "18-notices"), (3, "08-pet"),
                      (4, "19-connections"), (5, "20-shortcuts")]
-        let windows = FeedbackChecks.useSnapshot ? Windows(hub) : nil
+        // On Apple Silicon, exercise the actual NSPanel and NSWindow together.
+        // Inject only the screen's missing camera metrics, not a second layout.
+        let windows: Windows? = FeedbackChecks.useSnapshot ? Windows(hub, cameraBand: { screen, strip in
+            let width = (screen.frame.width - 200) / 2
+            return TopBand(frame: screen.frame, safeTop: 37, leftWidth: width, rightWidth: width,
+                           meters: strip.notchWidths, active: strip.activity != nil)
+        }) : nil
         defer { windows?.sleep(true) }
         let window: NSWindow
-        if windows != nil {
-            hub.open(.list)
+        if let windows {
+            windows.place()
+            let panel = windows.panel
+            let resting = panel.frame
+            hub.openAllSessions()
+            if hub.placement == .top, hub.option("notch") == 1 {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.6))
+                guard let content = panel.contentView, let band = hub.topBand,
+                      let screen = panel.screen, resting.maxY == screen.frame.maxY,
+                      panel.frame.maxY == resting.maxY, panel.isVisible,
+                      abs(panel.frame.midX - band.lens) <= 0.5,
+                      panel.frame.height == hub.cardHeight + band.height else { throw fail }
+                hub.rimController.stop()
+                try snapshotView(content, name: "21-notch-window")
+                print("AgentHub macOS native HUD at display lip", resting, panel.frame)
+            }
             hub.open(.settings)
-            guard let visible = NSApp.windows.first(where: { $0.title == "AgentHub 设置" && $0.isVisible }),
+            guard let visible = windows.preferences, visible.isVisible, panel.frame == resting,
                   hub.preferencesVisible(), !hub.expanded, !hub.closingHUD else { throw fail }
             window = visible
             hub.hover(true)
@@ -127,7 +147,7 @@ enum ScreenChecks {
         } else {
             window = Windows.settingsWindow(for: hub)
         }
-        defer { window.close() }
+        defer { if window.isVisible { window.close() } }
         guard let content = window.contentView, let frame = content.superview,
               window.standardWindowButton(.closeButton) != nil else { throw fail }
         for (index, name) in pages {
