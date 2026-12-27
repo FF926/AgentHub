@@ -223,7 +223,7 @@ enum HUDAdjustment: String {
         var nextStates: [String: AgentVisualState] = [:]
         // A past completion stays in the list. Only a live transition should
         // start the short green completion animation on a meter.
-        let visible = snapshot.sessions.filter(snapshot.visibleSession)
+        let visible = snapshot.sessions.filter { $0.maintenance != true && snapshot.visibleSession($0) }
         let names = Set(snapshot.stripAgents.map(\.agent) + visible.map(\.agent))
         for agent in names {
             let raw = visible.filter { $0.agent == agent }
@@ -304,8 +304,18 @@ enum HUDAdjustment: String {
             groups[title].map { SessionSection(id: title, rows: $0) }
         }
     }
-    @Published var filter = 0 { didSet { if expanded && page == .list { layout() } } }
-    @Published var scope: String?
+    private func listSelectionChanged() {
+        guard expanded, page == .list else { return }
+        rimController.setState(foregroundVisualState, pulseFlow: true, animated: allowsRim)
+    }
+    @Published var filter = 0 {
+        didSet {
+            guard expanded && page == .list else { return }
+            listSelectionChanged()
+            layout()
+        }
+    }
+    @Published var scope: String? { didSet { if oldValue != scope { listSelectionChanged() } } }
     private var resultWork: DispatchWorkItem?
     var notifySystem: ((HubAlert, String) -> Void)?
     func option(_ key: String) -> Int {
@@ -329,7 +339,7 @@ enum HUDAdjustment: String {
     var enterDelay: Double { Double(adjustment(.enter)) / 1000 }
     var leaveDelay: Double { Double(adjustment(.leave)) / 1000 }
     @Published private(set) var searching = false
-    @Published var sessionQuery = ""
+    @Published var sessionQuery = "" { didSet { if oldValue != sessionQuery { listSelectionChanged() } } }
     var scopedRows: [Session] {
         let words = sessionQuery.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
         return snapshot.sorted.filter { item in

@@ -440,6 +440,35 @@ fn is_pet(hwnd: HWND) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 }
 }
 
+// EM_SETCUEBANNER only works on single-line EDIT controls. Keep the multiline
+// cue out of the text, clipboard, undo stack and draft revisions entirely.
+unsafe fn visible_reply_hint(hwnd: HWND) -> Option<String> {
+    if COMPOSING.get() || GetWindowTextLengthW(hwnd) != 0 {
+        return None;
+    }
+    VIEW.with(|v| {
+        let frame = v.try_borrow().ok()?;
+        (!frame.reply_hint.is_empty()).then(|| frame.reply_hint.clone())
+    })
+}
+
+unsafe fn paint_reply_hint(hwnd: HWND, dc: HDC, hint: &str) {
+    use windows_sys::Win32::UI::Controls::EM_GETRECT;
+    let mut area = RECT::default();
+    SendMessageW(hwnd, EM_GETRECT, 0, (&mut area as *mut RECT) as isize);
+    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+    let saved = SaveDC(dc);
+    if saved == 0 { return; }
+    SelectObject(dc, font);
+    SetBkColor(dc, rgb(draw::themed(INPUT)));
+    SetTextColor(dc, rgb(draw::themed(MUTED)));
+    // Leave the empty editor's insertion caret unobstructed while focused.
+    area.left += (area.bottom - area.top).clamp(12, 60) / 6;
+    DrawTextW(dc, wide(hint).as_mut_ptr(), -1, &mut area,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    RestoreDC(dc, saved);
+}
+
 // No borrowed App in a Win32 callback. Modal folder pickers, tray menus and
 // standard EDIT controls can dispatch nested synchronous messages.
 // IME start/end are often sent synchronously to the edit control. The
@@ -448,11 +477,27 @@ unsafe extern "system" fn reply_edit(
     hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
 ) -> LRESULT {
     match msg {
-        WM_IME_STARTCOMPOSITION => COMPOSING.set(true),
-        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => COMPOSING.set(false),
+        WM_IME_STARTCOMPOSITION => {
+            COMPOSING.set(true);
+            InvalidateRect(hwnd, null(), 1);
+        }
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS if COMPOSING.replace(false) => {
+            InvalidateRect(hwnd, null(), 1);
+        }
         _ => {}
     }
-    DefSubclassProc(hwnd, msg, w, l)
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
+        if let Some(hint) = visible_reply_hint(hwnd) {
+            let live = msg == WM_PAINT && w == 0;
+            let dc = if live { GetDC(hwnd) } else { w as HDC };
+            if !dc.is_null() {
+                paint_reply_hint(hwnd, dc, &hint);
+                if live { ReleaseDC(hwnd, dc); }
+            }
+        }
+    }
+    result
 }
 
 // Keep the IME candidate window and the search text independent from the
@@ -496,6 +541,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let lines = edit_lines(l as HWND);
             let filled = GetWindowTextLengthW(l as HWND) != 0;
             let changed = EDIT_HAS_TEXT.replace(filled) != filled;
+            if changed {
+                // EDIT can invalidate just one character when typing starts.
+                InvalidateRect(l as HWND, null(), 1);
+            }
             if EDIT_LINES.replace(lines) != lines || changed {
                 PostMessageW(hwnd, DRAFT_REFLOW, 0, 0);
             }
@@ -1297,6 +1346,9 @@ impl App {
         // Install the new display list BEFORE changing the visible region or
         // window bounds. Both calls can synchronously dispatch WM_PAINT.
         let previous = VIEW.with(|v| v.replace(f));
+        if VIEW.with(|v| previous.reply_hint != v.borrow().reply_hint) {
+            InvalidateRect(self.input, null(), 1);
+        }
         if self.hidden {return}
         if self.show_band() {
             self.motion.fringe.hide();
@@ -2891,10 +2943,32 @@ impl App {
         self.act(Cmd::ChatAvatar(key.clone(), original));
         SetWindowTextW(self.input, wide("").as_ptr());
         self.refresh();
-        if !screenshot("agenthub-detail-empty.bmp", false) { return false; }
+        let revision = EDIT_REVISION.get();
+        if visible_reply_hint(self.input).as_deref() != Some("回复 Antigravity…")
+            || !screenshot("agenthub-detail-empty.bmp", false) {
+            return false;
+        }
+        // Exercise a status change with the same editor, request and draft.
+        let Some(index) = sessions(&self.snapshot).iter().position(|row| target(row) == key) else {
+            return false;
+        };
+        let before = self.snapshot["sessions"][index]["status"].take();
+        self.snapshot["sessions"][index]["status"] = json!("running");
+        self.refresh();
+        let running = visible_reply_hint(self.input).as_deref() == Some("补充指令…")
+            && screenshot("agenthub-detail-running.bmp", false);
+        self.snapshot["sessions"][index]["status"] = before;
+        let previous = COMPOSING.replace(true);
+        let composing = visible_reply_hint(self.input).is_none();
+        COMPOSING.set(previous);
+        if !running || !composing || !read_text(self.input).is_empty()
+            || revision != EDIT_REVISION.get() {
+            return false;
+        }
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.refresh();
         self.chat_avatar() == original && read_text(self.input) == draft
+            && visible_reply_hint(self.input).is_none()
     }
 
     unsafe fn smoke_actions(&mut self) -> bool {

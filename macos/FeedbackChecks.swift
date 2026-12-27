@@ -141,6 +141,13 @@ enum FeedbackChecks {
                 flow.stop()
             }
         }
+        flow.trigger(.expand, speed: 0.60, now: 10)
+        flow.retimePreview(speed: 0.25, now: 10.5)
+        guard let slowed = flow.sample(at: 10.75),
+              abs(slowed.progress - (0.50 * 0.60 + 0.25 * 0.25) * 1.18) < 0.00001 else {
+            throw motionSpecError
+        }
+        flow.stop()
         print("AgentHub macOS checked expand and collapse timing at 25%, 60%, 100%, 150%")
         let shell = FluidShellShape(form: .freeFloat, cornerR: 0)
         guard shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 400, height: 100)) == 0.32,

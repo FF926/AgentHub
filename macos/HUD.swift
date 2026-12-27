@@ -2478,7 +2478,9 @@ struct StripControls: View {
         .onChange(of: canPreview) { _ in replay(previewState) }
         .onChange(of: power) { _ in replay(previewState) }
         .onChange(of: width) { _ in replay(previewState) }
-        .onChange(of: speed) { _ in replay(previewState) }
+        .onChange(of: speed) { value in
+            if canPreview { preview.retimePreview(speed: value) }
+        }
         .onDisappear { preview.stop() }
     }
 

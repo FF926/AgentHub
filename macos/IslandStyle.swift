@@ -542,12 +542,20 @@ final class RimFlowController: ObservableObject {
         restingState = next
     }
 
+    // Preserve the visible head while the user scrubs the speed slider.
+    // An expired pass starts a fresh preview even if its timer has not fired.
+    func retimePreview(speed: Double, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let distance = flowBase + max(0, now - flowStart) * rate
+        let resume = active && mode == .expand && distance < 0.94
+        trigger(.expand, startProgress: resume ? distance : 0, speed: speed, now: now)
+    }
+
     func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0, fixedFrame: Bool = false,
                  speed: Double = SilkSpeed.saved, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard state != .idle, nextMode != .idle else { stop(); return }
         restingState = nil
         mode = nextMode
-        flowBase = min(0.93, max(0, startProgress))
+        flowBase = min(0.94, max(0, startProgress))
         flowStart = now
         rate = nextMode.speed(at: speed)
         lastSample = flowStart

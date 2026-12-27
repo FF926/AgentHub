@@ -1568,6 +1568,13 @@ impl App {
         f.text(note, hint.replace('\n', " "), 12, if error.is_empty() { FAINT } else { AMBER });
         f.hit(note, Cmd::Notice(hint.into()));
         let can_send = !zcode && (can_edit(t) || matches!(s(t, "relay"), "agyCheck" | "agyChecking"));
+        f.reply_hint = if zcode {
+            "写草稿，切回 ZCode 后在原任务粘贴…"
+        } else if can_send {
+            "输入给 Antigravity 的消息…"
+        } else {
+            "写好回复后，复制到原窗口…"
+        }.into();
         self.chat_editor(f, x, y, lines, can_send);
         let row = y + COMPOSER_NOTE + 60 + 22 * (lines - 1);
         f.button(
@@ -1931,6 +1938,11 @@ impl App {
             };
             f.text(note, label, 12, hint_color);
             f.hit(note, Cmd::Notice(hint.into()));
+            f.reply_hint = if t["status"] == "running" {
+                "补充指令…".into()
+            } else {
+                format!("回复 {}…", s(t, "agent"))
+            };
             self.chat_editor(f, x, form, lines, true);
         } else {
             f.text(Area(x + 24, form + 6, W - 48, 34), hint, 13, hint_color);

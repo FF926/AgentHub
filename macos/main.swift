@@ -870,6 +870,19 @@ private func signalChange() { changes.add(data: 1) }
             try ScreenChecks.card(hub, in: panel, name: name, storage: storage)
             guard hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
         }
+        storage.set(true, forKey: "chatAvatars")
+        hub.drafts[key] = ""
+        try ScreenChecks.card(hub, in: panel, name: "26-chat-empty", storage: storage)
+        var activeFields = fields
+        activeFields["status"] = "running"
+        let activeRow = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: activeFields))
+        let historySnapshot = hub.snapshot
+        hub.receive(Snapshot(sessions: [activeRow], notice: "", revision: previous.revision, demo: true, watching: false),
+                    alert: false)
+        guard hub.foregroundVisualState == .running, hub.drafts[key]?.isEmpty != false else { throw fail }
+        try ScreenChecks.card(hub, in: panel, name: "27-chat-active", storage: storage)
+        hub.receive(historySnapshot, alert: false)
+        hub.drafts[key] = draft
         hub.chooseTheme(.nativeDark, persist: false)
         guard hub.theme == .nativeDark, hub.expanded, hub.page == .detail(key),
               hub.drafts[key] == draft else { throw fail }

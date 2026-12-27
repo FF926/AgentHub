@@ -1114,6 +1114,7 @@ pub(super) struct Frame {
     veil: u8,
     pub cover: Option<Area>,
     pub input: Option<Area>,
+    pub reply_hint: String,
     pub detail: Option<(Area, String)>,
     pub chat: Option<Area>,
     pub hits: Vec<(Area, Cmd)>,

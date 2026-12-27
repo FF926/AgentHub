@@ -209,6 +209,14 @@ enum IslandChecks {
         mixed.filter = 2
         mixed.open(.list)
         guard mixed.foregroundVisualState == .running else { throw fail }
+        mixed.filter = 0
+        guard mixed.rimController.state == .highRisk else { throw fail }
+        mixed.filter = 2
+        guard mixed.rimController.state == .running else { throw fail }
+        mixed.sessionQuery = "not-a-visible-project"
+        guard mixed.rimController.state == .idle else { throw fail }
+        mixed.sessionQuery = ""
+        guard mixed.rimController.state == .running else { throw fail }
         mixed.collapse()
         guard mixed.foregroundVisualState == .highRisk else { throw fail }
         let historical = try session("Codex", "done", fields: ["id": "history"])
