@@ -30,7 +30,7 @@ pub(super) const PANEL_RADIUS: i32 = 22;
 // Precision Pure-Flat OLED depth tokens (resolved RGB, never applied to outer shell at rest).
 pub(super) const TRACK: u32 = 0x07070b | RESOLVED;
 pub(super) const CARD_HI: u32 = 0x191922 | RESOLVED;
-pub(super) const THUMB: u32 = 0x333336 | RESOLVED;
+pub(super) const THUMB: u32 = 0x1c1c26 | RESOLVED;
 pub(super) const BORDER_1: u32 = 0x1c1f29 | RESOLVED;
 pub(super) const BORDER_2: u32 = 0x2c3142 | RESOLVED;
 pub(super) const BORDER_SOFT: u32 = 0x151720 | RESOLVED;
@@ -274,6 +274,7 @@ struct Mask {
     size: (i32, i32),
     islands: [(Area, i32); 1],
     strip_dx: i32,
+    joined: bool,
     notch: bool,
     form: outline::ShellForm,
     panel: Option<Area>,
@@ -297,6 +298,7 @@ impl Mask {
         self.dpi == other.dpi
             && self.size == other.size
             && self.islands == other.islands
+            && self.joined == other.joined
             && self.strip_dx == other.strip_dx
             && self.notch == other.notch
             && self.form == other.form
@@ -432,7 +434,7 @@ impl Mask {
         let feather = panel
             .filter(|_| amount < 1.0 || motion_f > 0.002)
             .map(|area| {
-                let edge = Reveal::from_strip(frame.strip, area);
+                let edge = frame.reveal(area);
                 let continuous = if motion_f > 0.002 {
                     motion_f * 0.88
                 } else {
@@ -447,6 +449,7 @@ impl Mask {
             size: (px(frame.dpi, frame.width), px(frame.dpi, frame.height)),
             islands,
             strip_dx: frame.strip_dx,
+            joined: frame.joined,
             notch: frame.notch,
             form: frame.form,
             panel,
@@ -521,6 +524,21 @@ impl Mask {
     /// matching native MacBook Pro notch curvature (`16 -> 24` DIP concave ears, `12 -> 22` corners)
     /// with zero gap between the icon strip and expanded command deck.
     fn fused_edge_shell(&self) -> Option<outline::ShellBox> {
+        if self.joined {
+            if let Some(mut shell) = self.panel_shell() {
+                shell.form = self.form;
+                let side = matches!(self.form, outline::ShellForm::Left | outline::ShellForm::Right);
+                let scale = self.dpi as f32 / 96.0;
+                let thickness = if side { shell.w } else { shell.h };
+                let t = ((thickness / scale - 64.) / 36.).clamp(0., 1.);
+                let start = if side { 19. } else { 22. };
+                shell.r = (start + (24. - start) * t) * scale;
+                if self.form.has_ears() {
+                    shell.ear = f32::from_bits(self.ear_bits).max(0.) * scale;
+                }
+                return Some(shell);
+            }
+        }
         if !self.form.has_ears() {
             return None;
         }
@@ -536,7 +554,8 @@ impl Mask {
         let sh = (sr.bottom - sr.top) as f32;
         let scx = sx0 + sw * 0.5;
         let scy = sy0 + sh * 0.5;
-        let strip_r = (12.0 * scale).max(1.0);
+        let side = matches!(self.form, outline::ShellForm::Left | outline::ShellForm::Right);
+        let strip_r = (if side { 19.0 } else { 22.0 }) * scale;
         let panel_r = PANEL_RADIUS as f32 * scale;
         let surf_w = self.size.0 as f32;
         let surf_h = self.size.1 as f32;
@@ -1101,7 +1120,9 @@ pub(super) struct Frame {
     pub width: i32,
     pub height: i32,
     pub strip: Area,
+    pub strip_clip: Option<Area>,
     pub strip_dx: i32,
+    pub joined: bool,
     pub lead_tint: Option<u32>,
     pub card_tint: Option<u32>,
     pub rim_flow: Option<attention::RimFlowFrame>,
@@ -1162,7 +1183,7 @@ impl Frame {
         self.hits.push((area, c))
     }
     pub fn at(&self, x: i32, y: i32) -> Option<usize> {
-        if self.dpi == 0 {
+        if self.dpi == 0 || self.strip_clip.is_some_and(|r| !r.contains(x * 96 / self.dpi, y * 96 / self.dpi)) {
             return None;
         }
         self.hits.iter().rposition(|(area, _)| {
@@ -1177,7 +1198,7 @@ impl Frame {
         let a = self.strip_bounds();
         let b = panel.scaled(self.dpi);
         let overlaps = |v, a0: i32, a1: i32, b0, b1| (a0.max(b0)..a1.min(b1)).contains(&v);
-        if self.strip.3 > self.strip.2 {
+        if matches!(self.form, outline::ShellForm::Left | outline::ShellForm::Right) {
             overlaps(p.y, a.top, a.bottom, b.top, b.bottom)
                 && (a.right.min(b.right)..a.left.max(b.left)).contains(&p.x)
         } else {
@@ -1365,7 +1386,7 @@ impl Frame {
     }
     pub fn segment(&mut self, r: Area, selected: bool) {
         if selected {
-            self.fill(r, 8, THUMB);
+            self.card(r, 7, THUMB, 0x30303a | RESOLVED);
         }
     }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
@@ -1439,8 +1460,15 @@ impl Frame {
         scale: f32,
         opacity: u8,
     ) {
+        self.slot_logo_scaled(r, agent, agent, ring, scale, opacity);
+    }
+
+    pub fn slot_logo_scaled(
+        &mut self, r: Area, agent: &'static str, channel: &'static str,
+        ring: bool, scale: f32, opacity: u8,
+    ) {
         if let Some(data) = Self::logo_bytes(agent, ring) {
-            self.ops.push(Op::LogoScaled(r, agent, data, scale, opacity));
+            self.ops.push(Op::LogoScaled(r, channel, data, scale, opacity));
         } else {
             let label = OBSERVED.iter().find(|(name, _)| *name == agent).map_or("AI", |(_, label)| *label);
             self.center(r, label, -(r.2 / 2).clamp(9, 14), SKY);
@@ -1520,11 +1548,11 @@ impl Frame {
 
     pub(super) fn islands(&self) -> [(Area, i32); 1] {
         [(
-            self.strip,
+            self.strip_clip.unwrap_or(self.strip),
             if self.form.has_ears() {
                 12
             } else {
-                self.strip.2.min(self.strip.3) / 2
+                (self.strip.2.min(self.strip.3) / 2).min(22)
             },
         )]
     }
@@ -1534,6 +1562,17 @@ impl Frame {
     pub fn present_panel(&mut self, height: i32, veil: u8) {
         self.present_liquid(height as f32, veil, 1.0, 0.0, if self.panel.is_some() { kinetics::EAR_OPEN } else { kinetics::EAR_COMPACT }, 0.0);
     }
+    fn reveal(&self, panel: Area) -> Reveal {
+        if !self.joined { return Reveal::from_strip(self.strip, panel); }
+        match self.form {
+            outline::ShellForm::Right => Reveal::Left,
+            outline::ShellForm::Left => Reveal::Right,
+            outline::ShellForm::Bottom => Reveal::Up,
+            outline::ShellForm::FreeFloat if self.strip.1 > panel.1 => Reveal::Up,
+            _ => Reveal::Down,
+        }
+    }
+
     pub fn present_liquid(
         &mut self,
         height_f32: f32,
@@ -1558,7 +1597,7 @@ impl Frame {
             .filter(|p| p.3 != height_ceil && height_ceil > 0)
             .map(|panel| {
                 let Area(x, y, w, h) = panel;
-                let top = match Reveal::from_strip(self.strip, panel) {
+                let top = match self.reveal(panel) {
                     Reveal::Down => y,
                     Reveal::Up => y + h - height_ceil,
                     Reveal::Left | Reveal::Right => y + (h + 1) / 2 - (height_ceil + 1) / 2,
@@ -1575,7 +1614,7 @@ impl Frame {
             return None;
         }
         let h_target = self.reflow_h.unwrap_or(base_panel.3 as f32);
-        let edge = Reveal::from_strip(self.strip, base_panel);
+        let edge = self.reveal(base_panel);
         let y_target = match edge {
             Reveal::Down => base_panel.1 as f32,
             Reveal::Up => (base_panel.1 + base_panel.3) as f32 - h_target,
@@ -1592,6 +1631,14 @@ impl Frame {
         } else {
             amount
         };
+        if self.joined {
+            // Interpolate both endpoints. Long quota captions may make a
+            // compact strip wider than a short detail card.
+            let Area(sx, sy, sw, sh) = self.strip;
+            let (tx, ty) = if edge.horizontal() { (amount, cross_p) } else { (cross_p, amount) };
+            let lerp = |start: i32, end: f32, t: f32| start as f32 + (end - start as f32) * t;
+            return Some((lerp(sx, x, tx), lerp(sy, y, ty), lerp(sw, w, tx), lerp(sh, h, ty)));
+        }
         // Dual-axis liquid spread: cross-axis leads by 28ms on expand, trails by 32ms on collapse.
         let spread = |origin: f32, size: f32, center: f32| {
             let pivot = (center - origin).clamp(0.0, size);
@@ -1669,6 +1716,7 @@ impl Frame {
         for (area, radius) in self
             .islands()
             .into_iter()
+            .filter(|_| !self.joined || amount <= 0.)
             .chain(self.visible_panel(amount).map(|a| (a, PANEL_RADIUS)))
         {
             let r = if area == self.strip { self.strip_bounds() } else { area.scaled(d) };
@@ -1680,7 +1728,7 @@ impl Frame {
                 DeleteObject(b);
             }
         }
-        if self.form.has_ears() {
+        if self.form.has_ears() && !self.joined {
             let r = self.strip_bounds();
             if let Some(p) = self.visible_panel(amount) {
                 let pr = p.scaled(d);
@@ -2021,7 +2069,20 @@ impl Frame {
         let Some(Area(x, y, w, h)) = self.panel else {
             return false;
         };
-        let edge = Reveal::from_strip(self.strip, Area(x, y, w, h));
+        let edge = self.reveal(Area(x, y, w, h));
+        if self.joined {
+            let compact = Mask::new(self, 0.);
+            let start = compact.fused_edge_shell().unwrap_or_else(|| compact.strip_shell());
+            let end = Mask::new(self, 1.).fused_edge_shell().unwrap();
+            let middle = Mask::new(self, 0.5).fused_edge_shell().unwrap();
+            let scale = self.dpi as f32 / 96.;
+            let visible = if edge.horizontal() { middle.w } else { middle.h };
+            let from = if edge.horizontal() { start.w } else { start.h };
+            let to = if edge.horizontal() { end.w } else { end.h };
+            return visible > from && visible < to && (end.x0 - x as f32 * scale).abs() < 0.01
+                && (end.y0 - y as f32 * scale).abs() < 0.01
+                && (end.w - w as f32 * scale).abs() < 0.01 && (end.h - h as f32 * scale).abs() < 0.01;
+        }
         let (front, back) = if self.form == outline::ShellForm::FreeFloat {
             // Free Floating expands symmetrically from center outward toward edges.
             ((x + w / 2, y + h / 2), (x + w / 2, y + h / 12))
@@ -2226,7 +2287,7 @@ impl Frame {
             }
             child = GetWindow(child, GW_HWNDNEXT);
         }
-        if matches!(
+        if name.starts_with("agenthub-fit-") || matches!(
             name,
             "agenthub-edges.bmp"
                 | "agenthub-notch.bmp"
@@ -2245,6 +2306,12 @@ impl Frame {
             .data
             .iter()
             .any(|&c| (c >> 16) & 255 > 200 && (c >> 8) & 255 > 200 && c & 255 > 200);
+        // A single Claude approval has only its orange mark and amber ring.
+        if name == "agenthub-island-approval.bmp" {
+            ok = surf.data.iter().filter(|&&p| {
+                (p >> 16) & 255 > 210 && (p >> 8) & 255 > 90 && p & 255 < 140
+            }).count() > 25;
+        }
         // The no-account strip is deliberately just a gray track on black.
         if name == "agenthub-island-empty.bmp" {
             ok = surf.data.iter().filter(|&&p| (25..=40).contains(&(p & 255))).count() > 25;
@@ -3429,11 +3496,11 @@ mod tests {
         assert!((fused.w - 484.0).abs() < 1e-3);
         assert!((fused.h - 258.0).abs() < 1e-3);
         assert!((fused.ear - 24.0).abs() < 1e-3);
-        // Collapsed (amount == 0) matches compact macOS notch exactly with 16px ears.
+        // Collapsed (amount == 0) matches compact macOS notch exactly with 12px ears.
         let collapsed = Mask::new(&frame, 0.0).fused_edge_shell().expect("collapsed notch");
         assert!((collapsed.w - 120.0).abs() < 1e-3);
         assert!((collapsed.h - 38.0).abs() < 1e-3);
-        assert!((collapsed.ear - 16.0).abs() < 1e-3);
+        assert!((collapsed.ear - 12.0).abs() < 1e-3);
     }
 
     #[test]

@@ -1152,15 +1152,46 @@ fn direct_open_requires_exactly_one_visible_session_for_the_agent() {
     assert_eq!(single_session(&v, "Codex"), None);
 }
 
+fn live_slot(row: &Value, alerts: &Alerts) -> bool {
+    row["maintenance"] != true
+        && (alerts.needs_attention(row) || matches!(s(row, "status"), "running" | "error")
+            || matches!(s(row, "delivery"), "pending" | "unknown" | "rejected")
+            || live_activity(row).is_some())
+}
+
+/// A bounded set of animation channels. The hit target always uses the full
+/// request key, including when two sessions share a provider and change order.
+pub struct StripItem<'a> {
+    pub name: &'static str,
+    pub channel: &'static str,
+    pub session: Option<&'a Value>,
+}
+
+impl StripItem<'_> {
+    pub fn account(name: &'static str) -> Self {
+        Self { name, channel: name, session: None }
+    }
+}
+
+pub fn active_slots<'a>(snapshot: &'a Value, alerts: &Alerts, taskbar: bool) -> Vec<StripItem<'a>> {
+    if !taskbar && notice_option(snapshot, "island") {
+        const CHANNELS: [&str; 6] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5"];
+        return filtered(snapshot, 0).into_iter()
+            .filter(|row| live_slot(row, alerts))
+            .zip(CHANNELS)
+            .map(|(row, channel)| {
+                let name = AGENTS.into_iter().chain(OBSERVED.iter().map(|v| v.0))
+                    .find(|name| row["agent"] == *name).unwrap_or("AI");
+                StripItem { name, channel, session: Some(row) }
+            }).collect();
+    }
+    strip_agents(snapshot, alerts).into_iter().map(StripItem::account).collect()
+}
+
 /// None means the task strip still has work or unread messages to show.
 /// An empty list means no local account is known, so draw one unfilled dial.
 pub fn idle_meters(snapshot: &Value, alerts: &Alerts, now: u64) -> Option<Vec<&'static str>> {
-    if sessions(snapshot).iter().any(|row| {
-        visible_session(snapshot, row) && row["maintenance"] != true
-            && (alerts.needs_attention(row) || matches!(s(row, "status"), "running" | "error")
-                || matches!(s(row, "delivery"), "pending" | "unknown" | "rejected")
-                || live_activity(row).is_some())
-    }) {
+    if sessions(snapshot).iter().any(|row| visible_session(snapshot, row) && live_slot(row, alerts)) {
         return None;
     }
     let clients = account_agents(snapshot);

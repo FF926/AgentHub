@@ -233,7 +233,7 @@ enum HUDAdjustment: String {
     // without navigating. Only a new size target, never a layout poll,
     // should start a pass. Keep a pass from a concurrent page transition.
     func resizeRim(_ mode: RimFlowMode, at now: TimeInterval) {
-        guard expanded, allowsPanelMotion else { return }
+        guard expanded ? allowsPanelMotion : allowsRim else { return }
         rimController.setState(foregroundVisualState, pulseFlow: false, animated: true)
         if rimController.mode != mode || !rimController.hasVisibleTravel(at: now) {
             rimController.trigger(mode, now: now)
@@ -413,11 +413,6 @@ enum HUDAdjustment: String {
             activateEditor()
         }
     }
-    func countFor(_ name: String) -> (Int, Bool) {
-        let items = snapshot.sessions.filter { $0.agent == name && snapshot.visibleSession($0) }
-        let pending = items.filter { $0.pending }.count
-        return (pending + items.filter { !$0.pending && unread.contains($0.key) }.count,pending > 0)
-    }
     func cueFor(_ name: String) -> NoticePulse? {
         guard let pulse, let alert = snapshot.alerts?.first(where: { $0.seq == pulse.seq }),
               alert.resolve(snapshot)?.agent == name else { return nil }
@@ -486,10 +481,7 @@ enum HUDAdjustment: String {
             }
         }
     }
-    func account(for row: Session) -> AgentInfo {
-        if let item = snapshot.providers?.first(where: { $0.agent == row.agent }) { return item }
-        return AgentInfo(agent: row.agent, quota: (0...100).contains(row.quota) ? row.quota : nil)
-    }
+    func account(for row: Session) -> AgentInfo { snapshot.account(for: row) }
     @Published var topBand: TopBand?
     var preferredPanelSize: CGSize {
         switch page {
@@ -509,7 +501,7 @@ enum HUDAdjustment: String {
         return snapshot.find(key)
     }
     var strip: StripMetrics { StripMetrics(snapshot, unread: unread) }
-    var stripWidth: CGFloat { StripMetrics.horizontalSize.width }
+    var stripForm: ShellForm { ShellForm.from(placement: placement, hasNotch: option("notch") == 1) }
     var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
     // Set only while a reply TextEditor has focus in the floating panel.

@@ -227,7 +227,7 @@ impl App {
         let first = Cmd::Open(target(row));
         let next = Cmd::Open(target(second));
         let jump = Cmd::Jump(native_link(row).unwrap());
-        let meter = Cmd::Meter("Codex");
+        let meter = Cmd::Tab(1);
         let rect = |cmd: &Cmd| VIEW.with(|v| {
             let f = v.borrow();
             f.hits.iter().rev().find(|(_, c)| c == cmd).map(|(a, _)| a.scaled(f.dpi))
@@ -325,8 +325,7 @@ impl App {
         self.scope = None;
         self.task_query = Some("组件库".to_owned());
         let matched = self.layout(144);
-        // The strip still links to the running Codex task. Only the list
-        // inside the panel should be narrowed to the search result.
+        // Search only exposes matching sessions. The collapsed strip has no live hits here.
         let panel_opens = |session: &Value| {
             let open = Cmd::Open(target(session));
             matched.hits.iter().any(|(area, cmd)| {
@@ -394,11 +393,13 @@ impl App {
         passed &= self.layout(144).smoke_named(self.hwnd, "agenthub-grouped.bmp");
         self.tab = 1;
         passed &= self.task_rows().len() == 2;
+        let expanded = self.expanded;
+        self.expanded = false;
         for dpi in [96, 120, 144, 192] {
             let f = self.layout(dpi);
             let mut meters = 0;
             for &(a, ref cmd) in &f.hits {
-                if matches!(cmd, Cmd::Meter(_)) {
+                if matches!(cmd, Cmd::SessionMeter(_)) {
                     meters += 1;
                     passed &= a.0 >= f.strip.0 && a.0 + a.2 <= f.strip.0 + f.strip.2
                         && f.at(px(dpi, a.0 + a.2 / 2), px(dpi, a.1 + a.3 / 2))
@@ -408,6 +409,7 @@ impl App {
             // Approval, unread completion and running. Read results are list-only.
             passed &= meters == 3;
         }
+        self.expanded = expanded;
         self.alerts = alerts;
         self.grouping = grouping;
         self.snapshot = snapshot;

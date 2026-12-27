@@ -14,7 +14,7 @@ pub(crate) const SLEEP_AFTER_MS: u128 = 45_000;
 /// Benchmark physical constants from `agenthub_motion_system.html`.
 pub const STIFFNESS: f32 = 175.0;
 pub const DAMPING_RATIO: f32 = 1.00;
-pub const EAR_COMPACT: f32 = 16.0;
+pub const EAR_COMPACT: f32 = 12.0;
 pub const EAR_OPEN: f32 = 24.0;
 pub const LEAD_EXPAND_MS: f64 = 28.0;
 pub const LEAD_COLLAPSE_MS: f64 = 32.0;
@@ -670,7 +670,7 @@ impl Panel {
         self.bow
     }
 
-    /// Dynamic concave ear radius in logical DIPs (`16.0` collapsed -> `24.0` expanded).
+    /// Dynamic concave ear radius in logical DIPs (`12.0` collapsed -> `24.0` expanded).
     pub fn ear_radius(&self) -> f32 {
         self.ear.value.max(0.0)
     }

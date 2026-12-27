@@ -190,6 +190,36 @@ enum ScreenChecks {
         }
     }
 
+    /// Check actual ink in each button, including the label beyond the dial.
+    /// Window bounds alone would miss a centred or clipped row of buttons.
+    private static func checkButtons(_ pixels: NSBitmapImageRep, strip: StripMetrics, form: ShellForm) throws {
+        let fail = HubClient.Failure(message: "额度按钮或读数被悬浮条裁切 \(form)。")
+        let vertical = form.isVertical
+        let size = strip.size(for: form)
+        let scale = CGFloat(pixels.pixelsWide) / size.width
+        func ink(_ start: CGFloat, length: CGFloat) -> Int {
+            var count = 0
+            let extent = vertical ? pixels.pixelsWide : pixels.pixelsHigh
+            for step in Int(start * scale)..<Int((start + length) * scale) {
+                for across in 0..<extent {
+                    let x = vertical ? across : step, y = vertical ? step : across
+                    if let c = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                       c.alphaComponent > 0.4, max(c.redComponent, c.greenComponent, c.blueComponent) > 0.30 {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+        var start = StripMetrics.inset + form.shoulder
+        for item in strip.slots {
+            let extra = item.extraLength(vertical: vertical)
+            guard ink(start, length: StripMetrics.dial) > 15,
+                  extra > 0, ink(start + StripMetrics.dial, length: extra) > 4 else { throw fail }
+            start += StripMetrics.dial + extra + StripMetrics.spacing(vertical: vertical)
+        }
+    }
+
     private static func checkIdleMeters(on screen: CGRect, in panel: FloatingPanel) throws {
         let read = try IslandChecks.session("Codex", "done")
         let snapshot = Snapshot(sessions: [read], notice: "", revision: 2, demo: true, watching: false,
@@ -202,16 +232,43 @@ enum ScreenChecks {
                            meters: task.strip.notchWidths)
         task.topBand = band
         let camera = CGRect(x: band.leftWing, y: 0, width: band.gap, height: band.height)
-        try capture(Bar(hub: task, vertical: false), size: CGSize(width: band.width, height: band.height),
+        try capture(Bar(hub: task), size: CGSize(width: band.width, height: band.height),
                     in: panel, name: "32-camera-quota", camera: camera)
         task.open(.list)
         try joinedCard(task, on: screen, band: band, in: panel, name: "37-notch-quota")
         let right = HubState(muted: false, placement: .right)
         right.receive(snapshot, alert: false)
         right.rimController.stop()
-        try capture(Bar(hub: right, vertical: true), size: StripMetrics.verticalSize, in: panel, name: "35-quota")
+        try capture(Bar(hub: right), size: right.strip.size(for: .right), in: panel, name: "35-quota")
         let empty = HubState(muted: false, placement: .right)
-        try capture(Bar(hub: empty, vertical: true), size: StripMetrics.verticalSize, in: panel, name: "36-idle-quota")
+        try capture(Bar(hub: empty), size: empty.strip.size(for: .right), in: panel, name: "36-idle-quota")
+        var labels = snapshot
+        labels.notifications = NotificationOptions()
+        labels.notifications?.showUsage = true
+        labels.providers?.append(AgentInfo(agent: "Antigravity", quotaAmount: 12345))
+        let labelled = StripMetrics(labels)
+        let wide = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+                           meters: labelled.notchWidths)
+        let top = HubState(muted: false, placement: .top)
+        top.receive(labels, alert: false)
+        top.topBand = wide
+        let gap = CGRect(x: wide.leftWing, y: 0, width: wide.gap, height: wide.height)
+        try capture(Bar(hub: top), size: CGSize(width: wide.width, height: wide.height),
+                    in: panel, name: "38-camera-labels", camera: gap)
+        for (placement, name) in [(Placement.left, "39-left-labels"), (.bottom, "40-bottom-labels"),
+                                  (.floating, "41-floating-labels"), (.top, "42-top-labels")] {
+            let dock = HubState(muted: false, placement: placement)
+            dock.receive(labels, alert: false)
+            dock.rimController.stop()
+            let layout = HUDLayout.docked(in: screen, form: dock.stripForm,
+                                          center: CGPoint(x: screen.midX, y: screen.midY),
+                                          strip: dock.strip, card: nil, scale: 2)
+            let motion = PanelMotion()
+            motion.present(layout, animated: false, at: 0) {}
+            if let pixels = try capture(HUD(hub: dock, motion: motion), size: layout.bar.size, in: panel, name: name) {
+                try checkButtons(pixels, strip: dock.strip, form: dock.stripForm)
+            }
+        }
         print("AgentHub macOS camera and side quota fallback, neutral selection and focus passed")
     }
 
@@ -228,7 +285,7 @@ enum ScreenChecks {
         defer { demo.topBand = nil; demo.collapse(); demo.rimController.stop() }
         demo.collapse()
         demo.rimController.stop()
-        try capture(Bar(hub: demo, vertical: false), size: CGSize(width: band.width, height: band.height),
+        try capture(Bar(hub: demo), size: CGSize(width: band.width, height: band.height),
                     in: panel, name: "24-camera-strip")
         let active = try IslandChecks.session("Codex", "running")
         let sending = try IslandChecks.session("Codex", "done", fields: ["id": "sending", "liveActivity": "等待开始"])
@@ -248,7 +305,7 @@ enum ScreenChecks {
             task.topBand = compact
             let camera = CGRect(x: compact.leftWing, y: 0, width: compact.gap, height: compact.height)
             let size = CGSize(width: compact.width, height: compact.height)
-            let bar = Bar(hub: task, vertical: false)
+            let bar = Bar(hub: task)
             try capture(bar.environment(\.dialSample, 0.65), size: size, in: panel, name: name, camera: camera)
             if name == "25-camera-active", FeedbackChecks.useSnapshot,
                ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] != nil {
@@ -443,7 +500,7 @@ enum ScreenChecks {
         try checkSettings(snapshot, in: panel)
         try capture(NoticeView(hub: notice, event: event), size: CGSize(width: 365, height: 108),
                     in: panel, name: "10-notice")
-        let compact = demo.placement.vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
+        let compact = demo.strip.size(for: demo.stripForm)
         try capture(HUD(hub: demo), size: compact, in: panel, name: "11-compact")
         demo.open(.interaction(question.key))
         let flow = demo.rimController

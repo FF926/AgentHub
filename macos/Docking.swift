@@ -1,6 +1,76 @@
 import AppKit
 import SwiftUI
 
+extension StripMetrics {
+    static let dial: CGFloat = 44
+    static let inset: CGFloat = 10
+    static let labelGap: CGFloat = 4
+    static let captionGap: CGFloat = 2
+    static let captionHeight: CGFloat = 12
+    static let maximumBodyWidth: CGFloat = 840
+
+    static func spacing(vertical: Bool) -> CGFloat { vertical ? 9 : 11 }
+
+    var notchWidths: [CGFloat] { slots.map(\.cameraWidth) }
+
+    struct Fit {
+        let size: CGSize
+        let labelLimit: CGFloat
+        let scale: CGFloat
+    }
+
+    func size(for form: ShellForm, limit: CGFloat = .infinity) -> CGSize {
+        fit(for: form, limit: limit).size
+    }
+
+    /// Reserve one empty ring, both insets and any concave ears. Shorten
+    /// the longest labels first, preserving full-size buttons and spacing.
+    func fit(for form: ShellForm, limit: CGFloat = .infinity) -> Fit {
+        let vertical = form.isVertical
+        let gaps = CGFloat(max(0, slots.count - 1)) * Self.spacing(vertical: vertical)
+        let icons = CGFloat(max(1, slots.count)) * Self.dial
+        let margin = 2 * (Self.inset + form.shoulder)
+        let available = vertical ? limit : min(limit, Self.maximumBodyWidth + 2 * form.shoulder)
+        let room = max(0, available - margin)
+        let base = icons + gaps
+        let budget = max(0, room - base)
+        let spans = slots.map { $0.extraLength(vertical: vertical) }.filter { $0 > 0 }.sorted()
+        var cap = CGFloat.infinity
+        var labels = CGFloat.zero
+        for (index, span) in spans.enumerated() {
+            let share = (budget - labels) / CGFloat(spans.count - index)
+            if span > share {
+                cap = vertical ? 0 : share - Self.labelGap
+                if cap < 12 { cap = 0; labels = 0 }
+                else { labels = budget }
+                break
+            }
+            labels += span
+        }
+        let length = min(available, base + labels + margin)
+        let size = vertical ? CGSize(width: 64, height: length) : CGSize(width: length, height: 62)
+        return Fit(size: size, labelLimit: cap, scale: min(1, room / base))
+    }
+}
+
+extension StripMetrics.Slot {
+    static var font: NSFont { .monospacedDigitSystemFont(ofSize: 11, weight: .semibold) }
+
+    var labelWidth: CGFloat {
+        guard let value else { return 0 }
+        let measured = (value as NSString).size(withAttributes: [.font: Self.font]).width
+        return min(84, ceil(measured))
+    }
+    func extraLength(vertical: Bool) -> CGFloat {
+        guard value != nil else { return 0 }
+        return vertical ? StripMetrics.captionGap + StripMetrics.captionHeight : StripMetrics.labelGap + labelWidth
+    }
+    var cameraWidth: CGFloat {
+        let icon: CGFloat = row == nil && value == nil ? 30 : 34
+        return icon + extraLength(vertical: false)
+    }
+}
+
 /// The two auxiliary screen rectangles live in the top band beside the
 /// camera. Use their *widths*, not global coordinates from another display.
 struct TopBand: Equatable {
@@ -26,14 +96,14 @@ struct TopBand: Equatable {
         let cameraCenter = measured ? frame.minX + left + camera / 2 : frame.midX
         gap = reserve > 0 ? ceil(reserve) + 12 : 4
         height = safeTop > 0 ? safeTop : 38
-        let room = floor(min(cameraCenter - frame.minX, frame.maxX - cameraCenter) - gap / 2)
+        let room = max(0, floor(min(cameraCenter - frame.minX, frame.maxX - cameraCenter) - gap / 2))
         // Split by occupied width, not by provider count. A provider with
         // no reading still needs only its icon even when numbers are on.
         // No activity title in the camera band. A session owns exactly
         // one clickable ring. Reserve a neutral dial if there is no account.
         func fit(_ widths: [CGFloat]) -> (Int, CGFloat, CGFloat) {
-            var a: CGFloat = widths.isEmpty ? 48 : 16
-            var b = widths.reduce(CGFloat(16)) { $0 + 4 + $1 }
+            var a: CGFloat = widths.isEmpty ? min(48, room) : min(16, room)
+            var b = widths.reduce(min(16, room)) { $0 + 4 + $1 }
             var best = (0, a, b)
             for (index, item) in widths.enumerated() {
                 a += item + 4
@@ -44,14 +114,18 @@ struct TopBand: Equatable {
         }
         var widths = meters
         var best = fit(widths)
-        if max(best.1, best.2) > room {
-            widths = Array(repeating: 30, count: meters.count)
+        if max(best.1, best.2) > room, !meters.isEmpty {
+            // Preserve both edges of an off-centre lens on small displays.
+            // Drop labels before scaling icons, then fit the fuller wing.
+            let perWing = CGFloat((meters.count + 1) / 2)
+            let width = min(30, max(0, floor((room - 16) / perWing) - 4))
+            widths = Array(repeating: width, count: meters.count)
             best = fit(widths)
         }
         slots = widths
         split = best.0
-        leftWing = best.1
-        rightWing = best.2
+        leftWing = min(room, best.1)
+        rightWing = min(room, best.2)
         // The empty gap, not the bounding box, is centered on the lens.
         // An odd number of meters never needs a matching empty slot.
         lens = cameraCenter
@@ -136,12 +210,12 @@ struct HUDLayout: Equatable {
         guard edgeForm != nil, let card else { return nil }
         return CGRect(x: bar.minX - card.minX, y: card.maxY - bar.maxY, width: bar.width, height: bar.height)
     }
-    // Reserve the old card extent during a resize. Hit testing continues to
-    // use only the destination card and the fixed strip.
-    var reservedCard: CGRect? = nil
+    // Keep the native window steady during the glide. Transparent space
+    // outside the current silhouette is excluded from pointer hit testing.
+    var reservedFrame: CGRect? = nil
     var frame: CGRect {
         let target = card.map { bar.union($0) } ?? bar
-        return reservedCard.map { target.union($0) } ?? target
+        return reservedFrame.map { target.union($0) } ?? target
     }
 
     func local(_ rect: CGRect) -> CGRect {
@@ -173,21 +247,28 @@ struct HUDLayout: Equatable {
         return hitPath(expanded: expanded).contains(CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y))
     }
 
-    /// Preserve the point of attachment as the silhouette grows. The small
-    /// bounds also drive pointer re-entry detection during a closing animation.
-    func expanding(from compact: CGSize, at placement: Placement, scale: CGFloat) -> Self {
-        let w = min(compact.width, bar.width)
-        let h = min(compact.height, bar.height)
-        var x = Self.snap(bar.midX - w / 2, scale)
-        var y = Self.snap(bar.midY - h / 2, scale)
-        switch placement {
-        case .left: x = bar.minX
-        case .right: x = bar.maxX - w
-        case .top: y = bar.maxY - h
-        case .bottom: y = bar.minY
-        case .floating: break
+    /// Compute both endpoints at the saved anchor. A long labelled row may
+    /// exceed the card width, and a floating card can clamp before its strip.
+    static func docked(in area: CGRect, form: ShellForm, center: CGPoint,
+                       strip: StripMetrics, card: CGSize?, scale: CGFloat) -> Self {
+        let safe = form == .freeFloat ? floatingArea(in: area) : area
+        let length = form.isVertical ? safe.height : safe.width
+        func position(_ bounds: CGSize) -> CGRect {
+            let size = CGSize(width: min(bounds.width, safe.width), height: min(bounds.height, safe.height))
+            switch form {
+            case .left, .right:
+                return vertical(in: area, right: form == .right, size: size, card: nil, scale: scale).bar
+            case .bottom:
+                return bottom(in: area, anchorX: area.midX, size: size, card: nil, scale: scale).bar
+            case .freeFloat:
+                return freeFloating(in: area, center: center, size: size, card: nil, scale: scale).bar
+            case .notch, .topFloat:
+                let anchor = CGPoint(x: area.midX, y: area.maxY - (form == .notch ? 0 : 20))
+                return horizontal(in: area, anchor: anchor, size: size, card: nil, scale: scale).bar
+            }
         }
-        return Self(bar: CGRect(x: x, y: y, width: w, height: h), card: bar)
+        let bar = position(strip.size(for: form, limit: length))
+        return Self(bar: bar, card: card.map { position(form.outerSize(for: $0)) }, edgeForm: form)
     }
 
     fileprivate static func snap(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
@@ -237,11 +318,15 @@ struct HUDLayout: Equatable {
         return Self(bar: bar, card: popup)
     }
 
+    private static func floatingArea(in area: CGRect) -> CGRect {
+        area.insetBy(dx: min(16, area.width * 0.1), dy: min(16, area.height * 0.1))
+    }
+
     /// Free Floating non-edge anchor: clamps safely inside screen margins and positions
     /// expanded card symmetrically around the anchor center.
     static func freeFloating(in area: CGRect, center: CGPoint, size: CGSize,
                              card: CGSize?, scale: CGFloat) -> Self {
-        let safe = area.insetBy(dx: min(16, area.width * 0.1), dy: min(16, area.height * 0.1))
+        let safe = floatingArea(in: area)
         func clampX(_ cx: CGFloat, _ w: CGFloat) -> CGFloat {
             max(safe.minX, min(snap(cx - w / 2, scale), safe.maxX - w))
         }
@@ -298,43 +383,32 @@ struct NotchStrip: View {
             .clipped()
     }
 
+    private func buttons(_ items: ArraySlice<StripMetrics.Slot>, quotaOnly: Bool) -> some View {
+        ForEach(items) { item in
+            let index = items.firstIndex { $0.id == item.id } ?? 0
+            let width = band.slots.indices.contains(index) ? band.slots[index] : item.cameraWidth
+            slot(width: width) {
+                StripButton(hub: hub, slot: item, quotaOnly: quotaOnly, cameraWidth: width)
+            }
+        }
+    }
+
     var body: some View {
         let metrics = hub.strip
-        let sessions = metrics.sessions
-        let agents = sessions.isEmpty ? metrics.agents : []
-        let split = min(band.split, sessions.isEmpty ? agents.count : sessions.count)
-        let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
-        let sessionWidth = band.slots.first ?? 34
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
-                if sessions.isEmpty && agents.isEmpty {
-                    slot(width: 32) { EmptyMeter(hub: hub, compact: true) }
-                } else if sessions.isEmpty {
-                    ForEach(Array(agents.prefix(split))) { item in
-                        let width = widths[item.agent] ?? 30
-                        slot(width: width) { Quota(hub: hub, item: item, width: width, quotaOnly: metrics.quotaOnly) }
-                    }
+                if metrics.slots.isEmpty {
+                    slot(width: min(32, band.leftWing)) { EmptyMeter(hub: hub, compact: true) }
                 } else {
-                    ForEach(Array(sessions.prefix(split)), id: \.key) { row in
-                        slot(width: sessionWidth) { SessionSlot(hub: hub, row: row, compact: true) }
-                    }
+                    buttons(metrics.slots.prefix(band.split), quotaOnly: metrics.quotaOnly)
                 }
             }
-            .padding(.leading, 16).frame(width: band.leftWing,alignment: .trailing).clipped()
+            .padding(.leading, 16).frame(width: band.leftWing, alignment: .trailing).clipped()
             Color.clear.frame(width: band.gap).allowsHitTesting(false)
             HStack(spacing: 4) {
-                if sessions.isEmpty {
-                    ForEach(Array(agents.dropFirst(split))) { item in
-                        let width = widths[item.agent] ?? 30
-                        slot(width: width) { Quota(hub: hub, item: item, width: width, quotaOnly: metrics.quotaOnly) }
-                    }
-                } else {
-                    ForEach(Array(sessions.dropFirst(split)), id: \.key) { row in
-                        slot(width: sessionWidth) { SessionSlot(hub: hub, row: row, compact: true) }
-                    }
-                }
+                buttons(metrics.slots.dropFirst(band.split), quotaOnly: metrics.quotaOnly)
             }
-            .padding(.trailing, 16).frame(width: band.rightWing,alignment: .leading).clipped()
+            .padding(.trailing, 16).frame(width: band.rightWing, alignment: .leading).clipped()
         }
         .frame(width: band.width,height: band.height)
         .foregroundColor(Color(rgb: 0xF5F7FA))
@@ -522,6 +596,12 @@ enum DockChecks {
               wings.left.width < wings.right.width, plain.expandedWings(in: popup) == nil,
               popup.minX + wings.left.maxX < asymmetric.lens - asymmetric.gap / 2,
               popup.minX + wings.right.minX > asymmetric.lens + asymmetric.gap / 2 else { throw fail }
+        let narrow = TopBand(frame: edgeScreen, safeTop: 32, leftWidth: 74, rightWidth: 726,
+                             meters: Array(repeating: 104, count: 6))
+        let fitted = narrow.layout(in: edgeScreen, card: nil, scale: 2)
+        guard edgeScreen.contains(fitted.bar), narrow.slots.count == 6, narrow.split == 3,
+              narrow.slots.allSatisfy({ $0 > 0 && $0 < 30 }),
+              fitted.bar.minX + narrow.leftWing + narrow.gap / 2 == narrow.lens else { throw fail }
         for screen in [CGRect(x: 0,y: 0,width: 1512,height: 982),
                        CGRect(x: -1728,y: 90,width: 1728,height: 1117),
                        CGRect(x: -683,y: -143,width: 1365,height: 901)] {
@@ -556,21 +636,30 @@ enum DockChecks {
             }
             let safe = screen.insetBy(dx: 0, dy: 30)
             for scale: CGFloat in [1, 2] {
-                // The collapsed hit region remains inside the same expanded
-                // shell for every docking position, across both pixel scales.
-                let full = CGRect(x: safe.midX - 420, y: safe.midY - 282.5, width: 840, height: 565)
-                for edge: Placement in [.top, .left, .right, .bottom, .floating] {
-                    let geometry = HUDLayout(bar: full, card: nil)
-                    let compact = edge == .left || edge == .right ? StripMetrics.verticalSize : StripMetrics.horizontalSize
-                    let layout = geometry.expanding(from: compact, at: edge, scale: scale)
-                    guard layout.frame == full, layout.card == full, full.contains(layout.bar),
-                          layout.bar.size == compact else { throw fail }
-                    switch edge {
-                    case .top: guard layout.bar.maxY == full.maxY else { throw fail }
-                    case .bottom: guard layout.bar.minY == full.minY else { throw fail }
-                    case .left: guard layout.bar.minX == full.minX else { throw fail }
-                    case .right: guard layout.bar.maxX == full.maxX else { throw fail }
-                    case .floating: guard abs(layout.bar.midY - full.midY) <= 0.5 / scale else { throw fail }
+                // The return target must be identical before and after the
+                // card opens, even at a clamped floating anchor.
+                let metrics = hub.strip
+                let anchor = CGPoint(x: safe.minX + 10, y: safe.maxY - 10)
+                for form: ShellForm in [.notch, .topFloat, .left, .right, .bottom, .freeFloat] {
+                    let closed = HUDLayout.docked(in: safe, form: form, center: anchor, strip: metrics,
+                                                  card: nil, scale: scale)
+                    let layout = HUDLayout.docked(in: safe, form: form, center: anchor, strip: metrics,
+                                                  card: CGSize(width: 420, height: 480), scale: scale)
+                    let bar = layout.bar
+                    let point = CGPoint(x: bar.midX, y: bar.midY)
+                    guard let card = layout.card, closed.bar == bar, bar.size == metrics.size(for: form),
+                          safe.contains(layout.frame), closed.contains(point), layout.contains(point, expanded: false),
+                          !closed.contains(CGPoint(x: bar.minX + 1, y: bar.minY + 1))
+                    else { throw fail }
+                    switch form {
+                    case .notch: guard bar.maxY == safe.maxY else { throw fail }
+                    case .topFloat: guard bar.maxY == safe.maxY - 20 else { throw fail }
+                    case .bottom: guard bar.minY == safe.minY else { throw fail }
+                    case .left: guard bar.minX == safe.minX else { throw fail }
+                    case .right: guard bar.maxX == safe.maxX else { throw fail }
+                    case .freeFloat:
+                        guard bar.minX == safe.minX + 16, bar.maxY == safe.maxY - 16,
+                              card.minX == bar.minX, card.maxY == bar.maxY else { throw fail }
                     }
                 }
                 let size = CGSize(width: 151, height: 52)
@@ -602,7 +691,7 @@ enum DockChecks {
             }
             for y in [safe.minY, safe.midY, safe.maxY] {
                 let anchor = CGPoint(x: safe.midX, y: y)
-                let strip = StripMetrics.horizontalSize
+                let strip = hub.strip.size(for: .freeFloat)
                 let rest = HUDLayout.freeFloating(in: safe, center: anchor, size: strip, card: nil, scale: 2)
                 let peek = HUDLayout.freeFloating(in: safe, center: anchor, size: strip,
                                                   card: CGSize(width: 300, height: 122), scale: 2)
@@ -626,7 +715,7 @@ enum DockChecks {
         let previous = hub.topBand
         defer { hub.topBand = previous }
         hub.topBand = band
-        let bar = HUDHost(rootView: Bar(hub: hub, vertical: false).environment(\.colorScheme, .dark))
+        let bar = HUDHost(rootView: Bar(hub: hub).environment(\.colorScheme, .dark))
         bar.usePanelGeometry()
         if #available(macOS 13.3, *), !bar.safeAreaRegions.isEmpty { throw fail }
         panel.contentView = bar

@@ -54,7 +54,11 @@ impl Avatar {
     }
 
     fn inset(self) -> i32 {
-        if self == Self::Hidden { 3 } else { 34 }
+        if self == Self::Hidden { 16 } else { 46 }
+    }
+
+    fn bubble_inset(self) -> i32 {
+        if self == Self::Hidden { 3 } else { 36 }
     }
 }
 
@@ -69,6 +73,9 @@ const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
 const EM_SETZOOM: u32 = WM_USER + 225;
 const FOOTER_DIP: i32 = 20;
+const PROCESS_INSET: i32 = 20;
+const ACTIVITY_GAP: i32 = 13;
+const BUBBLE_PAD: i32 = 11;
 const SCF_SELECTION: usize = 1;
 const SCF_ALL: usize = 4;
 // Up to 256 rendered 64 KiB messages, including Markdown table padding
@@ -238,6 +245,22 @@ pub(super) fn work_time(seconds: u64) -> String {
         _ => format!("用时 {}分钟 {}秒", seconds / 60, seconds % 60),
     }
 }
+
+// The only source of a status line is the core's approved activity. Some
+// clients also append it verbatim as the latest assistant message.
+fn echoes_activity(rows: &[Value], rich: bool, activity: &str) -> bool {
+    for row in rows.iter().rev() {
+        let role = s(row, "role");
+        if !matches!(role, "assistant" | "user") { continue }
+        let md = s(&row["md"], "text");
+        let text = if rich && role == "assistant" && !md.is_empty() { md } else { s(row, "text") };
+        if !text.is_empty() {
+            return role == "assistant" && text.trim() == activity;
+        }
+    }
+    false
+}
+
 fn project(
     rows: &[Value],
     opened: &[u64],
@@ -327,6 +350,7 @@ fn project(
             }
             was_cr = unit == 13;
         }
+        let process = i + 1 < last_end && skip <= i;
         if styled {
             // Rust supplies UTF-16 positions in the rendered LF string. Each
             // LF is now one CR. Bound native calls for very dense documents.
@@ -350,7 +374,8 @@ fn project(
                 }
             }
             let mut local = links::parse(md, units);
-            tables::reflow(md, width, &mut text, base, &mut marks, first, &mut tabs, &mut local);
+            let available = width - if process { PROCESS_INSET } else { 0 };
+            tables::reflow(md, available, &mut text, base, &mut marks, first, &mut tabs, &mut local);
             for mut link in local {
                 if links.len() >= links::MAX_LINKS {break}
                 link.start += base as i32;
@@ -368,7 +393,7 @@ fn project(
             time_end,
             body: base as i32,
             epoch:row["at"].as_f64().unwrap_or_default() as u64,
-            process:i+1<last_end && skip<=i,
+            process,
             mine,
             key: fingerprint(row),
         });
@@ -454,6 +479,26 @@ fn message_button(right: i32, bottom: i32, mine: bool, d: i32, pad: i32) -> RECT
     RECT {left, right: left + px(d, 22), top: bottom, bottom: bottom + px(d, FOOTER_DIP)}
 }
 
+fn portrait(spans: &[Span], index: usize, avatar: Avatar, right: i32, top: i32, d: i32) -> Option<RECT> {
+    let mine = spans[index].mine;
+    if avatar == Avatar::Hidden || (!mine && index > 0 && !spans[index - 1].mine) {
+        return None;
+    }
+    let left = if mine { right - px(d, 29) } else { px(d, 1) };
+    let top = top + px(d, if mine { 5 } else { 2 });
+    Some(RECT { left, top, right: left + px(d, 28), bottom: top + px(d, 28) })
+}
+
+unsafe fn message_body(hwnd: HWND, item: &Span, right: i32, top: i32, bottom: i32, d: i32, pad: i32) -> RECT {
+    let mut body = if item.mine {
+        RECT { left: px(d, 26), right: right - pad, top, bottom }
+    } else {
+        RECT { left: pad - px(d, 3), right, top, bottom }
+    };
+    fit_bubble(hwnd, item, d, &mut body);
+    body
+}
+
 // Recompute hit regions from native scroll positions on click. A stale
 // paint, an offscreen row or a changed owner can never select old text.
 unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<Hover> {
@@ -477,27 +522,46 @@ unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<Hover> {
         for (i, item) in spans.iter().enumerate() {
             let start = item.body_start();
             if item.end <= start { continue }
-            let a = char_point(hwnd, start);
+            let top = char_point(hwnd, item.start).y;
+            if top - px(*dpi, 2) > mouse.y { break }
             if item.fold.is_some() && inside(process_rect(hwnd, item, *dpi), mouse) {
                 return Some(Hover::Fold(i));
             }
-            if a.y >= client.bottom { break }
+            if item.process { continue }
             let bottom = char_point(hwnd, item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
-            if footer <= 0 || bottom <= a.y { continue }
-            if mouse.y >= a.y && mouse.y < footer {
-                let button = message_button(client.right, bottom, item.mine, *dpi, pad);
-                return Some(Hover::Message(i, !item.process && inside(button, mouse)));
+            if mouse.y >= footer { continue }
+            let pad = if item.mine { px(*dpi, avatar.bubble_inset()) } else { pad };
+            let button = message_button(client.right, bottom, item.mine, *dpi, pad);
+            if inside(button, mouse) {
+                return Some(Hover::Message(i, true));
+            }
+            if portrait(spans, i, *avatar, client.right, top, *dpi).is_some_and(|r| inside(r, mouse)) {
+                return Some(Hover::Message(i, false));
+            }
+            let body = char_point(hwnd, start).y;
+            if mouse.y >= body && mouse.y < bottom
+                && inside(message_body(hwnd, item, client.right, body, bottom, *dpi, pad), mouse)
+            {
+                return Some(Hover::Message(i, false));
             }
         }
         None
     })
+}
+fn format_stamp(t: &SYSTEMTIME, today: &SYSTEMTIME) -> String {
+    if (t.wYear, t.wMonth, t.wDay) == (today.wYear, today.wMonth, today.wDay) {
+        format!("{:02}:{:02}", t.wHour, t.wMinute)
+    } else {
+        format!("{:02}/{:02}  {:02}:{:02}", t.wMonth, t.wDay, t.wHour, t.wMinute)
+    }
 }
 unsafe fn local_stamp(epoch:u64)->String{
     #[link(name="kernel32")]
     extern "system" {
         fn FileTimeToLocalFileTime(src:*const FILETIME,dst:*mut FILETIME)->i32;
         fn FileTimeToSystemTime(src:*const FILETIME,dst:*mut SYSTEMTIME)->i32;
+        fn GetLocalTime(dst: *mut SYSTEMTIME);
     }
     if epoch==0 || epoch>253402300799{return String::new()}
     let ticks=(epoch+11644473600)*10000000;
@@ -505,7 +569,9 @@ unsafe fn local_stamp(epoch:u64)->String{
     let mut file=FILETIME::default();
     let mut t=SYSTEMTIME::default();
     if FileTimeToLocalFileTime(&utc,&mut file)==0 || FileTimeToSystemTime(&file,&mut t)==0{return String::new()}
-    format!("{:02}/{:02}  {:02}:{:02}",t.wMonth,t.wDay,t.wHour,t.wMinute)
+    let mut today = SYSTEMTIME::default();
+    GetLocalTime(&mut today);
+    format_stamp(&t, &today)
 }
 const CHAT_TIMER:usize=0x45a9;
 struct Glide {
@@ -545,7 +611,7 @@ unsafe fn fit_bubble(hwnd: HWND, item: &Span, dpi: i32, rect: &mut RECT) {
     if first < 0 || line(item.end) - first != item.breaks as isize {
         return;
     }
-    let inset = px(dpi, 11);
+    let inset = px(dpi, if item.mine { BUBBLE_PAD } else { 3 });
     let mut edge = if item.mine { rect.right } else { rect.left };
     let mut start = item.body_start();
     for i in 0..=item.breaks {
@@ -740,20 +806,25 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             let bottom = point(item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
             if footer <= 0 || bottom <= a.y {continue}
-            let mut bubble = RECT {
-                left: px(*dpi, 26), right: client.right - pad, top: a.y, bottom,
-            };
+            let pad = if item.mine { px(*dpi, avatar.bubble_inset()) } else { pad };
             if item.process {
                 draw::process_rail(dc, pad + px(*dpi, 6), a.y, bottom, *dpi);
             } else if item.mine && bottom > 0 {
-                fit_bubble(hwnd, item, *dpi, &mut bubble);
+                let bubble = message_body(hwnd, item, client.right, a.y, bottom, *dpi, pad);
                 draw::message_surface(dc, bubble, *dpi, client.bottom);
             }
-            let hover = inside(client, mouse) && mouse.y >= a.y && mouse.y < footer;
-            if !item.process && (hover || latest_answer == Some(i)) {
+            // Use the same native hit test as click handling, including after a
+            // scroll. The empty space alongside a short reply isn't its body.
+            let hovered = match hover {
+                Some(Hover::Message(index, _)) => index == i,
+                Some(Hover::Link(index)) => (start..item.end).contains(&links[index].start),
+                Some(Hover::Table(index, _)) => (start..item.end).contains(&tables[index].start),
+                _ => false,
+            };
+            if !item.process && (hovered || latest_answer == Some(i)) {
                 let button = message_button(client.right, bottom, item.mine, *dpi, pad);
                 draw::chat_button(dc, button, *dpi, "copy", inside(button, mouse));
-                let line = if hover { local_stamp(item.epoch) } else { String::new() };
+                let line = if hovered { local_stamp(item.epoch) } else { String::new() };
                 if !line.is_empty() {
                     let mut r = RECT {left: if item.mine {0} else {button.right + px(*dpi, 3)},
                         right: if item.mine {button.left - px(*dpi, 3)} else {client.right},
@@ -766,17 +837,19 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                     SelectObject(dc,old);DeleteObject(small);
                 }
             }
-            if *avatar != Avatar::Hidden && (item.mine || i==0 || spans[i-1].mine) && top>=-px(*dpi,28) {
-                let x = if item.mine { client.right - px(*dpi,29) } else { px(*dpi,1) };
-                draw::chat_avatar(hwnd,dc,x,top+px(*dpi,2),*dpi,item.mine,agent,*avatar);
+            if let Some(r) = portrait(spans, i, *avatar, client.right, top, *dpi).filter(|r| r.bottom > 0) {
+                draw::chat_avatar(hwnd,dc,r.left,r.top,*dpi,item.mine,agent,*avatar);
             }
         }
         if let Some((at, text)) = activity {
-            let top = point(*at).y;
+            let top = point(*at).y + px(*dpi, ACTIVITY_GAP);
             let bottom = top + px(*dpi, ACTIVITY_HEIGHT);
             if bottom > 0 && top < client.bottom {
-                let mut r = RECT { left: pad, top, right: client.right - px(*dpi, 8), bottom };
-                let small = draw::font(*dpi, 12);
+                let icon = if text.starts_with("正在搜索") { "search" } else { "pulse" };
+                let glyph = RECT { left: pad, top, right: pad + px(*dpi, 16), bottom };
+                draw::chat_button(dc, glyph, *dpi, icon, false);
+                let mut r = RECT { left: pad + px(*dpi, 22), top, right: client.right - px(*dpi, 8), bottom };
+                let small = draw::font(*dpi, -13);
                 let old = SelectObject(dc, small);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, rgb(themed(FAINT)));
@@ -873,7 +946,7 @@ impl Chat {
         SendMessageW(self.hwnd, EM_SETPARAFORMAT, 0, &fmt as *const _ as isize);
     }
 
-    unsafe fn paragraphs(&self, stops: &[i32], after: i32) {
+    unsafe fn paragraphs(&self, stops: &[i32], after: i32, inset: i32) {
         let mut fmt = ParaFormat {
             mask: 0x10 | 0x40 | 0x80 | 0x100, // tab stops, spacing before/after, native single leading
             tab_count: stops.len() as i16,
@@ -881,7 +954,11 @@ impl Chat {
             after,
             ..ParaFormat::default()
         };
-        fmt.stops[..stops.len()].copy_from_slice(stops);
+        // RichEdit measures tab stops from the formatting rectangle, while
+        // the table computes column widths from its indented first cell.
+        for (slot, stop) in fmt.stops.iter_mut().zip(stops) {
+            *slot = stop + inset * 15;
+        }
         self.set_paragraph(fmt);
     }
 
@@ -1082,13 +1159,12 @@ impl Chat {
     ) -> bool {
         if self.id!=id {self.opened.clear();self.jump_fold=None;}
         let mut h = DefaultHasher::new();
-        let icons = avatar != Avatar::Hidden;
         avatar.hash(&mut h);
         self.opened.hash(&mut h);
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
-        let activity = activity.filter(|_| !self.source);
+        let activity = activity.filter(|text| !self.source && !echoes_activity(rows, self.rich, text));
         activity.is_some().hash(&mut h);
         if !self.rich { activity.hash(&mut h); }
         fallback_seconds.hash(&mut h);
@@ -1172,11 +1248,13 @@ impl Chat {
             SendMessageW(self.hwnd, EM_SETZOOM, dpi as usize, native as isize);
             self.format(SCF_ALL, WHITE, 210, false);
             self.select(0, -1);
-            self.paragraphs(&[], 0);
+            self.paragraphs(&[], 0, 0);
             for tab in &tabs {
                 if tab.stacked {continue}
                 self.select(tab.body, tab.end);
-                self.paragraphs(&tab.stops, 90);
+                let row = &spans[spans.partition_point(|p| p.end < tab.body)];
+                let inset = avatar.inset() + if row.process { PROCESS_INSET } else { 0 };
+                self.paragraphs(&tab.stops, 90, inset);
                 let mut header = true;
                 for at in tab.body..tab.end {
                     if content[at as usize] == 13 {
@@ -1192,14 +1270,18 @@ impl Chat {
                 self.select(p.start, p.end);
                 self.set_paragraph(ParaFormat {
                     mask: 8 | 1 | 2, // alignment and indents, preserving table stops
-                    indents:if p.mine {[540,if icons{660}else{195},0]}else{[avatar.inset()*15,120,0]},
+                    indents: if p.mine {
+                        [(26 + BUBBLE_PAD) * 15, (avatar.bubble_inset() + BUBBLE_PAD) * 15, 0]
+                    } else {
+                        [avatar.inset() * 15, 120, 0]
+                    },
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 });
                 // Pad the outer edges once per bubble, never every hard break.
                 self.select(start, start + 1);
-                self.set_paragraph(ParaFormat {mask: 0x40, before: 80, ..ParaFormat::default()});
+                self.set_paragraph(ParaFormat {mask: 0x40, before: if p.mine { 120 } else { 80 }, ..ParaFormat::default()});
                 self.select(p.end - 1, p.end);
-                self.set_paragraph(ParaFormat {mask: 0x80, after: 90, ..ParaFormat::default()});
+                self.set_paragraph(ParaFormat {mask: 0x80, after: if p.mine { 120 } else { 90 }, ..ParaFormat::default()});
                 let footer = p.end + 1;
                 self.spacer(footer, (footer + 1).min(content.len() as i32 - 1), FOOTER_DIP);
                 // Keep paragraph and stacked-table separators selectable, but
@@ -1219,7 +1301,7 @@ impl Chat {
                     self.format(SCF_SELECTION,FAINT,178,false);
                     let offset=ParaFormat{
                         size:size_of::<ParaFormat>() as u32,mask:1,
-                        indents:[(avatar.inset()+20)*15,0,0],
+                        indents:[(avatar.inset()+PROCESS_INSET)*15,0,0],
                         ..ParaFormat::default()
                     };
                     SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&offset as *const _ as isize);
@@ -1250,7 +1332,7 @@ impl Chat {
                 );
             }
             if let Some((at, _)) = activity.as_ref() {
-                self.spacer(*at, *at, ACTIVITY_HEIGHT);
+                self.spacer(*at, *at, ACTIVITY_HEIGHT + ACTIVITY_GAP);
             }
             links::format(self, &links);
         }
@@ -1377,6 +1459,37 @@ impl Drop for NativeChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_time_uses_the_local_calendar_day() {
+        let today = SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 2, ..SYSTEMTIME::default() };
+        let mut sent = SYSTEMTIME { wHour: 9, wMinute: 6, ..today };
+        assert_eq!(format_stamp(&sent, &today), "09:06");
+        sent.wDay = 1;
+        assert_eq!(format_stamp(&sent, &today), "12/01  09:06");
+        sent.wDay = 2;
+        sent.wYear -= 1;
+        assert_eq!(format_stamp(&sent, &today), "12/02  09:06");
+        unsafe {
+            assert!(local_stamp(0).is_empty());
+            assert!(local_stamp(u64::MAX).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_last_visible_assistant_reply_can_replace_an_activity() {
+        let activity = "正在搜索网页";
+        let mut rows = vec![
+            json!({"role":"assistant", "text":"**正在搜索网页**", "md":{"text":"正在搜索网页\n"}}),
+            json!({"role":"tool", "text":"ignored"}),
+        ];
+        assert!(echoes_activity(&rows, true, activity));
+        assert!(!echoes_activity(&rows, false, activity));
+        assert!(!echoes_activity(&rows, true, "正在搜索网页 · 地图"));
+        rows.push(json!({"role":"user","text":activity}));
+        assert!(!echoes_activity(&rows, true, activity));
+    }
+
     #[test]
     fn live_activity_scrolls_after_the_last_message_without_entering_its_text() {
         let rows: Vec<_> = (0..20).map(|n| json!({"role":"user","text":format!("问题 {n}")})).collect();
@@ -1435,11 +1548,26 @@ mod tests {
                 assert!(inside(hit, point(item.time_end)));
                 assert!(!inside(hit, point(item.body)));
                 let mine = &chat.spans[2];
-                let mut rect = RECT { left: px(dpi, 26), right: px(dpi, 436-avatar.inset()),
-                    top: point(mine.start).y, bottom: point(mine.end+1).y };
-                fit_bubble(chat.hwnd, mine, dpi, &mut rect);
+                let right = px(dpi, 436);
+                let pad = px(dpi, avatar.bubble_inset());
+                let rect = message_body(chat.hwnd, mine, right, point(mine.start).y,
+                    point(mine.end + 1).y, dpi, pad);
                 assert!(rect.left < point(mine.start).x && rect.left > px(dpi, 260),
                     "dpi={dpi}, avatar={avatar:?}, bubble={}, text={}", rect.left, point(mine.start).x);
+                let middle = |r: RECT| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+                let bubble = middle(rect);
+                assert!(matches!(hover_key(chat.hwnd, bubble), Some(Hover::Message(2, false))));
+                assert!(hover_key(chat.hwnd, POINT { x: px(dpi, 100), ..bubble }).is_none());
+                let body = point(item.body);
+                assert!(hover_key(chat.hwnd, POINT { x: right - px(dpi, 30), y: body.y + px(dpi, 5) }).is_none());
+                let icon = portrait(&chat.spans, 2, avatar, right, rect.top, dpi);
+                assert_eq!(icon.is_none(), avatar == Avatar::Hidden);
+                if let Some(icon) = icon {
+                    assert!(rect.right < icon.left);
+                    assert!(matches!(hover_key(chat.hwnd, middle(icon)), Some(Hover::Message(2, false))));
+                }
+                let button = message_button(right, rect.bottom, true, dpi, pad);
+                assert!(matches!(chat.action(&rows, middle(button)), Some(TranscriptAction::Copy(raw)) if raw == "完成"));
                 // Exercise compact line metrics even when the local fallback font is taller.
                 chat.select(item.start, item.time_end);
                 chat.set_paragraph(ParaFormat {mask: 0x80 | 0x100, rule: 4,
@@ -1460,8 +1588,8 @@ mod tests {
             let mut fixture = NativeChat::new();
             let font = fixture.font;
             let chat = &mut fixture.chat;
-            for dpi in [96,120,144,192] {
-                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0, None, None));
+            for (dpi, avatar) in [96, 120, 144, 192].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
+                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", avatar, 0, None, None));
                 DECOR.with(|state| {
                     let state = state.borrow();
                     let tables = &state.as_ref().unwrap().tables;
@@ -1471,6 +1599,14 @@ mod tests {
                         let [copy, expand] = table_buttons(chat.hwnd, table, px(dpi, 380), dpi);
                         if table.stacked {
                             assert!(char_point(chat.hwnd, table.body).y + 1 >= copy.bottom);
+                        } else {
+                            let first = char_point(chat.hwnd, table.body);
+                            let second = char_point(chat.hwnd, table.body + 3); // 姓名 + tab
+                            let width = px(dpi, table.stops[0] / 15);
+                            assert_eq!(second.y, first.y);
+                            assert!((second.x - first.x - width).abs() <= px(dpi, 4),
+                                "dpi={dpi}, avatar={avatar:?}, first={}, second={}, width={width}", first.x, second.x);
+                            assert!(char_point(chat.hwnd, table.body + 5).x < copy.left);
                         }
                         let point = POINT{x:expand.left + 2, y:expand.top + 2};
                         let Some(TranscriptAction::Expand(fields)) = chat.action(&rows, point) else {panic!()};

@@ -392,11 +392,15 @@ impl RimFlowEngine {
             self.flow_t = 0.0;
             return;
         }
+        // A second resize in mid-flight continues the same pass. On
+        // reversal, preserve the luminous head's position along the rim.
+        let visible = self.mode != FlowMode::Idle && (0.16..=0.84).contains(&self.flow_t);
+        if visible && self.mode == mode { return; }
+        self.flow_t = if visible { 1.0 - self.flow_t } else { 0.0 };
         self.mode = mode;
         // A new selection takes effect on the next pass, without changing
         // the speed of the filament currently returning to the strip.
         self.speed = preferences::silk_speed();
-        self.flow_t = 0.0;
         self.last_tick = Some(now);
     }
 
@@ -944,6 +948,18 @@ mod tests {
         engine.stop();
         assert!(engine.step(start + Duration::from_millis(300)).is_none());
         assert!(!engine.is_active());
+    }
+
+    #[test]
+    fn resizing_mid_pass_preserves_the_filament_on_reversal() {
+        let now = Instant::now();
+        let mut engine = RimFlowEngine::new();
+        engine.trigger(FlowMode::Expand, now);
+        engine.flow_t = 0.35;
+        engine.trigger(FlowMode::Expand, now);
+        assert_eq!(engine.flow_t, 0.35);
+        engine.trigger(FlowMode::Collapse, now);
+        assert_eq!(engine.flow_t, 0.65);
     }
 
     #[test]

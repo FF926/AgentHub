@@ -496,10 +496,6 @@ struct AgentInfo: Decodable, Identifiable {
         guard let reading = stripReading else { return price }
         return reading.weekly ? "\(longCaption) \(reading.value.compact)" : reading.value.compact
     }
-    var stripWidth: CGFloat {
-        guard let text = stripValue else { return 30 }
-        return text.count > 4 ? 88 : 73
-    }
     var price: String? { Self.usd(costUsd) }
     static func usd(_ amount: Double?) -> String? {
         guard let usd = amount, usd.isFinite, usd >= 0 else { return nil }
@@ -585,20 +581,33 @@ struct IslandActivity: Equatable {
     }
 }
 
-/// Keep a stable silhouette across activity and label changes. Only real
-/// camera displays measure individual slots to clear the hardware cutout.
+/// Select and label the actual buttons once. Drawing, hit targets and the
+/// window's compact endpoint must agree even when a badge replaces a value.
 struct StripMetrics {
-    static let horizontalSize = CGSize(width: 468, height: 62)
-    static let verticalSize = CGSize(width: 64, height: 368)
+    struct Slot: Identifiable {
+        enum ID: Hashable { case session(RequestKey), agent(String) }
+        let row: Session?
+        let item: AgentInfo
+        let badge: Snapshot.Badge
+        let value: String?
+        var id: ID {
+            if let row { return .session(row.key) }
+            return .agent(item.agent)
+        }
+
+        init(row: Session?, item: AgentInfo, badge: Snapshot.Badge, numbers: Bool) {
+            self.row = row
+            self.item = item
+            self.badge = badge
+            value = numbers && badge.count == 0 ? item.stripValue : nil
+        }
+    }
+    let slots: [Slot]
     let sessions: [Session]
     let agents: [AgentInfo]
     let quotaOnly: Bool
     let activity: IslandActivity?
     let showUsage: Bool
-    var notchWidths: [CGFloat] {
-        if !sessions.isEmpty { return Array(repeating: 34, count: sessions.count) }
-        return agents.map { showUsage ? $0.stripWidth : 30 }
-    }
 
     init(_ snapshot: Snapshot, unread: [RequestKey] = []) {
         // Pick live turns before applying the six-slot limit. Read history
@@ -612,11 +621,32 @@ struct StripMetrics {
         sessions = snapshot.options.island ? Array(live.prefix(6)) : []
         agents = quotaOnly ? snapshot.idleMeters : snapshot.stripAgents
         activity = snapshot.options.island ? IslandActivity(snapshot) : nil
-        showUsage = snapshot.options.showUsage
+        let numbers = snapshot.options.showUsage
+        showUsage = numbers
+        if !sessions.isEmpty {
+            slots = sessions.map { row in
+                let count = row.pending || unseen.contains(row.key) ? 1 : 0
+                return Slot(row: row, item: snapshot.account(for: row),
+                            badge: .init(count: count, waiting: row.pending), numbers: numbers)
+            }
+        } else {
+            let marked = snapshot.sessions.filter {
+                ($0.pending || unseen.contains($0.key)) && snapshot.visibleSession($0)
+            }
+            slots = agents.map { item in
+                let rows = marked.filter { $0.agent == item.agent }
+                return Slot(row: nil, item: item,
+                            badge: .init(count: rows.count, waiting: rows.contains(where: \.pending)), numbers: numbers)
+            }
+        }
     }
 }
 
 struct Snapshot: Decodable {
+    func account(for row: Session) -> AgentInfo {
+        if let item = providers?.first(where: { $0.agent == row.agent }) { return item }
+        return AgentInfo(agent: row.agent, quota: (0...100).contains(row.quota) ? row.quota : nil)
+    }
     struct Desktop: Decodable {
         let agyInstalled, agyConnected, zcodeConnected: Bool
         let zcodePath, version, agyHint, zcodeHint, diagnosis: String?

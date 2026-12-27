@@ -22,14 +22,17 @@ thread_local! {
 }
 
 const SILK_TIMER: usize = 0x5145;
-pub(super) const SILK_CARD: Area = Area(190, 186, 452, 78);
-pub(super) const SILK_SAMPLES: [(attention::AgentState, &str); 6] = [
+pub(super) const SELECTION_BLUE: u32 = RESOLVED | 0x0a84ff;
+// Only the preview capsule needs to repaint during a replay.
+pub(super) const SILK_CARD: Area = Area(318, 306, 148, 36);
+pub(super) const SILK_SAMPLES: [(attention::AgentState, &str); 7] = [
     (attention::AgentState::Running, "活跃"),
     (attention::AgentState::Unread, "未读回复"),
     (attention::AgentState::Dialogue, "待回答"),
     (attention::AgentState::Pending, "待审批"),
     (attention::AgentState::HighRisk, "高危审批"),
     (attention::AgentState::Done, "已完成"),
+    (attention::AgentState::Idle, "无会话"),
 ];
 
 #[derive(Clone, Copy)]
@@ -246,6 +249,10 @@ unsafe extern "system" fn settings_proc(
 }
 
 impl Preferences {
+    pub(super) fn preview_state(&self) -> attention::AgentState {
+        self.silk_state
+    }
+
     pub fn new(smoke: bool) -> Self {
         if !smoke {
             draw::restore_sheet();
@@ -715,6 +722,7 @@ impl App {
                     self.play_silk(true);
                 }
             }
+            Cmd::Preference("silk-replay", _) => self.play_silk(true),
             Cmd::Preference("appearance-local", i) => {
                 self.prefs.values[i / 5] = (i % 5) as u8;
                 if let Err(e) = self.prefs.save_values() {

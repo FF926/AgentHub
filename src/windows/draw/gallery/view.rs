@@ -95,13 +95,7 @@ fn detail(f: &mut Frame, b: &Browser, i: usize) {
         let a = Area(205, 418, 424, 38);
         f.card(a, 10, BTN, BORDER_1);
         f.text(Area(219, 418, 280, 38), "将当前动作设为空闲动作", 13, WHITE);
-        if b.pin {
-            f.card(Area(577, 427, 39, 20), 10, MINT, ALLOW_BD);
-            f.fill(Area(598, 429, 16, 16), 8, ON_COLOR);
-        } else {
-            f.card(Area(577, 427, 39, 20), 10, SWITCH_OFF, BORDER_2);
-            f.fill(Area(579, 429, 16, 16), 8, FAINT);
-        }
+        f.setting_switch(a, b.pin, true);
         f.hit(a, cmd(5));
         get(f, b, i, Area(343, 476, 144, 36), true);
     } else {

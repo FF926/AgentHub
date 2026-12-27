@@ -56,6 +56,14 @@ struct DragSurface: NSViewRepresentable {
 /// A first mouse down in an inactive panel must reach the actual control.
 @MainActor final class HUDHost<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    var acceptsScreenPoint: ((CGPoint) -> Bool)?
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let acceptsScreenPoint, let window {
+            let local = superview?.convert(point, to: nil) ?? point
+            guard acceptsScreenPoint(window.convertPoint(toScreen: local)) else { return nil }
+        }
+        return super.hitTest(point)
+    }
 
     func usePanelGeometry() {
         sizingOptions = []
@@ -241,12 +249,13 @@ struct PanelReveal: Shape {
             return edgeForm.bodyRect(in: frame)
         }
         var area = rect
+        let minimum = StripMetrics.dial + 2 * StripMetrics.inset
         if placement.vertical {
-            let height = min(368, rect.height)
+            let height = min(minimum, rect.height)
             area.size.height = height + (rect.height - height) * cross
             area.origin.y = rect.midY - area.height * 0.5
         } else {
-            let width = min(468, rect.width)
+            let width = min(minimum, rect.width)
             area.size.width = width + (rect.width - width) * cross
             area.origin.x = rect.midX - area.width * 0.5
         }
@@ -281,6 +290,15 @@ struct PanelReveal: Shape {
         let form = ShellForm.from(placement: placement, hasNotch: false)
         let r: CGFloat = min(24, min(rect.width, rect.height) * 0.5)
         return FluidShellShape(form: form, earR: 0, cornerR: r, meniscusBow: meniscusBow)
+    }
+
+    // A long labelled strip can extend past a card's sides, and a floating
+    // strip may be off centre when the card clamps to a screen margin.
+    func fillSize(card: CGSize, visible: CGRect) -> CGSize {
+        guard let edgeForm else { return card }
+        let outer = edgeForm.outerSize(for: visible.size)
+        return CGSize(width: max(card.width, outer.width + 2 * abs(visible.midX - card.width / 2)),
+                      height: max(card.height, outer.height + 2 * abs(visible.midY - card.height / 2)))
     }
 
     func path(in rect: CGRect) -> Path {
@@ -433,6 +451,7 @@ struct PanelPresentation: ViewModifier {
                                    notch: notch, strip: strip, edgeForm: edgeForm)
             let liveArea = clip.visible(in: CGRect(origin: .zero, size: card.size))
             let shell = clip.shell(in: liveArea)
+            let fill = clip.fillSize(card: card.size, visible: liveArea)
             content
                 .opacity(siphonOpacity)
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
@@ -448,6 +467,7 @@ struct PanelPresentation: ViewModifier {
                         Color.black
                     } else {
                         HubSurface(theme: theme)
+                            .frame(width: fill.width, height: fill.height)
                             .environment(\.materialAlpha, stripAlpha + (cardAlpha - stripAlpha) * Double(progress))
                     }
                 }
@@ -475,7 +495,7 @@ struct PanelPresentation: ViewModifier {
     @Published private(set) var layout: HUDLayout?
     @Published private(set) var glide: PanelGlide?
     private var completion: Task<Void, Never>?
-    private var hadCard = false
+    private var hasEndpoint = false
     private(set) var closingPage: Page?
     private var movement: Task<Void, Never>?
     var moving: Bool { travel.moving }
@@ -495,19 +515,22 @@ struct PanelPresentation: ViewModifier {
     func present(_ target: HUDLayout, animated: Bool, at now: TimeInterval,
                  onResize: (RimFlowMode) -> Void = { _ in },
                  onSettled: @escaping () -> Void) {
-        defer { hadCard = revealed && target.card != nil }
+        defer { hasEndpoint = true }
         var next = target
-        if animated, revealed, hadCard, layout?.joinedNotch == target.joinedNotch, layout?.edgeForm == target.edgeForm,
-           let old = layout?.card, let card = target.card {
-            if old != card {
-                // Keep the currently visible part of a shrinking card on
-                // screen. The window only resizes at the two endpoints.
+        if animated, hasEndpoint, let prior = layout,
+           prior.notched == target.notched, prior.edgeForm == target.edgeForm,
+           (prior.card != nil) == revealed, (target.card != nil) == revealed {
+            let old = prior.card ?? prior.bar
+            let destination = target.card ?? target.bar
+            if old != destination {
+                // Reserve both endpoints while the visible contour moves.
+                // Repeated refreshes leave a running animation untouched.
                 let current = glide?.rect(at: now) ?? old
                 cancelGlide()
-                if current != card {
-                    glide = PanelGlide(from: current, target: card, start: now)
-                    if current.size != card.size && !moving {
-                        onResize(card.width * card.height >= current.width * current.height ? .expand : .collapse)
+                if current != destination {
+                    glide = PanelGlide(from: current, target: destination, start: now)
+                    if current.size != destination.size && !moving {
+                        onResize(destination.width * destination.height >= current.width * current.height ? .expand : .collapse)
                     }
                     completion = Task { @MainActor [weak self] in
                         do { try await Task.sleep(nanoseconds: UInt64(PanelGlide.duration * 1e9)) }
@@ -519,16 +542,22 @@ struct PanelPresentation: ViewModifier {
                     }
                 }
             }
-            next.reservedCard = glide?.from.integral
+            next.reservedFrame = glide?.from.integral
         } else {
             cancelGlide()
         }
         if layout != next { layout = next }
     }
 
+    func visibleLayout(at now: TimeInterval) -> HUDLayout? {
+        guard let layout, layout.card == nil, let glide else { return layout }
+        return HUDLayout(bar: glide.rect(at: now), card: nil, notched: layout.notched,
+                         edgeForm: layout.edgeForm, reservedFrame: layout.frame)
+    }
+
     func settle(_ expanded: Bool) {
         cancelGlide()
-        hadCard = false
+        hasEndpoint = false
         movement?.cancel()
         movement = nil
         closingPage = nil
@@ -636,7 +665,7 @@ struct PanelPresentation: ViewModifier {
     private func hitsHUD(_ point:NSPoint) -> Bool {
         let frame = panel.frame
         guard frame.contains(point) else { return false }
-        guard let layout = motion.layout else { return true }
+        guard let layout = motion.visibleLayout(at: ProcessInfo.processInfo.systemUptime) else { return true }
         let anchored = CGPoint(x: point.x + layout.frame.minX - frame.minX,
                                y: point.y + layout.frame.maxY - frame.maxY)
         return layout.contains(anchored, expanded: hub.expanded)
@@ -668,6 +697,7 @@ struct PanelPresentation: ViewModifier {
         self.cameraBand = cameraBand
         super.init()
         let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
+        view.acceptsScreenPoint = { [weak self] point in self?.hitsHUD(point) ?? true }
         view.usePanelGeometry()
         panel.contentView = view
         hub.showPreferences = { [weak self] in self?.showSettings() }
@@ -720,10 +750,12 @@ struct PanelPresentation: ViewModifier {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? panel.screen ?? NSScreen.main
         guard let screen else { return }
         preferredScreen = screen
-        motion.settle(hub.expanded)
         let safe = screen.visibleFrame.insetBy(dx: 16, dy: 16)
-        let rawX = motion.layout.map { panel.frame.minX + $0.local($0.bar).midX } ?? panel.frame.midX
-        let rawY = panel.frame.midY
+        let visible = motion.visibleLayout(at: ProcessInfo.processInfo.systemUptime)
+        let anchor = visible.map { $0.local($0.card ?? $0.bar) }
+        let rawX = panel.frame.minX + (anchor?.midX ?? panel.frame.width / 2)
+        let rawY = panel.frame.maxY - (anchor?.midY ?? panel.frame.height / 2)
+        motion.settle(hub.expanded)
         let clamped = NSPoint(x: max(safe.minX, min(safe.maxX, rawX)),
                               y: max(safe.minY, min(safe.maxY, rawY)))
         freeCenter = clamped
@@ -882,9 +914,9 @@ struct PanelPresentation: ViewModifier {
         stripReturn?.cancel()
         stripReturn = nil
         let visible = screen.visibleFrame
-        let vertical = hub.placement.vertical, top = hub.placement == .top
-        let band = top && hub.option("notch") == 1 ? cameraBand(screen, hub.strip) : nil
-        let form = ShellForm.from(placement: hub.placement, hasNotch: hub.option("notch") == 1)
+        let strip = hub.strip
+        let form = hub.stripForm
+        let band = form == .notch ? cameraBand(screen, strip) : nil
         // Pure Flat Zero Shadow across all 6 adaptive forms.
         if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }
@@ -900,32 +932,13 @@ struct PanelPresentation: ViewModifier {
 
         // Hover and click use the same conversation surface and geometry.
         let card: CGSize? = hub.expanded ? size : nil
-        let compact = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
-        var layout: HUDLayout
+        let layout: HUDLayout
         if let band {
             layout = band.layout(in: screen.frame, card: card, scale: backing)
         } else {
             let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
-            let merged = hub.expanded
-            let bounds = merged ? form.outerSize(for: size) : compact
-            let position: HUDLayout
-            if vertical {
-                position = HUDLayout.vertical(in: visible, right: hub.placement == .right,
-                                              size: bounds, card: nil, scale: backing)
-            } else if hub.placement == .bottom {
-                position = HUDLayout.bottom(in: visible, anchorX: visible.midX,
-                                            size: bounds, card: nil, scale: backing)
-            } else if hub.placement == .floating {
-                position = HUDLayout.freeFloating(in: visible, center: anchor,
-                                                  size: bounds, card: nil, scale: backing)
-            } else {
-                let inset: CGFloat = hub.option("notch") == 1 ? 0 : 20
-                position = HUDLayout.horizontal(in: visible,
-                    anchor: NSPoint(x: visible.midX, y: visible.maxY - inset),
-                    size: bounds, card: nil, scale: backing)
-            }
-            layout = merged ? position.expanding(from: compact, at: hub.placement, scale: backing) : position
-            layout.edgeForm = form
+            layout = HUDLayout.docked(in: visible, form: form, center: anchor,
+                                      strip: strip, card: card, scale: backing)
         }
         // Above the menu bar only for the attached strip. Floating windows
         // and side rails respect menu items and the Dock's visible work area.

@@ -306,7 +306,7 @@ enum NoticeChecks {
         var tones: [Bool] = []
         probe.playNotice = { tones.append($0) }
         probe.receive(baseline, alert: false)
-        let width = probe.stripWidth
+        let width = probe.strip.size(for: .bottom).width
         probe.receive(feed(working, seq: 1, events: [event(working, 1, "done")]), alert: true)
         guard tones.isEmpty, probe.compact == nil, !probe.expanded, probe.badge.count == 0 else { throw fail }
         let pending = event(hint, 2, "waiting")
@@ -368,7 +368,8 @@ enum NoticeChecks {
         // A direct read that happens before a wake still delivers once.
         probe.receive(feed(hint, seq: 2, events: [pending], opt), alert: false)
         guard probe.compact == pending, probe.badge.waiting, !probe.expanded, tones == [true],
-              probe.stripWidth == width, !probe.strip.showUsage, !probe.snapshot.options.showCounts else { throw fail }
+              probe.strip.size(for: .bottom).width == 88, width >= 88,
+              !probe.strip.showUsage, !probe.snapshot.options.showCounts else { throw fail }
         for _ in 0..<100 {
             probe.receive(feed(live, seq: 2, events: [ready], opt), alert: true)
         }

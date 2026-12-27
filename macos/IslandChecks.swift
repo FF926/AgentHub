@@ -290,9 +290,9 @@ enum IslandChecks {
               shown.sessions.map(\.key) == labelled.sorted.filter({
                   $0.pending || $0.showsActivity || $0.status == "error"
               }).prefix(6).map(\.key),
-              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.sessions.count),
-              StripMetrics.horizontalSize == CGSize(width: 468, height: 62),
-              StripMetrics.verticalSize == CGSize(width: 64, height: 368) else { throw fail }
+              shown.slots.count == shown.sessions.count,
+              shown.slots.allSatisfy({ $0.cameraWidth >= 34 }) else { throw fail }
+        try checkStripSizes()
 
         for (state, expectedPose) in [("running", 1), ("approval", 7), ("question", 4), ("done", 5)] {
             guard let row = demo.sessions.first(where: { $0.status == state }) else { throw fail }
@@ -322,7 +322,9 @@ enum IslandChecks {
             tiny.notifications?.showUsage = false
             tiny.notifications?.showCounts = false
             let compact = StripMetrics(tiny)
-            guard !compact.showUsage, metrics.showUsage, compact.notchWidths == metrics.notchWidths,
+            guard !compact.showUsage, metrics.showUsage,
+                  compact.notchWidths == Array(repeating: CGFloat(34), count: compact.sessions.count),
+                  compact.size(for: .left).height <= metrics.size(for: .left).height,
                   compact.activity?.fraction == nil, compact.activity?.progress == activity.progress,
                   compact.agents.count == metrics.agents.count else { throw fail }
             var stale = data
@@ -430,6 +432,68 @@ enum IslandChecks {
               !probe.pinned, activations == 0 else { throw fail }
         probe.collapse()
         print("AgentHub macOS island states, progress, camera filtering and conversation hover passed")
+    }
+
+    private static func checkStripSizes() throws {
+        let fail = HubClient.Failure(message: "悬浮条和实际图标、用量或未读角标宽高不一致。")
+        let empty = StripMetrics(.empty)
+        guard empty.size(for: .right) == CGSize(width: 64, height: 88),
+              empty.size(for: .notch) == CGSize(width: 88, height: 62),
+              empty.size(for: .freeFloat) == CGSize(width: 64, height: 62) else { throw fail }
+        var data = Snapshot.empty
+        data.notifications = NotificationOptions()
+        for n in 1...7 {
+            data.providers = (0..<n).map { AgentInfo(agent: "probe-\($0)", quota: 100) }
+            let count = CGFloat(min(6, n))
+            let plain = StripMetrics(data)
+            let width = 44 + 44 * count + 11 * (count - 1)
+            let height = 44 + 44 * count + 9 * (count - 1)
+            guard plain.size(for: .left).height == height, plain.size(for: .right).height == height,
+                  plain.size(for: .notch).width == width, plain.size(for: .bottom).width == width,
+                  plain.size(for: .freeFloat).width == width - 24, plain.size(for: .topFloat).width == width - 24
+            else { throw fail }
+            data.notifications?.showUsage = true
+            let named = StripMetrics(data)
+            guard let first = named.slots.first, first.value == "100%", first.cameraWidth > 34,
+                  named.size(for: .right).height == height + 14 * count,
+                  named.size(for: .bottom).width == width + (4 + first.labelWidth) * count else { throw fail }
+            data.notifications?.showUsage = false
+        }
+        data.notifications?.showUsage = true
+        data.providers = [AgentInfo(agent: "Codex", detected: true)]
+        guard StripMetrics(data).size(for: .bottom) == empty.size(for: .bottom) else { throw fail }
+        let done = try session("Codex", "done")
+        let pending = try session("Codex", "approval", fields: ["id": "review"])
+        var work = frame("Codex", [done, pending])
+        work.notifications = data.notifications
+        let two = StripMetrics(work, unread: [done.key])
+        guard two.slots.count == 2, two.slots.allSatisfy({ $0.badge.count == 1 && $0.value == nil }),
+              two.size(for: .bottom).width == 143, two.size(for: .left).height == 141 else { throw fail }
+        work.notifications?.island = false
+        let grouped = StripMetrics(work, unread: [done.key])
+        guard grouped.slots.count == 1, grouped.slots.first?.badge.count == 2,
+              grouped.size(for: .bottom).width == 88 else { throw fail }
+        let crowded = try (0..<7).map { try session("Codex", "running", fields: ["id": "run-\($0)"]) }
+        var active = frame("Codex", crowded)
+        active.notifications = data.notifications
+        active.providers = [AgentInfo(agent: "Codex", weekly: 100, weeklyLabel: String(repeating: "W", count: 30))]
+        let strip = StripMetrics(active)
+        guard strip.slots.count == 6, strip.size(for: .left).height == 437,
+              strip.size(for: .notch).width == 864, strip.size(for: .freeFloat).width == 840,
+              strip.fit(for: .freeFloat, limit: 548).scale == 1,
+              strip.fit(for: .freeFloat, limit: 548).labelLimit < 40,
+              strip.fit(for: .freeFloat, limit: 320).scale < 1 else { throw fail }
+        let area = CGRect(x: -580, y: 10, width: 580, height: 400)
+        let center = CGPoint(x: area.midX, y: area.midY)
+        let layout = HUDLayout.docked(in: area, form: .freeFloat, center: center, strip: strip,
+                                      card: CGSize(width: 420, height: 320), scale: 2)
+        guard let card = layout.card, let start = layout.stripOrigin, area.contains(layout.frame),
+              layout.bar.width == area.width - 32, start.width > card.width else { throw fail }
+        let reveal = PanelReveal(placement: .floating, progress: 0, crossProgress: 0,
+                                 strip: start, edgeForm: .freeFloat)
+        let visible = reveal.visible(in: CGRect(origin: .zero, size: card.size))
+        guard visible == start, reveal.fillSize(card: card.size, visible: visible).width >= start.width else { throw fail }
+        print("AgentHub macOS adaptive strips, 1–6 labels, unread and narrow screen checks passed")
     }
 
     private static func checkNextTurn() throws {

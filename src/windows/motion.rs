@@ -25,12 +25,60 @@ struct PanelPage {
     id: String,
 }
 
+// Keep the native host and final icon hit targets stable while the outer
+// clip follows the same normalised 420 ms response as macOS PanelGlide.
+#[derive(Clone, Copy)]
+struct StripGlide {
+    start: Instant,
+    from: Area,
+    to: Area,
+}
+
+impl StripGlide {
+    fn sample(self, now: Instant) -> Option<Area> {
+        const DURATION: f32 = 0.420;
+        let t = now.saturating_duration_since(self.start).as_secs_f32();
+        if t >= DURATION { return None; }
+        let axis = |factor: f32| {
+            let omega = (kinetics::STIFFNESS * factor).sqrt();
+            let response = |s: f32| 1. - (1. + omega * s) * (-omega * s).exp();
+            response(t) / response(DURATION)
+        };
+        let (x, y) = (axis(1.), axis(0.9));
+        let lerp = |a: i32, b: i32, p: f32| a + ((b - a) as f32 * p).round() as i32;
+        let (a, b) = (self.from, self.to);
+        Some(Area(lerp(a.0, b.0, x), lerp(a.1, b.1, y), lerp(a.2, b.2, x), lerp(a.3, b.3, y)))
+    }
+}
+
+#[test]
+fn compact_glide_keeps_edges_centred_and_can_reverse_from_the_live_length() {
+    let now = Instant::now();
+    for (a, b) in [(Area(200, 0, 64, 62), Area(90, 0, 284, 62)),
+                   (Area(0, 200, 64, 64), Area(0, 94, 64, 276))] {
+        let glide = StripGlide { start: now, from: a, to: b };
+        let mut previous = a;
+        for ms in 0..420 {
+            let time = now + std::time::Duration::from_millis(ms);
+            let p = glide.sample(time).unwrap();
+            assert!((previous.2..=b.2).contains(&p.2) && (previous.3..=b.3).contains(&p.3));
+            assert!((2 * (p.0 - a.0) + p.2 - a.2).abs() <= 1);
+            assert!((2 * (p.1 - a.1) + p.3 - a.3).abs() <= 1);
+            assert!(StripGlide { start: time, from: p, to: a }.sample(time) == Some(p));
+            previous = p;
+        }
+        assert!(glide.sample(now + std::time::Duration::from_millis(420)).is_none());
+    }
+}
+
 pub(super) struct Motion {
+    glide: Option<StripGlide>,
     pub panel: Panel,
     pub rim: attention::RimFlowEngine,
     pub debouncer: attention::StateDebouncer,
     pub stardust: attention::StardustField,
     slot_timer: bool,
+    slot_states: Vec<(&'static str, attention::AgentState)>,
     debounce_timer: bool,
     page: Option<PanelPage>,
     // Compare target dimensions only. Spring samples must never restart a pass.
@@ -60,11 +108,13 @@ impl Drop for Motion {
 impl Motion {
     pub unsafe fn new(hwnd: HWND, smoke: bool) -> Self {
         let mut state = Self {
+            glide: None,
             panel: Panel::new(),
             rim: attention::RimFlowEngine::new(),
             debouncer: attention::StateDebouncer::default(),
             stardust: attention::StardustField::default(),
             slot_timer: false,
+            slot_states: Vec::new(),
             debounce_timer: false,
             page: None,
             shell_size: None,
@@ -194,7 +244,7 @@ impl App {
         let animate = !self.hidden && !self.motion.smoke && self.hud_motion_enabled();
         let prev_open = self.motion.panel.open;
         let prev_state = self.motion.rim.state();
-        let was_active = self.motion.panel.moving() || self.motion.rim.is_active();
+        let was_active = self.motion.panel.moving() || self.motion.rim.is_active() || self.motion.glide.is_some();
         // A fold must retrace the active detail's colour, even when its row
         // has just left the queue or the compact strip follows another agent.
         let folding = !open && (prev_open || self.motion.panel.moving() || self.motion.rim.collapsing());
@@ -212,10 +262,34 @@ impl App {
         let changed = state != prev_state;
         self.motion.rim.set_state(state, false, now);
         let panel = frame.panel.filter(|_| open).unwrap_or_default();
-        let size = (panel.3, panel.2, frame.strip.2, frame.strip.3);
+        let size = if frame.joined { (panel.3, panel.2, 0, 0) }
+                   else { (panel.3, panel.2, frame.strip.2, frame.strip.3) };
         let previous = self.motion.shell_size.replace(size);
         let resized = previous.filter(|before| *before != size);
-        if !animate {
+        if !animate || open || prev_open || self.motion.panel.moving() || self.dock == Dock::Taskbar {
+            self.motion.glide = None;
+        } else {
+            let to = frame.strip;
+            let prior = VIEW.with(|v| {
+                let old = v.borrow();
+                (old.dpi == frame.dpi && old.form == frame.form && old.panel.is_none())
+                    .then_some(old.strip_clip.unwrap_or(old.strip))
+            });
+            if prior.is_none() || self.motion.glide.is_some_and(|g| g.to != to) {
+                self.motion.glide = None;
+            }
+            if let Some(from) = prior.filter(|p| resized.is_some() && *p != to) {
+                self.motion.glide = Some(StripGlide { start: now, from, to });
+            }
+            frame.strip_clip = self.motion.glide.and_then(|g| g.sample(now));
+            if let Some(clip) = frame.strip_clip {
+                frame.width = frame.width.max(clip.0 + clip.2);
+                frame.height = frame.height.max(clip.1 + clip.3);
+            } else {
+                self.motion.glide = None;
+            }
+        }
+        if !animate || (self.quiet && !open && !folding) {
             self.motion.rim.stop();
         } else if prev_open != open || resized.is_some() {
             let expand = if prev_open != open { open } else { previous.is_some_and(|before| size > before) };
@@ -250,10 +324,12 @@ impl App {
                 self.motion.rim.trigger(attention::FlowMode::Expand, now);
             }
         }
-        let now_active = self.motion.panel.moving() || self.motion.rim.is_active();
+        let now_active = self.motion.panel.moving() || self.motion.rim.is_active() || self.motion.glide.is_some();
         // 16 ms can round up to two 15.6 ms system ticks. Request the
         // default Win32 minimum without changing global timer resolution.
         if now_active && !was_active && SetTimer(self.hwnd, PANEL_ANIM, 10, None) == 0 {
+            self.motion.glide = None;
+            frame.strip_clip = None;
             self.motion.panel.target(now, open, false);
             self.motion.rim.stop();
             if let Some(area) = frame.panel.filter(|_| open) {
@@ -280,7 +356,7 @@ impl App {
                 self.motion.panel.motion_factor(),
             );
         }
-        let still_active = self.motion.panel.moving() || self.motion.rim.is_active();
+        let still_active = self.motion.panel.moving() || self.motion.rim.is_active() || self.motion.glide.is_some();
         if was_active && !still_active {
             KillTimer(self.hwnd, PANEL_ANIM);
         }
@@ -295,7 +371,8 @@ impl App {
     unsafe fn panel_tick_at(&mut self, now: Instant) {
         let panel_was_moving = self.motion.panel.moving();
         let rim_was_active = self.motion.rim.is_active();
-        if !panel_was_moving && !rim_was_active {
+        let gliding = self.motion.glide.is_some();
+        if !panel_was_moving && !rim_was_active && !gliding {
             return;
         }
         let amount = if panel_was_moving {
@@ -320,7 +397,9 @@ impl App {
             self.refresh();
             return;
         }
-        if !panel_moving && !rim_active {
+        let clip = self.motion.glide.and_then(|g| g.sample(now));
+        if clip.is_none() { self.motion.glide = None; }
+        if !panel_moving && !rim_active && clip.is_none() {
             KillTimer(self.hwnd, PANEL_ANIM);
         }
         // Geometry and children are already final. Only newly uncovered
@@ -337,6 +416,7 @@ impl App {
         VIEW.with(|v| {
             let mut f = v.borrow_mut();
             f.set_rim(rim_frame, glow_rgb);
+            if gliding { f.strip_clip = clip; }
             if panel_was_moving {
                 f.present_liquid(
                     self.motion.panel.height_f32(),
@@ -355,6 +435,7 @@ impl App {
         self.motion.fringe.show();
         self.backdrop.follow(self.hwnd);
         if !panel_open {
+            if gliding { redraw_panel(self.hwnd); }
             return;
         }
         if need_panel_redraw {
@@ -386,13 +467,17 @@ impl App {
     /// handoff loop. Strictly kills `SLOT_ANIM` and clears stardust when all slots are `Idle`/`Error`.
     pub(super) unsafe fn sync_slots(&mut self) {
         let now = Instant::now();
-        let visible = strip_agents(&self.snapshot, &self.alerts);
-        let mut active_pairs: Vec<(&'static str, attention::AgentState)> = Vec::with_capacity(visible.len());
-        for agent in visible {
-            let raw = attention::agent_raw_state(&self.snapshot, &self.alerts, agent);
-            let displayed = self.motion.debouncer.observe(agent, raw, now);
-            active_pairs.push((agent, displayed));
+        let visible = active_slots(&self.snapshot, &self.alerts, self.dock == Dock::Taskbar);
+        self.motion.slot_states.clear();
+        for slot in visible {
+            let raw = match slot.session {
+                Some(row) => attention::display_state(row, &self.alerts),
+                None => attention::agent_raw_state(&self.snapshot, &self.alerts, slot.name),
+            };
+            let displayed = self.motion.debouncer.observe(slot.channel, raw, now);
+            self.motion.slot_states.push((slot.channel, displayed));
         }
+        let active_pairs = &self.motion.slot_states;
 
         // One-shot 1.2s Done-hold wakeup timer (strictly 0 when settled).
         if let Some(ms) = self.motion.debouncer.next_deadline(now) {
@@ -411,7 +496,7 @@ impl App {
             && !self.motion.smoke
             && active_pairs.iter().any(|(_, st)| st.animates_icon());
         if need_anim {
-            self.motion.stardust.step(&active_pairs, now);
+            self.motion.stardust.step(active_pairs, now);
             let interval = 10;
             if !self.motion.slot_timer && SetTimer(self.hwnd, SLOT_ANIM, interval, None) != 0 {
                 self.motion.slot_timer = true;
@@ -446,14 +531,9 @@ impl App {
             self.refresh();
             return;
         }
-        let visible = strip_agents(&self.snapshot, &self.alerts);
-        let pairs: Vec<(&'static str, attention::AgentState)> = visible
-            .into_iter()
-            .map(|a| (a, self.motion.debouncer.state_of(a)))
-            .collect();
         let active = !self.hidden
             && self.hud_motion_enabled()
-            && self.motion.stardust.step(&pairs, now);
+            && self.motion.stardust.step(&self.motion.slot_states, now);
         let (target, surface) = self.slot_surface();
         let dirty = if active {
             surface.with(|v| {

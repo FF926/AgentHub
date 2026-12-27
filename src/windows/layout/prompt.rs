@@ -566,19 +566,46 @@ mod tests {
 
 impl App {
     pub(super) fn connections(&self, f: &mut Frame, x: i32, y: i32) {
-        let desktop = &self.snapshot["desktop"];
-        let note = if self.demo() {
-            "演示模式中无法更改接入。"
-        } else if !self.watching() {
-            "请在设置中开启本机观察。"
-        } else if self.quiet {
-            "通知已关闭，可在待处理中作答。"
-        } else {
-            ""
+        let pane = f.panel.is_none();
+        let watch = Area(x + 16, y + 58, W - 32, if pane || self.demo() { 54 } else { 32 });
+        let note = match (self.demo(), self.quiet) {
+            (false, true) => "专注模式已开启，仍可在待处理中作答。",
+            _ => "读取本机日志和用量，仅在打开详情时载入聊天记录。",
         };
-        if !note.is_empty() {
-            f.text(Area(x + 18, y + 56, W - 36, 28), note, 13, FAINT);
+        if pane || self.demo() {
+            f.card(Area(watch.0, watch.1, watch.2, if self.demo() { 102 } else { 54 }), 11, TILE, BORDER_1);
+            f.text(Area(x + 30, y + 64, 260, 21), "本机观察", -14, WHITE);
+            f.text(Area(x + 30, y + 85, 358, 20), note, 12, FAINT);
+        } else {
+            f.text(Area(x + 30, watch.1, 100, watch.3), "本机观察", -14, WHITE);
+            if self.quiet {
+                f.text(Area(x + 126, watch.1, 270, watch.3), note, 12, FAINT);
+            }
         }
+        f.setting_switch(watch, self.watching(), !self.demo());
+        if self.demo() {
+            f.fill(Area(x + 30, y + 112, W - 60, 1), 0, BORDER_SOFT);
+            f.text(Area(x + 30, y + 112, 310, 48), "退出演示后可配置本机会话与问答接入。", 13, FAINT);
+            f.button(Area(x + W - 118, y + 122, 88, 28), "退出演示", SKY, BTN, Cmd::Demo);
+            f.text(Area(x + 16, y + 164, W - 32, 34), "接入方式", -14, WHITE);
+            f.card(Area(x + 16, y + 198, W - 32, 168), 11, TILE, BORDER_1);
+            for (i, (agent, title, detail)) in [
+                ("Codex", "Codex 桌面端", "本机观察会尝试连接共享服务。同步实时问卷后可在这里作答。"),
+                ("Antigravity", "Antigravity App", "启用扩展后可回复原会话。问答和命令复核可单独配置。"),
+                ("ZCode", "ZCode", "可在本机接入问答、审批和本轮补充，按需添加即时回复扩展。"),
+            ].into_iter().enumerate() {
+                let top = y + 198 + i as i32 * 56;
+                if i > 0 {
+                    f.fill(Area(x + 30, top, W - 60, 1), 0, BORDER_SOFT);
+                }
+                f.logo(Area(x + 30, top + 16, 24, 24), agent, false);
+                f.text(Area(x + 64, top + 6, W - 94, 23), title, -14, WHITE);
+                f.text(Area(x + 64, top + 28, W - 94, 21), detail, 12, FAINT);
+            }
+            return;
+        }
+        f.hit(watch, Cmd::Watch);
+        let desktop = &self.snapshot["desktop"];
         for (i, (agent, title, one, two, installed, activate, remove)) in [
             (
                 "ZCode",
@@ -616,17 +643,16 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let inset = if note.is_empty() { 62 } else { 91 };
-            let top = y + inset + i as i32 * 119 + if i == 0 { 0 } else { 44 };
+            let gap = if pane { 12 } else { 6 };
+            let top = watch.1 + watch.3 + gap + i as i32 * (100 + gap) + if i == 0 { 0 } else { 48 };
             f.card(
-                Area(x + 14, top, W - 28, if i == 0 { 153 } else { 109 }),
-                13,
+                Area(x + 16, top, W - 32, if i == 0 { 148 } else { 100 }),
+                11,
                 TILE,
                 BORDER_1,
             );
-            f.card(Area(x + 26, top + 12, 28, 28), 8, ICON_WELL, BORDER_1);
-            f.logo(Area(x + 31, top + 17, 18, 18), agent, true);
-            f.text(Area(x + 63, top + 12, 180, 28), title, -14, WHITE);
+            f.logo(Area(x + 30, top + 13, 24, 24), agent, false);
+            f.text(Area(x + 64, top + 11, 180, 28), title, -14, WHITE);
             let enabled = !installed.is_empty() && desktop[installed] == true;
             let button = Area(x + 332, top + 10, 124, 30);
             let (label, cmd) = if installed.is_empty() {
@@ -645,14 +671,10 @@ impl App {
             } else {
                 ("启用接入…", Cmd::Setup(activate))
             };
-            if self.demo() || (installed.is_empty() && s(desktop, "codexHookConfig").is_empty()) {
+            if installed.is_empty() && s(desktop, "codexHookConfig").is_empty() {
                 f.chip(
                     Area(button.0 + 10, button.1 + 4, button.2 - 14, 22),
-                    if self.demo() {
-                        label
-                    } else {
-                        "配置不可用"
-                    },
+                    "配置不可用",
                     MUTED,
                     NEUTRAL_BG,
                     NEUTRAL_BD,
@@ -660,9 +682,9 @@ impl App {
             } else {
                 f.button(button, label, if enabled { RED } else { SKY }, BTN, cmd);
             }
-            f.text(Area(x + 26, top + 49, W - 52, 22), one, 13, WHITE);
-            f.text(Area(x + 26, top + 74, W - 52, 21), two, 12, FAINT);
-            if i == 0 && !self.demo() {
+            f.text(Area(x + 30, top + 44, W - 60, 22), one, 13, WHITE);
+            f.text(Area(x + 30, top + 67, W - 60, 21), two, 12, FAINT);
+            if i == 0 {
                 if desktop["zReviewLegacy"] == true {
                     f.button(
                         Area(x + 248, top + 10, 78, 30),
@@ -672,7 +694,7 @@ impl App {
                         Cmd::Setup(remove),
                     );
                 }
-                f.fill(Area(x + 26, top + 98, W - 52, 1), 0, BORDER_SOFT);
+                f.fill(Area(x + 30, top + 96, W - 60, 1), 0, BORDER_SOFT);
                 f.button(
                     Area(x + 26, top + 108, 121, 31),
                     "官方远控 ↗",

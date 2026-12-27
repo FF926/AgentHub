@@ -143,6 +143,7 @@ enum Cmd {
     Back,
     Usage,
     Meter(&'static str),
+    SessionMeter(Target),
     Settings,
     TaskSearch,
     ClearTaskSearch,
@@ -1711,7 +1712,7 @@ impl App {
         let preview_effect = matches!(c, Cmd::Effect(_)) && self.page == Page::Notifications;
         let focus_editor = matches!(
             c,
-            Cmd::Open(_)
+            Cmd::Open(_) | Cmd::SessionMeter(_)
                 | Cmd::StartWith(_)
                 | Cmd::New
                 | Cmd::Project(_)
@@ -1774,7 +1775,7 @@ impl App {
                 self.reset_list();
                 self.page(Page::Tasks);
             }
-            Cmd::Open(key) => {
+            Cmd::Open(key) | Cmd::SessionMeter(key) => {
                 self.page(Page::Detail(key));
             }
             Cmd::Jump(link) => {
@@ -1950,14 +1951,10 @@ impl App {
             }
             Cmd::Meter(name) => {
                 let collapsed = !self.expanded;
-                let direct = collapsed.then(|| single_session(&self.snapshot, name)).flatten();
-                self.scope_list(Some(name));
+                let (scope, page) = self.meter_destination(name);
+                self.scope_list(scope);
                 if collapsed { self.tab = 0; }
-                if let Some(key) = direct {
-                    self.page(Page::Detail(key));
-                } else {
-                    self.page(Page::Tasks);
-                }
+                self.page(page);
             }
             Cmd::AllAgents => {
                 self.scope_list(None);
@@ -2390,7 +2387,9 @@ impl App {
         for (tab, file) in [
             (1, "agenthub-themes.bmp"),
             (2, "agenthub-popup.bmp"),
+            (3, "agenthub-settings-notices.bmp"),
             (4, "agenthub-studio.bmp"),
+            (5, "agenthub-settings-connections.bmp"),
             (6, "agenthub-keyboard.bmp"),
         ] {
             self.prefs.tab = tab;
@@ -2472,10 +2471,13 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
-        if !VIEW.with(|v| v.borrow().smoke_inbox()) {
+        let expanded = self.expanded;
+        self.expanded = false;
+        if !self.layout(96).smoke_inbox() {
             return crate::windows::smoke_failure();
         }
         let full = self.layout(96).strip.2;
+        self.expanded = expanded;
         for key in keys {
             self.act(Cmd::Notification(key));
             if !self.error.is_empty() || self.snapshot["notifications"][key] == original[key] {
@@ -2591,6 +2593,11 @@ impl App {
             {"agent":"Antigravity","quota":67,"weekly":42,"source":"演示"}
         ]);
         let dock = self.dock;
+        let expanded = self.expanded;
+        self.expanded = false;
+        // Unread badges take precedence over numbers. Exercise all
+        // providers in the quota-only state.
+        self.snapshot["sessions"] = json!([]);
         for numbers in [false, true] {
             self.snapshot["notifications"]["showUsage"] = json!(numbers);
             for (edge, dpi) in [
@@ -2611,6 +2618,7 @@ impl App {
             }
         }
         self.dock = dock;
+        self.expanded = expanded;
         self.snapshot.clone_from(&original);
         let Some(rows) = self.snapshot["providers"].as_array_mut() else {
             return crate::windows::smoke_failure();
@@ -2631,8 +2639,7 @@ impl App {
             return crate::windows::smoke_failure();
         }
         let usage = self.layout(96);
-        if usage.hits.iter().filter(|(_,c)| matches!(c,Cmd::Meter(_))).count()
-            != strip_agents(&self.snapshot, &self.alerts).len()
+        if usage.hits.iter().any(|(_,c)| matches!(c, Cmd::Meter(_) | Cmd::SessionMeter(_)))
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("MCP 剩余 0 / 100 次") && text.contains("模型额度未知")))
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("剩余 0") && text.contains("剩余 451"))) {
             return crate::windows::smoke_failure();
@@ -2840,7 +2847,7 @@ impl App {
                 .hits
                 .iter()
                 .enumerate()
-                .find(|(_, (_, c))| matches!(c, Cmd::Meter(_)))?;
+                .find(|(_, (_, c))| matches!(c, Cmd::Back))?;
             Some((a.scaled(f.dpi), i, f.chat?.scaled(f.dpi)))
         }) else {
             return smoke_failure();
@@ -3057,7 +3064,7 @@ impl App {
         {
             return crate::windows::smoke_failure();
         }
-        // Dwell opens the inbox without taking focus, for each docking edge.
+        // Dwell previews the matching conversation or the inbox without taking focus.
         // Verify the fused Top Notch and Left Edge silhouettes as well.
         let old_dock = self.dock;
         {
@@ -3104,20 +3111,38 @@ impl App {
         }
         self.dock = old_dock;
         self.refresh();
-        let Some(hit) = VIEW.with(|v| {
+        let dwell = |app: &mut App, x: i32, y: i32| {
+            for message in [WM_MOUSEMOVE, WM_MOUSEHOVER] {
+                app.mouse(&MSG {
+                    hwnd: app.hwnd,
+                    message,
+                    lParam: (x | (y << 16)) as isize,
+                    ..MSG::default()
+                });
+            }
+        };
+        let Some((hit, key)) = VIEW.with(|v| {
             let f = v.borrow();
-            let (a, _) = f.hits.iter().find(|(_, c)| matches!(c, Cmd::Meter(_)))?;
-            Some(a.scaled(f.dpi))
+            f.hits.iter().find_map(|(a, c)| match c {
+                Cmd::SessionMeter(key) => Some((a.scaled(f.dpi), key.clone())),
+                _ => None,
+            })
         }) else { return smoke_failure(); };
-        for message in [WM_MOUSEMOVE, WM_MOUSEHOVER] {
-            let (x, y) = ((hit.left + hit.right) / 2, (hit.top + hit.bottom) / 2);
-            self.mouse(&MSG {
-                hwnd: self.hwnd,
-                message,
-                lParam: (x | (y << 16)) as isize,
-                ..MSG::default()
-            });
+        let focus = GetFocus();
+        dwell(self, (hit.left + hit.right) / 2, (hit.top + hit.bottom) / 2);
+        if !self.can_auto_fold() || self.page != Page::Detail(key) || self.choice.is_some()
+            || self.scope.is_some() || self.tab != 0 || GetFocus() != focus
+        {
+            return smoke_failure();
         }
+        self.fold();
+        self.refresh();
+        let (x, y) = VIEW.with(|v| {
+            let f = v.borrow();
+            let r = f.strip_bounds();
+            (r.left + px(f.dpi, 5), (r.top + r.bottom) / 2)
+        });
+        dwell(self, x, y);
         if !self.can_auto_fold() || self.page != Page::Tasks || self.scope.is_some() || self.tab != 0 {
             return smoke_failure();
         }
@@ -3136,30 +3161,14 @@ impl App {
             let Some(a) = tip.panel else {
                 return smoke_failure();
             };
-            let gap_ok = if tip.form.has_ears() {
-                // All 4 edge-fused shells have zero gap between strip and panel.
-                match tip.form {
-                    outline::ShellForm::Notch => a.1 == tip.strip.1 + tip.strip.3,
-                    outline::ShellForm::Bottom => a.1 + a.3 == tip.strip.1,
-                    outline::ShellForm::Left => a.0 == tip.strip.0 + tip.strip.2,
-                    outline::ShellForm::Right => a.0 + a.2 == tip.strip.0,
-                    _ => false,
-                }
-            } else {
-                let gap = if tip.strip.3 > tip.strip.2 {
-                    POINT {
-                        x: px(144, tip.strip.0.max(a.0) - 4),
-                        y: px(144, a.1 + a.3 / 2),
-                    }
-                } else {
-                    POINT {
-                        x: px(144, a.0 + a.2 / 2),
-                        y: px(144, a.1 - 4),
-                    }
-                };
-                tip.crossing(gap)
+            let aligned = match tip.form {
+                outline::ShellForm::Bottom => a.1 + a.3 == tip.strip.1 + tip.strip.3,
+                outline::ShellForm::Left => a.0 == tip.strip.0,
+                outline::ShellForm::Right => a.0 + a.2 == tip.strip.0 + tip.strip.2,
+                _ => a.1 == tip.strip.1,
             };
-            if !gap_ok
+            if !aligned || !tip.joined
+                || tip.hits.iter().any(|(_, c)| matches!(c, Cmd::SessionMeter(_) | Cmd::Meter(_)))
                 || tip.input.is_some()
                 || tip.detail.is_some()
                 || tip.hits.iter().any(|(a, _)| {
@@ -3251,7 +3260,7 @@ impl App {
             .hits
             .iter()
             .any(|(_, c)| matches!(c, Cmd::New | Cmd::Project(_) | Cmd::WithContext(_) | Cmd::Send(_)))
-            || !actions.smoke_named(self.hwnd, "agenthub-detail-readonly.bmp")
+            || !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail-readonly.bmp"))
         {
             return crate::windows::smoke_failure();
         }
@@ -3741,7 +3750,13 @@ impl App {
         SetTimer(self.hwnd, AUTO_CLOSE, delay, None);
     }
     fn can_auto_fold(&self) -> bool {
-        self.expanded && !self.pinned && matches!(self.page, Page::Tasks | Page::Usage)
+        self.expanded && !self.pinned && matches!(self.page, Page::Tasks | Page::Usage | Page::Detail(_))
+    }
+    fn meter_destination(&self, name: &'static str) -> (Option<&'static str>, Page) {
+        let visible = sessions(&self.snapshot).iter()
+            .any(|r| r["agent"] == name && visible_session(&self.snapshot, r));
+        let page = single_session(&self.snapshot, name).map_or(Page::Tasks, Page::Detail);
+        (visible.then_some(name), page)
     }
     unsafe fn mouse(&mut self, m: &MSG) -> bool {
         let (x, y) = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
@@ -3780,7 +3795,7 @@ impl App {
                         }
                         let lx = x * 96 / f.dpi;
                         let ly = y * 96 / f.dpi;
-                        if f.strip.contains(lx, ly) {
+                        if !f.joined && f.strip.contains(lx, ly) {
                             return true;
                         }
                         // Free Floating also supports dragging by the expanded command deck header
@@ -3841,7 +3856,7 @@ impl App {
                         let ny = clamp(
                             p.origin.top + dy,
                             wa.top,
-                            (wa.bottom - px(self.dpi, 44)).max(wa.top),
+                            (wa.bottom - px(self.dpi, layout::H)).max(wa.top),
                         );
                         SetWindowPos(
                             m.hwnd,
@@ -3949,16 +3964,24 @@ impl App {
                 }) {
                     return true;
                 }
-                // Dwell reveals all sessions without focusing the HUD. Provider
-                // filtering and the usage page require an explicit click.
-                if matches!(hit(), Some(Cmd::Meter(_) | Cmd::AllAgents | Cmd::Toggle | Cmd::Open(_))) {
-                    self.scope_list(None);
-                    self.tab = 0;
-                    self.page = Page::Tasks;
-                    self.expanded = true;
-                    self.pinned = false;
-                    self.refresh();
-                }
+                // Preview exactly the item under the pointer, without activating
+                // the window or preselecting an answer in a pending prompt.
+                let (scope, page) = match hit() {
+                    Some(Cmd::SessionMeter(key) | Cmd::Open(key)) => {
+                        if !resolve(&self.snapshot, &key).is_some_and(|r| visible_session(&self.snapshot, r)) {
+                            return true;
+                        }
+                        (None, Page::Detail(key))
+                    }
+                    Some(Cmd::Meter(name)) => self.meter_destination(name),
+                    Some(Cmd::AllAgents | Cmd::Toggle) => (None, Page::Tasks),
+                    _ => return true,
+                };
+                self.scope_list(scope);
+                self.tab = 0;
+                self.navigate(page, false);
+                self.pinned = false;
+                self.refresh();
             }
             WM_MOUSELEAVE if !pet => {
                 let pt = cursor();
@@ -4201,6 +4224,15 @@ impl App {
             return self.notice_message(m);
         }
         if chat::reader_owns(m.hwnd) {return false}
+        // A hover preview becomes a regular conversation on interaction.
+        // Native child clicks bypass the parent window's mouse handler.
+        if !self.pinned && self.expanded && matches!(self.page, Page::Detail(_))
+            && [self.input, self.chat.hwnd, self.detail].contains(&m.hwnd)
+            && matches!(m.message, WM_LBUTTONDOWN | WM_KEYDOWN)
+        {
+            self.pinned = true;
+            self.cancel_exit();
+        }
         if m.hwnd == self.chat.hwnd && m.message == chat::links::REQUEST {
             self.chat_link();
             return true;

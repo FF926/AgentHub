@@ -1116,7 +1116,7 @@ private func signalChange() { changes.add(data: 1) }
               let approval = hub.snapshot.sessions.first(where: { $0.status == "approval" }),
               !approval.detail.isEmpty, hub.snapshot.providers?.map(\.agent) == AgentInfo.names,
               hub.snapshot.stripAgents.contains(where: { $0.primary != nil }),
-              hub.snapshot.stripAgents.allSatisfy({ $0.stripWidth >= 30 }),
+              hub.strip.notchWidths.allSatisfy({ $0 >= 30 }),
               hub.icon.isValid, !hub.icon.representations.isEmpty else { throw fail }
         hub.prompts["Codex"] = "留给 Codex 的草稿"
         hub.selectedAgent = "Claude Code"

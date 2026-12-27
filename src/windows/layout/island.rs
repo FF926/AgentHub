@@ -2,11 +2,136 @@
 //! timer, or listener. The core owns queue priority and the completion hold.
 use super::*;
 
-// Four labelled meters (76 each), the 114-point island, insets and the inbox
-// all fit the normal 484-point panel. Agent and state changes never move a
-// meter under a resting pointer. Side docking has its own vertical budget.
-pub(super) const LEAD: i32 = 114;
-pub(super) const VERTICAL: i32 = 74;
+use super::CAPSULE_HEIGHT as H;
+
+const SLOT: i32 = 44;
+const END: i32 = 10;
+const LABEL_FONT: i32 = -12;
+
+pub(super) struct Slot<'a> {
+    item: StripItem<'a>,
+    pub(super) reading: Option<Reading>,
+    badge: (usize, bool),
+    label: String,
+    span: i32,
+}
+
+pub(super) struct Slots<'a> {
+    pub(super) items: Vec<Slot<'a>>,
+    pub(super) extent: i32,
+    gap: i32,
+    label_font: i32,
+}
+
+impl<'a> Slots<'a> {
+    pub(super) fn new(
+        app: &App, entries: Vec<StripItem<'a>>, d: i32, now: u64, side: bool, deck: i32,
+    ) -> Self {
+        let gap = if side { 9 } else { 11 };
+        let count = entries.len().max(1) as i32;
+        let base = 2 * END + count * SLOT + (count - 1) * gap;
+        let mut items = Vec::with_capacity(entries.len());
+        for item in entries {
+            let badge = if let Some(row) = item.session {
+                (usize::from(app.alerts.needs_attention(row)), pending(row))
+            } else {
+                app.alerts.agent_badge(&app.snapshot, item.name)
+            };
+            let provider = provider(&app.snapshot, item.name);
+            let provider = if provider.is_null() { item.session.unwrap_or(provider) } else { provider };
+            let (_, reading) = meter_reading(reading(provider, false, now), reading(provider, true, now));
+            let label = if badge.0 == 0 {
+                strip_value(&app.snapshot, provider, now)
+            } else { String::new() };
+            items.push(Slot { item, reading, badge, label, span: 0 });
+        }
+        // Measure exactly what draw will paint. Reduce all readings together
+        // so a missing percent sign can never turn a quota into a count.
+        const COMPACT: i32 = -10;
+        for label_font in [if side { -11 } else { LABEL_FONT }, COMPACT] {
+            let mut extent = base;
+            let mut fits = true;
+            for slot in items.iter_mut().filter(|s| !s.label.is_empty()) {
+                if label_font == COMPACT {
+                    if let Some(value) = slot.reading { slot.label = value.compact(); }
+                }
+                let width = if let Some((period, value)) = slot.label.rsplit_once(' ').filter(|_| !side) {
+                    // Keep the billing period above the percentage, as in caption().
+                    taskbar::text_width(d, period, 10).max(taskbar::text_width(d, value, -11))
+                } else {
+                    taskbar::text_width(d, &slot.label, label_font)
+                } + 1;
+                if side && width > SIDE - 4 {
+                    fits = false;
+                    break;
+                }
+                slot.span = if side { 14 } else { 4 + width };
+                extent += slot.span;
+            }
+            if fits && (side || extent <= deck) {
+                return Self { items, extent, gap, label_font };
+            }
+        }
+        for slot in &mut items { slot.span = 0; }
+        Self { items, extent: base, gap, label_font: LABEL_FONT }
+    }
+
+    pub(super) fn draw(self, app: &App, f: &mut Frame, side: bool, idle: bool) {
+        let strip = f.strip;
+        if self.items.is_empty() {
+            let dial = Area(strip.0 + (strip.2 - 40) / 2, strip.1 + (strip.3 - 40) / 2, 40, 40);
+            f.slot_ring(dial, "", SlotOptics::idle(None));
+            return;
+        }
+        let mut pos = END + if side { strip.1 } else { strip.0 };
+        let now = std::time::Instant::now();
+        let animate = app.hud_motion_enabled();
+        for slot in self.items {
+            let Slot { item, reading, badge: (count, waiting), label, span } = slot;
+            let StripItem { name, channel, session } = item;
+            let state = if idle { attention::AgentState::Idle } else if let Some(row) = session {
+                attention::display_state(row, &app.alerts)
+            } else { app.motion.debouncer.state_of(channel) };
+            let (phase_s, done_s) = if animate {
+                (app.motion.debouncer.phase_secs(channel, now),
+                 app.motion.debouncer.done_elapsed_secs(channel, now))
+            } else { (0.65, 1.0) };
+            let percent = match reading { Some(Reading::Percent(p)) => Some(p), _ => None };
+            let ring = if side {
+                Area(strip.0 + (strip.2 - 42) / 2, pos + 1, 42, 42)
+            } else {
+                Area(pos + 1, strip.1 + (strip.3 - 42) / 2, 42, 42)
+            };
+            f.slot_ring(ring, channel, SlotOptics { state, percent, phase_s, done_s });
+            let breath = if animate { breath_scale(state, phase_s) } else { 1.0 };
+            let opacity = if state == attention::AgentState::Idle && percent == Some(0) { 115 } else { 255 };
+            f.slot_logo_scaled(ring.slot_logo(state), name, channel, true, breath, opacity);
+            if animate && state.animates_icon() {
+                let (embers, glints) = app.motion.stardust.snapshot_for(channel);
+                f.slot_stardust(ring, channel, embers, glints);
+            }
+            if count > 0 {
+                f.inbox_state(ring, count, waiting, state, show_badge(&app.snapshot));
+            }
+            let color = reading_color(reading);
+            let area = if side {
+                if span > 0 {
+                    f.center(Area(strip.0 + 2, pos + SLOT, SIDE - 4, 14), label, self.label_font, color);
+                }
+                Area(strip.0 + 4, pos, SIDE - 8, SLOT + span)
+            } else {
+                if span > 0 {
+                    let area = Area(pos + SLOT + 4, strip.1, span - 4, strip.3);
+                    if label.contains(' ') { caption(f, area, &label, color); }
+                    else { f.center(area, label, self.label_font, color); }
+                }
+                Area(pos, strip.1 + 3, SLOT + span, strip.3 - 6)
+            };
+            f.hit(area, session.map_or(Cmd::Meter(name), |row| Cmd::SessionMeter(target(row))));
+            pos += SLOT + span + self.gap;
+        }
+    }
+}
 
 fn style(row: &Value) -> Option<(&'static str, &'static str, u32, u32)> {
     let glyph = match s(row, "status") {
@@ -103,65 +228,11 @@ pub(super) fn capsule(
     }
 }
 
-pub(super) fn draw(f: &mut Frame, row: &Value, counts: bool, side: bool) {
-    let Some((title, glyph, ink, _tint)) = style(row) else {
-        return;
-    };
-    f.lead_tint = Some(accent(s(row, "agent")));
-    let Area(x, y, ..) = f.strip;
-    let agent = s(row, "agent");
-    let progress = island_progress(row);
-    let center = if side { x + SIDE / 2 } else { x + 24 };
-    let chip = if side {
-        Area(x + 5, y + 5, SIDE - 10, VERTICAL - 8)
-    } else {
-        Area(x + 6, y + 4, LEAD - 5, H - 8)
-    };
-    f.fill(chip, 18, mix(BASE, ink, 0.081));
-    // Minimalist icon slot: no inner circle or square backing plate behind glyph.
-    let icon = Area(center - 14, y + 8, 28, 28);
-    if let Some(percent) = progress {
-        f.ring(icon, percent, ink);
-    }
-    let r = if progress.is_some() { 8 } else { 10 };
-    f.glyph(Area(center - r, y + 22 - r, 2 * r, 2 * r), glyph, ink);
-    let hit = if side {
-        f.center(Area(x + 3, y + 38, SIDE - 6, 18), title, -12, ink);
-        f.center(
-            Area(x + 3, y + 55, SIDE - 6, 14),
-            match agent {
-                "Antigravity" => "AGY",
-                "Claude Code" => "Claude",
-                _ => agent,
-            },
-            10,
-            FAINT,
-        );
-        f.fill(Area(x + 12, y + VERTICAL + 2, SIDE - 24, 1), 0, 0x303339);
-        Area(x + 3, y + 5, SIDE - 6, VERTICAL - 5)
-    } else {
-        let title_width=if counts && progress.is_some(){37}else{66};
-        f.text(Area(x + 43, y + 5, title_width, 18), title, -12, ink);
-        f.text(Area(x + 43, y + 22, 68, 16), agent, 11, 0xc3c7ce);
-        if let Some(percent) = progress.filter(|_| counts) {
-            let label = if n(row, "total") <= 99 {
-                format!("{}/{}", n(row, "step"), n(row, "total"))
-            } else {
-                format!("{percent}%")
-            };
-            f.center(Area(x + 80, y + 6, 30, 17), label, -10, ink);
-        }
-
-        Area(x + 4, y + 3, LEAD - 2, H - 6)
-    };
-    // Never translate a click into an approval, a reply, or a notification.
-    f.hit(hit, Cmd::Open(target(row)));
-}
-
 /// Preserve the billing period when four meters are on screen together.
 /// Stacking a label avoids truncating a weekly percentage to a bare number.
 pub(super) fn caption(f: &mut Frame, area: Area, label: &str, color: u32) {
-    let Area(x, y, w, _) = area;
+    let Area(x, y, w, h) = area;
+    let y = y + (h - 38) / 2;
     let lines = label.rsplit_once(' ').or_else(|| {
         label
             .split_once('余')
@@ -211,7 +282,7 @@ impl App {
                         (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) =
                             (reduced, eco, advanced);
                         self.layout(144).smoke_running_icon(
-                            s(row, "agent"), !eco && !reduced && advanced != 0,
+                            "slot0", !eco && !reduced && advanced != 0,
                         )
                     });
                 (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) = policy;
@@ -236,19 +307,22 @@ impl App {
                     } else {
                         W
                     };
-                    let has_inbox = frame.hits.iter().skip(1).any(|(_, cmd)| *cmd == Cmd::AllAgents);
-                    if has_inbox != matches!(state, "approval" | "question")
+                    let single = state != "done";
+                    if (single && !frame.hits.iter().any(|(_, c)| *c == Cmd::SessionMeter(target(row))))
+                        || (single && if matches!(dock, Dock::Left | Dock::Right) {
+                            (frame.strip.2, frame.strip.3) != (64, 64)
+                        } else { (frame.strip.2, frame.strip.3) != (64, 62) })
                         || frame.lead_tint.is_some()
                         || frame.width > max_w
                         || frame.height > MAX_HEIGHT
                         || frame
                             .hits
                             .iter()
-                            .filter(|(_, cmd)| matches!(cmd, Cmd::Meter(_)))
+                            .filter(|(_, cmd)| matches!(cmd, Cmd::Meter(_) | Cmd::SessionMeter(_)))
                             .count()
                             != if state == "done" {
                                 idle_meters(&self.snapshot, &self.alerts, wall_ms() / 1000).unwrap().len()
-                            } else { AGENTS.len() }
+                            } else { 1 }
                         || frame
                             .hits
                             .iter()
@@ -334,9 +408,81 @@ impl App {
         {
             return smoke_failure();
         }
+        if !self.smoke_strip_lengths() {
+            return smoke_failure();
+        }
         self.snapshot = original;
         self.sync_slots();
         self.dock = old_dock;
         true
+    }
+
+    // Use concurrent turns of one provider so an accidental grouping by
+    // account cannot pass. Hit-test the centre of each icon at native scale.
+    unsafe fn smoke_strip_lengths(&mut self) -> bool {
+        self.snapshot["notifications"]["island"] = json!(true);
+        self.snapshot["notifications"]["showUsage"] = json!(false);
+        self.snapshot["providers"] = json!([]);
+        for n in 0i32..=7 {
+            self.snapshot["sessions"] = Value::Array((0..n).map(|i| {
+                json!({"agent":"Codex", "id":format!("turn-{i}"), "status":"running"})
+            }).collect());
+            self.sync_slots();
+            for dock in [Dock::Top, Dock::Bottom, Dock::Left, Dock::Right, Dock::Free] {
+                self.dock = dock;
+                let side = matches!(dock, Dock::Left | Dock::Right);
+                let step = if side { 53 } else { 55 };
+                let length = 64 + step * (n.clamp(1, 6) - 1);
+                let size = if side { (64, length) } else { (length, 62) };
+                for d in [96, 120, 144, 192] {
+                    let frame = self.layout(d);
+                    let Area(x, y, w, h) = frame.strip;
+                    let work = RECT { left: 0, top: 0, right: px(d, 640), bottom: px(d, 950) };
+                    let live = self.anchored_layout(d, work).0.strip;
+                    if (w, h) != size || (live.2, live.3) != size || frame.panel.is_some() {
+                        return smoke_failure();
+                    }
+                    let mut unique = std::collections::HashSet::new();
+                    for i in 0..n.clamp(1, 6) {
+                        let pos = 32 + i * step;
+                        let (cx, cy) = if side { (x + w / 2, y + pos) } else { (x + pos, y + h / 2) };
+                        let hit = frame.at(px(d, cx), px(d, cy)).map(|j| &frame.hits[j].1);
+                        match hit {
+                            Some(Cmd::AllAgents) if n == 0 => {}
+                            Some(Cmd::SessionMeter(key)) if n > 0 && unique.insert(&key.id)
+                                && resolve(&self.snapshot, key).is_some() => {}
+                            _ => return smoke_failure(),
+                        }
+                    }
+                    if d == 144 && matches!(n, 0 | 1 | 3 | 6) && matches!(dock, Dock::Top | Dock::Right) {
+                        let edge = if side { "right" } else { "top" };
+                        if !frame.smoke_named(self.hwnd, &format!("agenthub-fit-{edge}-{n}.bmp")) {
+                            return smoke_failure();
+                        }
+                    }
+                }
+            }
+        }
+        self.snapshot["notifications"]["showUsage"] = json!(true);
+        self.snapshot["providers"] = json!([{"agent":"Codex", "quota":68}]);
+        self.dock = Dock::Top;
+        let top = self.layout(144);
+        let narrow = self.compose(144, None, W);
+        if self.compose(144, None, 360).strip.2 != 339 { return smoke_failure(); }
+        self.dock = Dock::Right;
+        let right = self.layout(144);
+        if top.strip.2 <= 339 || !(340..=top.strip.2.min(W)).contains(&narrow.strip.2)
+            || right.strip.3 != 64 + 53 * 5 + 14 * 6
+            || !top.smoke_named(self.hwnd, "agenthub-fit-top-labels.bmp")
+            || !right.smoke_named(self.hwnd, "agenthub-fit-right-labels.bmp")
+        {
+            return smoke_failure();
+        }
+        self.snapshot["sessions"] = json!([{"agent":"Codex","id":"confirm","status":"approval",
+            "nativePending":true}]);
+        self.dock = Dock::Top;
+        self.sync_slots();
+        // A badge replaces the quota label and must release its space.
+        self.layout(144).strip.2 == 64
     }
 }

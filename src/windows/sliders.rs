@@ -147,7 +147,7 @@ impl Slider {
         })
     }
     pub(super) fn paint(self, app: &App, f: &mut Frame, Area(x, y, w, h): Area) {
-        let track = Area(x + 124, y + (h - 32) / 2, w - 216, 32);
+        let track = Area(x + 114, y + (h - 32) / 2, w - 192, 32);
         let (lo, hi) = self.range();
         let length = track.2 - 18;
         let start = track.0 + 9;
@@ -159,18 +159,17 @@ impl Slider {
             Self::Channel(_, 16) => 0xed6868,
             Self::Channel(_, 8) => 0x35bc84,
             Self::Channel(_, 0) => 0x4c99ff,
-            _ => draw::control_accent(),
+            _ if app.prefs.drag.is_some_and(|drag| drag.control == self) => draw::control_accent(),
+            _ => mix(TILE, WHITE, 0.24),
         };
-        f.card(Area(start, cy - 2, length, 5), 2, SWITCH_OFF, BORDER_1);
+        f.fill(Area(start, cy - 3, length, 6), 3, mix(TILE, WHITE, 0.10));
         if amount > 0 {
-            f.fill(Area(start, cy - 2, amount.max(4), 5), 2, ink);
+            f.fill(Area(start, cy - 3, amount.max(6), 6), 3, ink);
         }
         let thumb = start + amount;
-        f.card(Area(thumb - 8, cy - 8, 16, 16), 8, ON_COLOR, BORDER_2);
-        f.fill(Area(thumb - 3, cy - 3, 6, 6), 3, ink);
-        let readout = Area(x + w - 84, cy - 12, 72, 24);
-        f.card(readout, 7, TRACK, BORDER_1);
-        f.center(readout, self.label(value), -12, WHITE);
+        f.fill(Area(thumb - 9, cy - 8, 18, 16), 8, mix(TILE, WHITE, 0.90));
+        // The value is a readout, not an independent text field.
+        f.center(Area(x + w - 74, cy - 12, 66, 24), self.label(value), -14, WHITE);
         f.hit(track, Cmd::Slider(self));
     }
 }

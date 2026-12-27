@@ -440,104 +440,81 @@ private func slotBreathRadius(_ hub: HubState, _ state: AgentVisualState) -> CGF
     return CGFloat(hub.adjustment(.radius))
 }
 
+/// The full slot, including a visible label, is one drag and click target.
 @MainActor
-private struct SlotReading: View {
-    let item: AgentInfo
-    var body: some View {
-        if let value = item.stripValue {
-            Text(value).font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundColor(readingTint(item.leading)).lineLimit(1).minimumScaleFactor(0.78)
-                .frame(maxWidth: 43).padding(.horizontal, 3).padding(.vertical, 1)
-                .background(Color.shell, in: Capsule()).offset(x: 4, y: 3)
-        }
-    }
-}
-
-@MainActor
-struct Quota: View {
+struct StripButton: View {
     @ObservedObject var hub: HubState
-    let item: AgentInfo
-    let width: CGFloat
+    let slot: StripMetrics.Slot
     let quotaOnly: Bool
+    var vertical = false
+    var cameraWidth: CGFloat? = nil
+    var labelLimit: CGFloat = .infinity
     @State private var hover = false
-    private func openQuota() {
-        hub.openMeter(item.agent)
+
+    private var item: AgentInfo { slot.item }
+    private var state: AgentVisualState {
+        if let row = slot.row { return hub.visualState(for: row) }
+        return quotaOnly ? .idle : hub.stateFor(item.agent)
     }
-    var body: some View {
-        let slotState: AgentVisualState = quotaOnly ? .idle : hub.stateFor(item.agent)
-        Button(action: openQuota) {
-            HStack(spacing: width < 73 ? 3 : 6) {
-                Ring(item: item, state: slotState,
-                     phaseStart: hub.phaseStartFor(item.agent),
-                     doneStart: hub.doneStartFor(item.agent),
-                     allowMotion: hub.allowsRim,
-                     breathRadius: slotBreathRadius(hub, slotState))
-                    .scaleEffect(width == 44 ? 1.5 : 1)
-                    .frame(width: width == 44 ? 44 : 26, height: width == 44 ? 44 : 26)
-                    // Layer 4 unclipped bottom-right badge with 2pt #050507 cutout border.
-                    .overlay(alignment: .bottomTrailing) {
-                        let info = hub.countFor(item.agent)
-                        if info.0 > 0 {
-                            let badgeState: AgentVisualState = slotState != .idle ? slotState : (info.1 ? .pending : .unread)
-                            MeterBadge(count: info.0, waiting: info.1, numbers: hub.snapshot.options.showCounts,
-                                       pulse: hub.cueFor(item.agent), state: badgeState)
-                                .offset(x: 3, y: 3)
-                        } else if width == 44 && hub.snapshot.options.showUsage {
-                            SlotReading(item: item)
-                        }
-                    }
-                if width >= 52, hub.snapshot.options.showUsage, let value = item.stripValue {
-                    Text(value).monospacedDigit().font(.system(size: width < 73 ? 11 : 13, weight: .medium))
-                        .foregroundColor(readingTint(item.leading))
-                        .lineLimit(1).minimumScaleFactor(0.8)
+    private var label: String {
+        guard let row = slot.row else { return item.summary }
+        return "\(row.agent)，\(row.panelTitle)，\(state.palette.label)"
+    }
+    private func open() {
+        if let row = slot.row { hub.openSlot(row) }
+        else { hub.openMeter(item.agent) }
+    }
+
+    private var icon: some View {
+        let camera = cameraWidth != nil
+        let side: CGFloat = camera ? (slot.row == nil ? 26 : 34) : StripMetrics.dial
+        let start = slot.row.map { hub.phaseStartFor($0) } ?? hub.phaseStartFor(item.agent)
+        let visual = state
+        return Ring(item: item, state: visual, phaseStart: start, doneStart: hub.doneStartFor(item.agent),
+                    allowMotion: hub.allowsRim && (slot.row == nil || visual != .done),
+                    breathRadius: slotBreathRadius(hub, visual))
+            .scaleEffect(camera ? 1 : 1.5)
+            .frame(width: side, height: side)
+            .overlay(alignment: .bottomTrailing) {
+                if slot.badge.count > 0 {
+                    let badgeState: AgentVisualState = visual != .idle ? visual : (slot.badge.waiting ? .pending : .unread)
+                    let offset: CGFloat = slot.row == nil ? 3 : 0
+                    MeterBadge(count: slot.badge.count, waiting: slot.badge.waiting,
+                               numbers: hub.snapshot.options.showCounts, pulse: hub.cueFor(item.agent), state: badgeState)
+                        .offset(x: offset, y: offset)
                 }
             }
-            .frame(width: width, height: width == 44 ? 44 : 32)
-            .background(hover ? Color.white.opacity(0.08) : .clear, in: Capsule())
+    }
+
+    var body: some View {
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: StripMetrics.captionGap))
+                             : AnyLayout(HStackLayout(spacing: StripMetrics.labelGap))
+        let showValue = cameraWidth.map { $0 >= slot.cameraWidth } ?? (labelLimit > 0)
+        return Button(action: open) {
+            stack {
+                icon
+                if showValue, let value = slot.value {
+                    Text(value).font(Font(StripMetrics.Slot.font))
+                        .foregroundColor(readingTint(item.leading))
+                        .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                        .frame(width: min(vertical ? 52 : labelLimit, slot.labelWidth),
+                               height: vertical ? StripMetrics.captionHeight : nil)
+                }
+            }
+            .frame(width: cameraWidth ?? (vertical ? 56 : nil),
+                   height: cameraWidth != nil ? 34 : (vertical ? nil : 56))
+            .background(hover ? Color.white.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 20))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .overlay(DragSurface(click: openQuota, moved: { hub.moveHUD(false) }))
+        .overlay(DragSurface(click: open, moved: { hub.moveHUD(false) }))
         .onHover { inside in
             hover = inside
-            hub.hoverSlot(.agent(item.agent), inside: inside)
+            if let row = slot.row { hub.hoverSlot(.session(row.key), inside: inside) }
+            else { hub.hoverSlot(.agent(item.agent), inside: inside) }
         }
-        .accessibilityLabel(Text(item.summary))
-        .accessibilityHint("单个会话直接打开，多个会话显示列表")
-    }
-}
-
-@MainActor
-struct SessionSlot: View {
-    @ObservedObject var hub: HubState
-    let row: Session
-    var compact = false
-
-    var body: some View {
-        let side: CGFloat = compact ? 34 : 44
-        let state = hub.visualState(for: row)
-        let account = hub.account(for: row)
-        return Button { hub.openSlot(row) } label: {
-            Ring(item: account, state: state,
-                 phaseStart: hub.phaseStartFor(row), doneStart: hub.doneStartFor(row.agent),
-                 allowMotion: hub.allowsRim && state != .done, breathRadius: slotBreathRadius(hub, state))
-                .scaleEffect(compact ? 1 : 1.5)
-                .frame(width: side, height: side)
-                .overlay(alignment: .bottomTrailing) {
-                    if hub.needsAttention(row) {
-                        MeterBadge(count: 1, waiting: row.pending, numbers: hub.snapshot.options.showCounts,
-                                   pulse: hub.cueFor(row.agent), state: state)
-                    } else if !compact && hub.snapshot.options.showUsage {
-                        SlotReading(item: account)
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .overlay(DragSurface(click: { hub.openSlot(row) }, moved: { hub.moveHUD(false) }))
-        .onHover { hub.hoverSlot(.session(row.key), inside: $0) }
-        .accessibilityLabel(Text("\(row.agent)，\(row.panelTitle)，\(state.palette.label)"))
-        .accessibilityHint("打开此会话")
+        .accessibilityLabel(Text(label))
+        .accessibilityHint(Text(slot.row == nil ? "单个会话直接打开，多个会话显示列表" : "打开此会话"))
     }
 }
 
@@ -548,7 +525,7 @@ struct EmptyMeter: View {
     var compact = false
 
     var body: some View {
-        let side: CGFloat = compact ? 32 : 44
+        let side: CGFloat = compact ? 32 : StripMetrics.dial
         Button { hub.openAllSessions() } label: {
             WatchDialRing(percent: nil)
                 .frame(width: 26, height: 26)
@@ -562,34 +539,48 @@ struct EmptyMeter: View {
     }
 }
 
+private struct StripSilhouette: Shape {
+    let form: ShellForm
+    func path(in rect: CGRect) -> Path { form.stripShell.path(in: form.bodyRect(in: rect)) }
+}
+
 @MainActor
 struct Bar: View {
     @ObservedObject var hub: HubState
-    let vertical: Bool
+    var bounds: CGSize? = nil
+    var fittedSize: CGSize? = nil
+    var cameraOffset: CGFloat = 0
     var iconsOnly = false
-    @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
-        if !metrics.sessions.isEmpty {
-            ForEach(metrics.sessions, id: \.key) { item in
-                SessionSlot(hub: hub, row: item)
+
+    private func contents(_ metrics: StripMetrics, form: ShellForm, fit: StripMetrics.Fit) -> some View {
+        let vertical = form.isVertical
+        let gap = StripMetrics.spacing(vertical: vertical)
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: gap)) : AnyLayout(HStackLayout(spacing: gap))
+        return stack {
+            if metrics.slots.isEmpty { EmptyMeter(hub: hub) }
+            ForEach(metrics.slots) { item in
+                StripButton(hub: hub, slot: item, quotaOnly: metrics.quotaOnly,
+                            vertical: vertical, labelLimit: fit.labelLimit)
             }
-        } else if !metrics.agents.isEmpty {
-            ForEach(metrics.agents) { item in
-                Quota(hub: hub, item: item, width: 44, quotaOnly: metrics.quotaOnly)
-            }
-        } else {
-            EmptyMeter(hub: hub)
         }
     }
 
     var body: some View {
         let metrics = hub.strip
-        let form = ShellForm.from(placement: hub.placement, hasNotch: hub.option("notch") == 1)
+        let form = hub.stripForm
         let shell = form.stripShell
-        let size = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
+        let fitted = fittedSize ?? bounds
+        let limit = form.isVertical ? fitted?.height : fitted?.width
+        let fit = metrics.fit(for: form, limit: limit ?? .infinity)
+        let size = bounds ?? fit.size
         return Group {
             if let band = hub.topBand, hub.placement == .top {
                 let contour = TopBand.contour(height: band.height)
                 NotchStrip(hub: hub, band: band)
+                    .offset(x: cameraOffset)
+                    .frame(width: bounds?.width ?? band.width, height: band.height)
+                    .clipShape(TopSilhouette())
+                    .contentShape(TopSilhouette())
                     .background {
                         if !iconsOnly {
                             Color.black.clipShape(TopSilhouette())
@@ -602,14 +593,12 @@ struct Bar: View {
                         }
                     }
             } else {
-                Group {
-                    if vertical {
-                        VStack(spacing: 9) { contents(metrics) }
-                    } else {
-                        HStack(spacing: 11) { contents(metrics) }
-                    }
-                }
+                contents(metrics, form: form, fit: fit)
+                .fixedSize()
+                .scaleEffect(fit.scale)
                 .frame(width: size.width, height: size.height)
+                .clipShape(StripSilhouette(form: form))
+                .contentShape(StripSilhouette(form: form))
                 .background {
                     if !iconsOnly {
                         HubBarSurface(theme: hub.theme).clipShape(shell).padding(form.shoulderAxis, form.shoulder)
@@ -3324,8 +3313,8 @@ struct HUD: View {
         }
     }
 
-    private var bar: some View {
-        Bar(hub: hub, vertical: hub.placement.vertical)
+    private func bar(bounds: CGSize? = nil, fittedSize: CGSize? = nil, cameraOffset: CGFloat = 0) -> some View {
+        Bar(hub: hub, bounds: bounds, fittedSize: fittedSize, cameraOffset: cameraOffset)
             .environment(\.materialAlpha, hub.topBand != nil ? 1 : stripAlpha)
             .onHover { if !hub.expanded && !motion.holdingFrame { hub.hover($0) } }
     }
@@ -3337,9 +3326,15 @@ struct HUD: View {
             // inside an odd-width parent would introduce a second rounding.
             ZStack(alignment: .topLeading) {
                 if !hub.expanded && !motion.moving {
-                    bar.frame(width: strip.width, height: strip.height)
-                        .offset(x: strip.minX, y: strip.minY)
-                        .allowsHitTesting(!hub.expanded)
+                    TimelineView(.animation(paused: motion.glide == nil)) { _ in
+                        let live = motion.visibleLayout(at: ProcessInfo.processInfo.systemUptime) ?? layout
+                        let rect = live.local(live.bar)
+                        // A real camera is fixed even if only one wing grows.
+                        bar(bounds: rect.size, fittedSize: strip.size, cameraOffset: strip.midX - rect.midX)
+                            .frame(width: rect.width, height: rect.height)
+                            .offset(x: rect.minX, y: rect.minY)
+                    }
+                    .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)
                 }
                 if let popup = layout.card {
                     let card = layout.local(popup)
@@ -3357,7 +3352,7 @@ struct HUD: View {
                     TimelineView(.animation) { _ in
                         let now = ProcessInfo.processInfo.systemUptime
                         let amount = motion.travel.position(at: now, layer: .content)
-                        Bar(hub: hub, vertical: hub.placement.vertical, iconsOnly: true)
+                        Bar(hub: hub, bounds: strip.size, iconsOnly: true)
                             .opacity(min(1, max(0, 1 - Double(amount) * (motion.revealed ? 3 : 2.2))))
                     }
                     .frame(width: strip.width, height: strip.height)
@@ -3372,17 +3367,17 @@ struct HUD: View {
         } else if hub.placement.vertical {
             HStack(spacing: 6) {
                 if hub.placement == .right { attached }
-                bar
+                bar()
                 if hub.placement == .left { attached }
             }
         } else if hub.placement == .bottom {
             VStack(spacing: 4) {
                 attached
-                bar
+                bar()
             }
         } else {
             VStack(spacing: 4) {
-                bar
+                bar()
                 attached
             }
         }
@@ -3394,7 +3389,7 @@ struct HUD: View {
         .environment(\.hubButton, hub.theme.send)
         .font(.system(size: 13)).foregroundColor(hub.theme.ink)
         .environment(\.colorScheme, .dark)
-        .contentShape(HUDHitRegion(layout: motion.layout, expanded: hub.expanded))
+        .contentShape(HUDHitRegion(layout: hub.expanded ? motion.layout : nil, expanded: hub.expanded))
         .onHover { if hub.expanded { hub.hover($0) } }
         .onChange(of: advancedMotion) { _ in hub.layout() }
         .onExitCommand {

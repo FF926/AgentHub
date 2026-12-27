@@ -409,9 +409,10 @@ fn label(name: &str) -> String {
 }
 fn card(f: &mut Frame, a: Area, selected: bool) {
     if selected {
-        f.card(a, 10, THUMB, MUTED);
+        let blue = preferences::SELECTION_BLUE;
+        f.card(a, 10, mix(TILE, blue, 0.15), blue);
     } else {
-        f.card(a, 10, CARD_HI, BORDER_1);
+        f.card(a, 10, INPUT, BORDER_1);
     }
 }
 
@@ -472,7 +473,9 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             return draft.paint(f);
         }
         let (name, path) = playback::selection();
-        f.text(Area(190, 54, 96, 30), "已安装皮肤", -14, WHITE);
+        f.card(Area(190, 58, 452, 157), 11, TILE, BORDER_1);
+        let display = Area(190, 58, 452, 36);
+        f.text(Area(204, 58, 96, 36), "显示桌面宠物", -14, WHITE);
         let selected_name = if has_sheet() {
             let source = state
                 .pets
@@ -483,35 +486,26 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         } else {
             format!("{} · AgentHub", playback::builtin_name())
         };
-        f.text(Area(275, 54, 159, 30), selected_name, 12, FAINT);
+        f.text(Area(300, 58, 134, 36), selected_name, 12, FAINT);
+        f.setting_switch(display, enabled, true);
+        f.hit(Area(190, 58, 244, 36), Cmd::Pet);
+        f.hit(Area(560, 58, 82, 36), Cmd::Pet);
         if state.listing.is_some() {
-            f.center(Area(436, 54, 118, 30), "正在读取…", 12, FAINT);
+            f.center(Area(436, 58, 118, 36), "正在读取…", 12, FAINT);
         } else if state.pages() > 1 {
             if state.page > 0 {
-                f.button(Area(436, 55, 28, 26), "‹", WHITE, TILE, cmd(31));
+                f.button(Area(436, 63, 28, 26), "‹", WHITE, BTN, cmd(31));
             }
             f.center(
-                Area(465, 54, 60, 30),
+                Area(465, 58, 60, 36),
                 format!("{}/{}", state.page + 1, state.pages()),
                 12,
                 FAINT,
             );
             if state.page + 1 < state.pages() {
-                f.button(Area(526, 55, 28, 26), "›", WHITE, TILE, cmd(33));
+                f.button(Area(526, 63, 28, 26), "›", WHITE, BTN, cmd(33));
             }
         }
-        f.button(
-            Area(562, 55, 80, 26),
-            if enabled {
-                "隐藏桌宠"
-            } else {
-                "显示桌宠"
-            },
-            SKY,
-            TILE,
-            Cmd::Pet,
-        );
-        f.card(Area(190, 89, 452, 126), 13, TILE, BORDER_1);
         for slot in 0..PER_PAGE {
             let i = state.page * PER_PAGE + slot;
             let (title, selected, source) = if i == 0 {
@@ -587,7 +581,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         // Local playback never changes a real session. The stage tint follows
         // the currently previewed state even while the editor stays selected.
         let tint = playback::tint(mood);
-        f.card(Area(190, 228, 145, 276), 14, TILE, BORDER_1);
+        f.card(Area(190, 228, 145, 276), 11, TILE, BORDER_1);
         playback::badge(f, 209, 243, mood);
         f.text(Area(234, 239, 96, 25), MOODS[mood], -14, mix(tint, WHITE, 0.2));
         f.fill(Area(204, 272, 117, 117), 58, mix(TILE, tint, 0.09));
@@ -620,7 +614,7 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
             cmd(30),
         );
 
-        f.card(Area(345, 228, 297, 276), 14, TILE, BORDER_1);
+        f.card(Area(345, 228, 297, 276), 11, TILE, BORDER_1);
         f.text(Area(358, 234, 180, 24), "任务状态", -13, WHITE);
         f.text(Area(534, 234, 100, 24), "选择后预览", 12, MUTED);
         f.fill(Area(353, 262, 281, 86), 9, INPUT);

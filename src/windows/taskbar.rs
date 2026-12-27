@@ -47,15 +47,21 @@ fn capsule_motion(
 // Measure the same font and single-line text as the paint pass, rounding
 // up in small steps so adjacent glyphs don't continuously resize the child.
 pub(super) fn content_width(d: i32, text: &str, font_size: i32, padding: i32, capacity: i32) -> i32 {
+    let needed = padding + text_width(d, text, font_size) + 4;
+    (((needed + 7) / 8) * 8).max(MIN_WIDTH).min(capacity)
+}
+
+pub(super) fn text_width(d: i32, text: &str, font_size: i32) -> i32 {
     let mut rect = RECT::default();
     let mut label = wide(text);
+    let fallback = || (text.chars().take(100).count() as i32) * font_size.abs();
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() { return capacity; }
+        if dc.is_null() { return fallback(); }
         let font = draw::make_font(d, font_size, text.is_ascii());
         if font.is_null() {
             DeleteDC(dc);
-            return capacity;
+            return fallback();
         }
         let old = SelectObject(dc, font);
         DrawTextW(dc, label.as_mut_ptr(), -1, &mut rect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
@@ -63,9 +69,7 @@ pub(super) fn content_width(d: i32, text: &str, font_size: i32, padding: i32, ca
         DeleteObject(font);
         DeleteDC(dc);
     }
-    let span = ((rect.right - rect.left) * 96 + d - 1) / d;
-    let needed = padding + span + 4;
-    (((needed + 7) / 8) * 8).max(MIN_WIDTH).min(capacity)
+    ((rect.right - rect.left) * 96 + d - 1) / d
 }
 
 fn preference() -> Option<std::path::PathBuf> {

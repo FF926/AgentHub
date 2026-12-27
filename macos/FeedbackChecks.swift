@@ -230,9 +230,8 @@ enum FeedbackChecks {
     private static func rimContour(_ placement: Placement, form: ShellForm) throws {
         let fail = HubClient.Failure(message: "流光未对齐停靠弧线或穿过贴屏边缘 \(form)。")
         let bounds = CGRect(x: 0, y: 0, width: 280, height: 224)
-        let compact = form.isVertical ? CGSize(width: 52, height: 192) : CGSize(width: 210, height: 52)
-        var layout = HUDLayout(bar: bounds, card: nil).expanding(from: compact, at: placement, scale: 2)
-        layout.edgeForm = form
+        let layout = HUDLayout.docked(in: bounds, form: form, center: CGPoint(x: bounds.midX, y: bounds.midY),
+                                      strip: StripMetrics(.empty), card: bounds.size, scale: 2)
         guard let strip = layout.stripOrigin else { throw fail }
         for p: CGFloat in [0, 0.2, 0.5, 1] {
             let clip = PanelReveal(placement: placement, progress: p, crossProgress: p, strip: strip, edgeForm: form)
@@ -369,6 +368,23 @@ enum FeedbackChecks {
         guard !panel.moving, panel.revealed, panel.closingPage == nil else { throw fail }
         panel.update(expanded: false, animated: false) {}
         guard !panel.moving, !panel.revealed else { throw fail }
+        let shortBar = HUDLayout(bar: CGRect(x: 100, y: 340, width: 64, height: 88),
+                                 card: nil, edgeForm: .left)
+        let longBar = HUDLayout(bar: CGRect(x: 100, y: 234, width: 64, height: 300),
+                                card: nil, edgeForm: .left)
+        let tip = CGPoint(x: 132, y: 260)
+        passes = []
+        panel.present(shortBar, animated: true, at: 0, onResize: record) {}
+        panel.present(longBar, animated: true, at: 1, onResize: record) {}
+        panel.present(longBar, animated: true, at: 1.02, onResize: record) {}
+        guard let live = panel.visibleLayout(at: 1.05), panel.glide?.start == 1,
+              live.bar.height > shortBar.bar.height, live.bar.height < longBar.bar.height,
+              abs(live.bar.midY - shortBar.bar.midY) < 0.001, live.bar.minX == shortBar.bar.minX,
+              live.frame == longBar.frame, !live.contains(tip), longBar.contains(tip) else { throw fail }
+        panel.present(shortBar, animated: true, at: 1.05, onResize: record) {}
+        guard panel.glide?.from == live.bar, passes == [.expand, .collapse] else { throw fail }
+        panel.present(shortBar, animated: false, at: 1.06, onResize: record) {}
+        guard panel.glide == nil, panel.layout == shortBar else { throw fail }
     }
 
     private static func scrollChecks() throws {
