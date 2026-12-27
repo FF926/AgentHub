@@ -5,8 +5,9 @@ import SwiftUI
 /// Both architectures perform layout. CI captures pixels on Apple Silicon.
 @MainActor
 enum ScreenChecks {
+    @discardableResult
     private static func capture<V: View>(_ view: V, size: CGSize, in panel: FloatingPanel, name: String,
-                                         camera: CGRect? = nil) throws {
+                                         camera: CGRect? = nil) throws -> NSBitmapImageRep? {
         let fail = HubClient.Failure(message: "原生界面布局或截图异常 " + name)
         let host = HUDHost(rootView: view)
         host.usePanelGeometry()
@@ -15,17 +16,20 @@ enum ScreenChecks {
         panel.setContentSize(size)
         host.layoutSubtreeIfNeeded()
         guard host.bounds.size == size else { throw fail }
-        try snapshotView(host, name: name, camera: camera)
+        return try snapshotView(host, name: name, camera: camera)
     }
 
-    static func snapshotView(_ host: NSView, name: String, camera: CGRect? = nil) throws {
+    @discardableResult
+    static func snapshotView(_ host: NSView, name: String, camera: CGRect? = nil) throws -> NSBitmapImageRep? {
         let fail = HubClient.Failure(message: "原生窗口截图异常 " + name)
         let size = host.bounds.size
         guard FeedbackChecks.useSnapshot,
-              let preview = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { return }
+              let preview = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { return nil }
         // The production interaction guard temporarily disables approval.
         let settled = name.contains("approval") || name.contains("question")
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: settled ? 0.55 : 0.14))
+        let sample = name.hasPrefix("dial-camera-")
+        let delay = sample ? 0.03 : (settled ? 0.55 : 0.14)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: delay))
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
         host.cacheDisplay(in: host.bounds, to: rep)
@@ -54,9 +58,9 @@ enum ScreenChecks {
                     else { throw HubClient.Failure(message: "运行环进入摄像头留白 " + name) }
                 }
             }
-            let single = name == "25-camera-active"
-            guard left > 10, single ? right == 0 : right > 10 else { throw fail }
-            print("AgentHub macOS running dial clearance", name, left, right)
+            let single = name == "25-camera-active" || sample
+            guard left > 10, (single ? right == 0 : right > 10) else { throw fail }
+            if !sample { print("AgentHub macOS running dial clearance", name, left, right) }
         }
         if name == "02-detail" || name.contains("-chat-") {
             // Same short reply, avatar modes and empty hints. Text should
@@ -135,6 +139,7 @@ enum ScreenChecks {
                 guard max(left, right) == 0 else { throw fail }
             }
         }
+        return rep
     }
 
     static func card(_ hub: HubState, in panel: FloatingPanel, name: String,
@@ -175,8 +180,42 @@ enum ScreenChecks {
                                   meters: task.strip.notchWidths)
             task.topBand = compact
             let camera = CGRect(x: compact.leftWing, y: 0, width: compact.gap, height: compact.height)
-            try capture(Bar(hub: task, vertical: false), size: CGSize(width: compact.width, height: compact.height),
-                        in: panel, name: name, camera: camera)
+            let size = CGSize(width: compact.width, height: compact.height)
+            let bar = Bar(hub: task, vertical: false)
+            try capture(bar.environment(\.dialSample, 0.65), size: size, in: panel, name: name, camera: camera)
+            if name == "25-camera-active", FeedbackChecks.useSnapshot,
+               ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] != nil {
+                // 52 native samples, 50 ms apart. Check clearance at every phase.
+                // The brightest arc must pass through all four quadrants.
+                var quadrants = Set<Int>()
+                let cx = camera.minX - 17
+                let cy = size.height / 2
+                let radius = compact.slotScale(width: 34) * 12.3
+                for i in 0..<52 {
+                    let frame = String(format: "dial-camera-%02d", i)
+                    let view = bar.environment(\.dialSample, Double(i) / 20)
+                    guard let rep = try capture(view, size: size, in: panel, name: frame, camera: camera) else {
+                        throw HubClient.Failure(message: "运行环采样失败")
+                    }
+                    let scale = CGFloat(rep.pixelsWide) / size.width
+                    var energy = [CGFloat](repeating: 0, count: 4)
+                    for y in 0..<rep.pixelsHigh {
+                        for x in 0..<Int(camera.minX * scale) {
+                            let dx = (CGFloat(x) + 0.5) / scale - cx
+                            let dy = (CGFloat(y) + 0.5) / scale - cy
+                            guard abs(hypot(dx, dy) - radius) < 1.25,
+                                  let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                            energy[(dx < 0 ? 1 : 0) + (dy < 0 ? 2 : 0)] += color.greenComponent
+                        }
+                    }
+                    if let peak = energy.max(), let low = energy.min(), peak > 2 * low,
+                       let quadrant = energy.firstIndex(of: peak) { quadrants.insert(quadrant) }
+                }
+                guard quadrants.count == 4 else {
+                    throw HubClient.Failure(message: "运行环亮弧没有经过四个象限 \(quadrants)")
+                }
+                print("AgentHub macOS 52 running dial samples passed clearance and four bright quadrants")
+            }
         }
         let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
                                        ("17-notch-approval", .interaction(approval.key))]

@@ -220,6 +220,18 @@ private struct StardustOverlay: View {
     }
 }
 
+// Sample the real dial at a deterministic instant in an offscreen hierarchy.
+// The live HUD uses system uptime and observes the system motion preference.
+private enum DialSampleKey: EnvironmentKey {
+    static let defaultValue: TimeInterval? = nil
+}
+extension EnvironmentValues {
+    var dialSample: TimeInterval? {
+        get { self[DialSampleKey.self] }
+        set { self[DialSampleKey.self] = newValue }
+    }
+}
+
 /// Unified 4-layer icon slot (`Layer 0` ambient + `Layer 1` dotless watch dial / active rings +
 /// `Layer 2` 3× blur-free breathing icon + `Layer 3` active-only stardust).
 /// Zero inner circle, zero square backing tile, zero endpoint dots, zero timer in `idle` / `error`.
@@ -230,6 +242,7 @@ private struct Ring: View {
     let doneStart: TimeInterval
     let allowMotion: Bool
     let breathRadius: CGFloat?
+    @Environment(\.dialSample) private var sample
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func breathScale(elapsed: Double) -> CGFloat {
@@ -248,6 +261,25 @@ private struct Ring: View {
                     .rotationEffect(.degrees(Double(q) * 90 - 90))
             }
         }
+    }
+
+    private func runningArc(_ elapsed: TimeInterval) -> some View {
+        let spec = state.palette
+        // CSS conic gradients start at 12 o'clock. Rotate only the
+        // gradient to avoid resampling a rotating, subpixel stroke.
+        let phase = elapsed.truncatingRemainder(dividingBy: 2.6) / 2.6
+        return Circle().strokeBorder(AngularGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .clear, location: 65.0 / 360),
+                .init(color: spec.color.opacity(0.42), location: 115.0 / 360),
+                .init(color: spec.highlight, location: 175.0 / 360),
+                .init(color: Color(rgb: spec.coreHex), location: 205.0 / 360),
+                .init(color: .clear, location: 220.0 / 360),
+                .init(color: .clear, location: 300.0 / 360),
+                .init(color: spec.highlight.opacity(0.45), location: 338.0 / 360),
+                .init(color: .clear, location: 1),
+            ], center: .center, angle: .degrees(phase * 360 - 90)), lineWidth: 1.4)
     }
 
     @ViewBuilder private func activeLayer(elapsed: Double, doneElapsed: Double) -> some View {
@@ -270,21 +302,7 @@ private struct Ring: View {
 
             switch state {
             case .thinking, .running:
-                // CSS conic gradients start at 12 o'clock. Rotate only the
-                // gradient to avoid resampling a rotating, subpixel stroke.
-                let phase = elapsed.truncatingRemainder(dividingBy: 2.6) / 2.6
-                Circle().strokeBorder(AngularGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .clear, location: 65.0 / 360),
-                        .init(color: spec.color.opacity(0.42), location: 115.0 / 360),
-                        .init(color: spec.highlight, location: 175.0 / 360),
-                        .init(color: Color(rgb: spec.coreHex), location: 205.0 / 360),
-                        .init(color: .clear, location: 220.0 / 360),
-                        .init(color: .clear, location: 300.0 / 360),
-                        .init(color: spec.highlight.opacity(0.45), location: 338.0 / 360),
-                        .init(color: .clear, location: 1),
-                    ], center: .center, angle: .degrees(phase * 360 - 90)), lineWidth: 1.4)
+                runningArc(elapsed)
             case .pending:
                 let u = (elapsed / 2.8).truncatingRemainder(dividingBy: 1.0)
                 let beat: Double = u < 0.18 ? 0.55 + 0.45 * (u / 0.18)
@@ -355,7 +373,9 @@ private struct Ring: View {
         let reading = item.leading
         let depleted = state == .idle && reading?.percent == 0
         return Group {
-            if state.isActive && allowMotion && !reduceMotion {
+            if let sample, state == .running || state == .thinking {
+                activeLayer(elapsed: sample, doneElapsed: 0)
+            } else if state.isActive && allowMotion && !reduceMotion {
                 TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
                     let now = ProcessInfo.processInfo.systemUptime
                     activeLayer(elapsed: max(0, now - phaseStart), doneElapsed: max(0, now - doneStart))
@@ -367,6 +387,9 @@ private struct Ring: View {
                         errorArcs()
                     } else if state == .done {
                         WatchDialRing(percent: 100, doneOverride: true)
+                    } else if state == .running || state == .thinking {
+                        // Keep the silhouette and color even in low power or reduced motion.
+                        runningArc(0.65)
                     } else if state.isActive {
                         Circle().stroke(state.palette.color, lineWidth: 2)
                     } else {
