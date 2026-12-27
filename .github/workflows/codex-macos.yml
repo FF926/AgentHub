@@ -1,0 +1,51 @@
+name: Codex on Apple Silicon
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/codex-macos.yml
+      - scripts/verify-codex*.py
+      - src/codex.rs
+      - src/codex/**
+      - src/bridge.rs
+      - src/bridge/**
+      - src/observe/**
+
+permissions:
+  contents: read
+
+jobs:
+  original-thread:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the native AgentHub bridge
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo build --locked --bin agenthub
+      - name: Verify and unpack the official Codex CLI
+        run: |
+          curl --fail --location --retry 3 --proto '=https' \
+            https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-apple-darwin.tar.gz \
+            -o "$RUNNER_TEMP/codex.tar.gz"
+          echo "3e43ec65bf306ff632639c68dda3be8569abae488898e5ac32fd33ddaf0338f1  $RUNNER_TEMP/codex.tar.gz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/codex-cli"
+          tar -xzf "$RUNNER_TEMP/codex.tar.gz" -C "$RUNNER_TEMP/codex-cli"
+          cli=$(find "$RUNNER_TEMP/codex-cli" -type f \( -name codex-aarch64-apple-darwin -o -name codex \) -print | head -n 1)
+          test -x "$cli"
+          "$cli" --version
+          echo "CODEX_BIN=$cli" >> "$GITHUB_ENV"
+      - name: Check original writer release after repeated and rejected turns
+        run: python3 -u -B scripts/verify-codex.py --hub target/debug/agenthub --codex "$CODEX_BIN"
+      - name: Check the shared server and asynchronous questions
+        if: ${{ !cancelled() && env.CODEX_BIN != '' }}
+        run: python3 -u -B scripts/verify-codex-shared.py --hub target/debug/agenthub --codex "$CODEX_BIN" --async-notice

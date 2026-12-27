@@ -160,6 +160,7 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 [features]
+plugins = false
 default_mode_request_user_input = true
 skip_host_skill_discovery = true
 [analytics]
@@ -241,7 +242,7 @@ def check(hub_exe, client, server, env, workspace):
 def run(hub, codex, notice):
     with tempfile.TemporaryDirectory(prefix="ah-cx-", dir="/tmp" if os.name == "posix" else None) as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         workspace = root / "project"
         workspace.mkdir()
         server.notice, server.events, server.release = notice, [], threading.Event()

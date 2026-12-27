@@ -219,11 +219,16 @@ def run(hub_path, codex, root, fixture):
                                        "SystemDrive", "PROGRAMFILES") if k in os.environ}
     env.update(HOME=str(root), USERPROFILE=str(root), CODEX_HOME=str(cfg),
                AGENTHUB_CODEX=codex, AGENTHUB_CLAUDE=str(root / "missing.exe"), LANG="C.UTF-8", TEMP=str(root), TMP=str(root),
-               APPDATA=str(root), LOCALAPPDATA=str(root))
+               APPDATA=str(root), LOCALAPPDATA=str(root), TMPDIR=str(root),
+               HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+               NO_PROXY="localhost,127.0.0.1", OPENAI_BASE_URL="http://127.0.0.1:1/v1")
     (cfg / "config.toml").write_text(f'''model = "sample"
 model_provider = "localtest"
 # The fixture is an empty temporary project with no project instructions.
 project_doc_max_bytes = 0
+cli_auth_credentials_store = "file"
+[features]
+plugins = false
 [model_providers.localtest]
 name = "Synthetic model"
 base_url = "http://127.0.0.1:{fixture.server_port}/v1"
@@ -553,8 +558,8 @@ def main():
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with tempfile.TemporaryDirectory(prefix="agenthub-test-") as tmp:
-                run(str(hub), str(codex), Path(tmp), server)
+            with tempfile.TemporaryDirectory(prefix="ah-turn-", dir="/tmp" if os.name == "posix" else None) as tmp:
+                run(str(hub), str(codex), Path(tmp).resolve(), server)
         finally:
             server.shutdown()
 
