@@ -9,7 +9,7 @@ extension Color {
                   green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255, opacity: 1)
     }
     /// Pure Black OLED + Pure Flat design tokens (`agenthub_motion_system.html`).
-    static let shell = Color(rgb: 0x050507)
+    static let shell = HubTheme.oled.base
     static let card = Color(rgb: 0x0D0D12)
     static let track = Color(rgb: 0x07070B)
     static let thumb = Color(rgb: 0x1C1C26)
@@ -57,20 +57,45 @@ extension Session {
 }
 
 struct Chip: ButtonStyle {
-    var fg: Color = .primary
-    var bg: Color = Color(rgb: 0x13141C)
+    var fg: Color = .white
+    var bg: Color = .iconWell
+    var quiet = false
+
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        return configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 11).padding(.vertical, 6)
-            .foregroundColor(fg)
-            .background(bg, in: shape)
-            .overlay(shape.strokeBorder(
-                Color.white.opacity(configuration.isPressed ? 0.22 : 0.12),
-                lineWidth: 0.9))
-            .opacity(configuration.isPressed ? 0.78 : 1)
-            .contentShape(Rectangle())
+        Face(label: configuration.label, pressed: configuration.isPressed, fg: fg, bg: bg, quiet: quiet)
+    }
+
+    // Keep hover local to the individual label even when a toolbar
+    // applies a single style to all its children.
+    private struct Face: View {
+        let label: ButtonStyleConfiguration.Label
+        let pressed: Bool
+        let fg, bg: Color
+        let quiet: Bool
+        @State private var hovered = false
+        @Environment(\.isEnabled) private var enabled
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            let hot = enabled && (hovered || pressed)
+            return label
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, quiet ? 6 : 10).padding(.vertical, 4)
+                .frame(minHeight: 28)
+                .foregroundColor(quiet && hot ? .white : fg)
+                .background(quiet ? Color.clear : bg, in: shape)
+                .background(quiet && hot ? Color.thumb : Color.clear, in: shape)
+                .overlay {
+                    if !quiet {
+                        shape.fill(Color.white.opacity(hot ? 0.06 : 0))
+                            .overlay(shape.strokeBorder(hot ? Color.hairlineStrong : Color.hairline, lineWidth: 0.9))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .opacity(enabled ? (pressed ? 0.76 : 1) : 0.52)
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+        }
     }
 }
 
@@ -433,12 +458,13 @@ struct Quota: View {
     @ObservedObject var hub: HubState
     let item: AgentInfo
     let width: CGFloat
+    let quotaOnly: Bool
     @State private var hover = false
     private func openQuota() {
         hub.openMeter(item.agent)
     }
     var body: some View {
-        let slotState = hub.stateFor(item.agent)
+        let slotState: AgentVisualState = quotaOnly ? .idle : hub.stateFor(item.agent)
         Button(action: openQuota) {
             HStack(spacing: width < 73 ? 3 : 6) {
                 Ring(item: item, state: slotState,
@@ -515,10 +541,32 @@ struct SessionSlot: View {
     }
 }
 
+/// No provider has supplied a reading or a usable identity yet.
+@MainActor
+struct EmptyMeter: View {
+    @ObservedObject var hub: HubState
+    var compact = false
+
+    var body: some View {
+        let side: CGFloat = compact ? 32 : 44
+        Button { hub.openAllSessions() } label: {
+            WatchDialRing(percent: nil)
+                .frame(width: 26, height: 26)
+                .scaleEffect(compact ? 1 : 1.5)
+                .frame(width: side, height: side)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) }))
+        .accessibilityLabel("暂无额度，显示全部会话")
+    }
+}
+
 @MainActor
 struct Bar: View {
     @ObservedObject var hub: HubState
     let vertical: Bool
+    var iconsOnly = false
     @ViewBuilder private func contents(_ metrics: StripMetrics) -> some View {
         if !metrics.sessions.isEmpty {
             ForEach(metrics.sessions, id: \.key) { item in
@@ -526,39 +574,33 @@ struct Bar: View {
             }
         } else if !metrics.agents.isEmpty {
             ForEach(metrics.agents) { item in
-                Quota(hub: hub, item: item, width: 44)
+                Quota(hub: hub, item: item, width: 44, quotaOnly: metrics.quotaOnly)
             }
         } else {
-            Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 32, height: 32)
-            if !vertical { Text("AgentHub").font(.system(size: 14, weight: .semibold)) }
+            EmptyMeter(hub: hub)
         }
-        Button { hub.openAllSessions() } label: {
-            Image(systemName: vertical ? (hub.placement == .right ? "chevron.left" : "chevron.right")
-                                      : (hub.placement == .bottom ? "chevron.up" : "chevron.down"))
-                .font(.system(size: 11, weight: .semibold)).foregroundColor(.dim)
-                .frame(width: 26, height: 26)
-                .background(Color.iconWell, in: Circle())
-                .overlay(Circle().strokeBorder(Color.hairline))
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain).help("展开会话列表").accessibilityLabel("展开会话列表")
     }
 
     var body: some View {
         let metrics = hub.strip
         let form = ShellForm.from(placement: hub.placement, hasNotch: hub.option("notch") == 1)
-        let shell = FluidShellShape(form: form, earR: form.hasEars ? 16 : 0,
-                                    cornerR: vertical ? 19 : 22, meniscusBow: 0)
+        let shell = form.stripShell
         let size = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         return Group {
             if let band = hub.topBand, hub.placement == .top {
                 let contour = TopBand.contour(height: band.height)
                 NotchStrip(hub: hub, band: band)
                     .background {
-                        Color.black.clipShape(TopSilhouette())
-                        DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
+                        if !iconsOnly {
+                            Color.black.clipShape(TopSilhouette())
+                            DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
+                        }
                     }
-                    .overlay(IslandRim(hub: hub, shell: contour).padding(.horizontal, contour.earR))
+                    .overlay {
+                        if !iconsOnly {
+                            IslandRim(hub: hub, shell: contour).padding(.horizontal, contour.earR)
+                        }
+                    }
             } else {
                 Group {
                     if vertical {
@@ -569,10 +611,16 @@ struct Bar: View {
                 }
                 .frame(width: size.width, height: size.height)
                 .background {
-                    HubBarSurface(theme: hub.theme).clipShape(shell)
-                    DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
+                    if !iconsOnly {
+                        HubBarSurface(theme: hub.theme).clipShape(shell).padding(form.shoulderAxis, form.shoulder)
+                        DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
+                    }
                 }
-                .overlay(IslandRim(hub: hub, shell: shell))
+                .overlay {
+                    if !iconsOnly {
+                        IslandRim(hub: hub, shell: shell).padding(form.shoulderAxis, form.shoulder)
+                    }
+                }
             }
         }
         .contextMenu {
@@ -735,7 +783,7 @@ private struct SessionCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                SessionStatus(item: item, state: state)
+                if state != .done || deliveryNotice { SessionStatus(item: item, state: state) }
                 if canReturn { Color.clear.frame(width: 93, height: 26) }
                 Image(systemName: "chevron.right").font(.system(size: 11)).foregroundColor(.muted)
             }
@@ -767,13 +815,9 @@ private struct SessionList: View {
                         Image(systemName: "arrow.up.right")
                         Text("回到原会话")
                     }
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 93, height: 25)
-                    .background(Color.iconWell, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.hairlineStrong))
-                    .contentShape(Rectangle())
+                    .frame(width: 73)
                 }
-                .buttonStyle(.plain).padding(.trailing, 35)
+                .buttonStyle(Chip()).padding(.trailing, 35)
                 .accessibilityLabel(Text("回到原会话，" + row.panelTitle))
             }
         }
@@ -990,7 +1034,7 @@ private struct ReplyEditor: View {
     private var route: String {
         if label == "已复制" { return label }
         if label == "复制草稿" { return "只读 · 复制到原窗口发送" }
-        if busy || row.verifying { return "正在核对原会话…" }
+        if busy || row.verifying { return row.transcriptActivity == nil ? "正在核对原会话…" : "原会话" }
         if row.relay == "queue" || row.zSupplement { return "本轮结束后发送" }
         if row.checkingReply { return "发送时核对原会话" }
         if row.relay == "delivered" || row.delivery == "accepted" { return "已送达" }
@@ -1102,6 +1146,16 @@ private struct ReplyEditor: View {
     }
 }
 
+private extension Session {
+    var transcriptActivity: String? {
+        // Only the shared core supplies user-facing progress. Do not derive
+        // it from commands, reasoning, tool parameters or draft text.
+        guard !pending, nativePending != true, maintenance != true,
+              let liveActivity, !liveActivity.isEmpty else { return nil }
+        return liveActivity
+    }
+}
+
 /// Keep a single native transcript mounted during theme changes, including
 /// when the surrounding detail layout switches between one and two columns.
 @MainActor
@@ -1114,10 +1168,11 @@ private struct ConversationPane: View {
     private var rows: [HistoryMessage] { row.history ?? [] }
     var body: some View {
         VStack(spacing: 0) {
-            if !rows.isEmpty {
+            if !rows.isEmpty || (!source && row.transcriptActivity != nil) {
                 GeometryReader { size in
                     ConversationText(agent: row.agent, avatar: avatar, petRevision: hub.snapshot.pet?.revision ?? 0,
-                                     viewportSize: size.size, rows: rows, jump: jump, duration: row.turnDuration, source: source,
+                                     viewportSize: size.size, rows: rows, jump: jump, duration: row.turnDuration,
+                                     activity: row.transcriptActivity, source: source,
                                      theme: hub.theme, motionAllowed: MotionPolicy.current(hub.snapshot.pet) == .normal)
                         .frame(width: size.size.width, height: size.size.height)
                 }
@@ -1130,20 +1185,7 @@ private struct ConversationPane: View {
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !source, !row.pending, let activity = row.liveActivity, !activity.isEmpty {
-                HStack(spacing: 7) {
-                    Image(systemName: activity.contains("搜索网页") ? "magnifyingglass" :
-                            activity.contains("命令") ? "terminal" : "ellipsis")
-                        .font(.system(size: 12, weight: .medium)).frame(width: 15)
-                        .accessibilityHidden(true)
-                    Text(verbatim: activity).font(.system(size: 13))
-                        .lineLimit(1).truncationMode(.tail)
-                }
-                .foregroundColor(.dim).help(activity)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10).padding(.vertical, 7)
-            }
-            if let hint = row.historyHint, !hint.isEmpty, hint != row.guidance {
+            if let hint = row.historyHint, !hint.isEmpty, hint != row.guidance, hint != row.transcriptActivity {
                 Text(hint).font(.system(size: 12)).foregroundColor(.dim)
                     .lineLimit(rows.isEmpty ? 3 : 1).help(hint).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 6)
@@ -1187,10 +1229,9 @@ struct AgyReview: View {
                 Text("新建 Antigravity 独立会话审阅")
                     .font(.system(size: 14.5, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Picker("消息预览", selection: $reviewing) {
-                    Text("编辑内容").tag(false)
-                    Text("审阅全文").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 139)
+                HubSegments(title: "消息预览", selection: $reviewing,
+                            options: [(false, "编辑内容"), (true, "审阅全文")])
+                    .frame(width: 144)
             }
             .frame(height: 42)
             Text(draft.directory).lineLimit(1).truncationMode(.middle)
@@ -1234,7 +1275,7 @@ struct AgyReview: View {
                     if reviewing { hub.launchAgy(row, directory: draft.directory, text: message) }
                     else { reviewing = true }
                 }
-                .buttonStyle(Chip(fg: .white, bg: .actionBlue))
+                .modifier(HubPrimary())
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           message.utf8.count > 32768 || !hub.canCreateAgy(row))
@@ -1661,7 +1702,7 @@ private struct Detail: View {
                     if row.canOpenOriginal && !hub.snapshot.demo {
                         Button("回到原会话作答") { hub.openOriginal(row) }
                             .keyboardShortcut("o", modifiers: .command)
-                            .buttonStyle(Chip(fg: .white, bg: .actionBlue))
+                            .modifier(HubPrimary())
                     }
                     if row.nativeQuestion != nil && (showEarlierTurns || row.history?.isEmpty == false) {
                         Button(showEarlierTurns ? "返回当前请求" : "历史记录") { showEarlierTurns.toggle() }
@@ -1779,7 +1820,8 @@ private struct Detail: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         } else if showEarlierTurns || (row.nativePending == true && row.history?.isEmpty == false) ||
-                            (!row.pending && (row.externalAgy || row.originalDesktop || row.history?.isEmpty == false)) {
+                            (!row.pending && (row.externalAgy || row.originalDesktop ||
+                                             row.history?.isEmpty == false || row.transcriptActivity != nil)) {
                             ConversationPane(hub: hub, row: row, avatar: avatar, jump: jump &+ hub.replyScroll, source: source)
                         } else {
                             ScrollView {
@@ -2441,7 +2483,7 @@ private struct LoginItemSetting: View {
                     Spacer()
                     Text("等待系统授权").font(.callout).foregroundColor(.honey)
                     Button("打开登录项…") { SMAppService.openSystemSettingsLoginItems() }
-                        .buttonStyle(.link).disabled(hub.snapshot.demo)
+                        .buttonStyle(Chip(fg: .sky, quiet: true)).disabled(hub.snapshot.demo)
                 }
             } else {
                 SettingSwitch(title: "登录时打开", isOn: Binding(get: { status == .enabled }, set: { setEnabled($0) }))
@@ -2474,7 +2516,7 @@ struct StripControls: View {
     @ObservedObject var hub: HubState
 
     private var canPreview: Bool {
-        advancedMotion && !reduceMotion && hub.allowsRim
+        advancedMotion && !reduceMotion && hub.allowsPanelMotion
     }
 
     private func replay(_ state: AgentVisualState) {
@@ -2498,12 +2540,10 @@ struct StripControls: View {
             .background(shell.fill(Color.black))
             .overlay { SilkRimView(controller: preview, shell: shell) }
             if !canPreview {
-                Text(!advancedMotion ? "高级动画已关闭" : hub.muted ? "专注模式" : "已减少动态效果")
+                Text(!advancedMotion ? "高级动画已关闭" : "已减少动态效果")
                     .font(.caption).foregroundColor(.dim)
-            } else if previewState == .idle {
-                Text("空闲时无流光").font(.caption).foregroundColor(.dim)
             } else {
-                Button("重播流光") { replay(previewState) }.buttonStyle(.link).foregroundColor(.sky)
+                Button("重播流光") { replay(previewState) }.buttonStyle(Chip(fg: .sky, quiet: true))
             }
         }
         .padding(.vertical, 3)
@@ -2554,10 +2594,10 @@ struct StripControls: View {
     var body: some View {
         SettingsGroup(hub.theme) {
             SettingSegments(title: "主题材质", selection: Binding(get: { hub.theme }, set: { hub.chooseTheme($0) }),
-                            options: HubTheme.allCases.map { ($0, $0.name) }, theme: hub.theme)
+                            options: HubTheme.allCases.map { ($0, $0.name) })
                 .settingRow(first: true, height: 46)
             SettingSegments(title: "面板边框", selection: $contrast,
-                            options: [(false, "零边框"), (true, "增强对比")], theme: hub.theme)
+                            options: [(false, "零边框"), (true, "增强对比")])
                 .settingRow(height: 46)
             SettingSwitch(title: "高级动画", isOn: $advancedMotion)
                 .help("展开、切换和收起时播放状态流光，并平滑滚动会话。低功耗或减少动态效果时自动停用。")
@@ -2585,7 +2625,7 @@ struct StripControls: View {
                 width = 1
                 speed = SilkSpeed.normal
                 hub.setAdjustments([.radius: HUDAdjustment.radius.presets[1]])
-            }.buttonStyle(.link).foregroundColor(.sky)
+            }.buttonStyle(Chip(fg: .sky, quiet: true))
                 .help("恢复本页所有滑块的默认值。")
         }
         SettingsGroup(hub.theme) {
@@ -2621,7 +2661,7 @@ private struct Preferences: View {
                 Spacer()
                 Button("恢复默认延迟") {
                     hub.setAdjustments([.enter: 70, .leave: 150, .dismiss: 0])
-                }.buttonStyle(.link).foregroundColor(.sky)
+                }.buttonStyle(Chip(fg: .sky, quiet: true))
             }
             SettingsGroup(hub.theme) {
                 DisplayChoices(hub: hub, section: 4)
@@ -3014,32 +3054,12 @@ struct UnderlineTab: View {
 private struct SessionFilters: View {
     @ObservedObject var hub: HubState
 
-    private func tab(_ title: String, value: Int) -> some View {
-        let active = hub.filter == value
-        return Button {
-            guard !active else { return }
-            hub.filter = value
-            hub.open(.list)
-        } label: {
-            Text(title)
-                .foregroundColor(active ? .white : .dim)
-                .padding(.horizontal, 8).frame(height: 22)
-                .background(active ? Color.thumb : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
-    }
-
     var body: some View {
-        HStack(spacing: 0) {
-            tab("待处理", value: 1)
-            tab("活跃", value: 2)
-            tab("全部 (\(hub.scopedRows.count))", value: 0)
-        }
-        .font(.system(size: 11.5, weight: .medium)).monospacedDigit().fixedSize()
-        .padding(2).background(Color.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.hairline))
-        .accessibilityElement(children: .contain).accessibilityLabel("会话筛选")
+        HubSegments(title: "会话筛选", selection: Binding(get: { hub.filter }, set: {
+            hub.filter = $0
+            hub.open(.list)
+        }), options: [(1, "待处理"), (2, "活跃"), (0, "全部 (\(hub.scopedRows.count))")], fitLabels: true)
+            .fixedSize()
     }
 }
 
@@ -3072,9 +3092,9 @@ private struct SessionSearch: View {
                 .buttonStyle(.plain).accessibilityLabel("清空搜索")
             }
         }
-        .font(.system(size: 12)).padding(.horizontal, 8).frame(height: 27)
-        .background(Color.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Color.actionBlue : Color.hairline))
+        .font(.system(size: 12)).padding(.horizontal, 8).frame(height: 28)
+        .background(Color.card, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? Color.actionBlue : Color.hairline))
         .onChange(of: hub.searching) { focused = $0 }
         .onAppear { if hub.searching { focused = true } }
     }
@@ -3086,12 +3106,9 @@ private struct Cards: View {
     let page: Page
 
     private var grouping: some View {
-        Picker("会话分组", selection: $hub.groupByStatus) {
-            Text("按智能体").tag(false)
-            Text("状态优先").tag(true)
-        }
-        .pickerStyle(.segmented).labelsHidden().controlSize(.regular)
-        .frame(width: 144).accessibilityLabel("会话分组")
+        HubSegments(title: "会话分组", selection: $hub.groupByStatus,
+                    options: [(false, "按智能体"), (true, "状态优先")])
+            .frame(width: 144)
     }
 
     private var startButton: some View {
@@ -3101,7 +3118,7 @@ private struct Cards: View {
                 Text("新任务")
             }
         }
-        .buttonStyle(Chip(fg: .white, bg: .actionBlue)).fixedSize()
+        .modifier(HubPrimary()).fixedSize()
         .keyboardShortcut("n", modifiers: .command).help("新任务 ⌘N")
     }
 
@@ -3187,10 +3204,9 @@ private struct Cards: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             Button { hub.open(.settings) } label: {
                 Label("设置", systemImage: "gearshape")
-                    .frame(height: 29).contentShape(Rectangle())
             }
             .keyboardShortcut(",", modifiers: .command).help("设置 ⌘,")
             Button { hub.openPetSettings() } label: {
@@ -3219,11 +3235,10 @@ private struct Cards: View {
             } label: {
                 Label(page == .usage ? "返回会话" : "用量",
                       systemImage: page == .usage ? "list.bullet" : "chart.bar")
-                    .frame(height: 29).contentShape(Rectangle())
             }.help(page == .usage ? "返回会话" : "用量与接入")
         }
-        .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundColor(.dim)
-        .padding(.horizontal, 4).padding(.bottom, 4).frame(height: 35)
+        .buttonStyle(Chip(fg: .dim, quiet: true)).font(.system(size: 12, weight: .medium)).foregroundColor(.dim)
+        .padding(.bottom, 4).frame(height: 35)
     }
 
     private var displayFooter: Bool {
@@ -3261,7 +3276,6 @@ private struct Cards: View {
         }
         .padding(.horizontal, hub.panelWidth >= 600 ? 20 : 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(displayFooter ? Color.clear : Color(rgb: 0x18181A))
     }
 }
 
@@ -3301,6 +3315,7 @@ struct HUD: View {
             .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement,
                                         size: motion.layout?.card?.size ?? CGSize(width: hub.panelWidth, height: hub.cardHeight),
                                         glide: motion.glide, notch: motion.layout?.notchOrigin,
+                                        strip: motion.layout?.stripOrigin, edgeForm: motion.layout?.edgeForm,
                                         theme: hub.theme, rimController: hub.rimController))
             .environment(\.materialAlpha, cardAlpha)
             .transition(.identity)
@@ -3321,7 +3336,7 @@ struct HUD: View {
             // Pin each child to an already aligned screen origin. Centering
             // inside an odd-width parent would introduce a second rounding.
             ZStack(alignment: .topLeading) {
-                if !layout.joinedNotch && (!hub.expanded || motion.moving) {
+                if !hub.expanded && !motion.moving {
                     bar.frame(width: strip.width, height: strip.height)
                         .offset(x: strip.minX, y: strip.minY)
                         .allowsHitTesting(!hub.expanded)
@@ -3338,11 +3353,11 @@ struct HUD: View {
                 }
                 // Only the compact icons dissolve across the first third of
                 // travel. The single underlying shell owns the fill and rim.
-                if layout.joinedNotch, motion.moving, let band = hub.topBand {
+                if motion.moving {
                     TimelineView(.animation) { _ in
                         let now = ProcessInfo.processInfo.systemUptime
                         let amount = motion.travel.position(at: now, layer: .content)
-                        NotchStrip(hub: hub, band: band)
+                        Bar(hub: hub, vertical: hub.placement.vertical, iconsOnly: true)
                             .opacity(min(1, max(0, 1 - Double(amount) * (motion.revealed ? 3 : 2.2))))
                     }
                     .frame(width: strip.width, height: strip.height)

@@ -48,15 +48,13 @@ pub(super) fn segments(
     let count = labels.len() as i32;
     let width = if count <= 3 { count * 76 } else { 320 };
     let left = x + w - INSET - width;
-    f.card(Area(left, y + 6, width, 30), 9, TRACK, BORDER_1);
+    f.fill(Area(left, y + 6, width, 30), 9, INPUT);
     for (i, &label) in labels.iter().enumerate() {
         // Derive adjacent endpoints independently to avoid a dead strip.
         let start = left + width * i as i32 / count;
         let end = left + width * (i as i32 + 1) / count;
         let area = Area(start, y + 6, end - start, 30);
-        if i == selected {
-            f.card(Area(start + 2, y + 8, end - start - 4, 26), 7, THUMB, BORDER_2);
-        }
+        f.segment(Area(start + 2, y + 8, end - start - 4, 26), i == selected);
         f.center(
             area,
             label,
@@ -89,10 +87,10 @@ fn pet_choices(f: &mut Frame, Area(x, y, w, h): Area, key: &'static str, selecte
         let b = start + span * (i as i32 + 1) / count - gap;
         let cell = Area(a, y + (h - height) / 2, b - a, height);
         if i == selected {
-            f.card(cell, 10, SKY_BG, SKY_BD);
+            f.segment(cell, true);
             let offset = (cell.2 - 16 - label.chars().count() as i32 * 13) / 2;
-            f.glyph(Area(a + offset, y + (h - 14) / 2, 14, 14), "check", SKY_FG);
-            f.center(Area(a + 16, cell.1, cell.2 - 16, height), label, -13, SKY_FG);
+            f.glyph(Area(a + offset, y + (h - 14) / 2, 14, 14), "check", WHITE);
+            f.center(Area(a + 16, cell.1, cell.2 - 16, height), label, -13, WHITE);
         } else {
             f.fill(cell, 10, CARD_HI);
             f.center(cell, label, 13, FAINT);

@@ -409,7 +409,7 @@ fn label(name: &str) -> String {
 }
 fn card(f: &mut Frame, a: Area, selected: bool) {
     if selected {
-        f.card(a, 10, SKY_BG, SKY);
+        f.card(a, 10, THUMB, MUTED);
     } else {
         f.card(a, 10, CARD_HI, BORDER_1);
     }
@@ -623,14 +623,11 @@ pub(crate) fn paint(f: &mut Frame, enabled: bool, animate: bool) {
         f.card(Area(345, 228, 297, 276), 14, TILE, BORDER_1);
         f.text(Area(358, 234, 180, 24), "任务状态", -13, WHITE);
         f.text(Area(534, 234, 100, 24), "选择后预览", 12, MUTED);
-        f.card(Area(353, 262, 281, 86), 9, TRACK, BORDER_1);
+        f.fill(Area(353, 262, 281, 86), 9, INPUT);
         for (slot, i) in PREVIEW_ORDER.into_iter().enumerate() {
             let a = Area(356 + (slot % 5) as i32 * 55, 265 + (slot / 5) as i32 * 27, 54, 26);
             let selected = state.mood == i;
-            if selected {
-                let tint = playback::tint(i);
-                f.card(a, 7, mix(TRACK, tint, 0.25), mix(TRACK, tint, 0.46));
-            }
+            f.segment(a, selected);
             f.center(a, MOODS[i], if selected { -12 } else { 12 }, if selected { WHITE } else { FAINT });
             f.hit(a, cmd(i + SELECT_MOOD));
         }

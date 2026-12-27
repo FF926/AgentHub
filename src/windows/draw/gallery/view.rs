@@ -155,13 +155,11 @@ pub(super) fn paint(f: &mut Frame, b: &Browser) {
             f.glyph(Area(614, 102, 17, 17), "close", FAINT);
             f.hit(Area(609, 97, 28, 28), cmd(4));
         }
-        f.card(Area(194, 132, 444, 29), 9, super::super::TRACK, BORDER_1);
+        f.fill(Area(194, 132, 444, 29), 9, INPUT);
         for (i, label) in SECTION.iter().enumerate() {
             let a = Area(196 + i as i32 * 110, 134, 110, 25);
             let current = i == b.category;
-            if current {
-                f.card(a, 7, THUMB, BORDER_2);
-            }
+            f.segment(a, current);
             f.center(
                 a,
                 *label,

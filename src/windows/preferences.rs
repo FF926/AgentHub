@@ -350,10 +350,11 @@ impl App {
         self.motion.system_reduced = true;
         self.motion.system_eco = false;
         let mut ok = true;
-        for (mode, eco, enabled) in [(0, false, false), (1, false, false),
-            (2, true, false), (2, false, true)] {
+        for (mode, eco, reduced, enabled) in [(0, false, false, false), (1, false, true, false),
+            (2, true, false, false), (2, false, true, false), (2, false, false, true)] {
             self.prefs.values[7] = mode;
             self.motion.system_eco = eco;
+            self.motion.system_reduced = reduced;
             let frame = self.preferences_frame(144);
             let count = |name| frame.hits.iter().filter(|(_, cmd)|
                 matches!(cmd, Cmd::Preference(key, _) if *key == name)).count();

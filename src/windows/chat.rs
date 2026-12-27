@@ -2,6 +2,7 @@
 //! SetWindowTextW receives plain UTF-16. Formatting is applied by ranges, never
 //! by interpreting user/model output as RTF, HTML or commands.
 use super::*;
+use super::layout::ACTIVITY_HEIGHT;
 mod tables;
 mod reader;
 pub(super) mod links;
@@ -411,6 +412,7 @@ thread_local! {
 struct Decoration {
     owner: Option<Target>,
     spans: Vec<Span>,
+    activity: Option<(i32, String)>,
     agent: String,
     dpi: i32,
     avatar: Avatar,
@@ -699,7 +701,7 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some(Decoration {spans, agent, dpi, avatar, rules, tables, links, ..}) = state.as_ref() else {return};
+        let Some(Decoration {spans, agent, dpi, avatar, rules, tables, links, activity, ..}) = state.as_ref() else {return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
@@ -747,11 +749,11 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                 fit_bubble(hwnd, item, *dpi, &mut bubble);
                 draw::message_surface(dc, bubble, *dpi, client.bottom);
             }
-            let hover = mouse.x >= 0 && mouse.x < client.right && mouse.y >= a.y && mouse.y < footer;
+            let hover = inside(client, mouse) && mouse.y >= a.y && mouse.y < footer;
             if !item.process && (hover || latest_answer == Some(i)) {
                 let button = message_button(client.right, bottom, item.mine, *dpi, pad);
                 draw::chat_button(dc, button, *dpi, "copy", inside(button, mouse));
-                let line = local_stamp(item.epoch);
+                let line = if hover { local_stamp(item.epoch) } else { String::new() };
                 if !line.is_empty() {
                     let mut r = RECT {left: if item.mine {0} else {button.right + px(*dpi, 3)},
                         right: if item.mine {button.left - px(*dpi, 3)} else {client.right},
@@ -767,6 +769,21 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             if *avatar != Avatar::Hidden && (item.mine || i==0 || spans[i-1].mine) && top>=-px(*dpi,28) {
                 let x = if item.mine { client.right - px(*dpi,29) } else { px(*dpi,1) };
                 draw::chat_avatar(hwnd,dc,x,top+px(*dpi,2),*dpi,item.mine,agent,*avatar);
+            }
+        }
+        if let Some((at, text)) = activity {
+            let top = point(*at).y;
+            let bottom = top + px(*dpi, ACTIVITY_HEIGHT);
+            if bottom > 0 && top < client.bottom {
+                let mut r = RECT { left: pad, top, right: client.right - px(*dpi, 8), bottom };
+                let small = draw::font(*dpi, 12);
+                let old = SelectObject(dc, small);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, rgb(themed(FAINT)));
+                DrawTextW(dc, wide(text).as_mut_ptr(), -1, &mut r,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, old);
+                DeleteObject(small);
             }
         }
         if let Some(Hover::Link(index)) = hover {
@@ -1045,6 +1062,11 @@ impl Chat {
         ok && reader::open(GetParent(self.hwnd), values.rows, values.links, true)
     }
 
+    pub(super) fn has_activity(&self, text: &str) -> bool {
+        DECOR.with(|v| v.borrow().as_ref().and_then(|d| d.activity.as_ref())
+            .is_some_and(|(_, label)| label == text))
+    }
+
     pub(super) unsafe fn show(
         &mut self,
         area: Area,
@@ -1055,6 +1077,7 @@ impl Chat {
         agent: &str,
         avatar: Avatar,
         fallback_seconds: u64,
+        activity: Option<&str>,
         owner: Option<&Target>,
     ) -> bool {
         if self.id!=id {self.opened.clear();self.jump_fold=None;}
@@ -1065,6 +1088,9 @@ impl Chat {
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
+        let activity = activity.filter(|_| !self.source);
+        activity.is_some().hash(&mut h);
+        if !self.rich { activity.hash(&mut h); }
         fallback_seconds.hash(&mut h);
         owner.hash(&mut h);
         for row in rows {
@@ -1077,6 +1103,14 @@ impl Chat {
         let bounds = (area.2, area.3, dpi);
         let recolor = self.displayed_theme != draw::theme();
         if same && !recolor && self.signature == signature && self.bounds == bounds {
+            if let Some(text) = activity.filter(|text| self.rich && !self.has_activity(text)) {
+                DECOR.with(|v| {
+                    if let Some((_, label)) = v.borrow_mut().as_mut().and_then(|d| d.activity.as_mut()) {
+                        text.clone_into(label);
+                    }
+                });
+                invalidate(self.hwnd);
+            }
             place_child(self.hwnd, area, dpi);
             return true;
         }
@@ -1104,6 +1138,21 @@ impl Chat {
         if owner.is_none() { links.clear() }
         let mut rules = Vec::new();
         if self.rich && !spans.is_empty(){content.insert(content.len()-1,13);}
+        // A native empty paragraph anchors the status below the final footer.
+        // It scrolls with the transcript without becoming selectable message text.
+        let activity = activity.and_then(|text| {
+            content.pop();
+            if self.rich {
+                if !spans.is_empty() { content.push(13); }
+                let at = content.len() as i32;
+                content.push(0);
+                Some((at, text.to_owned()))
+            } else {
+                if !spans.is_empty() { content.extend([13, 10]); }
+                content.extend(wide(text));
+                None
+            }
+        });
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
         SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0);
@@ -1200,13 +1249,16 @@ impl Chat {
                     &fmt as *const _ as isize,
                 );
             }
+            if let Some((at, _)) = activity.as_ref() {
+                self.spacer(*at, *at, ACTIVITY_HEIGHT);
+            }
             links::format(self, &links);
         }
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
         DECOR.with(|v|*v.borrow_mut()=Some(Decoration { owner: owner.cloned(), spans: spans.clone(),
-            agent: agent.to_owned(), dpi, avatar, rules, tables: tabs, links }));
+            agent: agent.to_owned(), dpi, avatar, rules, tables: tabs, links, activity }));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -1280,6 +1332,43 @@ pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32
 mod tests {
     use super::*;
     #[test]
+    fn live_activity_scrolls_after_the_last_message_without_entering_its_text() {
+        let rows: Vec<_> = (0..20).map(|n| json!({"role":"user","text":format!("问题 {n}")})).collect();
+        unsafe {
+            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
+                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!host.is_null());
+            let mut chat = Chat::create(host);
+            assert!(chat.rich);
+            let font = draw::font(96, 14);
+            let show = |chat: &mut Chat, hint| chat.show(Area(0, 0, 380, 160), 96, font,
+                "activity", &rows, "Codex", Avatar::Agent, 0, hint, None);
+            assert!(show(&mut chat, Some("正在思考")));
+            assert_eq!(chat.spans.len(), rows.len());
+            let at = chat.spans.last().unwrap().end + 2;
+            assert_eq!(chat.text_len, at);
+            let y = char_point(chat.hwnd, at).y;
+            assert!((0..160).contains(&y));
+            assert!((y - char_point(chat.hwnd, at - 1).y - FOOTER_DIP).abs() <= 1);
+            chat.scroll(-10);
+            let first = chat.first();
+            assert!(char_point(chat.hwnd, at).y >= 160);
+            assert!(show(&mut chat, Some("正在搜索网页")));
+            assert!(chat.has_activity("正在搜索网页"));
+            assert_eq!(chat.first(), first);
+            chat.source = true;
+            assert!(show(&mut chat, Some("正在搜索网页")));
+            assert!(!chat.has_activity("正在搜索网页"));
+            chat.source = false;
+            assert!(show(&mut chat, None));
+            assert_eq!(chat.text_len, at - 1);
+            chat.hide();
+            DestroyWindow(host);
+            DeleteObject(font);
+        }
+    }
+
+    #[test]
     fn native_bubble_footer_and_compact_rows_follow_popup_zoom() {
         let rows = [
             json!({"role":"user","text":"显示示例"}),
@@ -1296,7 +1385,7 @@ mod tests {
             assert!(chat.rich);
             let font = draw::font(96, 14);
             for (dpi, avatar) in [96, 120, 144].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
-                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0, None));
+                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0, None, None));
                 assert_eq!(chat.spans.len(), 3);
                 let point = |i| char_point(chat.hwnd, i);
                 let item = &chat.spans[1];
@@ -1339,7 +1428,7 @@ mod tests {
             let mut chat = Chat::create(host);
             let font = draw::font(96, 14);
             for dpi in [96,120,144,192] {
-                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0, None));
+                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0, None, None));
                 DECOR.with(|state| {
                     let state = state.borrow();
                     let tables = &state.as_ref().unwrap().tables;

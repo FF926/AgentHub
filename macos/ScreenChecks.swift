@@ -35,7 +35,7 @@ enum ScreenChecks {
         host.cacheDisplay(in: host.bounds, to: rep)
         let runningStrip = camera != nil && name.contains("-camera-")
         guard let bytes = rep.representation(using: .png, properties: [:]),
-              bytes.count > (runningStrip ? 256 : 1024) else { throw fail }
+              bytes.count > (runningStrip || name == "36-idle-quota" ? 256 : 1024) else { throw fail }
         let path = URL(fileURLWithPath: preview).deletingLastPathComponent()
             .appendingPathComponent("agenthub-mac-" + name + ".png")
         try bytes.write(to: path, options: .atomic)
@@ -95,6 +95,17 @@ enum ScreenChecks {
                 }
             }
             guard let camera, camera.minX > 15, camera.maxX < size.width - 15 else { throw fail }
+            if name == "15-notch-list" || name == "28-notch-detail" {
+                let edge = TopBand.shoulder(camera.height) + 5
+                for x in [edge, size.width - edge] {
+                    for y in [camera.height - 2, camera.height + 3] {
+                        guard let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB),
+                              c.alphaComponent > 0.99, max(c.redComponent, c.greenComponent, c.blueComponent) < 0.008 else {
+                            throw HubClient.Failure(message: "刘海和窗口底色不一致 " + name)
+                        }
+                    }
+                }
+            }
             // Exclude the rim and sample the full interior of the camera band.
             // The shell is black here even with transparent panels enabled.
             var left = 0, right = 0, center = 0
@@ -150,11 +161,65 @@ enum ScreenChecks {
         try capture(HUD(hub: hub).defaultAppStorage(storage), size: size, in: panel, name: name)
     }
 
+    private static func checkControls(in panel: FloatingPanel) throws {
+        func controls(_ focus: ControlActiveState) -> some View {
+            HStack(spacing: 10) {
+                HubSegments(title: "会话筛选", selection: .constant(0),
+                            options: [(1, "待处理"), (2, "活跃"), (0, "全部 (1)")])
+                    .frame(width: 186)
+                HubSegments(title: "会话分组", selection: .constant(true),
+                            options: [(false, "按智能体"), (true, "状态优先")])
+                    .frame(width: 144)
+            }.environment(\.controlActiveState, focus)
+        }
+        let view = VStack(spacing: 8) {
+            controls(.key)
+            controls(.inactive)
+        }.padding(12).background(Color.black)
+        let size = CGSize(width: 364, height: 88)
+        guard let rep = try capture(view, size: size, in: panel, name: "34-controls-focus") else { return }
+        let scale = CGFloat(rep.pixelsWide) / size.width
+        // Both thumbs must retain the same neutral fill through a focus change.
+        for x: CGFloat in [141, 286] {
+            for y: CGFloat in [26, 62] {
+                guard let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB),
+                      (0.075...0.18).contains(c.redComponent), abs(c.redComponent - c.blueComponent) < 0.085 else {
+                    throw HubClient.Failure(message: "分段控件失焦或选中底色异常")
+                }
+            }
+        }
+    }
+
+    private static func checkIdleMeters(on screen: CGRect, in panel: FloatingPanel) throws {
+        let read = try IslandChecks.session("Codex", "done")
+        let snapshot = Snapshot(sessions: [read], notice: "", revision: 2, demo: true, watching: false,
+                                providers: [AgentInfo(agent: "Codex", quota: 63),
+                                            AgentInfo(agent: "Claude Code", quota: 81, weekly: 12)])
+        let task = HubState(muted: false, placement: .top)
+        task.receive(snapshot, alert: false)
+        task.rimController.stop()
+        let band = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+                           meters: task.strip.notchWidths)
+        task.topBand = band
+        let camera = CGRect(x: band.leftWing, y: 0, width: band.gap, height: band.height)
+        try capture(Bar(hub: task, vertical: false), size: CGSize(width: band.width, height: band.height),
+                    in: panel, name: "32-camera-quota", camera: camera)
+        let right = HubState(muted: false, placement: .right)
+        right.receive(snapshot, alert: false)
+        right.rimController.stop()
+        try capture(Bar(hub: right, vertical: true), size: StripMetrics.verticalSize, in: panel, name: "35-quota")
+        let empty = HubState(muted: false, placement: .right)
+        try capture(Bar(hub: empty, vertical: true), size: StripMetrics.verticalSize, in: panel, name: "36-idle-quota")
+        print("AgentHub macOS camera and side quota fallback, neutral selection and focus passed")
+    }
+
     private static func checkNotch(_ demo: HubState, question: Session, approval: Session,
                                    in panel: FloatingPanel) throws {
         // Hosted Macs have no camera cutout. Pass MacBook display metrics
         // into the same layout and panel motion used by Windows.place().
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        try checkControls(in: panel)
+        try checkIdleMeters(on: screen, in: panel)
         let band = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
                            meters: demo.strip.notchWidths)
         demo.topBand = band
@@ -291,6 +356,10 @@ enum ScreenChecks {
                 print("AgentHub macOS native HUD at display lip", resting, panel.frame)
             }
             hub.open(.settings)
+            let deadline = Date(timeIntervalSinceNow: 1.5)
+            while hub.closingHUD && Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
             guard let visible = windows.preferences, visible.isVisible, panel.frame == resting,
                   hub.preferencesVisible(), !hub.expanded, !hub.closingHUD else {
                 throw HubClient.Failure(message: "打开设置未收回主面板。预期 \(resting) 实际 \(panel.frame)")

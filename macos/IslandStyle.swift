@@ -15,7 +15,7 @@ enum HubTheme: Int, CaseIterable, Identifiable {
     var scheme: ColorScheme { .dark }
     var buttonInk: Color { Color(rgb: 0x050507) }
     var customBase: Color? { nil }
-    var backdrop: Color { Color(rgb: self == .oled ? 0x050507 : 0x1C1C1E) }
+    var backdrop: Color { base }
     var base: Color { Color(rgb: self == .oled ? 0x000000 : 0x1C1C1E) }
     var cardSurface: Color { Color(rgb: self == .oled ? 0x0D0D12 : 0x28282B) }
     var inputSurface: Color { Color(rgb: self == .oled ? 0x15151D : 0x323236) }
@@ -87,7 +87,7 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
         }
     }
 
-    /// `idle` and `error` strictly stop all animation loops (zero CPU/GPU wakeups).
+    /// Idle and error dials have no looping animation.
     var isActive: Bool { self != .idle && self != .error }
 
     static func from(session: Session) -> AgentVisualState {
@@ -140,10 +140,10 @@ func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
     return t * t * (3 - 2 * t)
 }
 
-/// Exact monotonic envelope from `agenthub_motion_system.html`:
-/// strictly `0.000` for `p >= 0.94`, `alpha < 0.002`, `idle` state, or `idle` mode.
-func rimEnvelope(p: Double, rimMult: Double = 1.3, state: AgentVisualState, mode: RimFlowMode) -> Double {
-    guard state != .idle, mode != .idle, rimMult > 0.01, p < 0.94 else { return 0 }
+/// A quiet session still gets a single neutral pass during panel travel.
+/// Only the travel clock controls the envelope, independently of the palette.
+func rimEnvelope(p: Double, rimMult: Double = 1.3, mode: RimFlowMode) -> Double {
+    guard mode != .idle, rimMult > 0.01, p < 0.94 else { return 0 }
     let cp = min(1, max(0, p))
     let headFade = smoothstep(0.0, 0.14, cp)
     let tailFade = 1.0 - smoothstep(0.72, 0.94, cp)
@@ -164,6 +164,21 @@ enum ShellForm: Equatable {
     }
 
     var isVertical: Bool { self == .left || self == .right }
+
+    // The native window must include both concave shoulders. Content and
+    // the rim are inset along the edge, never away from the screen contact.
+    var shoulder: CGFloat { hasEars ? 12 : 0 }
+    var shoulderAxis: Edge.Set { isVertical ? .vertical : .horizontal }
+    func bodyRect(in bounds: CGRect) -> CGRect {
+        isVertical ? bounds.insetBy(dx: 0, dy: shoulder) : bounds.insetBy(dx: shoulder, dy: 0)
+    }
+    func outerSize(for body: CGSize) -> CGSize {
+        CGSize(width: body.width + (isVertical ? 0 : 2 * shoulder),
+               height: body.height + (isVertical ? 2 * shoulder : 0))
+    }
+
+    var stripCorner: CGFloat { isVertical ? 19 : 22 }
+    var stripShell: FluidShellShape { FluidShellShape(form: self, earR: shoulder, cornerR: stripCorner) }
 
     static func from(placement: Placement, hasNotch: Bool) -> ShellForm {
         switch placement {
@@ -220,10 +235,27 @@ struct FluidShellShape: Shape {
         }
     }
 
+    // Rotate the top attachment into every other dock. This keeps the
+    // concave contacts identical in the filled silhouette and both light paths.
+    private func dockProjection(in rect: CGRect) -> (FluidShellShape, CGRect, CGAffineTransform) {
+        var top = self
+        top.form = .notch
+        let bounds = CGRect(x: 0, y: 0, width: rect.height, height: rect.width)
+        switch form {
+        case .left:
+            return (top, bounds, CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: rect.minX, ty: rect.minY))
+        case .right:
+            return (top, bounds, CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: rect.maxX, ty: rect.minY))
+        default:
+            return (top, CGRect(origin: .zero, size: rect.size),
+                    CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: rect.minX, ty: rect.maxY))
+        }
+    }
+
     func path(in rect: CGRect) -> Path {
         guard rect.width > 0, rect.height > 0 else { return Path() }
         let x0 = rect.minX, y0 = rect.minY, x1 = rect.maxX, y1 = rect.maxY
-        let cx = rect.midX, cy = rect.midY
+        let cx = rect.midX
         let rr = min(cornerR, rect.width * 0.5, rect.height * 0.5)
         let e = form.hasEars ? max(0, earR) : 0
         let bow = meniscusBow
@@ -242,65 +274,9 @@ struct FluidShellShape: Shape {
             p.quarterTurn(via: CGPoint(x: x1, y: y0), to: CGPoint(x: x1 + e, y: y0))
             p.closeSubpath()
 
-        case .bottom:
-            let tx0 = x0 + rr, tx1 = x1 - rr
-            p.move(to: CGPoint(x: x0 - e, y: y1))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x0, y: y1 - e),
-                           control1: CGPoint(x: x0 - e * 0.38, y: y1),
-                           control2: CGPoint(x: x0, y: y1 - e * 0.38))
-            }
-            p.addLine(to: CGPoint(x: x0, y: y0 + rr))
-            p.addQuadCurve(to: CGPoint(x: tx0, y: y0), control: CGPoint(x: x0, y: y0))
-            p.addQuadCurve(to: CGPoint(x: tx1, y: y0), control: CGPoint(x: cx, y: y0 - bow))
-            p.addQuadCurve(to: CGPoint(x: x1, y: y0 + rr), control: CGPoint(x: x1, y: y0))
-            p.addLine(to: CGPoint(x: x1, y: y1 - e))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x1 + e, y: y1),
-                           control1: CGPoint(x: x1, y: y1 - e * 0.38),
-                           control2: CGPoint(x: x1 + e * 0.38, y: y1))
-            }
-            p.closeSubpath()
-
-        case .left:
-            let ry0 = y0 + rr, ry1 = y1 - rr
-            p.move(to: CGPoint(x: x0, y: y0 - e))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x0 + e, y: y0),
-                           control1: CGPoint(x: x0, y: y0 - e * 0.38),
-                           control2: CGPoint(x: x0 + e * 0.38, y: y0))
-            }
-            p.addLine(to: CGPoint(x: x1 - rr, y: y0))
-            p.addQuadCurve(to: CGPoint(x: x1, y: ry0), control: CGPoint(x: x1, y: y0))
-            p.addQuadCurve(to: CGPoint(x: x1, y: ry1), control: CGPoint(x: x1 + bow, y: cy))
-            p.addQuadCurve(to: CGPoint(x: x1 - rr, y: y1), control: CGPoint(x: x1, y: y1))
-            p.addLine(to: CGPoint(x: x0 + e, y: y1))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x0, y: y1 + e),
-                           control1: CGPoint(x: x0 + e * 0.38, y: y1),
-                           control2: CGPoint(x: x0, y: y1 + e * 0.38))
-            }
-            p.closeSubpath()
-
-        case .right:
-            let ly0 = y0 + rr, ly1 = y1 - rr
-            p.move(to: CGPoint(x: x1, y: y0 - e))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x1 - e, y: y0),
-                           control1: CGPoint(x: x1, y: y0 - e * 0.38),
-                           control2: CGPoint(x: x1 - e * 0.38, y: y0))
-            }
-            p.addLine(to: CGPoint(x: x0 + rr, y: y0))
-            p.addQuadCurve(to: CGPoint(x: x0, y: ly0), control: CGPoint(x: x0, y: y0))
-            p.addQuadCurve(to: CGPoint(x: x0, y: ly1), control: CGPoint(x: x0 - bow, y: cy))
-            p.addQuadCurve(to: CGPoint(x: x0 + rr, y: y1), control: CGPoint(x: x0, y: y1))
-            p.addLine(to: CGPoint(x: x1 - e, y: y1))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x1, y: y1 + e),
-                           control1: CGPoint(x: x1 - e * 0.38, y: y1),
-                           control2: CGPoint(x: x1, y: y1 + e * 0.38))
-            }
-            p.closeSubpath()
+        case .bottom, .left, .right:
+            let (top, bounds, transform) = dockProjection(in: rect)
+            return top.path(in: bounds).applying(transform)
 
         case .topFloat, .freeFloat:
             let bx0 = x0 + rr, bx1 = x1 - rr
@@ -318,24 +294,45 @@ struct FluidShellShape: Shape {
         return p
     }
 
-    /// The HTML uses 32% of either half-path, bounded to 60...230 points.
-    /// A unit quadratic corner measures 1.6232 and a cubic ear 1.6013.
-    /// Ignore the transient bow here to avoid flattening both paths on every frame.
+    /// Use 32% of the exposed half-path, bounded to 60...230 points.
+    /// The wall between the two contacts contributes no travel distance.
     func rimSegmentFraction(in rect: CGRect) -> CGFloat {
         let radius = min(cornerR, rect.width * 0.5, rect.height * 0.5)
-        let corners: CGFloat = form.hasEars ? 1 : 2
-        let ear = form.hasEars ? max(0, earR) : 0
-        let lower: CGFloat = form == .notch ? .pi / 2 : 1.623225
-        let upper: CGFloat = form == .notch ? .pi / 2 : 1.601321
-        let length = max(1, rect.width + rect.height - (2 - lower) * radius * corners + upper * ear)
-        return min(230, max(60, length * 0.32)) / length
+        let distance: CGFloat
+        if form.hasEars {
+            let depth = form.isVertical ? rect.width : rect.height
+            let span = form.isVertical ? rect.height : rect.width
+            let turn: CGFloat = .pi / 2
+            distance = depth + span / 2 + (turn - 1) * earR + (turn - 2) * radius
+        } else {
+            distance = rect.width + rect.height - 2 * (2 - 1.623225) * radius
+        }
+        let length = max(1, distance)
+        return min(1, min(230, max(60, length * 0.32)) / length)
+    }
+
+    // Offset only the exposed edges of the contour. The concave turns
+    // widen by the stroke inset so their endpoints still touch the display.
+    func rimGeometry(in bounds: CGRect, inset: CGFloat) -> (FluidShellShape, CGRect) {
+        var shape = self
+        shape.cornerR = max(0, cornerR - inset)
+        if form.hasEars { shape.earR += inset }
+        var rect = bounds.insetBy(dx: inset, dy: inset)
+        switch form {
+        case .notch: rect.origin.y -= inset; rect.size.height += inset
+        case .bottom: rect.size.height += inset
+        case .left: rect.origin.x -= inset; rect.size.width += inset
+        case .right: rect.size.width += inset
+        case .topFloat, .freeFloat: break
+        }
+        return (shape, rect)
     }
 
     /// Exact symmetric de Casteljau half-paths (`rimA`, `rimB`) meeting at `sp.mid` with 0.00px contour error.
     func rimHalfPaths(in rect: CGRect) -> (Path, Path) {
         guard rect.width > 0, rect.height > 0 else { return (Path(), Path()) }
         let x0 = rect.minX, y0 = rect.minY, x1 = rect.maxX, y1 = rect.maxY
-        let cx = rect.midX, cy = rect.midY
+        let cx = rect.midX
         let rr = min(cornerR, rect.width * 0.5, rect.height * 0.5)
         let e = form.hasEars ? max(0, earR) : 0
         let bow = meniscusBow
@@ -345,70 +342,22 @@ struct FluidShellShape: Shape {
         case .notch:
             let bx0 = x0 + rr, bx1 = x1 - rr
             let sp = splitQuadMid(CGPoint(x: bx0, y: y1), CGPoint(x: cx, y: y1 + bow), CGPoint(x: bx1, y: y1))
-            a.move(to: CGPoint(x: cx, y: y0))
-            a.addLine(to: CGPoint(x: x0 - e, y: y0))
+            a.move(to: CGPoint(x: x0 - e, y: y0))
             a.quarterTurn(via: CGPoint(x: x0, y: y0), to: CGPoint(x: x0, y: y0 + e))
             a.addLine(to: CGPoint(x: x0, y: y1 - rr))
             a.quarterTurn(via: CGPoint(x: x0, y: y1), to: CGPoint(x: bx0, y: y1))
             a.addQuadCurve(to: sp.mid, control: sp.m0)
 
-            b.move(to: CGPoint(x: cx, y: y0))
-            b.addLine(to: CGPoint(x: x1 + e, y: y0))
+            b.move(to: CGPoint(x: x1 + e, y: y0))
             b.quarterTurn(via: CGPoint(x: x1, y: y0), to: CGPoint(x: x1, y: y0 + e))
             b.addLine(to: CGPoint(x: x1, y: y1 - rr))
             b.quarterTurn(via: CGPoint(x: x1, y: y1), to: CGPoint(x: bx1, y: y1))
             b.addQuadCurve(to: sp.mid, control: sp.m1)
 
-        case .bottom:
-            let tx0 = x0 + rr, tx1 = x1 - rr
-            let sp = splitQuadMid(CGPoint(x: tx0, y: y0), CGPoint(x: cx, y: y0 - bow), CGPoint(x: tx1, y: y0))
-            a.move(to: CGPoint(x: cx, y: y1))
-            a.addLine(to: CGPoint(x: x0 - e, y: y1))
-            if e > 0 { a.addCurve(to: CGPoint(x: x0, y: y1 - e), control1: CGPoint(x: x0 - e * 0.38, y: y1), control2: CGPoint(x: x0, y: y1 - e * 0.38)) }
-            a.addLine(to: CGPoint(x: x0, y: y0 + rr))
-            a.addQuadCurve(to: CGPoint(x: tx0, y: y0), control: CGPoint(x: x0, y: y0))
-            a.addQuadCurve(to: sp.mid, control: sp.m0)
-
-            b.move(to: CGPoint(x: cx, y: y1))
-            b.addLine(to: CGPoint(x: x1 + e, y: y1))
-            if e > 0 { b.addCurve(to: CGPoint(x: x1, y: y1 - e), control1: CGPoint(x: x1 + e * 0.38, y: y1), control2: CGPoint(x: x1, y: y1 - e * 0.38)) }
-            b.addLine(to: CGPoint(x: x1, y: y0 + rr))
-            b.addQuadCurve(to: CGPoint(x: tx1, y: y0), control: CGPoint(x: x1, y: y0))
-            b.addQuadCurve(to: sp.mid, control: sp.m1)
-
-        case .left:
-            let ry0 = y0 + rr, ry1 = y1 - rr
-            let sp = splitQuadMid(CGPoint(x: x1, y: ry0), CGPoint(x: x1 + bow, y: cy), CGPoint(x: x1, y: ry1))
-            a.move(to: CGPoint(x: x0, y: cy))
-            a.addLine(to: CGPoint(x: x0, y: y0 - e))
-            if e > 0 { a.addCurve(to: CGPoint(x: x0 + e, y: y0), control1: CGPoint(x: x0, y: y0 - e * 0.38), control2: CGPoint(x: x0 + e * 0.38, y: y0)) }
-            a.addLine(to: CGPoint(x: x1 - rr, y: y0))
-            a.addQuadCurve(to: CGPoint(x: x1, y: ry0), control: CGPoint(x: x1, y: y0))
-            a.addQuadCurve(to: sp.mid, control: sp.m0)
-
-            b.move(to: CGPoint(x: x0, y: cy))
-            b.addLine(to: CGPoint(x: x0, y: y1 + e))
-            if e > 0 { b.addCurve(to: CGPoint(x: x0 + e, y: y1), control1: CGPoint(x: x0, y: y1 + e * 0.38), control2: CGPoint(x: x0 + e * 0.38, y: y1)) }
-            b.addLine(to: CGPoint(x: x1 - rr, y: y1))
-            b.addQuadCurve(to: CGPoint(x: x1, y: ry1), control: CGPoint(x: x1, y: y1))
-            b.addQuadCurve(to: sp.mid, control: sp.m1)
-
-        case .right:
-            let ly0 = y0 + rr, ly1 = y1 - rr
-            let sp = splitQuadMid(CGPoint(x: x0, y: ly0), CGPoint(x: x0 - bow, y: cy), CGPoint(x: x0, y: ly1))
-            a.move(to: CGPoint(x: x1, y: cy))
-            a.addLine(to: CGPoint(x: x1, y: y0 - e))
-            if e > 0 { a.addCurve(to: CGPoint(x: x1 - e, y: y0), control1: CGPoint(x: x1, y: y0 - e * 0.38), control2: CGPoint(x: x1 - e * 0.38, y: y0)) }
-            a.addLine(to: CGPoint(x: x0 + rr, y: y0))
-            a.addQuadCurve(to: CGPoint(x: x0, y: ly0), control: CGPoint(x: x0, y: y0))
-            a.addQuadCurve(to: sp.mid, control: sp.m0)
-
-            b.move(to: CGPoint(x: x1, y: cy))
-            b.addLine(to: CGPoint(x: x1, y: y1 + e))
-            if e > 0 { b.addCurve(to: CGPoint(x: x1 - e, y: y1), control1: CGPoint(x: x1, y: y1 + e * 0.38), control2: CGPoint(x: x1 - e * 0.38, y: y1)) }
-            b.addLine(to: CGPoint(x: x0 + rr, y: y1))
-            b.addQuadCurve(to: CGPoint(x: x0, y: ly1), control: CGPoint(x: x0, y: y1))
-            b.addQuadCurve(to: sp.mid, control: sp.m1)
+        case .bottom, .left, .right:
+            let (top, bounds, transform) = dockProjection(in: rect)
+            let (first, second) = top.rimHalfPaths(in: bounds)
+            return (first.applying(transform), second.applying(transform))
 
         case .topFloat, .freeFloat:
             let bx0 = x0 + rr, bx1 = x1 - rr
@@ -489,7 +438,7 @@ extension IslandActivity.Phase {
 // MARK: - 5. 3-Layer Silk Filament State-Synced Rim Flow (3.4 / 1.75 / 0.95pt)
 
 /// Per-frame RGB interpolator (`cStep = min(1, dt * 9)`) + expand/collapse flow clock
-/// at the selected speed. Stop scheduling frames at 94% or on idle.
+/// at the selected speed. Stop scheduling frames at 94% of a pass.
 @MainActor
 final class RimFlowController: ObservableObject {
     @Published private(set) var active = false
@@ -526,9 +475,9 @@ final class RimFlowController: ObservableObject {
         tgtAura = p.aura
         tgtGlow = p.glow
         tgtCore = p.core
-        if !animated || next == .idle {
+        if !animated {
             stop()
-        } else if pulseFlow && changed {
+        } else if pulseFlow && changed && next != .idle && !active {
             trigger(.expand)
         } else if changed {
             lastSample = ProcessInfo.processInfo.systemUptime
@@ -542,6 +491,10 @@ final class RimFlowController: ObservableObject {
         restingState = next
     }
 
+    func hasVisibleTravel(at now: TimeInterval) -> Bool {
+        active && flowBase + max(0, now - flowStart) * rate < 0.72
+    }
+
     // Preserve the visible head while the user scrubs the speed slider.
     // An expired pass starts a fresh preview even if its timer has not fired.
     func retimePreview(speed: Double, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -550,12 +503,18 @@ final class RimFlowController: ObservableObject {
         trigger(.expand, startProgress: resume ? distance : 0, speed: speed, now: now)
     }
 
-    func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0, fixedFrame: Bool = false,
+    func trigger(_ nextMode: RimFlowMode, startProgress: Double? = nil, fixedFrame: Bool = false,
                  speed: Double = SilkSpeed.saved, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard state != .idle, nextMode != .idle else { stop(); return }
+        guard nextMode != .idle else { stop(); return }
+        // Direction reversals retrace the visible filament instead of
+        // teleporting to the opposite end. In the fade zones start a fresh
+        // pass with a visible head, even on repeated sub-frame toggles.
+        let previous = flowBase + max(0, now - flowStart) * rate
+        let reversing = active && !self.fixedFrame && mode != nextMode && previous < 0.94
+        let resume = reversing && (0.16...0.84).contains(previous) ? 1 - previous : 0.09
         restingState = nil
         mode = nextMode
-        flowBase = min(0.94, max(0, startProgress))
+        flowBase = min(0.94, max(0, startProgress ?? (reversing ? resume : 0)))
         flowStart = now
         rate = nextMode.speed(at: speed)
         lastSample = flowStart
@@ -589,7 +548,7 @@ final class RimFlowController: ObservableObject {
     }
 
     func sample(at now: TimeInterval, rimMult: Double = 1.3) -> Sample? {
-        guard active, mode != .idle, state != .idle else { return nil }
+        guard active, mode != .idle else { return nil }
         let dt = min(0.032, max(0, now - lastSample))
         lastSample = now
         let cStep = min(1.0, dt * 9.0)
@@ -600,7 +559,7 @@ final class RimFlowController: ObservableObject {
         curGlow = lerp(curGlow, tgtGlow)
         curCore = lerp(curCore, tgtCore)
         let p = fixedFrame ? flowBase : min(1.0, flowBase + max(0, now - flowStart) * rate)
-        let env = rimEnvelope(p: p, rimMult: rimMult, state: state, mode: mode)
+        let env = rimEnvelope(p: p, rimMult: rimMult, mode: mode)
         guard env > 0 else { return nil }
         func toColor(_ t: (Double, Double, Double)) -> Color {
             Color(.sRGB, red: t.0 / 255, green: t.1 / 255, blue: t.2 / 255, opacity: 1)
@@ -626,6 +585,19 @@ private struct RimSegment: Shape {
     }
 }
 
+/// Accessibility borders share the open contour. Closing the stroke would
+/// draw a permanent line under the camera or along a docked screen edge.
+struct ExposedRim: Shape {
+    let shell: FluidShellShape
+    var drawRect: CGRect? = nil
+    func path(in rect: CGRect) -> Path {
+        let (a, b) = shell.rimHalfPaths(in: drawRect ?? rect)
+        var path = a
+        path.addPath(b)
+        return path
+    }
+}
+
 @MainActor
 struct SilkRimView: View {
     @ObservedObject var controller: RimFlowController
@@ -645,9 +617,9 @@ struct SilkRimView: View {
                 let width = CGFloat(min(1.6, max(0.6, widthMult)))
                 let inset = 0.6 * width
                 if bounds.width > 2 * inset && bounds.height > 2 * inset {
-                    let rect = bounds.insetBy(dx: inset, dy: inset)
-                    let (a, b) = shell.rimHalfPaths(in: rect)
-                    let length = shell.rimSegmentFraction(in: rect)
+                    let (stroke, rect) = shell.rimGeometry(in: bounds, inset: inset)
+                    let (a, b) = stroke.rimHalfPaths(in: rect)
+                    let length = stroke.rimSegmentFraction(in: rect)
                     let p = CGFloat(sample.progress)
                     let start = (sample.mode == .expand ? p : 1 - p) * (1 + length) - length
                     let outer = RimSegment(left: a, right: b, from: start, to: start + length)
@@ -693,9 +665,10 @@ struct IslandRim: View {
 
     var body: some View {
         if contrastBorder {
-            shell.stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false).accessibilityHidden(true)
+            ExposedRim(shell: shell).stroke(Color.white.opacity(0.24), lineWidth: 1)
+                .allowsHitTesting(false).accessibilityHidden(true)
         }
-        if hub.allowsRim {
+        if hub.allowsPanelMotion {
             SilkRimView(controller: hub.rimController, shell: shell)
         }
     }
@@ -714,12 +687,14 @@ enum Palette {
     }
 }
 
-struct SettingSegments<Value: Hashable>: View {
+/// Draw the track and thumb ourselves. AppKit's segmented picker swaps
+/// between system blue and graphite when a floating panel becomes key.
+struct HubSegments<Value: Hashable>: View {
     let title: String
     @Binding var selection: Value
     let options: [(Value, String)]
-    let theme: HubTheme
-    var symbols: [String] = []
+    var fitLabels = false
+    @Environment(\.isEnabled) private var enabled
     @Namespace private var highlight
     @State private var hover: Value?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -732,20 +707,17 @@ struct SettingSegments<Value: Hashable>: View {
         return Button {
             if !selected { selection = value }
         } label: {
-            HStack(spacing: 4) {
-                if symbols.indices.contains(index) {
-                    Image(systemName: symbols[index]).font(.system(size: 11)).accessibilityHidden(true)
-                }
-                Text(label).font(.system(size: 12, weight: selected ? .semibold : .regular))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-            }
-            .foregroundColor(theme.ink)
-            .opacity(selected || hover == value ? 1 : 0.72)
-            .frame(maxWidth: .infinity, minHeight: 26)
+            Text(label)
+                .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.82)
+                .padding(.horizontal, fitLabels ? 8 : 2)
+                .foregroundColor(selected || hover == value ? .white : .dim)
+                .frame(maxWidth: fitLabels ? nil : .infinity)
+                .frame(height: 24)
             .background {
                 if selected {
-                    shape.fill(Color(rgb: 0x1C1F2A))
-                        .overlay(shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.85))
+                    shape.fill(Color.thumb)
+                        .overlay(shape.strokeBorder(Color.hairline, lineWidth: 0.8))
                         .matchedGeometryEffect(id: "selection", in: highlight)
                 } else if hover == value {
                     shape.fill(Color.white.opacity(0.06))
@@ -755,33 +727,44 @@ struct SettingSegments<Value: Hashable>: View {
         }
         .buttonStyle(.plain)
         .onHover { inside in
-            if inside { hover = value } else if hover == value { hover = nil }
+            if enabled && inside { hover = value } else if hover == value { hover = nil }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        return HStack(spacing: 10) {
+        let track = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return HStack(spacing: 2) {
+            ForEach(options.indices, id: \.self) { item($0) }
+        }
+        .padding(2)
+        .background(Color.card, in: track)
+        .overlay(track.strokeBorder(Color.hairline, lineWidth: 0.9))
+        .opacity(enabled ? 1 : 0.52)
+        .animation(motion && !reduceMotion ? .easeOut(duration: 0.15) : nil, value: selection)
+        .onMoveCommand { direction in
+            guard enabled, let index = options.firstIndex(where: { $0.0 == selection }),
+                  direction == .left || direction == .right else { return }
+            let next = index + (direction == .right ? 1 : -1)
+            if options.indices.contains(next) { selection = options[next].0 }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(title))
+    }
+}
+
+struct SettingSegments<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [(Value, String)]
+
+    var body: some View {
+        HStack(spacing: 10) {
             Text(title).fixedSize().accessibilityHidden(true)
             Spacer(minLength: 0)
-            HStack(spacing: 2) {
-                ForEach(options.indices, id: \.self) { item($0) }
-            }
-            .padding(3)
-            .frame(maxWidth: options.count == 2 ? 168 : 340)
-            .layoutPriority(1)
-            .background(Color(rgb: 0x07070B), in: trackShape)
-            .overlay(trackShape.strokeBorder(Color.white.opacity(0.09), lineWidth: 0.9))
-            .animation(motion && !reduceMotion ? .easeOut(duration: 0.15) : nil, value: selection)
-            .onMoveCommand { direction in
-                guard let index = options.firstIndex(where: { $0.0 == selection }),
-                      direction == .left || direction == .right else { return }
-                let next = index + (direction == .right ? 1 : -1)
-                if options.indices.contains(next) { selection = options[next].0 }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(Text(title))
+            HubSegments(title: title, selection: $selection, options: options)
+                .frame(maxWidth: options.count == 2 ? 168 : 340)
+                .layoutPriority(1)
         }
     }
 }
@@ -847,11 +830,8 @@ extension EnvironmentValues {
 }
 
 struct HubPrimary: ViewModifier {
-    @Environment(\.hubButton) var custom
     func body(content: Content) -> some View {
-        let fill = custom ?? Color.actionBlue
-        content.buttonStyle(.borderedProminent).tint(fill)
-            .foregroundColor(Palette.isLight(NSColor(fill)) ? Color(rgb: 0x050507) : .white)
+        content.buttonStyle(Chip(fg: .white, bg: .actionBlue))
     }
 }
 

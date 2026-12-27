@@ -214,15 +214,29 @@ enum HUDAdjustment: String {
         }
     }
 
-    var allowsRim: Bool { rimMotionAllowed && !muted && !panelAsleep }
+    // Focus mode silences passive cues. A user-initiated resize keeps
+    // its own visual feedback under the same policy as panel motion.
+    var allowsPanelMotion: Bool { rimMotionAllowed && !panelAsleep }
+    var allowsRim: Bool { allowsPanelMotion && !muted }
 
     private func replayRim(_ mode: RimFlowMode = .expand) {
-        if mode == .collapse && allowsRim && rimController.state != .idle {
+        if mode == .collapse && allowsPanelMotion {
             rimController.trigger(.collapse)
             rimController.settleAfterCollapse(to: foregroundVisualState)
         } else {
-            rimController.setState(foregroundVisualState, pulseFlow: false, animated: allowsRim)
-            if allowsRim && mode != .collapse { rimController.trigger(mode) }
+            rimController.setState(foregroundVisualState, pulseFlow: false, animated: allowsPanelMotion)
+            if allowsPanelMotion { rimController.trigger(mode) }
+        }
+    }
+
+    // Content changes such as loading history can resize the open card
+    // without navigating. Only a new size target, never a layout poll,
+    // should start a pass. Keep a pass from a concurrent page transition.
+    func resizeRim(_ mode: RimFlowMode, at now: TimeInterval) {
+        guard expanded, allowsPanelMotion else { return }
+        rimController.setState(foregroundVisualState, pulseFlow: false, animated: true)
+        if rimController.mode != mode || !rimController.hasVisibleTravel(at: now) {
+            rimController.trigger(mode, now: now)
         }
     }
 
@@ -253,10 +267,10 @@ enum HUDAdjustment: String {
             debounceWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
-        if !expanded && allowsRim && rimController.mode == .collapse {
+        if !expanded && allowsPanelMotion && rimController.mode == .collapse {
             rimController.settleAfterCollapse(to: foregroundVisualState)
         } else {
-            rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange, animated: allowsRim)
+            rimController.setState(foregroundVisualState, pulseFlow: pulseOnChange && !muted, animated: allowsPanelMotion)
         }
     }
     @Published var settingsSection = 0
@@ -314,7 +328,7 @@ enum HUDAdjustment: String {
     }
     private func listSelectionChanged() {
         guard expanded, page == .list else { return }
-        rimController.setState(foregroundVisualState, pulseFlow: true, animated: allowsRim)
+        rimController.setState(foregroundVisualState, pulseFlow: !muted, animated: allowsPanelMotion)
     }
     @Published var filter = 0 {
         didSet {
@@ -386,12 +400,12 @@ enum HUDAdjustment: String {
         activateEditor()
     }
     func openMeter(_ name: String) {
-        guard !panelAsleep, snapshot.stripAgents.contains(where: { $0.agent == name }) else { return }
+        guard !panelAsleep, snapshot.hasMeter(name) else { return }
         // Keep all conversations reachable, including older completed ones.
         // Returning from a single conversation restores the same source.
-        scope = name
-        filter = 0
         let rows = snapshot.sessions.filter { $0.agent == name && snapshot.visibleSession($0) }
+        scope = rows.isEmpty ? nil : name
+        filter = 0
         if !expanded, rows.count == 1, let only = rows.first {
             openSession(only)
         } else {
@@ -438,8 +452,9 @@ enum HUDAdjustment: String {
             layout()
         }
     }
-    init(muted: Bool = UserDefaults.standard.bool(forKey: "muted")) {
+    init(muted: Bool = UserDefaults.standard.bool(forKey: "muted"), placement: Placement? = nil) {
         _muted = Published(wrappedValue: muted)
+        if let placement { _placement = Published(wrappedValue: placement) }
     }
 
     // ScreenChecks supplies the full in-memory transcript. Calling open()
@@ -493,7 +508,7 @@ enum HUDAdjustment: String {
         guard expanded, case .detail(let key) = page else { return nil }
         return snapshot.find(key)
     }
-    var strip: StripMetrics { StripMetrics(snapshot) }
+    var strip: StripMetrics { StripMetrics(snapshot, unread: unread) }
     var stripWidth: CGFloat { StripMetrics.horizontalSize.width }
     var stripGlow: Bool { badge.count > 0 }
     @Published var drafts: [RequestKey: String] = [:]
@@ -784,7 +799,7 @@ enum HUDAdjustment: String {
             }
         }
         syncOpticalStates(pulseOnChange: continuous && !next.demo)
-        if expanded && page == .usage && prior.refreshing == true && next.refreshing == false {
+        if expanded && !muted && page == .usage && prior.refreshing == true && next.refreshing == false {
             replayRim()
         }
         guard !muted, !panelAsleep else { layout(); return }
@@ -1277,13 +1292,13 @@ enum HUDAdjustment: String {
         switch hoveredSlot {
         case .session(let key):
             guard let row = snapshot.find(key), snapshot.visibleSession(row),
-                  topBand == nil || !row.showsCompletion else { return }
+                  strip.sessions.contains(where: { $0.key == key }) else { return }
             name = nil
             target = .detail(key)
         case .agent(let agent):
-            guard snapshot.stripAgents.contains(where: { $0.agent == agent }) else { return }
+            guard snapshot.hasMeter(agent) else { return }
             let rows = snapshot.sorted.filter { $0.agent == agent }
-            name = agent
+            name = rows.isEmpty ? nil : agent
             if rows.count == 1, let row = rows.first {
                 target = .detail(row.key)
             } else {

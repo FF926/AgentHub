@@ -8,9 +8,9 @@ impl App {
         f.text(Area(x + 18, top, 46, 32), "会话", -18, WHITE);
         if let Some(name) = self.scope {
             let chip = Area(x + 66, top + 3, 116, 26);
-            f.card(chip, 13, SKY_BG, SKY_BD);
-            f.center(Area(x + 72, top + 3, 87, 26), name, -12, SKY_FG);
-            f.glyph(Area(x + 161, top + 10, 12, 12), "close", SKY_FG);
+            f.fill(chip, 13, THUMB);
+            f.center(Area(x + 72, top + 3, 87, 26), name, -12, WHITE);
+            f.glyph(Area(x + 161, top + 10, 12, 12), "close", WHITE);
             f.hit(Area(x + 64, top, 120, 32), Cmd::AllAgents);
         } else {
             f.text(
@@ -27,9 +27,7 @@ impl App {
         ] {
             let a = Area(x + offset, top + 2, w, 28);
             let selected = self.grouping == mode;
-            if selected {
-                f.fill(a, 8, THUMB);
-            }
+            f.segment(a, selected);
             f.center(
                 a,
                 label,
@@ -40,10 +38,12 @@ impl App {
         }
 
         let top = y + HEAD + 1;
-        // Keep the filter hit areas full-height. Only the current filter has an underline.
+        // Match the grouping control above while preserving full-height hit areas.
+        f.fill(Area(x + 8, top + 1, 250, 30), 9, INPUT);
         let mut left = x + 10;
         for (i, label, w) in [(1, "待处理", 87), (2, "活跃", 87), (0, "全部", 72)] {
             let selected = self.tab == i as u8;
+            f.segment(Area(left, top + 2, w, 28), selected);
             let count = counts[i];
             let caption = match count {
                 0 => String::new(),
@@ -53,14 +53,11 @@ impl App {
             let number_w = if count == 0 { 0 } else { 5 + caption.len() as i32 * 7 };
             let label_w = if i == 1 { 42 } else { 28 };
             let start = left + (w - label_w - number_w) / 2;
-            f.center(Area(start, top, label_w, 29), label,
-                if selected { -14 } else { 14 }, if selected { WHITE } else { FAINT });
+            f.center(Area(start, top + 2, label_w, 28), label,
+                if selected { -13 } else { 13 }, if selected { WHITE } else { FAINT });
             if count > 0 {
-                let tint = if i == 1 { WARN_FG } else if selected { SKY_FG } else { MUTED };
-                f.center(Area(start + label_w + 2, top + 1, number_w, 28), caption, -12, tint);
-            }
-            if selected {
-                f.fill(Area(start + 2, top + 30, label_w + number_w - 4, 2), 1, SKY);
+                let tint = if selected { WHITE } else { MUTED };
+                f.center(Area(start + label_w + 2, top + 2, number_w, 28), caption, -12, tint);
             }
             f.hit(Area(left, top, w, 32), Cmd::Tab(i as u8));
             left += w;

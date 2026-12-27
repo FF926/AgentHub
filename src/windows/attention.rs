@@ -244,8 +244,8 @@ impl FlowMode {
 /// Continuous monotonic head/tail envelope (`0.000` strictly enforced for `p >= 0.94`,
 /// `alpha < 0.002`, or `Idle`), eliminating any tail flash before spring settle.
 #[inline]
-pub fn rim_envelope(p: f32, rim_mult: f32, state: AgentState, mode: FlowMode) -> f32 {
-    if state == AgentState::Idle || mode == FlowMode::Idle || rim_mult <= 0.01 || p >= FLOW_END {
+pub fn rim_envelope(p: f32, rim_mult: f32, mode: FlowMode) -> f32 {
+    if mode == FlowMode::Idle || rim_mult <= 0.01 || p >= FLOW_END {
         return 0.0;
     }
     let p = p.clamp(0.0, 1.0);
@@ -296,7 +296,7 @@ impl RimFlowFrame {
 pub(super) fn preview_rim(
     state: AgentState, progress: f32, intensity: f32, width_mult: f32,
 ) -> Option<RimFlowFrame> {
-    let env = rim_envelope(progress, intensity, state, FlowMode::Expand);
+    let env = rim_envelope(progress, intensity, FlowMode::Expand);
     let palette = state.palette();
     (env > 0.0).then(|| RimFlowFrame {
         mode: FlowMode::Expand,
@@ -381,19 +381,13 @@ impl RimFlowEngine {
         self.tgt_core = p.core;
         if pulse_flow && state != AgentState::Idle {
             self.trigger(FlowMode::Expand, now);
-        } else if state == AgentState::Idle {
-            self.mode = FlowMode::Idle;
-            self.flow_t = 0.0;
-            if !self.color_settled() {
-                self.last_tick.get_or_insert(now);
-            }
         } else if changed || !self.color_settled() {
             self.last_tick.get_or_insert(now);
         }
     }
 
     pub fn trigger(&mut self, mode: FlowMode, now: Instant) {
-        if self.state == AgentState::Idle || mode == FlowMode::Idle {
+        if mode == FlowMode::Idle || self.rim_mult <= 0.01 {
             self.mode = FlowMode::Idle;
             self.flow_t = 0.0;
             return;
@@ -438,7 +432,7 @@ impl RimFlowEngine {
                 }
             }
         }
-        let env = rim_envelope(self.flow_t, self.rim_mult, self.state, self.mode);
+        let env = rim_envelope(self.flow_t, self.rim_mult, self.mode);
         if self.mode == FlowMode::Idle && self.color_settled() {
             self.cur_aura = self.tgt_aura;
             self.cur_glow = self.tgt_glow;
@@ -954,22 +948,37 @@ mod tests {
 
     #[test]
     fn rim_envelope_is_strictly_zero_before_settle_and_in_idle() {
-        assert_eq!(rim_envelope(0.0, RIM_MULT, AgentState::Running, FlowMode::Expand), 0.0);
-        assert_eq!(rim_envelope(0.5, RIM_MULT, AgentState::Idle, FlowMode::Expand), 0.0);
-        assert_eq!(rim_envelope(0.5, RIM_MULT, AgentState::Running, FlowMode::Idle), 0.0);
-        let peak = rim_envelope(0.45, RIM_MULT, AgentState::Running, FlowMode::Expand);
+        assert_eq!(rim_envelope(0.0, RIM_MULT, FlowMode::Expand), 0.0);
+        assert_eq!(rim_envelope(0.5, RIM_MULT, FlowMode::Idle), 0.0);
+        let peak = rim_envelope(0.45, RIM_MULT, FlowMode::Expand);
         assert!((peak - RIM_MULT).abs() < 1e-4);
         // Monotonic fade-out from p=0.72 to strict 0.000 at p>=0.94 (zero tail flash).
         let mut prev = peak;
         for step in 72..=94 {
             let p = step as f32 / 100.0;
-            let val = rim_envelope(p, RIM_MULT, AgentState::Running, FlowMode::Expand);
+            let val = rim_envelope(p, RIM_MULT, FlowMode::Expand);
             assert!(val <= prev + 1e-6);
             prev = val;
         }
-        assert_eq!(rim_envelope(0.94, RIM_MULT, AgentState::Running, FlowMode::Expand), 0.0);
-        assert_eq!(rim_envelope(0.99, RIM_MULT, AgentState::Running, FlowMode::Expand), 0.0);
-        assert_eq!(rim_envelope(1.0, RIM_MULT, AgentState::Running, FlowMode::Expand), 0.0);
+        assert_eq!(rim_envelope(0.94, RIM_MULT, FlowMode::Expand), 0.0);
+        assert_eq!(rim_envelope(0.99, RIM_MULT, FlowMode::Expand), 0.0);
+        assert_eq!(rim_envelope(1.0, RIM_MULT, FlowMode::Expand), 0.0);
+    }
+
+    #[test]
+    fn empty_inbox_has_a_neutral_filament_only_while_resizing() {
+        for mode in [FlowMode::Expand, FlowMode::Collapse] {
+            let t = Instant::now();
+            let mut engine = RimFlowEngine::new();
+            assert!(!engine.is_active());
+            engine.trigger(mode, t);
+            engine.set_state(AgentState::Idle, false, t + Duration::from_millis(45));
+            let frame = engine.step(t + Duration::from_millis(200)).unwrap();
+            assert_eq!(frame.mode, mode);
+            assert_eq!(frame.aura_rgb, AgentState::Idle.palette().hex);
+            assert!(engine.step(t + Duration::from_secs(5)).is_none());
+            assert!(!engine.is_active());
+        }
     }
 
     #[test]

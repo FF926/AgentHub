@@ -67,12 +67,18 @@ pub(super) fn capsule_padding(live: Option<&Value>, counts: bool) -> i32 {
 // task may show measured progress, never an inferred percentage or timer.
 pub(super) fn capsule(
     f: &mut Frame, live: Option<&Value>, counts: bool, title: String, wait: usize, detail: bool,
+    idle: Option<SlotOptics>,
 ) {
     let Area(x, y, w, _) = f.strip;
     let width = w - capsule_padding(live, counts);
     let Some(row) = live else {
-        let ink = if wait > 0 { AMBER } else { SKY };
-        f.glyph(Area(x + 14, y + 11, 22, 22), "pulse", ink);
+        let area = Area(x + 14, y + 11, 22, 22);
+        if let Some(dial) = idle {
+            f.slot_ring(area, "", dial);
+        } else {
+            let ink = if wait > 0 { AMBER } else { SKY };
+            f.glyph(area, "pulse", ink);
+        }
         f.text(Area(x + 46, y, width, H), title, -14, WHITE);
         return;
     };
@@ -205,7 +211,7 @@ impl App {
                         (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) =
                             (reduced, eco, advanced);
                         self.layout(144).smoke_running_icon(
-                            s(row, "agent"), !eco && (!reduced || advanced == 2) && advanced != 0,
+                            s(row, "agent"), !eco && !reduced && advanced != 0,
                         )
                     });
                 (self.motion.system_reduced, self.motion.system_eco, self.prefs.values[7]) = policy;
@@ -238,7 +244,9 @@ impl App {
                             .iter()
                             .filter(|(_, cmd)| matches!(cmd, Cmd::Meter(_)))
                             .count()
-                            != AGENTS.len() - usize::from(state == "done")
+                            != if state == "done" {
+                                idle_meters(&self.snapshot, &self.alerts, wall_ms() / 1000).unwrap().len()
+                            } else { AGENTS.len() }
                         || frame
                             .hits
                             .iter()
@@ -260,13 +268,14 @@ impl App {
             let bar = self.layout(144);
             let mut mini = Frame::with_size(144, 176, H, Area(0, 0, 176, H), None);
             let title = capsule_title(Some(row), true, 1, 0, false);
-            capsule(&mut mini, Some(row), true, title, 0, false);
+            capsule(&mut mini, Some(row), true, title, 0, false, None);
             if mini.hits.iter().any(|(a, _)| a.0 < 0 || a.0 + a.2 > 176)
                 || mini.at(px(144, 90), px(144, 22)).is_none()
                 || (state == "running" && !mini.smoke_named(self.hwnd, "agenthub-taskbar-mini.bmp")) {
                 return smoke_failure();
             }
-            if bar.strip.2 > taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == open)
+            let expected = if state == "done" { Cmd::AllAgents } else { open };
+            if bar.strip.2 > taskbar::WIDTH || !bar.hits.iter().any(|(_, c)| *c == expected)
                 || bar.hits.iter().any(|(_, c)| *c == Cmd::Quiet)
                 || (state == "running" && !bar.smoke_named(self.hwnd, "agenthub-taskbar.bmp")) {
                 return smoke_failure();
@@ -283,8 +292,24 @@ impl App {
         self.snapshot["demo"] = json!(false);
         self.snapshot["desktop"] = Value::Null;
         self.snapshot["sessions"] = json!([{"agent":"Codex","id":"read","status":"done"}]);
+        self.snapshot["providers"] = json!([{"agent":"Codex","quota":81,"weekly":7}]);
+        let measured = self.layout(144);
+        if !measured.smoke_idle_ring(Some(7))
+            || !measured.smoke_named(self.hwnd, "agenthub-island-quota.bmp")
+        {
+            return smoke_failure();
+        }
+        self.snapshot["providers"] = json!([]);
+        let unknown = self.layout(144);
+        if !unknown.smoke_idle_ring(None)
+            || !unknown.smoke_named(self.hwnd, "agenthub-island-unknown.bmp")
+        {
+            return smoke_failure();
+        }
+        self.snapshot["sessions"] = json!([]);
         let empty = self.layout(96);
-        if empty.hits.iter().any(|(_, c)| matches!(c, Cmd::Meter(_)))
+        if !empty.smoke_idle_ring(None)
+            || empty.hits.iter().any(|(_, c)| matches!(c, Cmd::Meter(_)))
             || !empty.hits.iter().any(|(_, c)| matches!(c, Cmd::AllAgents))
             || !empty.smoke_named(self.hwnd, "agenthub-island-empty.bmp")
         {

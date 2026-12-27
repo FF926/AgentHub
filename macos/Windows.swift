@@ -206,6 +206,8 @@ struct PanelReveal: Shape {
     var meniscusBow: CGFloat = 0
     // Compact bar bounds in the expanded view's coordinates, including ears.
     var notch: CGRect? = nil
+    var strip: CGRect? = nil
+    var edgeForm: ShellForm? = nil
 
     var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
         get { AnimatablePair(progress, AnimatablePair(crossProgress, meniscusBow)) }
@@ -227,6 +229,16 @@ struct PanelReveal: Shape {
             return CGRect(x: rect.minX + dx, y: rect.minY,
                           width: start.width * (1 - cross) + end.width * cross,
                           height: start.height * (1 - amount) + end.height * amount)
+        }
+        if let strip, let edgeForm {
+            let start = strip.offsetBy(dx: rect.minX, dy: rect.minY)
+            let x = edgeForm.isVertical ? amount : cross
+            let y = edgeForm.isVertical ? cross : amount
+            let frame = CGRect(x: start.minX + (rect.minX - start.minX) * x,
+                               y: start.minY + (rect.minY - start.minY) * y,
+                               width: start.width + (rect.width - start.width) * x,
+                               height: start.height + (rect.height - start.height) * y)
+            return edgeForm.bodyRect(in: frame)
         }
         var area = rect
         if placement.vertical {
@@ -260,14 +272,13 @@ struct PanelReveal: Shape {
         if let notch {
             return TopBand.contour(height: notch.height, expansion: min(1, max(0, crossProgress)), bow: meniscusBow)
         }
-        let form: ShellForm
-        switch placement {
-        case .left: form = .left
-        case .right: form = .right
-        case .bottom: form = .bottom
-        case .top: form = .topFloat
-        case .floating: form = .freeFloat
+        if let edgeForm {
+            var shape = edgeForm.stripShell
+            shape.cornerR += (24 - edgeForm.stripCorner) * min(1, max(0, crossProgress))
+            shape.meniscusBow = meniscusBow
+            return shape
         }
+        let form = ShellForm.from(placement: placement, hasNotch: false)
         let r: CGFloat = min(24, min(rect.width, rect.height) * 0.5)
         return FluidShellShape(form: form, earR: 0, cornerR: r, meniscusBow: meniscusBow)
     }
@@ -275,9 +286,6 @@ struct PanelReveal: Shape {
     func path(in rect: CGRect) -> Path {
         let area = visible(in: rect)
         guard !area.isEmpty else { return Path() }
-        if notch == nil && progress >= 1 && crossProgress >= 1 && abs(meniscusBow) < 0.01 {
-            return FluidShellShape(form: shell(in: rect).form, earR: 0, cornerR: 24, meniscusBow: 0).path(in: rect)
-        }
         return shell(in: area).path(in: area)
     }
 }
@@ -390,11 +398,15 @@ private struct MovingPanelEdge: View {
 /// + velocity-gated meniscus bow + 3-layer silk rim + reverse siphon fade (zero text scaling).
 struct PanelPresentation: ViewModifier {
     @AppStorage("contrastBorder") private var contrastBorder = false
+    @AppStorage("stripAlpha") private var stripAlpha = 1.0
+    @Environment(\.materialAlpha) private var cardAlpha
     let travel: PanelTravel
     let placement: Placement
     let size: CGSize
     let glide: PanelGlide?
     let notch: CGRect?
+    let strip: CGRect?
+    let edgeForm: ShellForm?
     let theme: HubTheme
     @ObservedObject var rimController: RimFlowController
 
@@ -417,7 +429,8 @@ struct PanelPresentation: ViewModifier {
             let shift = 10 * (1 - travel.position(at: now, layer: .content))
             let siphonOpacity = min(1, Double(progress) * (travel.expanded ? 2.1 : 1.2))
             let clip = PanelReveal(placement: placement, progress: progress,
-                                   crossProgress: crossProgress, meniscusBow: bow, notch: notch)
+                                   crossProgress: crossProgress, meniscusBow: bow,
+                                   notch: notch, strip: strip, edgeForm: edgeForm)
             let liveArea = clip.visible(in: CGRect(origin: .zero, size: card.size))
             let shell = clip.shell(in: liveArea)
             content
@@ -426,18 +439,16 @@ struct PanelPresentation: ViewModifier {
                         y: placement.vertical ? 0 : (placement == .bottom || notch != nil ? shift : -shift))
                 .padding(.top, notch?.height ?? 0)
                 .padding(.horizontal, notch.map { TopBand.shoulder($0.height) } ?? 0)
+                .padding(edgeForm?.shoulderAxis ?? .horizontal, edgeForm?.shoulder ?? 0)
                 .frame(width: card.width, height: card.height)
                 .background {
-                    // Only the controls fade. Keep the camera housing and
-                    // the content on a single continuous material and path.
-                    HubSurface(theme: theme).opacity(notch == nil ? siphonOpacity : 1)
-                    if let notch {
-                        // Even with translucent panels the physical camera has
-                        // to blend into a solid black menu-bar extension.
-                        VStack(spacing: 0) {
-                            Color.black.frame(height: notch.height)
-                            Spacer(minLength: 0)
-                        }
+                    // The camera and the entire panel share one opaque black
+                    // fill. Other placements blend the two user opacities.
+                    if notch != nil {
+                        Color.black
+                    } else {
+                        HubSurface(theme: theme)
+                            .environment(\.materialAlpha, stripAlpha + (cardAlpha - stripAlpha) * Double(progress))
                     }
                 }
                 .overlay {
@@ -449,7 +460,8 @@ struct PanelPresentation: ViewModifier {
                 .clipShape(clip)
                 .overlay {
                     if contrastBorder {
-                        clip.stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false)
+                        ExposedRim(shell: shell, drawRect: liveArea)
+                            .stroke(Color.white.opacity(0.24), lineWidth: 1).allowsHitTesting(false)
                     }
                     SilkRimView(controller: rimController, shell: shell, drawRect: liveArea, panelTime: now)
                 }
@@ -481,10 +493,11 @@ struct PanelPresentation: ViewModifier {
     }
 
     func present(_ target: HUDLayout, animated: Bool, at now: TimeInterval,
+                 onResize: (RimFlowMode) -> Void = { _ in },
                  onSettled: @escaping () -> Void) {
         defer { hadCard = revealed && target.card != nil }
         var next = target
-        if animated, revealed, hadCard, layout?.joinedNotch == target.joinedNotch,
+        if animated, revealed, hadCard, layout?.joinedNotch == target.joinedNotch, layout?.edgeForm == target.edgeForm,
            let old = layout?.card, let card = target.card {
             if old != card {
                 // Keep the currently visible part of a shrinking card on
@@ -493,6 +506,9 @@ struct PanelPresentation: ViewModifier {
                 cancelGlide()
                 if current != card {
                     glide = PanelGlide(from: current, target: card, start: now)
+                    if current.size != card.size && !moving {
+                        onResize(card.width * card.height >= current.width * current.height ? .expand : .collapse)
+                    }
                     completion = Task { @MainActor [weak self] in
                         do { try await Task.sleep(nanoseconds: UInt64(PanelGlide.duration * 1e9)) }
                         catch { return }
@@ -595,21 +611,15 @@ struct PanelPresentation: ViewModifier {
         return window
     }
 
-    private func settleForSettings() {
-        motion.settle(false)
-        hub.rimController.stop()
-        place()
-    }
-
     func windowDidDeminiaturize(_ notification: Notification) {
         // A minimized Settings window can be restored from the Dock after
         // opening a new conversation. Cancel pending hover work as well.
         hub.collapse()
-        settleForSettings()
     }
 
     private func showSettings() {
-        settleForSettings()
+        // The settings window is independent. Let the HUD finish its
+        // outgoing collapse, including its reverse filament pass.
         if preferences == nil {
             preferences = Self.settingsWindow(for: hub)
             preferences?.delegate = self
@@ -874,6 +884,7 @@ struct PanelPresentation: ViewModifier {
         let visible = screen.visibleFrame
         let vertical = hub.placement.vertical, top = hub.placement == .top
         let band = top && hub.option("notch") == 1 ? cameraBand(screen, hub.strip) : nil
+        let form = ShellForm.from(placement: hub.placement, hasNotch: hub.option("notch") == 1)
         // Pure Flat Zero Shadow across all 6 adaptive forms.
         if panel.hasShadow { panel.hasShadow = false }
         if hub.topBand != band { hub.topBand = band }
@@ -890,13 +901,13 @@ struct PanelPresentation: ViewModifier {
         // Hover and click use the same conversation surface and geometry.
         let card: CGSize? = hub.expanded ? size : nil
         let compact = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
-        let layout: HUDLayout
+        var layout: HUDLayout
         if let band {
             layout = band.layout(in: screen.frame, card: card, scale: backing)
         } else {
             let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
             let merged = hub.expanded
-            let bounds = merged ? size : compact
+            let bounds = merged ? form.outerSize(for: size) : compact
             let position: HUDLayout
             if vertical {
                 position = HUDLayout.vertical(in: visible, right: hub.placement == .right,
@@ -914,13 +925,17 @@ struct PanelPresentation: ViewModifier {
                     size: bounds, card: nil, scale: backing)
             }
             layout = merged ? position.expanding(from: compact, at: hub.placement, scale: backing) : position
+            layout.edgeForm = form
         }
         // Above the menu bar only for the attached strip. Floating windows
         // and side rails respect menu items and the Dock's visible work area.
         let level: NSWindow.Level = band == nil ? .floating :
             NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         if panel.level != level { panel.level = level }
-        motion.present(layout, animated: animated, at: ProcessInfo.processInfo.systemUptime) {
+        let now = ProcessInfo.processInfo.systemUptime
+        motion.present(layout, animated: animated, at: now, onResize: { mode in
+            self.hub.resizeRim(mode, at: now)
+        }) {
             [weak self] in self?.place()
         }
         panel.present(motion.layout?.frame ?? layout.frame, on: screen)

@@ -86,7 +86,7 @@ struct DisplayChoices: View {
 
     private func picker(_ title: String, _ key: String, _ labels: [String]) -> some View {
         SettingSegments(title: title, selection: field(key),
-                        options: labels.indices.map { ($0, labels[$0]) }, theme: hub.theme)
+                        options: labels.indices.map { ($0, labels[$0]) })
     }
 
     private func adjust(_ title: String, _ key: HUDAdjustment, _ unit: String) -> some View {
@@ -139,7 +139,7 @@ struct DisplayChoices: View {
         switch section {
         case 0:
             SettingSegments(title: "悬浮位置", selection: position,
-                            options: positions.indices.map { ($0, positions[$0].label) }, theme: hub.theme)
+                            options: positions.indices.map { ($0, positions[$0].label) })
                 .help("拖动悬浮条可自由定位，拖到屏幕边缘可自动吸附。")
                 .settingRow(height: 48)
             HStack {
@@ -249,7 +249,7 @@ struct NoticePreferences: View {
         }.disabled(hub.muted)
         SettingsGroup(hub.theme) {
             SettingSegments(title: "角标动效", selection: effect,
-                            options: [("off", "关闭"), ("bounce", "跳动"), ("breathe", "呼吸")], theme: hub.theme)
+                            options: [("off", "关闭"), ("bounce", "跳动"), ("breathe", "呼吸")])
                 .disabled(hub.muted).settingRow(first: true, height: 46)
             SettingSwitch(title: "灵动岛显示任务状态和进度", isOn: option("island", \.island)).settingRow()
             SettingSwitch(title: "显示角标数字", isOn: option("showCounts", \.showCounts)).settingRow()
@@ -304,7 +304,7 @@ struct NoticeView: View {
                             }.buttonStyle(Chip()).fixedSize()
                         }
                         Button("打开会话") { hub.openCompact(event) }
-                            .buttonStyle(Chip(fg: .white, bg: .actionBlue)).fixedSize()
+                            .modifier(HubPrimary()).fixedSize()
                     }
                 }
                 .padding(.leading, 16).padding(.trailing, 12)

@@ -32,6 +32,7 @@ enum FeedbackChecks {
     static func run() throws {
         try scrollChecks()
         try panelChecks()
+        try rimChecks()
         let motionError = HubClient.Failure(message: "消息动效时间或降级策略异常。")
         guard let jump = NoticePulse(seq: 1, effect: "bounce", policy: .normal, start: 1),
               let breathe = NoticePulse(seq: 2, effect: "breathe", policy: .normal, start: 1),
@@ -122,10 +123,10 @@ enum FeedbackChecks {
 
         let sp = splitQuadMid(CGPoint(x: 24, y: 200), CGPoint(x: 120, y: 208), CGPoint(x: 216, y: 200))
         guard abs(sp.mid.x - 120) < 0.001, abs(sp.mid.y - 204) < 0.001,
-              rimEnvelope(p: 0.45, state: .thinking, mode: .expand) > 1.0,
-              abs(rimEnvelope(p: 0.83, state: .running, mode: .expand) - 0.65) < 0.0001,
-              rimEnvelope(p: 0.94, state: .thinking, mode: .expand) == 0,
-              rimEnvelope(p: 0.50, state: .idle, mode: .expand) == 0 else { throw motionSpecError }
+              rimEnvelope(p: 0.45, mode: .expand) > 1.0,
+              abs(rimEnvelope(p: 0.83, mode: .expand) - 0.65) < 0.0001,
+              rimEnvelope(p: 0.94, mode: .expand) == 0,
+              rimEnvelope(p: 0.50, mode: .idle) == 0 else { throw motionSpecError }
 
         let flow = RimFlowController()
         flow.setState(.question, pulseFlow: false, animated: false)
@@ -173,6 +174,134 @@ enum FeedbackChecks {
         print("AgentHub macOS pulse timing, liquid spring, de Casteljau rim, 350ms debouncer and 6-form clips passed")
     }
 
+    private static func rimChecks() throws {
+        let fail = HubClient.Failure(message: "空闲、专注或快速反向时伸缩流光异常。")
+        let flow = RimFlowController()
+        flow.setState(.idle, pulseFlow: true, animated: true)
+        guard !flow.active else { throw fail }
+        for state in AgentVisualState.allCases {
+            flow.setState(state, pulseFlow: false, animated: false)
+            for mode in [RimFlowMode.expand, .collapse] {
+                flow.trigger(mode, startProgress: 0.5, fixedFrame: true)
+                guard let sample = flow.sample(at: 0), sample.mode == mode,
+                      sample.alpha > 1, flow.state == state else { throw fail }
+                flow.stop()
+            }
+        }
+        flow.trigger(.expand, speed: 1, now: 10)
+        guard let before = flow.sample(at: 10.3) else { throw fail }
+        flow.trigger(.collapse, speed: 1, now: 10.3)
+        guard let after = flow.sample(at: 10.3),
+              abs(before.progress + after.progress - 1) < 0.00001 else { throw fail }
+        for tick in 1...24 {
+            let now = 10.3 + Double(tick) * 0.027
+            let mode: RimFlowMode = tick.isMultiple(of: 2) ? .collapse : .expand
+            flow.trigger(mode, speed: 1, now: now)
+            guard flow.sample(at: now)?.mode == mode else { throw fail }
+        }
+        flow.stop()
+        for muted in [false, true] {
+            let hub = HubState(muted: muted)
+            let rim = hub.rimController
+            hub.rimMotionAllowed = true
+            hub.open(.list)
+            hub.receive(.empty, alert: false)
+            guard rim.mode == .expand, rim.state == .idle else { throw fail }
+            hub.collapse()
+            hub.receive(.empty, alert: false)
+            guard rim.mode == .collapse, rim.state == .idle else { throw fail }
+            hub.open(.usage)
+            guard rim.mode == .expand, rim.state == .done else { throw fail }
+            hub.panelAsleep = true
+            hub.collapse()
+            guard !rim.active else { throw fail }
+            hub.panelAsleep = false
+            hub.rimMotionAllowed = false
+            hub.open(.list)
+            guard !rim.active else { throw fail }
+        }
+        for placement in Placement.allCases {
+            try rimContour(placement, form: ShellForm.from(placement: placement, hasNotch: false))
+        }
+        try rimContour(.top, form: .notch)
+        print("AgentHub macOS checked all rim states, reversals and six exposed contours")
+    }
+
+    private static func rimContour(_ placement: Placement, form: ShellForm) throws {
+        let fail = HubClient.Failure(message: "流光未对齐停靠弧线或穿过贴屏边缘 \(form)。")
+        let bounds = CGRect(x: 0, y: 0, width: 280, height: 224)
+        let compact = form.isVertical ? CGSize(width: 52, height: 192) : CGSize(width: 210, height: 52)
+        var layout = HUDLayout(bar: bounds, card: nil).expanding(from: compact, at: placement, scale: 2)
+        layout.edgeForm = form
+        guard let strip = layout.stripOrigin else { throw fail }
+        for p: CGFloat in [0, 0.2, 0.5, 1] {
+            let clip = PanelReveal(placement: placement, progress: p, crossProgress: p, strip: strip, edgeForm: form)
+            let body = clip.visible(in: bounds)
+            if p == 0 && body != form.bodyRect(in: strip) { throw fail }
+            if p == 1 && body != form.bodyRect(in: bounds) { throw fail }
+            let shell = clip.shell(in: body)
+            let (stroke, rect) = shell.rimGeometry(in: body, inset: 0.6)
+            let (a, b) = stroke.rimHalfPaths(in: rect)
+            guard !a.isEmpty, !b.isEmpty, a.currentPoint == b.currentPoint else { throw fail }
+            guard form.hasEars else { continue }
+            let outer = clip.path(in: bounds).boundingRect
+            let x = form == .right ? bounds.maxX : bounds.minX
+            let y = form == .bottom ? bounds.maxY : bounds.minY
+            let first = form.isVertical ? CGPoint(x: x, y: outer.minY) : CGPoint(x: outer.minX, y: y)
+            let last = form.isVertical ? CGPoint(x: x, y: outer.maxY) : CGPoint(x: outer.maxX, y: y)
+            for (line, contact) in [(a, first), (b, last)] {
+                var start: CGPoint?
+                line.forEach { if case .move(let point) = $0 { start = point } }
+                guard let start, abs(start.x - contact.x) < 0.001, abs(start.y - contact.y) < 0.001 else { throw fail }
+                let edge = line.cgPath.copy(strokingWithWidth: 2, lineCap: .round, lineJoin: .round, miterLimit: 2)
+                let middle = CGPoint(x: (first.x + last.x) / 2, y: (first.y + last.y) / 2)
+                guard !edge.contains(middle) else { throw fail }
+            }
+        }
+        if useSnapshot, let preview = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] {
+            try rimSnapshot(form: form, bounds: bounds, preview: preview)
+        }
+    }
+
+    private static func rimSnapshot(form: ShellForm, bounds: CGRect, preview: String) throws {
+        let shell = form.stripShell
+        let body = form.bodyRect(in: bounds)
+        let flow = RimFlowController()
+        flow.setState(.question, pulseFlow: false, animated: false)
+        for mode in [RimFlowMode.expand, .collapse] {
+            let name = "agenthub-mac-rim-\(form)-\(mode).png"
+            let fail = HubClient.Failure(message: "流光端点像素异常 " + name)
+            flow.trigger(mode, startProgress: mode == .expand ? 0.15 : 0.82, fixedFrame: true)
+            let view = shell.path(in: body).fill(HubTheme.oled.backdrop)
+                .frame(width: bounds.width, height: bounds.height)
+                .overlay(SilkRimView(controller: flow, shell: shell, drawRect: body, panelTime: 0))
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            guard let image = renderer.cgImage else { throw fail }
+            let pixels = NSBitmapImageRep(cgImage: image)
+            guard let png = pixels.representation(using: .png, properties: [:]) else { throw fail }
+            let file = URL(fileURLWithPath: preview).deletingLastPathComponent().appendingPathComponent(name)
+            try png.write(to: file, options: .atomic)
+            // Both arcs must light up, while the span between them stays black.
+            // Floating forms instead start together at the top centre.
+            let span = form.isVertical ? image.height : image.width
+            let depth = form.isVertical ? image.width : image.height
+            var first = 0, last = 0
+            for i in 0..<span {
+                for j in 0..<44 {
+                    let d = form == .bottom || form == .right ? depth - j - 1 : j
+                    let x = form.isVertical ? d : i, y = form.isVertical ? i : d
+                    guard let pixel = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          pixel.alphaComponent > 0.25, pixel.greenComponent > 0.35 else { continue }
+                    if form.hasEars && i >= 48 && i < span - 48 { throw fail }
+                    if i < span / 2 { first += 1 } else { last += 1 }
+                }
+            }
+            guard min(first, last) > 6 else { throw fail }
+            flow.stop()
+        }
+    }
+
     private static func panelChecks() throws {
         let fail = HubClient.Failure(message: "弹窗反向、取消或收起时页面保持异常。")
         let open = PanelTravel(from: 0, expanded: true, start: 0)
@@ -216,8 +345,10 @@ enum FeedbackChecks {
         let short = CGRect(x: 90, y: 406, width: 480, height: 330)
         let chat = HUDLayout(bar: bar, card: tall)
         let list = HUDLayout(bar: bar, card: short)
-        panel.present(chat, animated: true, at: 0) {}
-        panel.present(list, animated: true, at: 0) {}
+        var passes: [RimFlowMode] = []
+        let record: (RimFlowMode) -> Void = { passes.append($0) }
+        panel.present(chat, animated: true, at: 0, onResize: record) {}
+        panel.present(list, animated: true, at: 0, onResize: record) {}
         guard let fold = panel.glide, let layout = panel.layout,
               layout.bar == bar, layout.frame.contains(tall),
               fold.rect(at: 0) == tall, fold.rect(at: PanelGlide.duration) == short
@@ -225,12 +356,12 @@ enum FeedbackChecks {
         let sample = fold.rect(at: 0.040)
         guard abs(sample.maxY - tall.maxY) < 0.0001, sample.height > short.height,
               sample.height < tall.height else { throw fail }
-        panel.present(list, animated: true, at: 0.030) {}
+        panel.present(list, animated: true, at: 0.030, onResize: record) {}
         guard panel.glide?.start == 0 else { throw fail }
-        panel.present(chat, animated: true, at: 0.040) {}
+        panel.present(chat, animated: true, at: 0.040, onResize: record) {}
         guard panel.glide?.from == sample else { throw fail }
-        panel.present(list, animated: false, at: 0.050) {}
-        guard panel.glide == nil, panel.layout == list else { throw fail }
+        panel.present(list, animated: false, at: 0.050, onResize: record) {}
+        guard panel.glide == nil, panel.layout == list, passes == [.collapse, .expand] else { throw fail }
         panel.update(expanded: false, animated: true, page: .start) {}
         panel.update(expanded: false, animated: true, page: .list) {}
         guard panel.holdingFrame, panel.closingPage == .start else { throw fail }

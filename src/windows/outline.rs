@@ -557,8 +557,8 @@ impl RimPath {
     }
 }
 
-/// Build symmetric de Casteljau half-paths (`rimA`, `rimB`) for all 6 forms,
-/// matching `buildShellGeometry` in `agenthub_motion_system.html` at 0.00px contour error.
+/// Docked paths begin at the two ear tips. The shared edge against the
+/// monitor never carries light. Floating forms keep their full contour.
 pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
     let x0 = shell.x0;
     let y0 = shell.y0;
@@ -576,8 +576,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             let bx1 = x1 - rr;
             let sp = split_quad_mid((bx0, y1), (cx, y1 + bow), (bx1, y1));
 
-            let mut a = RimPath::start((cx, y0));
-            a.push_line((x0 - e, y0));
+            let mut a = RimPath::start((x0 - e, y0));
             if e > 0.0 {
                 a.push_cubic((x0 - e, y0), (x0 - e * 0.38, y0), (x0, y0 + e * 0.38), (x0, y0 + e), 14);
             }
@@ -587,8 +586,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             }
             a.push_quad((bx0, y1), sp.m0, sp.mid, 14);
 
-            let mut b = RimPath::start((cx, y0));
-            b.push_line((x1 + e, y0));
+            let mut b = RimPath::start((x1 + e, y0));
             if e > 0.0 {
                 b.push_cubic((x1 + e, y0), (x1 + e * 0.38, y0), (x1, y0 + e * 0.38), (x1, y0 + e), 14);
             }
@@ -604,8 +602,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             let tx1 = x1 - rr;
             let sp = split_quad_mid((tx0, y0), (cx, y0 - bow), (tx1, y0));
 
-            let mut a = RimPath::start((cx, y1));
-            a.push_line((x0 - e, y1));
+            let mut a = RimPath::start((x0 - e, y1));
             if e > 0.0 {
                 a.push_cubic((x0 - e, y1), (x0 - e * 0.38, y1), (x0, y1 - e * 0.38), (x0, y1 - e), 14);
             }
@@ -615,8 +612,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             }
             a.push_quad((tx0, y0), sp.m0, sp.mid, 14);
 
-            let mut b = RimPath::start((cx, y1));
-            b.push_line((x1 + e, y1));
+            let mut b = RimPath::start((x1 + e, y1));
             if e > 0.0 {
                 b.push_cubic((x1 + e, y1), (x1 + e * 0.38, y1), (x1, y1 - e * 0.38), (x1, y1 - e), 14);
             }
@@ -632,8 +628,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             let ry1 = y1 - rr;
             let sp = split_quad_mid((x1, ry0), (x1 + bow, cy), (x1, ry1));
 
-            let mut a = RimPath::start((x0, cy));
-            a.push_line((x0, y0 - e));
+            let mut a = RimPath::start((x0, y0 - e));
             if e > 0.0 {
                 a.push_cubic((x0, y0 - e), (x0, y0 - e * 0.38), (x0 + e * 0.38, y0), (x0 + e, y0), 14);
             }
@@ -643,8 +638,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             }
             a.push_quad((x1, ry0), sp.m0, sp.mid, 14);
 
-            let mut b = RimPath::start((x0, cy));
-            b.push_line((x0, y1 + e));
+            let mut b = RimPath::start((x0, y1 + e));
             if e > 0.0 {
                 b.push_cubic((x0, y1 + e), (x0, y1 + e * 0.38), (x0 + e * 0.38, y1), (x0 + e, y1), 14);
             }
@@ -660,8 +654,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             let ly1 = y1 - rr;
             let sp = split_quad_mid((x0, ly0), (x0 - bow, cy), (x0, ly1));
 
-            let mut a = RimPath::start((x1, cy));
-            a.push_line((x1, y0 - e));
+            let mut a = RimPath::start((x1, y0 - e));
             if e > 0.0 {
                 a.push_cubic((x1, y0 - e), (x1, y0 - e * 0.38), (x1 - e * 0.38, y0), (x1 - e, y0), 14);
             }
@@ -671,8 +664,7 @@ pub fn rim_half_paths(shell: &ShellBox) -> (RimPath, RimPath) {
             }
             a.push_quad((x0, ly0), sp.m0, sp.mid, 14);
 
-            let mut b = RimPath::start((x1, cy));
-            b.push_line((x1, y1 + e));
+            let mut b = RimPath::start((x1, y1 + e));
             if e > 0.0 {
                 b.push_cubic((x1, y1 + e), (x1, y1 + e * 0.38), (x1 - e * 0.38, y1), (x1 - e, y1), 14);
             }

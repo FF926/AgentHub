@@ -591,25 +591,26 @@ struct StripMetrics {
     static let horizontalSize = CGSize(width: 468, height: 62)
     static let verticalSize = CGSize(width: 64, height: 368)
     let sessions: [Session]
-    let notchSessions: [Session]
     let agents: [AgentInfo]
-    // A completed conversation stays in the list. Do not bring it back as a
-    // provider icon when the last active slot disappears.
-    var notchAgents: [AgentInfo] { sessions.isEmpty ? agents : [] }
+    let quotaOnly: Bool
     let activity: IslandActivity?
     let showUsage: Bool
     var notchWidths: [CGFloat] {
-        if !notchSessions.isEmpty { return Array(repeating: 34, count: notchSessions.count) }
-        return notchAgents.map { showUsage ? $0.stripWidth : 30 }
+        if !sessions.isEmpty { return Array(repeating: 34, count: sessions.count) }
+        return agents.map { showUsage ? $0.stripWidth : 30 }
     }
 
-    init(_ snapshot: Snapshot) {
-        // Each visible slot owns a request key. Two conversations in the
-        // same client stay independently reachable, including on the notch.
-        let rows = snapshot.options.island ? snapshot.sorted : []
-        sessions = Array(rows.prefix(6))
-        notchSessions = Array(rows.lazy.filter { !$0.showsCompletion }.prefix(6))
-        agents = snapshot.stripAgents
+    init(_ snapshot: Snapshot, unread: [RequestKey] = []) {
+        // Pick live turns before applying the six-slot limit. Read history
+        // stays in the list, but must not mask another account's quota.
+        let unseen = Set(unread)
+        let live = snapshot.sorted.lazy.filter { row in
+            row.pending || row.showsActivity || row.sendingDesktop || row.status == "error" ||
+            row.delivery == "unknown" || row.delivery == "rejected" || unseen.contains(row.key)
+        }
+        quotaOnly = live.isEmpty
+        sessions = snapshot.options.island ? Array(live.prefix(6)) : []
+        agents = quotaOnly ? snapshot.idleMeters : snapshot.stripAgents
         activity = snapshot.options.island ? IslandActivity(snapshot) : nil
         showUsage = snapshot.options.showUsage
     }
@@ -727,6 +728,20 @@ struct Snapshot: Decodable {
             demo || online(item.agent) ||
             sessions.contains { $0.agent == item.agent && visibleSession($0) }
         }
+    }
+    // A valid reading is useful even before a conversation has been opened.
+    // It never makes an offline session visible or enables a reply.
+    var idleMeters: [AgentInfo] {
+        var seen = Set<String>()
+        let candidates = (agents + (providers ?? [])).filter { seen.insert($0.agent).inserted }
+        let readings = candidates.filter { $0.leading != nil }
+        if !readings.isEmpty { return Array(readings.prefix(6)) }
+        let visible = stripAgents
+        if !visible.isEmpty { return visible }
+        return Array(candidates.filter { $0.available == true || $0.detected == true }.prefix(6))
+    }
+    func hasMeter(_ name: String) -> Bool {
+        stripAgents.contains { $0.agent == name } || idleMeters.contains { $0.agent == name }
     }
     var stripAgents: [AgentInfo] {
         let items = visibleAgents

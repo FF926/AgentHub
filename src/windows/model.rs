@@ -1152,6 +1152,51 @@ fn direct_open_requires_exactly_one_visible_session_for_the_agent() {
     assert_eq!(single_session(&v, "Codex"), None);
 }
 
+/// None means the task strip still has work or unread messages to show.
+/// An empty list means no local account is known, so draw one unfilled dial.
+pub fn idle_meters(snapshot: &Value, alerts: &Alerts, now: u64) -> Option<Vec<&'static str>> {
+    if sessions(snapshot).iter().any(|row| {
+        visible_session(snapshot, row) && row["maintenance"] != true
+            && (alerts.needs_attention(row) || matches!(s(row, "status"), "running" | "error")
+                || row["delivery"] == "pending" || live_activity(row).is_some())
+    }) {
+        return None;
+    }
+    let clients = account_agents(snapshot);
+    let mut measured = Vec::new();
+    let mut unknown = Vec::new();
+    for name in AGENTS {
+        let v = provider(snapshot, name);
+        if reading(v, false, now).is_some() || reading(v, true, now).is_some() {
+            measured.push(name);
+        } else if clients.contains(&name) || v["detected"] == true || v["canStart"] == true {
+            unknown.push(name);
+        }
+    }
+    Some(if measured.is_empty() { unknown } else { measured })
+}
+
+#[test]
+fn idle_meters_ignore_read_history_but_never_hide_live_or_unread_work() {
+    let mut alerts = Alerts::default();
+    let mut v = json!({"sessions": []});
+    assert_eq!(idle_meters(&v, &alerts, 10), Some(vec![]));
+    v["sessions"] = json!([{"agent":"Codex", "id":"chat", "status":"done"}]);
+    assert_eq!(idle_meters(&v, &alerts, 10), Some(vec!["Codex"]));
+    v["providers"] = json!([{"agent":"Claude Code","quota":0}, {"agent":"ZCode","weekly":7},
+        {"agent":"Codex","quota":95,"expiresAt":8}]);
+    assert_eq!(idle_meters(&v, &alerts, 10), Some(vec!["Claude Code", "ZCode"]));
+    alerts.unread.insert("chat".into(), (1, String::new()));
+    assert_eq!(idle_meters(&v, &alerts, 10), None);
+    alerts.unread.clear();
+    for status in ["approval", "question", "running", "error"] {
+        v["sessions"][0]["status"] = json!(status);
+        assert_eq!(idle_meters(&v, &alerts, 10), None);
+    }
+    v["sessions"][0]["status"] = json!("idle");
+    assert!(idle_meters(&v, &alerts, 10).is_some());
+}
+
 pub fn strip_agents(snapshot: &Value, alerts: &Alerts) -> Vec<&'static str> {
     let mut result = account_agents(snapshot);
     if snapshot["demo"] != true {

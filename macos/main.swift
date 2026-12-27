@@ -857,6 +857,81 @@ private func signalChange() { changes.add(data: 1) }
         }
     }
 
+    private func transcript(in view: NSView) -> NSTextView? {
+        if let text = view as? NSTextView, text.delegate is ConversationText.Coordinator { return text }
+        for child in view.subviews {
+            if let document = transcript(in: child) { return document }
+        }
+        return nil
+    }
+
+    private func checkChatHover(_ document: NSTextView, in host: NSView) throws {
+        let fail = HubClient.Failure(message: "消息悬停时间或工作用时异常。")
+        let content = document.string as NSString
+        let answer = content.range(of: "水面共新增")
+        guard answer.location != NSNotFound, let window = document.window,
+              let renderer = document.delegate as? ConversationText.Coordinator,
+              let manager = document.layoutManager, let box = document.textContainer else { throw fail }
+        manager.ensureLayout(for: box)
+        let glyph = manager.glyphIndexForCharacter(at: answer.location)
+        let rect = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: box)
+        let point = NSPoint(x: document.textContainerOrigin.x + rect.midX, y: document.textContainerOrigin.y + rect.midY)
+        func event(at location: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: .mouseMoved, location: document.convert(location, to: nil),
+                               modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                               eventNumber: 0, clickCount: 0, pressure: 0)
+        }
+        guard let move = event(at: point), let idle = event(at: NSPoint(x: 1, y: 1)) else { throw fail }
+        document.mouseMoved(with: move)
+        defer { document.mouseMoved(with: idle) }
+        let menu = renderer.textView(document, menu: NSMenu(), for: move, at: answer.location)
+        let prompt = renderer.textView(document, menu: NSMenu(), for: move, at: 0)
+        guard menu?.items.first?.title.hasPrefix("发送时间 ") == true,
+              prompt?.items.first?.title.hasPrefix("发送时间 ") == true,
+              menu?.items.first?.title != prompt?.items.first?.title,
+              !document.string.contains("发送时间"), document.string.contains("用时 1分钟 29秒") else { throw fail }
+        try ScreenChecks.snapshotView(host, name: "33-chat-hover")
+    }
+
+    private func checkActivityScroll(_ document: NSTextView, row: Session) throws {
+        let fail = HubClient.Failure(message: "会话进度未随最新一轮滚动或重复进入正文。")
+        guard let scroll = document.enclosingScrollView, let manager = document.layoutManager,
+              let box = document.textContainer, let rows = row.history, let search = row.liveActivity,
+              let renderer = document.delegate as? ConversationText.Coordinator else { throw fail }
+        func lines() -> [ConversationActivity] { document.subviews.compactMap { $0 as? ConversationActivity } }
+        func settle() { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        settle()
+        guard let line = lines().first, lines().count == 1, line.title == search, !document.string.contains(search),
+              line.frame.minY > document.textContainerOrigin.y + manager.usedRect(for: box).maxY,
+              line.frame.maxY <= document.bounds.maxY else { throw fail }
+        document.setSelectedRange(NSRange(location: 0, length: 2))
+        renderer.display(scroll, agent: row.agent, rows: rows, jump: hub.replyScroll, activity: "正在思考")
+        guard line.title == "正在思考", lines().count == 1, document.selectedRange() == NSRange(location: 0, length: 2),
+              renderer.originalMessage(at: rows.count) == nil else { throw fail }
+
+        // The same view follows a receipt and its latest event, then stays put
+        // when the reader scrolls up. Source mode and completion remove it.
+        let long = Array(repeating: rows, count: 14).flatMap { $0 }
+        renderer.display(scroll, agent: row.agent, rows: long, jump: 41, activity: "正在思考")
+        renderer.display(scroll, agent: row.agent, rows: long, jump: 41, activity: search)
+        settle()
+        let clip = scroll.contentView
+        guard clip.bounds.minY > 0, clip.bounds.intersects(line.frame), line.title == search else { throw fail }
+        clip.scroll(to: .zero)
+        scroll.reflectScrolledClipView(clip)
+        renderer.display(scroll, agent: row.agent, rows: long, jump: 41, activity: "正在查阅文件")
+        settle()
+        guard clip.bounds.minY < 1, !clip.bounds.intersects(line.frame), line.title == "正在查阅文件" else { throw fail }
+        renderer.display(scroll, agent: row.agent, rows: rows, jump: 42, activity: search, source: true)
+        guard lines().isEmpty, !document.string.contains(search) else { throw fail }
+        renderer.display(scroll, agent: row.agent, rows: rows, jump: 42, activity: rows.last?.text)
+        guard lines().isEmpty else { throw fail }
+        renderer.display(scroll, agent: row.agent, rows: rows, jump: 42, activity: search)
+        renderer.display(scroll, agent: row.agent, rows: rows, jump: 42, duration: "12秒")
+        guard lines().isEmpty, document.string.contains("用时 12秒") else { throw fail }
+        print("AgentHub macOS live activity, transcript scrolling and message metadata passed")
+    }
+
     /// Verify Pure Black OLED single theme, zero window shadow, active thread and draft continuity.
     private func checkThemes(_ key: RequestKey, in panel: FloatingPanel) throws {
         try ThemePictures.smokeCheck()
@@ -905,7 +980,7 @@ private func signalChange() { changes.add(data: 1) }
             ["start": webLabel.location, "len": webLabel.length, "kind": "web", "target": ChatLinkChecks.web]
         ]
         let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells], "links": links]
-        let prompt: [String: Any] = ["role": "user", "at": 0, "text": "对比两期影像，哪些区域变化最大？"]
+        let prompt: [String: Any] = ["role": "user", "at": Date().timeIntervalSince1970 - 89, "text": "对比两期影像，哪些区域变化最大？"]
         let step: [String: Any] = ["role": "assistant", "at": 0, "text": "我先对齐两期影像，再按区域统计新增水面。"]
         let history: [String: Any] = ["role": "assistant", "at": Date().timeIntervalSince1970, "text": source, "md": md,
                                       "workSummary": "执行了 2 条命令，搜索了 3 次网页"]
@@ -932,15 +1007,9 @@ private func signalChange() { changes.add(data: 1) }
             try ScreenChecks.card(hub, in: panel, name: name, storage: storage)
             guard hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
             if name == "02-detail", FeedbackChecks.useSnapshot, let host = panel.contentView {
-                func transcript(in view: NSView) -> NSTextView? {
-                    if let text = view as? NSTextView, text.delegate is ConversationText.Coordinator { return text }
-                    for child in view.subviews {
-                        if let document = transcript(in: child) { return document }
-                    }
-                    return nil
-                }
-                guard let document = transcript(in: host),
-                      let renderer = document.delegate as? ConversationText.Coordinator,
+                guard let document = transcript(in: host) else { throw fail }
+                try checkChatHover(document, in: host)
+                guard let renderer = document.delegate as? ConversationText.Coordinator,
                       ChatLinkChecks.target(in: document, label: "湖区变化.md") == ChatLinkChecks.file,
                       ChatLinkChecks.target(in: document, label: "数据来源") == ChatLinkChecks.web,
                       document.string.contains("用时 1分钟 29秒"),
@@ -968,6 +1037,10 @@ private func signalChange() { changes.add(data: 1) }
         guard hub.foregroundVisualState == .running, hub.drafts[key]?.isEmpty != false,
               activeRow.turnDuration == nil, activeRow.liveActivity?.hasPrefix("正在搜索网页") == true else { throw fail }
         try ScreenChecks.card(hub, in: panel, name: "27-chat-active", storage: storage)
+        if FeedbackChecks.useSnapshot, let host = panel.contentView {
+            guard let document = transcript(in: host) else { throw fail }
+            try checkActivityScroll(document, row: activeRow)
+        }
         hub.receive(historySnapshot, alert: false)
         hub.drafts[key] = draft
         hub.chooseTheme(.nativeDark, persist: false)

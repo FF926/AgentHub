@@ -250,6 +250,7 @@ private actor GalleryThumbnails {
                     .font(.caption).foregroundColor(.green)
             } else {
                 Button(failed ? "重试" : (local == nil ? "获取" : "使用"), action: get)
+                    .buttonStyle(Chip(fg: .sky))
                     .help(failed ? "获取失败，点按重试" : (local == nil ? "下载并使用" : "使用本地宠物"))
             }
         }
@@ -285,18 +286,22 @@ private actor GalleryThumbnails {
         }.frame(width: 172, height: 185)
         Text(item.title).font(.title2.bold()).lineLimit(1)
         Text("来自 \(item.author)").font(.callout).foregroundColor(.secondary).lineLimit(1)
-        Picker("预览动作", selection: $row) {
-            ForEach(CompanionSheet.sheetNames.indices.filter { parts.has($0) }, id: \.self) { index in
-                Text(CompanionSheet.sheetNames[index]).tag(index)
+        let choices = CompanionSheet.sheetNames.indices.filter { parts.has($0) }
+            .map { ($0, CompanionSheet.sheetNames[$0]) }
+        ViewThatFits(in: .horizontal) {
+            HubSegments(title: "预览动作", selection: $row, options: choices, fitLabels: true)
+                .fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HubSegments(title: "预览动作", selection: $row, options: choices, fitLabels: true)
             }
-        }.pickerStyle(.segmented).controlSize(.small).labelsHidden().padding(.top, 16)
+        }.padding(.top, 16)
         Toggle("将「\(CompanionSheet.sheetNames[row])」设为空闲动作", isOn: $pin)
         if busy {
             ProgressView().controlSize(.small)
         } else {
             Button(failed ? "重试" : (local == nil ? "获取并使用" : "使用")) {
                 use(data, pin ? row : nil)
-            }.buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 6)
+            }.modifier(HubPrimary()).padding(.top, 6)
         }
     }
 
@@ -304,7 +309,7 @@ private actor GalleryThumbnails {
         VStack(spacing: 0) {
             HStack {
                 Button(action: back) { Label("浏览宠物", systemImage: "chevron.left") }
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                    .buttonStyle(Chip()).keyboardShortcut(.cancelAction)
                 Spacer()
             }.padding(14)
             Divider()
@@ -312,7 +317,7 @@ private actor GalleryThumbnails {
                 if let image, let frames { preview(image, frames) }
                 else if loadFailed {
                     Text("暂时无法预览此宠物").foregroundColor(.secondary)
-                    Button("重试") { loadFailed = false; attempt += 1 }
+                    Button("重试") { loadFailed = false; attempt += 1 }.buttonStyle(Chip(fg: .sky))
                 } else { ProgressView().controlSize(.small) }
             }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -380,7 +385,7 @@ private actor GalleryThumbnails {
                 HStack {
                     Text("浏览宠物").font(.headline)
                     Spacer()
-                    Button("完成") { dismiss() }
+                    Button("完成") { dismiss() }.modifier(HubPrimary())
                 }.padding(12)
                 Divider()
             }
@@ -393,14 +398,12 @@ private actor GalleryThumbnails {
                     }.buttonStyle(.plain).accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 8).frame(height: 27)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 8).frame(height: 28)
+            .background(Color.card, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.hairline))
             .padding(.horizontal, 12).padding(.top, 12)
-            Picker("分类", selection: $category) {
-                ForEach(PetCategory.allCases, id: \.self) { item in
-                    Text(item.title).tag(item)
-                }
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12).padding(.vertical, 8)
+            HubSegments(title: "分类", selection: $category, options: PetCategory.allCases.map { ($0, $0.title) })
+                .padding(.horizontal, 12).padding(.vertical, 8)
         }
     }
 
@@ -409,7 +412,7 @@ private actor GalleryThumbnails {
             VStack(spacing: 10) {
                 Image(systemName: "wifi.exclamationmark").font(.title)
                 Text("宠物库暂时无法连接").foregroundColor(.secondary)
-                Button("重试") { offline = false; retry += 1 }
+                Button("重试") { offline = false; retry += 1 }.buttonStyle(Chip(fg: .sky))
             }
         } else if list.isEmpty {
             ProgressView("正在加载宠物…").controlSize(.small)

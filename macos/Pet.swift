@@ -676,7 +676,7 @@ private struct LivePetPreview: View {
             HStack {
                 Text("实时预览").font(.title2.bold())
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { dismiss() }.buttonStyle(Chip()).keyboardShortcut(.cancelAction)
             }
             VStack(spacing: 6) {
                 if let row = CompanionSheet.selectedRow(mood) {
@@ -745,7 +745,7 @@ private struct CreatePet: View {
                     } else { Image(systemName: "photo").font(.title2).foregroundColor(.dim) }
                 }.frame(width: 86, height: 86).background(Color.card, in: RoundedRectangle(cornerRadius: 12))
                 VStack(alignment: .leading, spacing: 7) {
-                    Button(preview == nil ? "选择图集…" : "更换图集…") { choose() }
+                    Button(preview == nil ? "选择图集…" : "更换图集…") { choose() }.buttonStyle(Chip())
                     Text("支持 8×9 PNG、WebP 或含图集路径的 pet.json。").foregroundColor(.dim).font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -753,12 +753,12 @@ private struct CreatePet: View {
             if !issue.isEmpty { Text(issue).foregroundColor(.honey) }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }.buttonStyle(Chip()).keyboardShortcut(.cancelAction)
                 Button("创建并使用") {
                     guard let data else { return }
                     do { apply(try PetPacks.create(name: title.trimmingCharacters(in: .whitespacesAndNewlines), data: data)) }
                     catch { issue = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction)
+                }.modifier(HubPrimary()).keyboardShortcut(.defaultAction)
                     .disabled(data == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(22).frame(width: 420)
@@ -903,6 +903,7 @@ struct PetPreferences: View {
             }.frame(height: 108)
             HStack(spacing: 8) {
                 Button { modal = .create } label: { Label("创建宠物…", systemImage: "square.and.pencil") }
+                    .buttonStyle(Chip())
                 Spacer(minLength: 0)
                 Menu("导入与导出") {
                     Button("打包 Codex 角色…") { transfer(importing: false) }
@@ -911,8 +912,7 @@ struct PetPreferences: View {
                     Button("添加到 AgentPet") { export("agentpet") }
                     Button("添加到 Codex") { export("codex") }
                 }.fixedSize().disabled(exporting)
-                Button { update += 1 } label: { Image(systemName: "arrow.clockwise") }
-                    .help("重新扫描本机的 AgentPet、Codex 和 AgentHub 宠物")
+                Tool(system: "arrow.clockwise", text: "重新扫描本机的 AgentPet、Codex 和 AgentHub 宠物") { update += 1 }
             }
             if exporting { ProgressView().controlSize(.small) }
             if !notice.isEmpty { Text(notice).font(.callout).foregroundColor(.success) }
@@ -938,7 +938,7 @@ struct PetPreferences: View {
                     .font(.caption).foregroundColor(.dim)
                 Spacer()
                 Button("恢复此项") { CompanionSheet.bind(mood, to: nil); redraw() }
-                    .buttonStyle(.link).font(.caption)
+                    .buttonStyle(Chip(fg: .sky, quiet: true))
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 73), spacing: 9)], spacing: 9) {
                 ForEach(CompanionSheet.availableRows, id: \.self) { index in
@@ -955,32 +955,24 @@ struct PetPreferences: View {
     }
 
     @ViewBuilder private func options(_ pet: PetStatus) -> some View {
-        Picker("动效", selection: Binding(get: { pet.mode }, set: { value in
+        SettingSegments(title: "动效", selection: Binding(get: { pet.mode }, set: { value in
             _ = hub.perform("petSettings", ["mode": value])
-        })) {
-            Text("自动").tag("auto")
-            Text("低功耗").tag("eco")
-            Text("减少动态").tag("reduced")
-        }.pickerStyle(.segmented)
+        }), options: [("auto", "自动"), ("eco", "低功耗"), ("reduced", "减少动态")])
         if selection == nil {
             DisplayChoices(hub: hub, section: 2)
-            Picker("配色", selection: Binding(get: { pet.theme }, set: { value in
+            let colors = [("classic", "经典"), ("ocean", "海洋"), ("berry", "莓果")]
+            SettingSegments(title: "配色", selection: Binding(get: { pet.theme }, set: { value in
                 _ = hub.perform("petSettings", ["theme": value])
-            })) {
-                Text("经典").tag("classic")
-                Text("海洋").tag("ocean")
-                Text("莓果").tag("berry")
-                if pet.hasCustom { Text(pet.name).tag("custom") }
-            }.pickerStyle(.segmented)
+            }), options: pet.hasCustom ? colors + [("custom", pet.name)] : colors)
             HStack {
-                Button("导入配色…") { importSkin() }
+                Button("导入配色…") { importSkin() }.buttonStyle(Chip())
                 Spacer()
                 Button("恢复内置默认") {
                     if hub.perform("petSettings", ["reset": true]) {
                         for item in PetMood.allCases { CompanionSheet.bind(item, to: nil) }
                         redraw()
                     }
-                }
+                }.buttonStyle(Chip())
             }
         }
     }
@@ -1005,7 +997,7 @@ struct PetPreferences: View {
             MoodTag(mood: mood)
             MoodPicker(selection: $mood, moods: [.idle, .working, .waiting, .approval, .done, .failed], columns: 2)
             Button { modal = .preview } label: { Label("预览全部动作", systemImage: "play.circle") }
-                .buttonStyle(.link).font(.callout)
+                .buttonStyle(Chip(fg: .sky, quiet: true))
         }
         .padding(16).frame(maxWidth: .infinity)
         .background(hub.theme.cardSurface, in: RoundedRectangle(cornerRadius: 16))
@@ -1014,11 +1006,8 @@ struct PetPreferences: View {
 
     private func library(_ pet: PetStatus) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("桌宠设置", selection: $tab) {
-                Text("已安装").tag(0)
-                Text("社区图库").tag(1)
-                Text("动作与功耗").tag(2)
-            }.labelsHidden().pickerStyle(.segmented)
+            HubSegments(title: "桌宠设置", selection: $tab,
+                        options: [(0, "已安装"), (1, "社区图库"), (2, "动作与功耗")])
             switch tab {
             case 1:
                 SkinGallery(installed: choices, current: selection, embedded: true) { pack, pin in

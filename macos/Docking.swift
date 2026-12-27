@@ -30,7 +30,7 @@ struct TopBand: Equatable {
         // Split by occupied width, not by provider count. A provider with
         // no reading still needs only its icon even when numbers are on.
         // No activity title in the camera band. A session owns exactly
-        // one clickable ring. Keep a list shortcut for the empty state.
+        // one clickable ring. Reserve a neutral dial if there is no account.
         func fit(_ widths: [CGFloat]) -> (Int, CGFloat, CGFloat) {
             var a: CGFloat = widths.isEmpty ? 48 : 16
             var b = widths.reduce(CGFloat(16)) { $0 + 4 + $1 }
@@ -129,6 +129,13 @@ struct HUDLayout: Equatable {
         guard joinedNotch, let card else { return nil }
         return bar.offsetBy(dx: -card.minX, dy: -bar.minY)
     }
+    // A docked or floating HUD morphs the compact strip into a single
+    // panel, just as the camera housing does. Coordinates are SwiftUI-local.
+    var edgeForm: ShellForm? = nil
+    var stripOrigin: CGRect? {
+        guard edgeForm != nil, let card else { return nil }
+        return CGRect(x: bar.minX - card.minX, y: card.maxY - bar.maxY, width: bar.width, height: bar.height)
+    }
     // Reserve the old card extent during a resize. Hit testing continues to
     // use only the destination card and the fixed strip.
     var reservedCard: CGRect? = nil
@@ -148,13 +155,21 @@ struct HUDLayout: Equatable {
         if expanded, let card, let notchOrigin {
             return PanelReveal(placement: .top, progress: 1, notch: notchOrigin).path(in: local(card))
         }
+        if let form = edgeForm {
+            var shape = form.stripShell
+            if expanded, let card {
+                shape.cornerR = 24
+                return shape.path(in: form.bodyRect(in: local(card)))
+            }
+            return shape.path(in: form.bodyRect(in: local(bar)))
+        }
         var path = notched ? TopSilhouette().path(in: local(bar)) : Path(local(bar))
         if expanded, let card { path.addRect(local(card)) }
         return path
     }
 
     func contains(_ point: CGPoint, expanded: Bool = true) -> Bool {
-        if !notched { return bar.contains(point) || (expanded && card?.contains(point) == true) }
+        if !notched && edgeForm == nil { return bar.contains(point) || (expanded && card?.contains(point) == true) }
         return hitPath(expanded: expanded).contains(CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y))
     }
 
@@ -285,28 +300,19 @@ struct NotchStrip: View {
 
     var body: some View {
         let metrics = hub.strip
-        let agents = metrics.notchAgents
-        let sessions = metrics.notchSessions
+        let sessions = metrics.sessions
+        let agents = sessions.isEmpty ? metrics.agents : []
         let split = min(band.split, sessions.isEmpty ? agents.count : sessions.count)
         let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
         let sessionWidth = band.slots.first ?? 34
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
                 if sessions.isEmpty && agents.isEmpty {
-                    slot(width: 32) {
-                        Button { hub.openAllSessions() } label: {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 16, weight: .medium))
-                                .frame(width: 32, height: 32).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .overlay(DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) }))
-                        .accessibilityLabel("显示全部会话")
-                    }
+                    slot(width: 32) { EmptyMeter(hub: hub, compact: true) }
                 } else if sessions.isEmpty {
                     ForEach(Array(agents.prefix(split))) { item in
                         let width = widths[item.agent] ?? 30
-                        slot(width: width) { Quota(hub: hub, item: item, width: width) }
+                        slot(width: width) { Quota(hub: hub, item: item, width: width, quotaOnly: metrics.quotaOnly) }
                     }
                 } else {
                     ForEach(Array(sessions.prefix(split)), id: \.key) { row in
@@ -320,7 +326,7 @@ struct NotchStrip: View {
                 if sessions.isEmpty {
                     ForEach(Array(agents.dropFirst(split))) { item in
                         let width = widths[item.agent] ?? 30
-                        slot(width: width) { Quota(hub: hub, item: item, width: width) }
+                        slot(width: width) { Quota(hub: hub, item: item, width: width, quotaOnly: metrics.quotaOnly) }
                     }
                 } else {
                     ForEach(Array(sessions.dropFirst(split)), id: \.key) { row in

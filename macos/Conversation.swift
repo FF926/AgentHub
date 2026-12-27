@@ -112,6 +112,12 @@ private struct WorkHeading: Equatable {
         targets.first(where: { $0.0.contains(point) })?.1
     }
 
+    func messageTime(at character: Int) -> String? {
+        guard character >= 0, character < (textStorage?.length ?? 0),
+              let index = messages.lastIndex(where: { $0.0 <= character }) else { return nil }
+        return times[index]
+    }
+
     private func symbol(_ name: String, in rect: NSRect, tint: NSColor, size: CGFloat = 12) {
         let config = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
             .applying(.init(paletteColors: [tint]))
@@ -157,11 +163,13 @@ private struct WorkHeading: Equatable {
                 context.fillPath()
                 context.restoreGState()
             }
+            var portrait: NSRect?
             if headers.contains(i), let image = mine ? userImage : agentImage {
                 let size = ChatAvatar.side
                 let avatar = NSRect(x: mine ? frame.maxX + ChatAvatar.gap : origin.x - edge - ChatAvatar.gap - size,
                                     y: frame.minY + 5, width: size, height: size)
                 image.draw(in: avatar, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                portrait = avatar
             }
             if let heading = headings[i] {
                 if heading.interactive {
@@ -177,14 +185,18 @@ private struct WorkHeading: Equatable {
             if summaries.contains(i) {
                 symbol("terminal", in: NSRect(x: origin.x, y: rect.minY, width: 17, height: 17), tint: hintColor)
             }
-            // Keep the latest answer's actions discoverable. Older messages
-            // reuse the same reserved space on hover, without reflow.
-            let hovered = pointer.map { $0.y >= frame.minY && $0.y < frame.maxY + MessageSpacing.footer } ?? false
-            guard !steps.contains(i), hovered || (!mine && i == messages.count - 1) else { continue }
+            guard !steps.contains(i) else { continue }
             let buttonRect = NSRect(x: mine ? frame.maxX - 24 : origin.x - 3, y: frame.maxY - 2,
                                     width: 23, height: MessageSpacing.footer)
+            // Only the last answer's copy action persists. Empty space beside
+            // a short message must not reveal its timestamp.
+            let body = mine ? frame : rect.insetBy(dx: -3, dy: -MessageSpacing.padding)
+            let hovered = pointer.map {
+                body.contains($0) || portrait?.contains($0) == true || buttonRect.contains($0)
+            } ?? false
+            guard hovered || (!mine && i == messages.count - 1) else { continue }
             button(.copyMessage(i), icon: "doc.on.doc", in: buttonRect)
-            if let time = times[i] {
+            if hovered, let time = times[i] {
                 let stamp = time as NSString
                 let style: [NSAttributedString.Key: Any] = [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
@@ -233,6 +245,10 @@ private struct WorkHeading: Equatable {
         super.viewDidMoveToWindow()
         if window == nil {stop()}
     }
+    override func reflectScrolledClipView(_ clip: NSClipView) {
+        super.reflectScrolledClipView(clip)
+        (documentView as? MessageDocument)?.viewportMoved()
+    }
     override func scrollWheel(with event:NSEvent) {
         guard enabled,SessionWheel.advanced,!event.hasPreciseScrollingDeltas,
               event.momentumPhase.isEmpty, event.scrollingDeltaY != 0,
@@ -272,21 +288,112 @@ private struct WorkHeading: Equatable {
     }
 }
 
+/// The activity is a child of the scrolling document. It never enters
+/// NSTextStorage, so Select All, copy, links and Markdown export see only
+/// transcript content. Replacing it does not disturb a text selection.
+@MainActor final class ConversationActivity: NSView {
+    private let icon = NSImageView()
+    private let label = NSTextField(wrappingLabelWithString: "")
+    override var isFlipped: Bool { true }
+    var title: String { label.stringValue }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        icon.setAccessibilityElement(false)
+        label.setAccessibilityLabel("当前进度")
+        label.font = .systemFont(ofSize: 13)
+        label.isSelectable = false
+        addSubview(icon)
+        addSubview(label)
+    }
+    required init?(coder: NSCoder) { return nil }
+
+    func update(_ activity: String, color: NSColor) {
+        let name = activity.contains("网页") ? "magnifyingglass" :
+                   activity.contains("命令") ? "terminal" : "ellipsis"
+        icon.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        icon.contentTintColor = color
+        label.textColor = color
+        label.stringValue = activity
+    }
+
+    func place(at point: NSPoint, width: CGFloat) {
+        let textWidth = max(1, width - 22)
+        label.preferredMaxLayoutWidth = textWidth
+        let height = max(18, ceil(label.intrinsicContentSize.height))
+        frame = NSRect(origin: point, size: NSSize(width: width, height: height))
+        icon.frame = NSRect(x: 0, y: 0, width: 17, height: 18)
+        label.frame = NSRect(x: 22, y: 0, width: textWidth, height: height)
+    }
+}
+
 // TextKit clips layout-manager background drawing to its text container.
 // Paint the message chrome in the document view, including its avatar gutters.
 @MainActor private final class MessageDocument: ChatLinkTextView {
     var activate: ((TranscriptAction) -> Void)?
+    private var pointerInWindow: NSPoint?
+    private var progress: ConversationActivity?
+
+    func showActivity(_ title: String?, color: NSColor) {
+        guard let title else {
+            progress?.removeFromSuperview()
+            progress = nil
+            return
+        }
+        let line = progress ?? ConversationActivity(frame: .zero)
+        if progress == nil {
+            addSubview(line)
+            progress = line
+        }
+        line.update(title, color: color)
+    }
+
+    func contentHeight(after textHeight: CGFloat, width: CGFloat) -> CGFloat {
+        let origin = textContainerOrigin
+        let end = origin.y + ceil(textHeight)
+        guard let progress else { return end + max(textContainerInset.height, MessageSpacing.padding + MessageSpacing.footer) }
+        let y = string.isEmpty ? origin.y : end + MessageSpacing.between
+        progress.place(at: NSPoint(x: origin.x, y: y), width: width)
+        return progress.frame.maxY + textContainerInset.height
+    }
+
+    func viewportMoved() {
+        // Clip views can reuse most of the previous viewport while scrolling.
+        // Re-evaluate a stationary pointer against the newly visible message.
+        if pointerInWindow != nil { setNeedsDisplay(visibleRect) }
+    }
+
+    func updateTimeHelp() {
+        let selection = selectedRange()
+        let stamp = selection.length > 0 || window?.firstResponder === self
+            ? (layoutManager as? BubbleLayout)?.messageTime(at: selection.location) : nil
+        setAccessibilityHelp(stamp.map { "发送时间 " + $0 })
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        pointerInWindow = nil
+        (layoutManager as? BubbleLayout)?.pointer = nil
+    }
+
     override func actionHint(at point: NSPoint) -> String? {
         (layoutManager as? BubbleLayout)?.hit(point)?.title
     }
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        pointerInWindow = event.locationInWindow
+        setNeedsDisplay(visibleRect)
+    }
     override func mouseMoved(with event:NSEvent){
         super.mouseMoved(with:event)
-        if let layout=layoutManager as? BubbleLayout {
-            let p=convert(event.locationInWindow,from:nil)
-            if layout.pointer != p { layout.pointer = p; setNeedsDisplay(visibleRect) }
+        if pointerInWindow != event.locationInWindow {
+            pointerInWindow = event.locationInWindow
+            setNeedsDisplay(visibleRect)
         }
     }
     override func mouseExited(with event:NSEvent){
+        pointerInWindow = nil
         (layoutManager as? BubbleLayout)?.pointer=nil
         setNeedsDisplay(visibleRect)
         super.mouseExited(with:event)
@@ -303,9 +410,7 @@ private struct WorkHeading: Equatable {
         if let layout=layoutManager as? BubbleLayout, let container=textContainer {
             layout.ensureLayout(for:container)
             layout.targets.removeAll(keepingCapacity:true)
-            if layout.pointer != nil, let window {
-                layout.pointer=convert(window.mouseLocationOutsideOfEventStream,from:nil)
-            }
+            layout.pointer = pointerInWindow.map { convert($0, from: nil) }.flatMap { visibleRect.contains($0) ? $0 : nil }
             // A scroll can invalidate only a narrow strip. Keep hit targets
             // for the remainder of the viewport, too.
             layout.paintMessages(in:visibleRect.union(dirtyRect),at:textContainerOrigin)
@@ -415,6 +520,7 @@ struct ConversationText: NSViewRepresentable {
     let rows: [HistoryMessage]
     let jump: Int
     var duration: String? = nil
+    var activity: String? = nil
     var source = false
     var theme: HubTheme = .oled
     var motionAllowed = true
@@ -454,11 +560,13 @@ struct ConversationText: NSViewRepresentable {
             text.textContainerInset = NSSize(width: inset, height: 25)
             text.textContainer?.lineFragmentPadding = 2
             text.isHorizontallyResizable = false
-            text.isVerticallyResizable = true
+            // The coordinator sizes both the text and its trailing activity.
+            text.isVerticallyResizable = false
             // The enclosing GeometryReader supplies the actual viewport.
             // Autoresizing a document installed before the host has a size
             // can add the host's growth to the document's initial width.
             text.textContainer?.widthTracksTextView = false
+            text.textContainer?.heightTracksTextView = false
             text.autoresizingMask = []
             text.setAccessibilityLabel("聊天记录")
         }
@@ -481,7 +589,8 @@ struct ConversationText: NSViewRepresentable {
             c.avatarKey = key
             text.needsDisplay = true
         }
-        context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, duration: duration, source: source, theme: theme)
+        c.display(scroll, agent: agent, rows: rows, jump: jump, duration: duration,
+                  activity: activity, source: source, theme: theme)
     }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
@@ -497,6 +606,7 @@ struct ConversationText: NSViewRepresentable {
         private var allRows:[HistoryMessage] = []
         private var currentAgent = ""
         private var duration: String?
+        private var activity: String?
         private var headings = [Int: WorkHeading]()
         private var summaries = Set<Int>()
         private var steps = Set<Int>()
@@ -505,6 +615,7 @@ struct ConversationText: NSViewRepresentable {
         private var starts: [Int] = []
         private var jump: Int?
         private var generation = 0
+        private var layoutPending = false
         private var source = false
         private var theme: HubTheme = .oled
 
@@ -555,7 +666,8 @@ struct ConversationText: NSViewRepresentable {
                   let scroll = view.enclosingScrollView, let jump else { return false }
             if !opened.insert(heading.index).inserted { opened.remove(heading.index) }
             focusFold = label
-            display(scroll, agent: currentAgent, rows: allRows, jump: jump, duration: duration, source: source, theme: theme)
+            display(scroll, agent: currentAgent, rows: allRows, jump: jump, duration: duration,
+                    activity: activity, source: source, theme: theme)
             return true
         }
 
@@ -592,7 +704,12 @@ struct ConversationText: NSViewRepresentable {
             }
         }
 
-        // Preserve native selection copy alongside whole-message and table commands.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            (notification.object as? MessageDocument)?.updateTimeHelp()
+        }
+
+        // The native context menu is also reachable from the keyboard.
+        // Preserve selection copy alongside whole-message and table commands.
         func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent,
                       at charIndex: Int) -> NSMenu? {
             guard charIndex != NSNotFound, charIndex < textView.string.utf16.count,
@@ -609,6 +726,11 @@ struct ConversationText: NSViewRepresentable {
             if let id = tables.firstIndex(where: { NSLocationInRange(charIndex, $0.range) }) {
                 insert(.expandTable(id), value: tables[id])
                 insert(.copyTable(id), value: tables[id].tsv)
+            }
+            if let stamp = (textView.layoutManager as? BubbleLayout)?.messageTime(at: charIndex) {
+                let item = NSMenuItem(title: "发送时间 " + stamp, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.insertItem(item, at: 0)
             }
             return menu
         }
@@ -932,7 +1054,7 @@ struct ConversationText: NSViewRepresentable {
 
         private var lastInk: NSColor?
         func display(_ scroll: NSScrollView, agent: String, rows: [HistoryMessage], jump: Int,
-                     duration: String? = nil, source: Bool = false, theme: HubTheme = .oled) {
+                     duration: String? = nil, activity: String? = nil, source: Bool = false, theme: HubTheme = .oled) {
             if self.jump != jump || currentAgent != agent { opened.removeAll() }
             else if rows.count > allRows.count && !allRows.isEmpty && rows.suffix(allRows.count).elementsEqual(allRows) {
                 opened = Set(opened.map { $0 + rows.count - allRows.count })
@@ -942,6 +1064,14 @@ struct ConversationText: NSViewRepresentable {
             self.duration = duration
             let oldHeadings = headings
             let rows = folded(allRows)
+            // Only the latest, approved activity belongs to this document.
+            // Some sources have already echoed the same text as their last reply.
+            var nextActivity = source ? nil : activity
+            if let last = rows.last, !last.mine, let title = nextActivity,
+               (last.md?.text ?? last.text).trimmingCharacters(in: .whitespacesAndNewlines) == title {
+                nextActivity = nil
+            }
+            let activityChanged = self.activity != nextActivity
             let toggled = self.source != source
             let size = viewportSize.width > 0 ? viewportSize : scroll.contentSize
             let width = max(1, floor(size.width - 2 * inset))
@@ -949,14 +1079,25 @@ struct ConversationText: NSViewRepresentable {
             let restyle = width != contentWidth || self.theme != theme || lastInk != theme.transcriptInk
             lastInk = theme.transcriptInk
             let changed = previous != rows || oldHeadings != headings
-            guard self.jump != jump || changed || toggled || restyle || resized,
+            let activityOnly = self.jump == jump && !changed && !toggled && !restyle && !resized
+            guard !activityOnly || activityChanged,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }
-            text.linkTextAttributes = [.foregroundColor:theme.transcriptSecondary,.underlineStyle:0,.cursor:NSCursor.pointingHand]
+            if activityChanged || restyle {
+                self.activity = nextActivity
+                (text as? MessageDocument)?.showActivity(nextActivity, color: theme.transcriptSecondary)
+            }
+            // A receipt and the first live event often arrive in one frame.
+            // The queued pass measures the updated activity. Retain its jump,
+            // reading anchor, disclosure target and selection restoration.
+            if activityOnly && layoutPending { return }
+            if !activityOnly {
+                text.linkTextAttributes = [.foregroundColor:theme.transcriptSecondary,.underlineStyle:0,.cursor:NSCursor.pointingHand]
+            }
             let viewport = scroll.contentView.bounds
             let disclosure=focusFold
             focusFold=nil
-            (scroll as? TranscriptScroll)?.stop()
+            if !activityOnly { (scroll as? TranscriptScroll)?.stop() }
             let layoutOnly = (restyle || resized) && !changed && !toggled && self.jump == jump
             // A receipt can update the document again before the deferred
             // layout pass. Keep the user's jump until that pass really runs.
@@ -981,7 +1122,7 @@ struct ConversationText: NSViewRepresentable {
                 }
             }
             var position: (index: Int, delta: CGFloat, selection: NSRange)?
-            if !layoutOnly, !atBottom, !previous.isEmpty, starts.count == previous.count {
+            if !layoutOnly, !activityOnly, !atBottom, !previous.isEmpty, starts.count == previous.count {
                 // Anchor the visible line, not the absolute y of the document.
                 // Older pages can arrive while the user is reading or selecting.
                 let top = starts.indices.last { y($0, manager) <= viewport.minY } ?? 0
@@ -1027,6 +1168,7 @@ struct ConversationText: NSViewRepresentable {
                         }
                         if row.at > 0 { layout.times[i] = row.displayTime }
                     }
+                    (text as? MessageDocument)?.updateTimeHelp()
                     text.needsDisplay=true
                 }
                 if let saved, saved.allSatisfy({ NSMaxRange($0.rangeValue) <= (text.textStorage?.length ?? 0) }) {
@@ -1035,16 +1177,24 @@ struct ConversationText: NSViewRepresentable {
                 previous = rows
             }
             generation += 1
+            layoutPending = true
             let expected = generation
             // SwiftUI assigns the initial frame after creating the view.
             DispatchQueue.main.async { [weak self, weak scroll, weak text] in
                 guard let self, let scroll, let text, self.generation == expected else { return }
+                self.layoutPending = false
                 self.jumpPending = false
                 scroll.layoutSubtreeIfNeeded()
                 manager.ensureLayout(for: container)
-                let height = max(size.height, ceil(manager.usedRect(for: container).height)
-                                 + 2 * text.textContainerInset.height)
+                let used = ceil(manager.usedRect(for: container).height)
+                let contentHeight = (text as? MessageDocument)?.contentHeight(after: used, width: width)
+                    ?? used + 2 * text.textContainerInset.height
+                let height = max(size.height, contentHeight)
+                let moved = abs(scroll.contentView.bounds.minY - viewport.minY) > 1
                 text.setFrameSize(NSSize(width: size.width, height: height))
+                // A changing search query must not interrupt a scroll gesture
+                // or move a reader who has left the end of the conversation.
+                if activityOnly && (!atBottom || moved) { return }
                 let bottom = max(0, height - size.height)
                 var target = atBottom ? bottom : viewport.minY
                 if let anchor, anchor.character < text.string.utf16.count {

@@ -478,7 +478,7 @@ private struct DecisionFooter: View {
             }
             Spacer(minLength: 0)
             if hub.panelWidth >= 560 {
-                Button("收起") { hub.collapse() }.buttonStyle(Chip(fg: .dim, bg: .clear))
+                Button("收起") { hub.collapse() }.buttonStyle(Chip())
                     .help("保留待办与草稿（Esc）")
             }
             Group {

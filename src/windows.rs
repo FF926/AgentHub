@@ -1332,7 +1332,7 @@ impl App {
                     .chat
                     .show(area, d, self.font, &key.id, history(row), s(row, "agent"), self.chat_avatar(),
                         if row["status"] == "done" { n(row, "turnDurationSec") } else { 0 },
-                        (row["historyLoading"] != true).then_some(key))
+                        live_activity(row), (row["historyLoading"] != true).then_some(key))
                 {
                     self.chat_target = Some(key.clone());
                 } else {
@@ -2988,8 +2988,8 @@ impl App {
             || revision != EDIT_REVISION.get() {
             return false;
         }
-        // Use an isolated Codex fixture. A live tool hint reserves one line
-        // from the transcript, never from the native composer or the draft.
+        // Tool activity belongs to the scrolling transcript. Neither native
+        // control should change its bounds when the hint appears.
         let saved = self.snapshot["sessions"][index].take();
         let mut codex = saved.clone();
         for (field, value) in [
@@ -3004,15 +3004,19 @@ impl App {
         self.snapshot["sessions"][index]["liveActivity"] = json!(search);
         self.refresh();
         let active = self.layout(144);
+        self.chat.bottom();
         let captured = screenshot("agenthub-detail-search.bmp", false);
+        self.chat.scroll(-100);
+        let scrolled = screenshot("agenthub-detail-activity-scrolled.bmp", false);
+        self.chat.bottom();
         self.chat.source = true;
         let raw = self.layout(144);
         self.chat.source = false;
         self.snapshot["sessions"][index] = saved;
-        if !captured || quiet.input != active.input || raw.chat != quiet.chat
-            || !active.smoke_has_text(search) || raw.smoke_has_text(search)
+        if !captured || !scrolled || quiet.input != active.input || raw.chat != quiet.chat
+            || !self.chat.has_activity(search) || active.smoke_has_text(search) || raw.smoke_has_text(search)
             || self.layout(144).smoke_has_text("已完成")
-            || !quiet.chat.zip(active.chat).is_some_and(|(a, b)| a.3 - b.3 == 27)
+            || quiet.chat.is_none() || quiet.chat != active.chat
         {
             return smoke_failure();
         }

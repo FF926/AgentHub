@@ -139,10 +139,15 @@ fn de_casteljau_silk_rim_paths_meet_symmetrically_and_fade_to_zero_before_settle
         };
         let (a, b) = rim_half_paths(&shell);
         assert!((a.total_len() - b.total_len()).abs() < 0.5, "asymmetric path len for {form:?}");
-        // Both halves start at the exact anchor midpoint and meet at the exact de Casteljau midpoint.
-        let a0 = a.points.first().unwrap();
-        let b0 = b.points.first().unwrap();
-        assert!((a0.0 - b0.0).abs() < 1e-4 && (a0.1 - b0.1).abs() < 1e-4);
+        let (a0, b0, wall) = match form {
+            ShellForm::Notch => ((8., 28.), (228., 28.), Some((118, 28))),
+            ShellForm::Bottom => ((8., 148.), (228., 148.), Some((118, 148))),
+            ShellForm::Left => ((28., 8.), (28., 168.), Some((28, 88))),
+            ShellForm::Right => ((208., 8.), (208., 168.), Some((208, 88))),
+            _ => ((118., 28.), (118., 28.), None),
+        };
+        assert_eq!(a.points[0], (a0.0, a0.1, 0.));
+        assert_eq!(b.points[0], (b0.0, b0.1, 0.));
         let ae = a.points.last().unwrap();
         let be = b.points.last().unwrap();
         assert!((ae.0 - be.0).abs() < 1e-3 && (ae.1 - be.1).abs() < 1e-3);
@@ -150,6 +155,19 @@ fn de_casteljau_silk_rim_paths_meet_symmetrically_and_fade_to_zero_before_settle
         // Mid-transition paints luminous 3-layer filament; p>=0.94 paints strictly zero pixels.
         let (sw, sh) = (240, 180);
         let mut mid_buf = vec![0u32; (sw * sh) as usize];
+        if let Some((x, y)) = wall {
+            for expand in [true, false] {
+                for flow_t in [0.02, 0.11, 0.35, 0.5, 0.7, 0.86, 0.93] {
+                    mid_buf.fill(0);
+                    paint_silk_rim(&mut mid_buf, sw, sh, &shell, &SilkRimParams {
+                        scale: 1., flow_t, expand, env_alpha: 1.35, width_mult: 1.,
+                        aura_rgb: 0x6E8BFF, glow_rgb: 0x38BDF8, core_rgb: 0xE0F2FE,
+                    });
+                    assert_eq!(mid_buf[(y * sw + x) as usize], 0, "{form:?} {expand} {flow_t}");
+                }
+            }
+            mid_buf.fill(0);
+        }
         paint_silk_rim(
             &mut mid_buf,
             sw,

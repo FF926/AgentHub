@@ -52,9 +52,9 @@ enum IslandChecks {
             hub.receive(frame(agent, [row]), alert: false)
             hub.filter = 0
             let expected: [RequestKey] = visible ? [row.key] : []
-            guard hub.listRows.map(\.key) == expected, hub.strip.sessions.map(\.key) == expected,
+            guard hub.listRows.map(\.key) == expected,
                   hub.sections(for: hub.listRows).flatMap(\.rows).map(\.key) == expected,
-                  hub.strip.agents.contains(where: { $0.agent == agent }) == visible,
+                  hub.snapshot.stripAgents.contains(where: { $0.agent == agent }) == visible,
                   hub.visualState(for: row) == state, !row.editable, !row.interactive,
                   hub.snapshot.requests.isEmpty, hub.snapshot.nextWaiting == nil else { throw fail }
             hub.choices[row.key] = 0
@@ -64,9 +64,11 @@ enum IslandChecks {
             guard hub.listRows.count == (waiting ? 1 : 0) else { throw fail }
             hub.filter = 2
             guard hub.listRows.count == (status == "running" ? 1 : 0) else { throw fail }
-            let inBand: [RequestKey] = status == "done" ? [] : expected
-            guard hub.strip.notchSessions.map(\.key) == inBand,
-                  status != "done" || (hub.strip.notchWidths.isEmpty && hub.strip.notchAgents.isEmpty)
+            let idle = ["done", "idle", "stale"].contains(status)
+            guard hub.strip.sessions.map(\.key) == (idle ? [] : expected),
+                  hub.strip.quotaOnly == idle,
+                  !idle || (hub.strip.agents.map(\.agent) == [agent] &&
+                            hub.strip.agents.first?.leading?.percent == 63 && hub.strip.notchWidths == [30])
             else { throw fail }
             if !visible {
                 hub.openSlot(row)
@@ -127,6 +129,7 @@ enum IslandChecks {
         hub.receive(original, alert: false)
         hub.filter = 1
         guard hub.unread == [done.key], hub.visualState(for: done) == .unread,
+              !hub.strip.quotaOnly, hub.strip.sessions.map(\.key) == [done.key],
               hub.listRows.map(\.key) == [done.key], hub.badge.count == 1, !hub.badge.waiting else { throw fail }
         hub.receive(frame(agent, [], sequence: 1), alert: false)
         guard hub.unread.isEmpty, hub.strip.sessions.isEmpty else { throw fail }
@@ -284,9 +287,10 @@ enum IslandChecks {
         guard classic.activity == nil, classic.sessions.isEmpty,
               classic.notchWidths.count == classic.agents.count,
               shown.agents.count == 4, !shown.sessions.isEmpty,
-              shown.sessions.map(\.key) == labelled.sorted.prefix(6).map(\.key),
-              shown.notchSessions.map(\.key) == labelled.sorted.filter({ !$0.showsCompletion }).prefix(6).map(\.key),
-              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.notchSessions.count),
+              shown.sessions.map(\.key) == labelled.sorted.filter({
+                  $0.pending || $0.showsActivity || $0.status == "error"
+              }).prefix(6).map(\.key),
+              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.sessions.count),
               StripMetrics.horizontalSize == CGSize(width: 468, height: 62),
               StripMetrics.verticalSize == CGSize(width: 64, height: 368) else { throw fail }
 
@@ -440,14 +444,27 @@ enum IslandChecks {
             hub.filter = 2
             guard !row.editable, row.status == "done", row.turnDuration == nil,
                   hub.visualState(for: row) == .running, row.statusTitle != "已完成",
-                  hub.strip.notchSessions.map(\.key) == [row.key], hub.listRows.map(\.key) == [row.key]
+                  hub.strip.sessions.map(\.key) == [row.key], hub.listRows.map(\.key) == [row.key]
             else { throw fail }
         }
         hub.receive(frame("Codex", [completed]), alert: false)
-        guard hub.strip.notchWidths.isEmpty, hub.listRows.isEmpty else { throw fail }
+        guard hub.strip.quotaOnly, hub.strip.notchWidths == [30], hub.listRows.isEmpty else { throw fail }
         let history = try (0..<6).map { try session("Codex", "done", fields: ["id": "a\($0)"]) }
         let recent = try session("Codex", "idle", fields: ["id": "z"])
         hub.receive(frame("Codex", history + [recent]), alert: false)
-        guard hub.strip.notchSessions.map(\.key) == [recent.key] else { throw fail }
+        guard hub.strip.sessions.isEmpty, hub.strip.quotaOnly,
+              hub.strip.agents.map(\.agent) == ["Codex"] else { throw fail }
+        let waiting = try session("Codex", "question", fields: ["id": "later"])
+        hub.receive(frame("Codex", history + [waiting]), alert: false)
+        guard hub.strip.sessions.map(\.key) == [waiting.key] else { throw fail }
+        var noChat = frame("Codex", [])
+        noChat.providers = [AgentInfo(agent: "Claude Code", detected: true, quota: 89, resetAt: 1),
+                            AgentInfo(agent: "Codex", quota: 0), AgentInfo(agent: "Codex", quota: 70)]
+        let idle = StripMetrics(noChat)
+        guard idle.quotaOnly, idle.agents.map(\.agent) == ["Codex"], idle.agents.first?.leading?.percent == 0,
+              noChat.stripAgents.isEmpty, noChat.hasMeter("Codex") else { throw fail }
+        noChat.providers?.removeLast(2)
+        guard noChat.idleMeters.map(\.agent) == ["Claude Code"], noChat.idleMeters.first?.leading == nil,
+              Snapshot.empty.idleMeters.isEmpty else { throw fail }
     }
 }

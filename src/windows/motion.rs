@@ -33,6 +33,8 @@ pub(super) struct Motion {
     slot_timer: bool,
     debounce_timer: bool,
     page: Option<PanelPage>,
+    // Compare target dimensions only. Spring samples must never restart a pass.
+    shell_size: Option<(i32, i32, i32, i32)>,
     pub(super) fringe: Fringe,
     pub system_reduced: bool,
     pub system_eco: bool,
@@ -65,6 +67,7 @@ impl Motion {
             slot_timer: false,
             debounce_timer: false,
             page: None,
+            shell_size: None,
             fringe: Fringe::new(hwnd),
             system_reduced: false,
             system_eco: false,
@@ -113,8 +116,8 @@ impl App {
         match self.prefs.values[7] {
             0 => Some("已关闭悬浮窗动效"),
             _ if self.motion.system_eco => Some("Windows 节电模式已暂停动效"),
-            2 => None,
             _ if self.motion.system_reduced => Some("Windows 已关闭动画效果"),
+            2 => None,
             _ => match s(&self.snapshot["pet"], "mode") {
                 "reduced" => Some("桌宠已设为减少动态效果"),
                 "eco" => Some("桌宠已设为低功耗模式"),
@@ -170,7 +173,7 @@ impl App {
     fn step_rim(&mut self, now: Instant) -> Option<attention::RimFlowFrame> {
         let returning = self.motion.rim.collapsing();
         let frame = self.motion.rim.step(now);
-        if returning && !self.motion.rim.collapsing() && !self.motion.panel.moving() {
+        if returning && !self.motion.panel.open && !self.motion.rim.collapsing() && !self.motion.panel.moving() {
             self.rest_compact_rim(now);
         }
         frame
@@ -208,12 +211,17 @@ impl App {
         };
         let changed = state != prev_state;
         self.motion.rim.set_state(state, false, now);
+        let panel = frame.panel.filter(|_| open).unwrap_or_default();
+        let size = (panel.3, panel.2, frame.strip.2, frame.strip.3);
+        let previous = self.motion.shell_size.replace(size);
+        let resized = previous.filter(|before| *before != size);
         if !animate {
             self.motion.rim.stop();
-        } else if prev_open != open {
-            let mode = if open { attention::FlowMode::Expand } else { attention::FlowMode::Collapse };
+        } else if prev_open != open || resized.is_some() {
+            let expand = if prev_open != open { open } else { previous.is_some_and(|before| size > before) };
+            let mode = if expand { attention::FlowMode::Expand } else { attention::FlowMode::Collapse };
             self.motion.rim.trigger(mode, now);
-        } else if changed && !folding {
+        } else if changed && !folding && state != attention::AgentState::Idle {
             self.motion.rim.trigger(attention::FlowMode::Expand, now);
         }
         let panel = &mut self.motion.panel;
@@ -238,7 +246,7 @@ impl App {
             let switched = self.motion.page.as_ref().is_some_and(|prev| *prev != page);
             self.motion.page = Some(page);
             panel.layout(now, area.3, switched, animate);
-            if animate && switched && prev_open {
+            if animate && switched && prev_open && resized.is_none() {
                 self.motion.rim.trigger(attention::FlowMode::Expand, now);
             }
         }
@@ -701,7 +709,7 @@ impl App {
         self.dock = Dock::Top;
         self.prefs.values[4] = 115;
         self.prefs.values[7] = 2;
-        self.motion.system_reduced = true;
+        self.motion.system_reduced = false;
         self.motion.system_eco = false;
         self.expanded = false;
         self.refresh();
@@ -711,13 +719,15 @@ impl App {
         self.grouping = GroupMode::Agent;
         self.expanded = true;
         let mut ok = true;
-        for (phase, mode) in [Expand, Expand, Collapse].into_iter().enumerate() {
+        for phase in 0..3 {
+            let before = self.motion.shell_size;
             if phase == 1 {
                 self.grouping = GroupMode::Status;
             } else if phase == 2 {
                 self.expanded = false;
             }
             self.refresh();
+            let mode = if self.motion.shell_size < before { Collapse } else { Expand };
             let start = Instant::now();
             let mut seen = false;
             for i in 1..=50 {

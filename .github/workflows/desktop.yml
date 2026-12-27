@@ -39,7 +39,7 @@ jobs:
             bundle: AgentHub-Windows-x64.zip
             arch: x86_64
           - platform: macOS Apple Silicon
-            runner: macos-15
+            runner: macos-26
             bundle: AgentHub-macOS-arm64.zip
             arch: arm64
           - platform: macOS Intel
@@ -157,7 +157,7 @@ jobs:
           PY
 
       - name: Save macOS native UI screenshots
-        if: runner.os == 'macOS' && matrix.arch == 'arm64'
+        if: always() && !cancelled() && runner.os == 'macOS' && matrix.arch == 'arm64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: agenthub-mac-views

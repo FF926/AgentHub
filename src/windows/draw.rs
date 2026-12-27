@@ -19,19 +19,18 @@ pub(super) const MINT: u32 = 0x30d158;
 pub(super) const SKY: u32 = 0x38bdf8;
 pub(super) const RED: u32 = 0xff453a;
 pub(super) const BTN: u32 = 0x15151d;
-pub(super) const PRIMARY: u32 = 0xffffff;
-pub(super) const SELECTED: u32 = 0x1c1c26;
+pub(super) const PRIMARY: u32 = 0x0066cc | RESOLVED;
 pub(super) const INPUT: u32 = 0x15151c;
 pub(super) const CHAT_INPUT: u32 = 0x252527 | RESOLVED;
-pub(super) const CHAT_BASE: u32 = 0x18181a | RESOLVED;
+pub(super) const CHAT_BASE: u32 = BASE;
 pub(super) const ON_COLOR: u32 = 0xffffff;
-pub(super) const ON_PRIMARY: u32 = 0x000000;
+pub(super) const ON_PRIMARY: u32 = ON_COLOR;
 pub(super) const PANEL_RADIUS: i32 = 22;
 
 // Precision Pure-Flat OLED depth tokens (resolved RGB, never applied to outer shell at rest).
 pub(super) const TRACK: u32 = 0x07070b | RESOLVED;
 pub(super) const CARD_HI: u32 = 0x191922 | RESOLVED;
-pub(super) const THUMB: u32 = 0x2e2e38 | RESOLVED;
+pub(super) const THUMB: u32 = 0x333336 | RESOLVED;
 pub(super) const BORDER_1: u32 = 0x1c1f29 | RESOLVED;
 pub(super) const BORDER_2: u32 = 0x2c3142 | RESOLVED;
 pub(super) const BORDER_SOFT: u32 = 0x151720 | RESOLVED;
@@ -165,8 +164,6 @@ pub(super) fn themed(token: u32) -> u32 {
         TILE => 0x0d0d12,
         INPUT => 0x15151c,
         BTN => 0x15151d,
-        SELECTED => 0x1c1c26,
-        PRIMARY => 0xffffff,
         WHITE => 0xf5f7fa,
         FAINT | 0xababaf => 0x9fa8b8,
         MINT | 0x85e989 => 0x30d158,
@@ -1366,6 +1363,11 @@ impl Frame {
     pub fn center(&mut self, r: Area, s: impl Into<String>, n: i32, col: u32) {
         self.ops.push(Op::Text(r, s.into(), n, col, true))
     }
+    pub fn segment(&mut self, r: Area, selected: bool) {
+        if selected {
+            self.fill(r, 8, THUMB);
+        }
+    }
     pub fn button(&mut self, r: Area, s: impl Into<String>, col: u32, bg: u32, c: Cmd) {
         let radius = (r.3 / 2).min(10);
         let primary = bg == PRIMARY || (bg == MINT && col == BASE);
@@ -2169,6 +2171,12 @@ impl Frame {
         true
     }
     /// Use the actual display list and native child controls for CI snapshots.
+    pub fn smoke_idle_ring(&self, percent: Option<i32>) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::SlotRing(r, _, opt)
+            if self.strip.contains(r.0, r.1) && opt.state == attention::AgentState::Idle
+                && opt.percent == percent))
+            && !self.ops.iter().any(|op| matches!(op, Op::Glyph(_, "sessions", _)))
+    }
     pub unsafe fn smoke_named(&self, hwnd: HWND, name: &str) -> bool {
         let (w, h) = (px(self.dpi, self.width), px(self.dpi, self.height));
         if self.hits.is_empty() {
@@ -2237,6 +2245,10 @@ impl Frame {
             .data
             .iter()
             .any(|&c| (c >> 16) & 255 > 200 && (c >> 8) & 255 > 200 && c & 255 > 200);
+        // The no-account strip is deliberately just a gray track on black.
+        if name == "agenthub-island-empty.bmp" {
+            ok = surf.data.iter().filter(|&&p| (25..=40).contains(&(p & 255))).count() > 25;
+        }
         if let Some(path) = std::env::var_os("AGENTHUB_SCREENSHOT") {
             let mut path = std::path::PathBuf::from(path);
             if !name.is_empty() {
@@ -3434,8 +3446,9 @@ mod tests {
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         };
         assert_eq!(Frame::with_size(96, 1, 1, Area::default(), None).material, 0);
+        assert_eq!(themed(CHAT_BASE), themed(BASE));
         for (fg, bg) in [
-            (WHITE, BASE), (WHITE, TILE), (WHITE, INPUT), (WHITE, SELECTED),
+            (WHITE, BASE), (WHITE, TILE), (WHITE, INPUT), (WHITE, THUMB),
             (FAINT, TILE), (SKY, TILE), (MINT, BASE), (AMBER, BASE),
             (RED, BASE), (ON_PRIMARY, PRIMARY), (0xc1dfff, 0x283240),
         ] {

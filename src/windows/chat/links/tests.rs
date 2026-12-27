@@ -100,6 +100,7 @@ fn native_links_ignore_drags_margins_source_and_stale_requests() {
                     "Codex",
                     Avatar::Agent,
                     0,
+                    None,
                     owner
                 ))
             };

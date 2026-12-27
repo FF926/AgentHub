@@ -127,11 +127,11 @@ fn tool_btn(
 ) {
     let pill = Area(x + 1, y + 1, 30, 30);
     if active {
-        f.card(pill, 9, SKY_BG, SKY_BD);
+        f.segment(pill, true);
     } else {
         f.card(pill, 9, TILE, BORDER_1);
     }
-    f.glyph(Area(x + 7, y + 7, 18, 18), icon, if active { SKY_FG } else { color });
+    f.glyph(Area(x + 7, y + 7, 18, 18), icon, if active { WHITE } else { color });
     f.hit(Area(x, y, 32, 32), cmd);
 }
 fn status_chip_style(ink: u32) -> (u32, u32, u32) {
@@ -428,13 +428,15 @@ impl App {
             .elapsed()
             .unwrap_or_default()
             .as_secs();
-        let active = strip_agents(&self.snapshot, &self.alerts);
+        let meters = idle_meters(&self.snapshot, &self.alerts, now);
+        let idle = meters.is_some();
+        let active = meters.unwrap_or_else(|| strip_agents(&self.snapshot, &self.alerts));
         let capsule = self.dock == Dock::Taskbar;
         let fused_notch = self.dock == Dock::Top && self.option("notch") == 1 && !capsule;
         let fused_bottom = self.dock == Dock::Bottom && !capsule;
         // Never show the legacy status island pill in the HUD strip;
         // active agents show their state directly via their icon ring, breathing, stardust & badge.
-        let live = if capsule { island_row(&self.snapshot) } else { None };
+        let live = if capsule && !idle { island_row(&self.snapshot) } else { None };
         let lead = match (live.is_some(), side) {
             (false, _) => 0,
             (true, true) => island::VERTICAL,
@@ -442,7 +444,7 @@ impl App {
         };
         const SLOT: i32 = 42;
         // Keep the strip anchored under the pointer throughout a reveal or reversal.
-        let disclosure = 32;
+        let disclosure = if idle { 0 } else { 32 };
         let available = (W - 12 - disclosure - lead) / active.len().max(1) as i32;
         let slots: Vec<_> = active
             .into_iter()
@@ -604,10 +606,17 @@ impl App {
             } else {
                 Cmd::Toggle
             });
-            island::capsule(&mut f, target, counts, label, wait, selected.is_some());
+            let dial = idle.then(|| SlotOptics::idle(slots.iter().find_map(|(_, _, p, _)| match p {
+                Some(Reading::Percent(value)) => Some(*value),
+                _ => None,
+            })));
+            island::capsule(&mut f, target, counts, label, wait, selected.is_some(), dial);
         } else {
-            f.hit(strip, if empty_strip && !open { Cmd::AllAgents } else { Cmd::Toggle });
-            if empty_strip { f.otter(Area(strip.0+(strip.2-28)/2,strip.1+(strip.3-28)/2,28,28)); }
+            f.hit(strip, if (idle || empty_strip) && !open { Cmd::AllAgents } else { Cmd::Toggle });
+            if empty_strip {
+                let dial = Area(strip.0 + (strip.2 - 28) / 2, strip.1 + (strip.3 - 28) / 2, 28, 28);
+                f.slot_ring(dial, "", SlotOptics::idle(None));
+            }
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);
             }
@@ -620,7 +629,7 @@ impl App {
                 } else {
                     (pos + 5, strip.1 + (H - 32) / 2)
                 };
-                let slot_state = self.motion.debouncer.state_of(name);
+                let slot_state = if idle { attention::AgentState::Idle } else { self.motion.debouncer.state_of(name) };
                 let animate_icon = self.hud_motion_enabled();
                 let (phase_s, done_s) = if animate_icon {
                     (self.motion.debouncer.phase_secs(name, tick_now),
@@ -634,7 +643,7 @@ impl App {
                     None => None,
                 };
                 // Layer 0 + 1: dotless watch dial (idle) or state-synced active optical ring (32 DIP).
-                if !matches!(p, Some(Reading::Amount(_))) || slot_state.is_active() || slot_state == attention::AgentState::Error {
+                if idle || !matches!(p, Some(Reading::Amount(_))) || slot_state.is_active() || slot_state == attention::AgentState::Error {
                     f.slot_ring(
                         Area(x, y, 32, 32),
                         name,
@@ -657,7 +666,7 @@ impl App {
                 } else {
                     255
                 };
-                if matches!(p, Some(Reading::Amount(_))) && !slot_state.is_active() {
+                if !idle && matches!(p, Some(Reading::Amount(_))) && !slot_state.is_active() {
                     f.logo_scaled(Area(x + 3, y + 3, 26, 26), name, false, breath, opacity);
                 } else {
                     f.logo_scaled(Area(x, y, 32, 32).slot_logo(slot_state), name, true, breath, opacity);
@@ -713,7 +722,7 @@ impl App {
                     pos += SLOT + span;
                 }
             }
-            if !empty_strip {
+            if !empty_strip && !idle {
                 let a = if side {
                     Area(strip.0 + (SIDE - disclosure) / 2, pos, disclosure, disclosure)
                 } else {
@@ -1006,7 +1015,7 @@ impl App {
         if self.dock == Dock::Taskbar {
             f.center(Area(x + 164, y + 63, 290, 30), self.band.status(), 12, MUTED);
         }
-        f.card(Area(x + 30, y + 98, 424, 32), 9, TRACK, BORDER_1);
+        f.fill(Area(x + 30, y + 98, 424, 32), 9, INPUT);
         for (i, (label, dock)) in [
             ("任务栏", Dock::Taskbar),
             ("顶部", Dock::Top),
@@ -1021,9 +1030,7 @@ impl App {
             let start = x + 32 + 420 * i as i32 / 6;
             let end = x + 32 + 420 * (i as i32 + 1) / 6;
             let a = Area(start, y + 100, end - start, 28);
-            if self.dock == dock {
-                f.card(a, 7, THUMB, BORDER_2);
-            }
+            f.segment(a, self.dock == dock);
             f.center(
                 a,
                 label,
@@ -1230,7 +1237,7 @@ impl App {
         );
 
         f.text(Area(x + 20, y + 201, 70, 32), "主题", -14, WHITE);
-        f.card(Area(x + 108, y + 200, 358, 34), 9, TRACK, BORDER_1);
+        f.fill(Area(x + 108, y + 200, 358, 34), 9, INPUT);
         for (i, (name, title)) in [
             ("classic", "经典"),
             ("ocean", "海洋"),
@@ -1242,9 +1249,7 @@ impl App {
         {
             let a = Area(x + 110 + 89 * i as i32, y + 202, 87, 30);
             let active = s(pet, "theme") == name;
-            if active {
-                f.card(a, 7, THUMB, BORDER_2);
-            }
+            f.segment(a, active);
             f.center(a, title, if active { -13 } else { 13 }, if active { WHITE } else { FAINT });
             f.hit(
                 a,
@@ -1265,16 +1270,14 @@ impl App {
         );
         rule(f, x, y + 294);
         f.text(Area(x + 20, y + 311, 70, 32), "动效", -14, WHITE);
-        f.card(Area(x + 108, y + 310, 358, 34), 9, TRACK, BORDER_1);
+        f.fill(Area(x + 108, y + 310, 358, 34), 9, INPUT);
         for (i, (mode, title)) in [("auto", "自动"), ("eco", "低功耗"), ("reduced", "减少动态")]
             .into_iter()
             .enumerate()
         {
             let a = Area(x + 110 + 118 * i as i32, y + 312, 116, 30);
             let active = s(pet, "mode") == mode;
-            if active {
-                f.card(a, 7, THUMB, BORDER_2);
-            }
+            f.segment(a, active);
             f.center(a, title, if active { -13 } else { 13 }, if active { WHITE } else { FAINT });
             f.hit(a, Cmd::PetMode(mode));
         }
@@ -1322,10 +1325,10 @@ impl App {
             let left = x + 16 + i as i32 * 115;
             let a = Area(left, y + 83, 107, 68);
             let available = v["canStart"] == true;
-            f.card(a, 12, if active { SKY_BG } else { TILE }, if active { SKY } else { BORDER_1 });
+            f.card(a, 12, if active { THUMB } else { TILE }, if active { MUTED } else { BORDER_1 });
             f.logo(Area(left + 45, y + 89, 17, 17), item, false);
             if active {
-                f.glyph(Area(left + 84, y + 90, 14, 14), "check", SKY_FG);
+                f.glyph(Area(left + 84, y + 90, 14, 14), "check", WHITE);
             }
             f.center(Area(left + 3, y + 106, 101, 21), item, -13, if available { WHITE } else { FAINT });
             let (week, q) = meter_reading(reading(v, false, now), reading(v, true, now));
@@ -1366,8 +1369,8 @@ impl App {
                 let name = folder.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(folder);
                 let selected = path.eq_ignore_ascii_case(folder);
                 let a = Area(x + 65 + i as i32 * 136, y + 246, 131, 26);
-                f.card(a, 8, if selected { SKY_BG } else { BTN }, if selected { SKY_BD } else { BORDER_1 });
-                f.center(Area(a.0 + 6, a.1, a.2 - 12, a.3), name, 12, if selected { SKY_FG } else { FAINT });
+                f.card(a, 8, if selected { THUMB } else { BTN }, if selected { MUTED } else { BORDER_1 });
+                f.center(Area(a.0 + 6, a.1, a.2 - 12, a.3), name, 12, if selected { WHITE } else { FAINT });
                 f.hit(a, Cmd::ProjectFolder(folder.to_owned()));
             }
         }
@@ -1431,7 +1434,7 @@ impl App {
         if can_send {
             let ready = self.has_draft();
             let action = Area(x + W - 56, bottom - 1, 32, 32);
-            f.fill(action, 16, if ready { ON_COLOR } else { 0x4a4a4e | RESOLVED });
+            f.fill(action, 16, if ready { PRIMARY } else { 0x4a4a4e | RESOLVED });
             f.glyph(Area(action.0 + 6, action.1 + 6, 20, 20), "send",
                 if ready { ON_PRIMARY } else { 0xa0a0a5 | RESOLVED });
             if ready {
@@ -1661,9 +1664,6 @@ impl App {
 
     fn detail(&self, f: &mut Frame, x: i32, y: i32, ph: i32, key: &Target) {
         let chat = resolve(&self.snapshot, key).is_some_and(|t| shows_history(self, t));
-        if chat {
-            f.fill(Area(x, y, W, ph), PANEL_RADIUS, CHAT_BASE);
-        }
         tool_btn(f, x + 14, y + 14, "back", WHITE, false, Cmd::Back);
         let Some(t) = resolve(&self.snapshot, key) else {
             f.text(
@@ -1759,7 +1759,7 @@ impl App {
         let lines = self.draft_lines();
         let form = foot - form_height(t, lines);
         let mut end = if pending(t) { foot - 60 } else { form };
-        if let Some(activity) = live_activity(t).filter(|_| !self.chat.source) {
+        if let Some(activity) = live_activity(t).filter(|_| !chat && !self.chat.source) {
             end -= ACTIVITY_HEIGHT;
             let icon = if activity.starts_with("正在搜索") { "search" } else { "pulse" };
             f.glyph(Area(x + 23, end + 3, 15, 15), icon, FAINT);
@@ -1897,7 +1897,7 @@ impl App {
 }
 
 const DETAIL_HEAD: i32 = 66;
-const ACTIVITY_HEIGHT: i32 = 27;
+pub(super) const ACTIVITY_HEIGHT: i32 = 27;
 fn editor_height(lines: i32) -> i32 {
     96 + (lines - 2).max(0) * 22
 }
@@ -1945,9 +1945,7 @@ impl App {
             let y = 63 + i as i32 * 44;
             let a = Area(10, y, 148, 39);
             let active = i == tab;
-            if active {
-                f.card(a, 10, SELECTED, BORDER_2);
-            }
+            f.segment(a, active);
             f.fill(Area(19, y + 8, 24, 24), 7, tint | RESOLVED);
             f.glyph(Area(23, y + 12, 16, 16), icon, ON_COLOR);
             f.text(Area(52, y, 103, 39), label, if active { -14 } else { 14 }, if active { WHITE } else { FAINT });

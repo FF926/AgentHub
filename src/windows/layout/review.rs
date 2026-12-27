@@ -80,12 +80,12 @@ impl App {
         let change_mode = |read| Cmd::ReviewContext(self.page.clone(), read);
         f.logo(Area(x + 20, y + 60, 22, 22), agent, true);
         f.text(Area(x + 50, y + 55, 208, 32), agent, -15, WHITE);
-        f.card(Area(x + 266, y + 55, 202, 32), 10, TRACK, BORDER_1);
+        f.fill(Area(x + 266, y + 55, 202, 32), 9, INPUT);
         for (index, label) in ["编辑内容", "审阅全文"].into_iter().enumerate() {
             let read = index == 1;
             let a = Area(x + 268 + 99 * index as i32, y + 57, 99, 28);
             if preview == read {
-                f.card(a, 8, THUMB, BORDER_2);
+                f.segment(a, true);
                 f.center(a, label, -13, WHITE);
             } else {
                 f.center(a, label, 13, FAINT);
@@ -137,14 +137,14 @@ impl App {
         } else {
             // Switching the destination keeps the current draft. Once the
             // preview is visible the destination is fixed until the next edit.
-            f.card(Area(x + 16, y + 161, W - 32, 32), 10, TRACK, BORDER_1);
+            f.fill(Area(x + 16, y + 161, W - 32, 32), 9, INPUT);
             for (index, name) in AGENTS.into_iter().enumerate() {
                 let a = Area(x + 18 + index as i32 * 112, y + 163, 112, 28);
                 if agent == name {
-                    f.card(a, 8, THUMB, BORDER_2);
+                    f.segment(a, true);
                     f.center(a, name, -13, WHITE);
                 } else if provider(&self.snapshot, name)["canStart"] == true {
-                    f.center(a, name, 13, SKY_FG);
+                    f.center(a, name, 13, FAINT);
                     f.hit(a, Cmd::StartWith(name));
                 } else {
                     f.center(a, name, 13, MUTED);
