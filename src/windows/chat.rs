@@ -1328,6 +1328,52 @@ pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32
     SendMessageW(hwnd, EM_FORMATRANGE, 0, 0);
 }
 
+// The application has one RichEdit on an STA thread. Exercise that same
+// lifecycle in the parallel test harness, including on assertion failures.
+// Destroy HWNDs before thread-local paint state is torn down.
+#[cfg(test)]
+struct NativeChat {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    host: HWND,
+    font: HFONT,
+    chat: Chat,
+}
+
+#[cfg(test)]
+impl NativeChat {
+    unsafe fn new() -> Self {
+        static UI: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = UI.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+        let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
+            0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if host.is_null() {
+            CoUninitialize();
+            panic!("could not create native chat test host");
+        }
+        let fixture = Self {
+            _guard: guard,
+            host,
+            font: draw::font(96, 14),
+            chat: Chat::create(host),
+        };
+        assert!(fixture.chat.rich && !fixture.font.is_null());
+        fixture
+    }
+}
+
+#[cfg(test)]
+impl Drop for NativeChat {
+    fn drop(&mut self) {
+        unsafe {
+            self.chat.hide();
+            DestroyWindow(self.host);
+            DeleteObject(self.font);
+            CoUninitialize();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,15 +1381,12 @@ mod tests {
     fn live_activity_scrolls_after_the_last_message_without_entering_its_text() {
         let rows: Vec<_> = (0..20).map(|n| json!({"role":"user","text":format!("问题 {n}")})).collect();
         unsafe {
-            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
-                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-            assert!(!host.is_null());
-            let mut chat = Chat::create(host);
-            assert!(chat.rich);
-            let font = draw::font(96, 14);
+            let mut fixture = NativeChat::new();
+            let font = fixture.font;
+            let chat = &mut fixture.chat;
             let show = |chat: &mut Chat, hint| chat.show(Area(0, 0, 380, 160), 96, font,
                 "activity", &rows, "Codex", Avatar::Agent, 0, hint, None);
-            assert!(show(&mut chat, Some("正在思考")));
+            assert!(show(chat, Some("正在思考")));
             assert_eq!(chat.spans.len(), rows.len());
             let at = chat.spans.last().unwrap().end + 2;
             assert_eq!(chat.text_len, at);
@@ -1353,18 +1396,15 @@ mod tests {
             chat.scroll(-10);
             let first = chat.first();
             assert!(char_point(chat.hwnd, at).y >= 160);
-            assert!(show(&mut chat, Some("正在搜索网页")));
+            assert!(show(chat, Some("正在搜索网页")));
             assert!(chat.has_activity("正在搜索网页"));
             assert_eq!(chat.first(), first);
             chat.source = true;
-            assert!(show(&mut chat, Some("正在搜索网页")));
+            assert!(show(chat, Some("正在搜索网页")));
             assert!(!chat.has_activity("正在搜索网页"));
             chat.source = false;
-            assert!(show(&mut chat, None));
+            assert!(show(chat, None));
             assert_eq!(chat.text_len, at - 1);
-            chat.hide();
-            DestroyWindow(host);
-            DeleteObject(font);
         }
     }
 
@@ -1378,12 +1418,9 @@ mod tests {
         ];
         unsafe {
             // A hidden host exercises the same RichEdit used on screen.
-            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
-                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-            assert!(!host.is_null());
-            let mut chat = Chat::create(host);
-            assert!(chat.rich);
-            let font = draw::font(96, 14);
+            let mut fixture = NativeChat::new();
+            let font = fixture.font;
+            let chat = &mut fixture.chat;
             for (dpi, avatar) in [96, 120, 144].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
                 assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0, None, None));
                 assert_eq!(chat.spans.len(), 3);
@@ -1401,7 +1438,8 @@ mod tests {
                 let mut rect = RECT { left: px(dpi, 26), right: px(dpi, 436-avatar.inset()),
                     top: point(mine.start).y, bottom: point(mine.end+1).y };
                 fit_bubble(chat.hwnd, mine, dpi, &mut rect);
-                assert!(rect.left < point(mine.start).x && rect.left > px(dpi, 260));
+                assert!(rect.left < point(mine.start).x && rect.left > px(dpi, 260),
+                    "dpi={dpi}, avatar={avatar:?}, bubble={}, text={}", rect.left, point(mine.start).x);
                 // Exercise compact line metrics even when the local fallback font is taller.
                 chat.select(item.start, item.time_end);
                 chat.set_paragraph(ParaFormat {mask: 0x80 | 0x100, rule: 4,
@@ -1411,9 +1449,6 @@ mod tests {
                 assert!(!inside(compact, point(item.body)), "dpi={dpi}, header bottom={}, body y={}",
                     compact.bottom, point(item.body).y);
             }
-            chat.hide();
-            DestroyWindow(host);
-            DeleteObject(font);
         }
     }
 
@@ -1422,11 +1457,9 @@ mod tests {
         let src = "简述\n\n|片区|备注|\n|---|---|\n|北岸|复核<br>完成|\n\n|姓名|数目|\n|---|---|\n|A|2|";
         let rows = [json!({"role":"assistant","text":src,"md":agenthub::markdown(src)})];
         unsafe {
-            let host = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP,
-                0, 0, 800, 800, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-            assert!(!host.is_null());
-            let mut chat = Chat::create(host);
-            let font = draw::font(96, 14);
+            let mut fixture = NativeChat::new();
+            let font = fixture.font;
+            let chat = &mut fixture.chat;
             for dpi in [96,120,144,192] {
                 assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0, None, None));
                 DECOR.with(|state| {
@@ -1445,9 +1478,6 @@ mod tests {
                     }
                 });
             }
-            chat.hide();
-            DestroyWindow(host);
-            DeleteObject(font);
         }
     }
 

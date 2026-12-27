@@ -72,23 +72,9 @@ fn native_links_ignore_drags_margins_source_and_stale_requests() {
     let row = json!({"id":"chat","request":"initial","history":[assistant(src)]});
     let key = target(&row);
     unsafe {
-        let host = CreateWindowExW(
-            0,
-            wide("STATIC").as_ptr(),
-            null(),
-            WS_POPUP,
-            0,
-            0,
-            800,
-            800,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        assert!(!host.is_null());
-        let mut chat = Chat::create(host);
-        let font = draw::font(96, 14);
+        let mut fixture = NativeChat::new();
+        let font = fixture.font;
+        let chat = &mut fixture.chat;
         for dpi in [96, 120, 144, 192] {
             let show = |chat: &mut Chat, owner: Option<&Target>| {
                 assert!(chat.show(
@@ -104,7 +90,7 @@ fn native_links_ignore_drags_margins_source_and_stale_requests() {
                     owner
                 ))
             };
-            show(&mut chat, Some(&key));
+            show(chat, Some(&key));
             let hwnd = chat.hwnd;
             let post = |msg, w, x: i32, y: i32| {
                 SendMessageW(hwnd, msg, w, (x | (y << 16)) as isize);
@@ -144,15 +130,12 @@ fn native_links_ignore_drags_margins_source_and_stale_requests() {
             changed["request"] = json!(key.request);
             changed["history"][0]["md"]["links"][0]["target"] = json!(r"D:\other.md");
             assert!(current(0, &key, &changed).is_none());
-            show(&mut chat, None);
+            show(chat, None);
             assert_eq!(index_at(hwnd, last), None);
             chat.source = true;
-            show(&mut chat, Some(&key));
+            show(chat, Some(&key));
             assert_eq!(index_at(hwnd, last), None);
             chat.source = false;
         }
-        chat.hide();
-        DestroyWindow(host);
-        DeleteObject(font);
     }
 }
