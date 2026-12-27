@@ -1158,7 +1158,8 @@ pub fn idle_meters(snapshot: &Value, alerts: &Alerts, now: u64) -> Option<Vec<&'
     if sessions(snapshot).iter().any(|row| {
         visible_session(snapshot, row) && row["maintenance"] != true
             && (alerts.needs_attention(row) || matches!(s(row, "status"), "running" | "error")
-                || row["delivery"] == "pending" || live_activity(row).is_some())
+                || matches!(s(row, "delivery"), "pending" | "unknown" | "rejected")
+                || live_activity(row).is_some())
     }) {
         return None;
     }
@@ -1193,6 +1194,13 @@ fn idle_meters_ignore_read_history_but_never_hide_live_or_unread_work() {
         v["sessions"][0]["status"] = json!(status);
         assert_eq!(idle_meters(&v, &alerts, 10), None);
     }
+    v["sessions"][0]["status"] = json!("done");
+    for delivery in ["pending", "unknown", "rejected"] {
+        v["sessions"][0]["delivery"] = json!(delivery);
+        assert_eq!(idle_meters(&v, &alerts, 10), None);
+        assert_eq!(strip_agents(&v, &alerts), ["Codex"]);
+    }
+    v["sessions"][0]["delivery"] = Value::Null;
     v["sessions"][0]["status"] = json!("idle");
     assert!(idle_meters(&v, &alerts, 10).is_some());
 }
@@ -1213,7 +1221,7 @@ pub fn strip_agents(snapshot: &Value, alerts: &Alerts) -> Vec<&'static str> {
             .filter(|r| r["agent"] == name && visible_session(snapshot, r))
             .peekable();
         rows.peek().is_none() || rows.any(|r| {
-            r["status"] != "done" || r["delivery"] == "pending"
+            r["status"] != "done" || matches!(s(r, "delivery"), "pending" | "unknown" | "rejected")
                 || live_activity(r).is_some() || alerts.is_unread(r)
         })
     });

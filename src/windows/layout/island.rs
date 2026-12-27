@@ -236,7 +236,9 @@ impl App {
                     } else {
                         W
                     };
-                    if frame.lead_tint.is_some()
+                    let has_inbox = frame.hits.iter().skip(1).any(|(_, cmd)| *cmd == Cmd::AllAgents);
+                    if has_inbox != matches!(state, "approval" | "question")
+                        || frame.lead_tint.is_some()
                         || frame.width > max_w
                         || frame.height > MAX_HEIGHT
                         || frame
@@ -257,7 +259,7 @@ impl App {
                     }
                     if dock == Dock::Free
                         && d == 144
-                        && ((state != "done" && width.replace(frame.width).is_some_and(|w| w != frame.width))
+                        && ((matches!(state, "approval" | "question") && width.replace(frame.width).is_some_and(|w| w != frame.width))
                             || !frame.smoke_named(self.hwnd, name))
                     {
                         return smoke_failure();
@@ -291,6 +293,23 @@ impl App {
         }
         self.snapshot["demo"] = json!(false);
         self.snapshot["desktop"] = Value::Null;
+        // The right-hand dock must not reserve an inbox slot just because
+        // one of the agents is working. Keep the second account's quota ring.
+        self.dock = Dock::Right;
+        self.snapshot["sessions"] = json!([
+            {"agent":"Codex","id":"work","status":"running"},
+            {"agent":"Antigravity","id":"other","status":"idle"}
+        ]);
+        self.snapshot["providers"] = json!([{"agent":"Antigravity","quota":63}]);
+        self.sync_slots();
+        let right = self.layout(192);
+        if !right.smoke_idle_ring(Some(63))
+            || right.hits.iter().filter(|(_, c)| matches!(c, Cmd::Meter(_))).count() != 2
+            || !right.smoke_named(self.hwnd, "agenthub-island-right.bmp")
+        {
+            return smoke_failure();
+        }
+        self.dock = Dock::Free;
         self.snapshot["sessions"] = json!([{"agent":"Codex","id":"read","status":"done"}]);
         self.snapshot["providers"] = json!([{"agent":"Codex","quota":81,"weekly":7}]);
         let measured = self.layout(144);

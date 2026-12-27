@@ -353,13 +353,28 @@ struct ExpandedBand: View {
     let popup: CGRect
 
     private struct Metric {
-        let symbol: String
+        let symbol: String?
         let text: String
         let color: Color
+        let percent: Int?
         init(_ symbol: String, _ text: String, _ color: Color) {
             self.symbol = symbol
             self.text = text
             self.color = color
+            percent = nil
+        }
+        init(meter: AgentInfo?, showValue: Bool = true, showAgent: Bool = true) {
+            let value = meter?.leading
+            symbol = nil
+            percent = value?.percent
+            color = readingTint(value)
+            let name = showAgent ? meter?.agent : nil
+            if let meter, let value, showValue {
+                let period = meter.primary == value ? meter.shortCaption : meter.longCaption
+                text = [name, "\(period) 余 \(value.text)"].compactMap { $0 }.joined(separator: " ")
+            } else {
+                text = name ?? "额度"
+            }
         }
     }
 
@@ -371,9 +386,8 @@ struct ExpandedBand: View {
                 let left = Metric("folder.fill", project.isEmpty ? row.agent : project, .sky)
                 var right = [Metric]()
                 let agent = hub.account(for: row)
-                if let value = agent.leading {
-                    let period = agent.primary == value ? agent.shortCaption : agent.longCaption
-                    right.append(Metric("gauge.medium", "\(period) 余 \(value.text)", readingTint(value)))
+                if agent.leading != nil {
+                    right.append(Metric(meter: agent, showAgent: false))
                 }
                 if let duration = row.turnDuration {
                     right.append(Metric("timer", duration, .dim))
@@ -394,17 +408,27 @@ struct ExpandedBand: View {
         let active = rows.filter(\.showsActivity).count
         let pending = rows.filter(\.pending).count
         let unread = rows.filter { hub.unread.contains($0.key) }.count
-        return (
-            [Metric("bubble.left.and.bubble.right.fill", "会话 \(rows.count)", .dim),
-             Metric("waveform", "活跃 \(active)", active > 0 ? .actionBlue : .muted)],
-            [Metric("tray.full.fill", "待回应 \(pending)", pending > 0 ? .honey : .muted),
-             Metric("envelope.fill", "未读 \(unread)", unread > 0 ? AgentVisualState.unread.palette.color : .muted)]
-        )
+        var left = [Metric("square.grid.2x2.fill", "会话 \(rows.count)", .dim)]
+        if active > 0 { left.append(Metric("waveform", "活跃 \(active)", .actionBlue)) }
+        var right = [Metric]()
+        if pending > 0 { right.append(Metric("tray.full.fill", "待回应 \(pending)", .honey)) }
+        if unread > 0 { right.append(Metric("envelope.fill", "未读 \(unread)", AgentVisualState.unread.palette.color)) }
+        if right.isEmpty {
+            let scope = hub.page == .list ? hub.scope : nil
+            let meters = hub.snapshot.idleMeters.filter { scope == nil || $0.agent == scope }
+            right = meters.prefix(2).map { Metric(meter: $0, showValue: hub.snapshot.options.showUsage) }
+            if right.isEmpty { right.append(Metric(meter: nil)) }
+        }
+        return (left, right)
     }
 
     private func label(_ metric: Metric) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: metric.symbol).foregroundColor(metric.color).accessibilityHidden(true)
+            if let symbol = metric.symbol {
+                Image(systemName: symbol).foregroundColor(metric.color).accessibilityHidden(true)
+            } else {
+                WatchDialRing(percent: metric.percent).frame(width: 16, height: 16).accessibilityHidden(true)
+            }
             Text(verbatim: metric.text).lineLimit(1).truncationMode(.middle)
         }
         .accessibilityElement(children: .combine)

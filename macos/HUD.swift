@@ -144,7 +144,7 @@ func readingTint(_ reading: QuotaReading?) -> Color {
 /// - N/A: subtle 14% white thin ring
 /// - 0% depleted: 12-dash dark crimson (`#882630`) ring, zero endpoint dot
 /// - 1..100%: 24 radial ticks + flat-cap (`butt`) gradient arc, zero endpoint dot
-private struct WatchDialRing: View {
+struct WatchDialRing: View {
     let percent: Int?
     var doneOverride = false
 

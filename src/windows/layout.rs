@@ -444,7 +444,7 @@ impl App {
         };
         const SLOT: i32 = 42;
         // Keep the strip anchored under the pointer throughout a reveal or reversal.
-        let disclosure = if idle { 0 } else { 32 };
+        let disclosure = if wait > 0 && !idle { 32 } else { 0 };
         let available = (W - 12 - disclosure - lead) / active.len().max(1) as i32;
         let slots: Vec<_> = active
             .into_iter()
@@ -722,7 +722,7 @@ impl App {
                     pos += SLOT + span;
                 }
             }
-            if !empty_strip && !idle {
+            if !empty_strip && disclosure > 0 {
                 let a = if side {
                     Area(strip.0 + (SIDE - disclosure) / 2, pos, disclosure, disclosure)
                 } else {

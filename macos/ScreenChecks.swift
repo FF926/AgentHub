@@ -204,6 +204,8 @@ enum ScreenChecks {
         let camera = CGRect(x: band.leftWing, y: 0, width: band.gap, height: band.height)
         try capture(Bar(hub: task, vertical: false), size: CGSize(width: band.width, height: band.height),
                     in: panel, name: "32-camera-quota", camera: camera)
+        task.open(.list)
+        try joinedCard(task, on: screen, band: band, in: panel, name: "37-notch-quota")
         let right = HubState(muted: false, placement: .right)
         right.receive(snapshot, alert: false)
         right.rimController.stop()
