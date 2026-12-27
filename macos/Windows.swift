@@ -204,6 +204,8 @@ struct PanelReveal: Shape {
     var progress: CGFloat
     var crossProgress: CGFloat = 1
     var meniscusBow: CGFloat = 0
+    // Compact bar bounds in the expanded view's coordinates, including ears.
+    var notch: CGRect? = nil
 
     var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
         get { AnimatablePair(progress, AnimatablePair(crossProgress, meniscusBow)) }
@@ -217,6 +219,14 @@ struct PanelReveal: Shape {
     func visible(in rect: CGRect) -> CGRect {
         let amount = min(1, max(0, progress))
         let cross = min(1, max(0, crossProgress))
+        if let notch {
+            let start = notch.insetBy(dx: TopBand.compactEar, dy: 0)
+            let end = rect.insetBy(dx: TopBand.expandedEar, dy: 0)
+            let dx = start.minX * (1 - cross) + TopBand.expandedEar * cross
+            return CGRect(x: rect.minX + dx, y: rect.minY,
+                          width: start.width * (1 - cross) + end.width * cross,
+                          height: start.height * (1 - amount) + end.height * amount)
+        }
         var area = rect
         if placement.vertical {
             let height = min(368, rect.height)
@@ -246,6 +256,11 @@ struct PanelReveal: Shape {
     }
 
     func shell(in rect: CGRect) -> FluidShellShape {
+        if notch != nil {
+            let cross = min(1, max(0, crossProgress))
+            let ear = TopBand.compactEar + (TopBand.expandedEar - TopBand.compactEar) * cross
+            return FluidShellShape(form: .notch, earR: ear, cornerR: 12 + 10 * cross, meniscusBow: meniscusBow)
+        }
         let form: ShellForm
         switch placement {
         case .left: form = .left
@@ -261,7 +276,7 @@ struct PanelReveal: Shape {
     func path(in rect: CGRect) -> Path {
         let area = visible(in: rect)
         guard !area.isEmpty else { return Path() }
-        if progress >= 1 && crossProgress >= 1 && abs(meniscusBow) < 0.01 {
+        if notch == nil && progress >= 1 && crossProgress >= 1 && abs(meniscusBow) < 0.01 {
             return FluidShellShape(form: shell(in: rect).form, earR: 0, cornerR: 24, meniscusBow: 0).path(in: rect)
         }
         return shell(in: area).path(in: area)
@@ -380,6 +395,8 @@ struct PanelPresentation: ViewModifier {
     let placement: Placement
     let size: CGSize
     let glide: PanelGlide?
+    let notch: CGRect?
+    let theme: HubTheme
     @ObservedObject var rimController: RimFlowController
 
     func body(content: Content) -> some View {
@@ -401,14 +418,21 @@ struct PanelPresentation: ViewModifier {
             let shift = 10 * (1 - travel.position(at: now, layer: .content))
             let siphonOpacity = min(1, Double(progress) * (travel.expanded ? 2.1 : 1.2))
             let clip = PanelReveal(placement: placement, progress: progress,
-                                   crossProgress: crossProgress, meniscusBow: bow)
+                                   crossProgress: crossProgress, meniscusBow: bow, notch: notch)
             let liveArea = clip.visible(in: CGRect(origin: .zero, size: card.size))
             let shell = clip.shell(in: liveArea)
             content
                 .opacity(siphonOpacity)
-                .frame(width: card.width, height: card.height)
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
-                        y: placement.vertical ? 0 : (placement == .bottom ? shift : -shift))
+                        y: placement.vertical ? 0 : (placement == .bottom || notch != nil ? shift : -shift))
+                .padding(.top, notch?.height ?? 0)
+                .padding(.horizontal, notch == nil ? 0 : TopBand.expandedEar)
+                .frame(width: card.width, height: card.height)
+                .background {
+                    // Only the controls fade. Keep the camera housing and
+                    // the content on a single continuous material and path.
+                    HubSurface(theme: theme).opacity(notch == nil ? siphonOpacity : 1)
+                }
                 .overlay {
                     if strength > 0 && !liveArea.isEmpty && rimController.active {
                         MovingPanelEdge(placement: placement, area: liveArea,
@@ -453,7 +477,8 @@ struct PanelPresentation: ViewModifier {
                  onSettled: @escaping () -> Void) {
         defer { hadCard = revealed && target.card != nil }
         var next = target
-        if animated, revealed, hadCard, let old = layout?.card, let card = target.card {
+        if animated, revealed, hadCard, layout?.joinedNotch == target.joinedNotch,
+           let old = layout?.card, let card = target.card {
             if old != card {
                 // Keep the currently visible part of a shrinking card on
                 // screen. The window only resizes at the two endpoints.
@@ -518,7 +543,7 @@ struct PanelPresentation: ViewModifier {
     }
 }
 
-@MainActor final class Windows {
+@MainActor final class Windows: NSObject, NSWindowDelegate {
     private let hub: HubState
     private let panel = FloatingPanel(name: "AgentHub")
     private let motion = PanelMotion()
@@ -534,27 +559,50 @@ struct PanelPresentation: ViewModifier {
     }()
     private var petPosition: NSPoint?
     private var preferences: NSWindow?
+    static func settingsWindow(for hub: HubState) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 970, height: 640),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "AgentHub 设置"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.appearance = NSAppearance(named: hub.theme.scheme == .light ? .aqua : .darkAqua)
+        window.isReleasedWhenClosed = false
+        // The inset sidebar provides the space for native window controls.
+        let host = HUDHost(rootView: SettingsPane(hub: hub))
+        host.usePanelGeometry()
+        window.contentView = host
+        window.minSize = NSSize(width: 700, height: 460)
+        window.center()
+        return window
+    }
+
+    private func settleForSettings() {
+        motion.settle(false)
+        hub.rimController.stop()
+        place()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        // A minimized Settings window can be restored from the Dock after
+        // opening a new conversation. Cancel pending hover work as well.
+        hub.collapse()
+        settleForSettings()
+    }
+
     private func showSettings() {
+        settleForSettings()
         if preferences == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 970, height: 640),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                                  backing: .buffered, defer: false)
-            window.title = "AgentHub 设置"
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            window.titlebarSeparatorStyle = .none
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.appearance = NSAppearance(named: hub.theme.scheme == .light ? .aqua : .darkAqua)
-            window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: SettingsPane(hub: hub))
-            window.minSize = NSSize(width: 700, height: 460)
-            window.center()
-            preferences = window
+            preferences = Self.settingsWindow(for: hub)
+            preferences?.delegate = self
         } else {
             NotificationCenter.default.post(name: PetPreferences.refresh, object: nil)
         }
         NSApp.activate(ignoringOtherApps: true)
+        if preferences?.isMiniaturized == true { preferences?.deminiaturize(nil) }
         preferences?.makeKeyAndOrderFront(nil)
     }
     private var outsideMonitor: Any?
@@ -589,14 +637,23 @@ struct PanelPresentation: ViewModifier {
 
     init(_ hub: HubState) {
         self.hub = hub
+        super.init()
         let view = HUDHost(rootView: HUD(hub: hub, motion: motion))
         view.usePanelGeometry()
         panel.contentView = view
         hub.showPreferences = { [weak self] in self?.showSettings() }
+        hub.preferencesVisible = { [weak self] in
+            guard let window = self?.preferences else { return false }
+            return window.isVisible && !window.isMiniaturized
+        }
+        hub.hidePreferences = { [weak self] in self?.preferences?.orderOut(nil) }
         hub.choosePlacement = { [weak self] in self?.dock($0) }
         hub.layout = { [weak self] in self?.place() }
         hub.moveHUD = { [weak self] pet in self?.didDrag(pet: pet) }
-        hub.activateEditor = { [weak self] in self?.panel.makeKeyAndOrderFront(nil) }
+        hub.activateEditor = { [weak self] in
+            guard let self, !self.hub.preferencesVisible() else { return }
+            self.panel.makeKeyAndOrderFront(nil)
+        }
         hub.resignEditor = { [weak self] in
             guard let panel = self?.panel, panel.isKeyWindow else { return }
             panel.makeFirstResponder(nil)
@@ -800,7 +857,8 @@ struct PanelPresentation: ViewModifier {
         if hub.topBand != band { hub.topBand = band }
         let sheet = hub.preferredPanelSize
         let scale = CGFloat(UserDefaults.standard.object(forKey: "popupScale") as? Double ?? 1)
-        let width = min(max(340, visible.width - 36), max(420, sheet.width * scale))
+        let margin: CGFloat = band == nil ? 36 : 2 * TopBand.expandedEar
+        let width = min(max(340, visible.width - margin), max(420, sheet.width * scale))
         let height = min(max(240, visible.height - 42), max(345, sheet.height * scale))
         let backing = max(1, screen.backingScaleFactor)
         let size = aligned(CGRect(x: 0, y: 0, width: width, height: height), scale: backing).size
@@ -813,7 +871,7 @@ struct PanelPresentation: ViewModifier {
         let compact = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         let layout: HUDLayout
         if let band {
-            layout = band.layout(in: screen.frame, card: card, scale: backing)
+            layout = band.layout(in: screen.frame, card: card, scale: backing, preview: !hub.expanded)
         } else {
             let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
             let merged = hub.expanded
@@ -880,10 +938,10 @@ struct PanelPresentation: ViewModifier {
         let candidates = [area.maxX - w, area.minX].flatMap { x in
             [area.maxY - h, area.minY].map { y in NSRect(x: x, y: y, width: w, height: h) }
         }
-        let target = candidates.first { candidate in
-            !panel.frame.intersects(candidate) && companion?.frame.intersects(candidate) != true
-        }
-        notice.present(target ?? candidates[0], on: screen)
+        let avoidSettings = hub.preferencesVisible() ? preferences?.frame : nil
+        let available = candidates.filter { !panel.frame.intersects($0) && companion?.frame.intersects($0) != true }
+        let target = available.first { avoidSettings?.intersects($0) != true }
+        notice.present(target ?? available.first ?? candidates[0], on: screen)
     }
 
     private func placePet() {

@@ -80,12 +80,24 @@ struct TopBand: Equatable {
                   active: strip.activity != nil, focus: focus)
     }
 
-    func layout(in screen: CGRect, card: CGSize?, scale: CGFloat) -> HUDLayout {
-        // The body can be much wider on either side of the camera. Changes
-        // to the meter row must not move the popup away from the lens.
-        return HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
-                                    size: CGSize(width: width, height: height),
-                                    card: card, scale: scale, cardCenter: lens)
+    static let compactEar: CGFloat = 16
+    static let expandedEar: CGFloat = 24
+
+    func layout(in screen: CGRect, card: CGSize?, scale: CGFloat, preview: Bool = false) -> HUDLayout {
+        let strip = HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
+                                         size: CGSize(width: width, height: height),
+                                         card: preview ? card : nil, scale: scale, cardCenter: lens)
+        guard let card, !preview else { return strip }
+        // One shell reaches the display edge. The camera band is part of its
+        // fill, but outside the content area. Reserve both concave shoulders
+        // inside the transparent window so the rim cannot get cut off.
+        let halfStrip = max(lens - strip.bar.minX, strip.bar.maxX - lens)
+        let outer = max(card.width + Self.expandedEar * 2, 2 * halfStrip)
+        let w = min(screen.width, HUDLayout.snap(outer, scale))
+        let h = min(screen.height, strip.bar.height + HUDLayout.snap(card.height, scale))
+        let x = max(screen.minX, min(HUDLayout.snap(lens - w / 2, scale), screen.maxX - w))
+        let shell = CGRect(x: x, y: screen.maxY - h, width: w, height: h)
+        return HUDLayout(bar: strip.bar, card: shell, joinedNotch: true)
     }
 }
 
@@ -95,6 +107,11 @@ struct TopBand: Equatable {
 struct HUDLayout: Equatable {
     let bar: CGRect
     let card: CGRect?
+    var joinedNotch = false
+    var notchOrigin: CGRect? {
+        guard joinedNotch, let card else { return nil }
+        return bar.offsetBy(dx: -card.minX, dy: -bar.minY)
+    }
     // Reserve the old card extent during a resize. Hit testing continues to
     // use only the destination card and the fixed strip.
     var reservedCard: CGRect? = nil
@@ -129,7 +146,7 @@ struct HUDLayout: Equatable {
         return Self(bar: CGRect(x: x, y: y, width: w, height: h), card: bar)
     }
 
-    private static func snap(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
+    fileprivate static func snap(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
         // Tie toward +infinity on both sides of a display's global origin.
         floor(value * scale + 0.5) / scale
     }
@@ -220,7 +237,7 @@ enum EdgeDock {
 
 /// Concave top-notch silhouette matching native MacBook Pro hardware notch curvature.
 struct TopSilhouette: Shape {
-    var earR: CGFloat = 10
+    var earR: CGFloat = TopBand.compactEar
     var cornerR: CGFloat = 12
     func path(in r: CGRect) -> Path {
         let inset = min(earR, r.width * 0.15)
@@ -325,7 +342,7 @@ struct NotchStrip: View {
         .background(Color(rgb: 0x050507).clipShape(TopSilhouette()))
         .foregroundColor(Color(rgb: 0xF5F7FA))
         .environment(\.colorScheme, .dark)
-        .overlay(IslandRim(hub: hub, shell: FluidShellShape(form: .notch, earR: 10, cornerR: 12, meniscusBow: 0)))
+        .overlay(IslandRim(hub: hub, shell: FluidShellShape(form: .notch, earR: TopBand.compactEar, cornerR: 12, meniscusBow: 0)))
         .contentShape(TopSilhouette())
     }
 }
@@ -341,7 +358,28 @@ enum DockChecks {
             guard resting.frame == resting.bar, resting.bar.maxY == screen.maxY,
                   abs(resting.bar.midX - band.center) <= 0.5 / scale else { throw fail }
             for size in cards {
-                let layout = band.layout(in: screen, card: size, scale: scale)
+                let joined = band.layout(in: screen, card: size, scale: scale)
+                guard let shell = joined.card, let origin = joined.notchOrigin,
+                      joined.bar == resting.bar, screen.contains(joined.frame),
+                      shell.maxY == screen.maxY, origin.minY == 0, origin.height == resting.bar.height,
+                      shell.height == resting.bar.height + HUDLayout.snap(size.height, scale),
+                      abs(shell.midX - band.lens) <= 0.5 / scale,
+                      aligned(joined.frame, scale: scale) == joined.frame,
+                      joined.contains(CGPoint(x: band.lens, y: resting.bar.minY - 2)) else { throw fail }
+                let bounds = CGRect(origin: .zero, size: shell.size)
+                for progress: CGFloat in [0, 0.25, 0.5, 0.75, 1] {
+                    let clip = PanelReveal(placement: .top, progress: progress,
+                                           crossProgress: progress, notch: origin)
+                    let area = clip.visible(in: bounds)
+                    guard area.minY == 0, area.height >= origin.height,
+                          clip.shell(in: area).form == .notch,
+                          clip.path(in: bounds).contains(CGPoint(x: band.lens - shell.minX, y: 1))
+                    else { throw fail }
+                    if progress == 0, area != origin.insetBy(dx: TopBand.compactEar, dy: 0) { throw fail }
+                    if progress == 1, area != bounds.insetBy(dx: TopBand.expandedEar, dy: 0) { throw fail }
+                }
+                // Only passive quota previews float below the compact strip.
+                let layout = band.layout(in: screen, card: size, scale: scale, preview: true)
                 guard let popup = layout.card, screen.contains(layout.frame),
                       layout.bar == resting.bar, layout.bar.minY - popup.maxY == 4,
                       aligned(layout.frame, scale: scale) == layout.frame,

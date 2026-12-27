@@ -810,7 +810,7 @@ enum HUDAdjustment: String {
             available = page == .list && !listScrolling && !searching
         }
         let popup = next.options.expands(waiting: event.waiting)
-        if popup && available {
+        if popup && available && !preferencesVisible() {
             compact = nil
             if row.interactive {
                 // The non-activating panel stays in the background until clicked.
@@ -1033,6 +1033,8 @@ enum HUDAdjustment: String {
     }
 
     var showPreferences: (() -> Void)?
+    var preferencesVisible: () -> Bool = { false }
+    var hidePreferences: () -> Void = {}
     var closingHUD = false
     func open(_ target: Page, automatic: Bool = false) {
         followingReply = false
@@ -1042,6 +1044,9 @@ enum HUDAdjustment: String {
             showPreferences()
             return
         }
+        // The user chose a HUD destination (menu, banner, keyboard, etc.).
+        // A background alert is filtered before it can reach this point.
+        if preferencesVisible() { hidePreferences() }
         replacement = nil
         resultWork?.cancel()
         switch target {
@@ -1221,7 +1226,7 @@ enum HUDAdjustment: String {
     // panel. Between adjacent meters, keep the current preview mounted and
     // replace its contents without passing through a zero-height frame.
     func previewSlot(_ row: Session, inside: Bool) {
-        guard !expanded, !panelAsleep, !closingHUD else { return }
+        guard !expanded, !panelAsleep, !closingHUD, !preferencesVisible() else { return }
         if inside {
             hoveredSession = row.key
         } else if hoveredSession != row.key {
@@ -1231,7 +1236,7 @@ enum HUDAdjustment: String {
     }
 
     func previewQuota(_ agent: String, inside: Bool) {
-        if closingHUD && inside { return }
+        if inside && (closingHUD || preferencesVisible()) { return }
         guard !expanded, !panelAsleep else { return }
         if inside {
             hoverWork?.cancel()
@@ -1264,9 +1269,9 @@ enum HUDAdjustment: String {
 
     private func scheduleExpand() {
         hoverWork?.cancel()
-        guard !closingHUD && !expanded && hoveredMeter == nil else { return }
+        guard !closingHUD && !expanded && !preferencesVisible() && hoveredMeter == nil else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.hovering, !self.expanded, !self.panelAsleep,
+            guard let self, self.hovering, !self.expanded, !self.panelAsleep, !self.preferencesVisible(),
                   self.hoveredMeter == nil, self.hoverAgent == nil else { return }
             if self.page == .list { self.scope = nil; self.filter = 0 }
             self.expanded = true
@@ -1279,7 +1284,7 @@ enum HUDAdjustment: String {
     }
 
     func hover(_ inside: Bool) {
-        if inside && closingHUD { return }
+        if inside && (closingHUD || preferencesVisible()) { return }
         guard hovering != inside else { return }
         hovering = inside
         if inside { resultWork?.cancel() }

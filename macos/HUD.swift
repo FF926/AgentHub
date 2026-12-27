@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -2214,62 +2215,96 @@ private struct DesktopSetup: View {
 @MainActor
 struct SettingsPane: View {
     @ObservedObject var hub: HubState
-    private var section: Int { hub.settingsSection }
-    private let names = ["通用", "外观与动效", "通知与声音", "桌宠与图库", "会话与接入", "快捷键与关于"]
-    private let icons = ["gearshape.fill", "circle.lefthalf.filled", "bell.fill", "pawprint.fill",
-                         "bubble.left.and.bubble.right.fill", "keyboard"]
+    @State private var hovered: Int?
+    private let pages: [(name: String, symbol: String, color: UInt32)] = [
+        ("通用", "gearshape.fill", 0x636366),
+        ("外观与动效", "sparkles", 0x0A84FF),
+        ("通知与声音", "music.note", 0x30D158),
+        ("桌面宠物", "pawprint.fill", 0xFF9F0A),
+        ("会话与问答接入", "bolt.fill", 0xBF5AF2),
+        ("快捷键与关于", "command", 0x5E5CE6)
+    ]
+    private var section: Int { pages.indices.contains(hub.settingsSection) ? hub.settingsSection : 0 }
 
     private func tab(_ i: Int) -> some View {
+        let page = pages[i]
         let selected = section == i
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let ink = Color(rgb: 0xF5F7FA)
+        let fill = selected ? Color.actionBlue : (hovered == i ? Color.white.opacity(0.07) : .clear)
         return Button { hub.settingsSection = i } label: {
             HStack(spacing: 9) {
-                Image(systemName: icons[i]).font(.system(size: 14))
-                    .foregroundColor(selected ? .sky : .muted)
-                    .frame(width: 24, height: 24)
-                Text(names[i]).fontWeight(selected ? .semibold : .regular)
-                Spacer()
+                Image(systemName: page.symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .symbolRenderingMode(.monochrome).foregroundColor(.white)
+                    .frame(width: 22, height: 22)
+                    .background(Color(rgb: page.color), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(page.name).font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .foregroundColor(selected ? .white : hub.theme.ink)
+                Spacer(minLength: 0)
             }
-            .foregroundColor(selected ? ink : hub.theme.secondaryInk)
-            .padding(.horizontal, 9).padding(.vertical, 7).contentShape(Rectangle())
-            .background(selected ? Color(rgb: 0x0F1824) : .clear, in: shape)
-            .overlay(alignment: .leading) {
-                if selected {
-                    Capsule().fill(Color.sky).frame(width: 3, height: 16).padding(.leading, 3)
+            .padding(.horizontal, 8).frame(height: 34)
+            .background(fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .onHover { inside in
+            if inside { hovered = i } else if hovered == i { hovered = nil }
+        }
+    }
+
+    private var sidebar: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let demo = hub.snapshot.demo
+        let observing = hub.snapshot.watching
+        return VStack(spacing: 2) {
+            // The top-left area belongs to the NSWindow's standard controls.
+            Text("设置").font(.system(size: 10.5, weight: .medium)).foregroundColor(.muted)
+                .padding(.trailing, 6).frame(maxWidth: .infinity, minHeight: 30, alignment: .trailing)
+            ForEach(pages.indices, id: \.self) { i in tab(i) }
+            Spacer(minLength: 12)
+            HStack(spacing: 7) {
+                Circle().fill(demo ? Color.honey : (observing ? Color.success : Color.muted))
+                    .frame(width: 7, height: 7).accessibilityHidden(true)
+                Text(demo ? "演示模式" : (observing ? "本机观察已开启" : "本机观察已关闭"))
+                Spacer()
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                    Text("v" + version).monospacedDigit().foregroundColor(.muted)
                 }
             }
-            .overlay(shape.strokeBorder(selected ? Color.sky.opacity(0.4) : .clear, lineWidth: 0.9))
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+            .font(.system(size: 11)).foregroundColor(.dim)
+            .padding(.top, 12).overlay(alignment: .top) { Color.hairline.frame(height: 1) }
+            .padding(.horizontal, 8).padding(.bottom, 14)
+        }
+        .padding(.horizontal, 8).frame(width: 210)
+        .background(Color(rgb: hub.theme == .oled ? 0x0A0A0F : 0x222227), in: shape)
+        .overlay(shape.strokeBorder(Color.hairline, lineWidth: 1))
+        .padding(.vertical, 10).padding(.leading, 10)
     }
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 5) {
-                HStack(spacing: 9) {
-                    Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 29, height: 29)
-                    Text("AgentHub").font(.system(size: 16, weight: .semibold))
-                    Spacer()
-                }.padding(.leading, 8).padding(.bottom, 13)
-                ForEach(names.indices, id: \.self) { i in tab(i) }
-                Spacer()
-            }
-            .padding(.horizontal, 12).padding(.top, 32).frame(width: 182)
-            .background(Color.track.ignoresSafeArea())
-            .overlay(alignment: .trailing) { Color.hairline.frame(width: 1).ignoresSafeArea() }
-            VStack(alignment: .leading,spacing: 14) {
+            sidebar
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text(section == 3 ? "桌面宠物与图库" : names[section]).font(.system(size: 18, weight: .semibold))
+                    Text(pages[section].name).font(.system(size: 16, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                     if section == 3 {
                         Toggle("显示桌面宠物", isOn: $hub.pet).toggleStyle(.switch).controlSize(.small)
                     }
                 }
-                Divider()
+                .frame(minHeight: 22).padding(.horizontal, 22).padding(.top, 16)
                 Preferences(section: section, hub: hub).id(section)
-                if !hub.message.isEmpty { Text(hub.message).foregroundColor(.orange) }
-            }.padding(20).frame(maxWidth: .infinity,maxHeight: .infinity,alignment: .topLeading)
-        }.frame(minWidth: 680,minHeight: 420)
+                if !hub.message.isEmpty {
+                    Text(hub.message).font(.callout).foregroundColor(.honey)
+                        .textSelection(.enabled).padding(.horizontal, 22).padding(.bottom, 14)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 680, minHeight: 420)
+        .ignoresSafeArea(.container, edges: .top)
         .background(HubSurface(theme: hub.theme).ignoresSafeArea())
         .environment(\.hubButton, hub.theme.controlTint)
         .tint(hub.theme.controlTint)
@@ -2277,9 +2312,82 @@ struct SettingsPane: View {
     }
 }
 
+struct SettingsGroup<Content: View>: View {
+    let theme: HubTheme
+    let content: Content
+    init(_ theme: HubTheme, @ViewBuilder content: () -> Content) {
+        self.theme = theme
+        self.content = content()
+    }
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) { content }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
+            .background(theme.settingsFill, in: shape)
+            .overlay(shape.strokeBorder(Color.hairline, lineWidth: 1))
+    }
+}
+
+extension View {
+    func settingRow(first: Bool = false, height: CGFloat = 42) -> some View {
+        frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .overlay(alignment: .top) {
+                if !first { Color.white.opacity(0.075).frame(height: 1) }
+            }
+    }
+}
+
+@MainActor
+private struct LoginItemSetting: View {
+    @ObservedObject var hub: HubState
+    @State private var status = SMAppService.Status.notRegistered
+    @State private var problem = ""
+
+    private func refresh() {
+        status = SMAppService.mainApp.status
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        guard !hub.snapshot.demo else { return }
+        problem = ""
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            problem = "登录项更改失败。\(error.localizedDescription)"
+        }
+        refresh()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if status == .requiresApproval {
+                HStack {
+                    Text("登录时打开")
+                    Spacer()
+                    Text("等待系统授权").font(.callout).foregroundColor(.honey)
+                    Button("打开登录项…") { SMAppService.openSystemSettingsLoginItems() }
+                        .buttonStyle(.link).disabled(hub.snapshot.demo)
+                }
+            } else {
+                SettingSwitch(title: "登录时打开", isOn: Binding(get: { status == .enabled }, set: setEnabled))
+                    .disabled(hub.snapshot.demo)
+                    .help(hub.snapshot.demo ? "退出演示后可更改登录项。" : "登录 Mac 时自动打开 AgentHub。")
+            }
+            if !problem.isEmpty {
+                Text(problem).font(.callout).foregroundColor(.honey).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 8)
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+}
+
 @MainActor
 struct StripControls: View {
     @AppStorage("stripAlpha") private var strip = 1.0
+    @AppStorage("popupScale") private var popup = 1.0
     @AppStorage("silkIntensity") private var power = 1.3
     @AppStorage("silkWidth") private var width = 1.0
     @AppStorage("advancedMotion") private var advancedMotion = true
@@ -2311,12 +2419,12 @@ struct StripControls: View {
             .background(shell.fill(Color.black))
             .overlay { SilkRimView(controller: preview, shell: shell) }
             if !canPreview {
-                Text(!advancedMotion ? "高级动画已关闭" : hub.muted ? "勿扰模式" : "已减少动态效果")
+                Text(!advancedMotion ? "高级动画已关闭" : hub.muted ? "专注模式" : "已减少动态效果")
                     .font(.caption).foregroundColor(.dim)
             } else if previewState == .idle {
                 Text("空闲时无流光").font(.caption).foregroundColor(.dim)
             } else {
-                Button("重播流光") { replay(previewState) }.buttonStyle(.link)
+                Button("重播流光") { replay(previewState) }.buttonStyle(.link).foregroundColor(.sky)
             }
         }
         .padding(.vertical, 3)
@@ -2327,159 +2435,259 @@ struct StripControls: View {
         .onDisappear { preview.stop() }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("悬浮条与纤丝流光").font(.headline)
-                Spacer()
-                Button("重置滑块") {
-                    strip = 1
-                    card = 1
-                    power = 1.3
-                    width = 1
-                }.buttonStyle(.link)
+    private func previewButton(_ state: AgentVisualState) -> some View {
+        let active = previewState == state
+        let color = state.palette.color
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return Button { replay(state) } label: {
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 8, height: 8)
+                Text(state.palette.label).font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                    .foregroundColor(active ? .white : .dim).lineLimit(1).minimumScaleFactor(0.9)
             }
-            SettingSlider(title: "悬浮条不透明度", value: $strip, limits: 0.3...1)
-            SettingSlider(title: "面板不透明度", value: $card, limits: 0.6...1)
-            SettingSlider(title: "流光强度", value: $power, limits: 0.5...1.6, step: 0.05,
-                          readout: String(format: "%.0f%%", min(1.6, max(0.5, power)) * 100))
-            SettingSlider(title: "流光宽度", value: $width, limits: 0.6...1.6, step: 0.05)
-            SettingSwitch(title: "增强面板边界对比度", isOn: $contrast)
-            Divider()
-            Text("状态颜色与流光预览").font(.headline)
-            previewBar
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), alignment: .leading)], spacing: 8) {
-                ForEach([AgentVisualState.running, .unread, .question, .pending, .highRisk, .done, .idle], id: \.self) { state in
-                    Button { replay(state) } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(state.palette.color).frame(width: 8, height: 8)
-                            Text(state.palette.label).font(.system(size: 12, weight: previewState == state ? .semibold : .regular))
-                                .foregroundColor(previewState == state ? .white : .dim)
-                        }
-                        .frame(minHeight: 22).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(previewState == state ? .isSelected : [])
+            .frame(maxWidth: .infinity, minHeight: 26)
+            .background(active ? color.opacity(0.12) : .clear, in: shape)
+            .overlay(shape.strokeBorder(active ? color.opacity(0.45) : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var previewChoices: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("状态与流光预览")
+                Spacer(minLength: 8)
+                previewBar
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 5)], spacing: 6) {
+                ForEach([AgentVisualState.running, .unread, .question, .pending, .highRisk, .done, .idle], id: \.self) {
+                    previewButton($0)
                 }
             }
+        }.padding(.vertical, 10)
+    }
+
+    var body: some View {
+        SettingsGroup(hub.theme) {
+            SettingSegments(title: "主题材质", selection: Binding(get: { hub.theme }, set: { hub.chooseTheme($0) }),
+                            options: HubTheme.allCases.map { ($0, $0.name) }, theme: hub.theme)
+                .settingRow(first: true, height: 46)
+            SettingSegments(title: "面板边框", selection: $contrast,
+                            options: [(false, "零边框"), (true, "增强对比")], theme: hub.theme)
+                .settingRow(height: 46)
+            SettingSwitch(title: "高级动画", isOn: $advancedMotion)
+                .help("展开、切换和收起时播放状态流光，并平滑滚动会话。低功耗或减少动态效果时自动停用。")
+                .settingRow()
+            SettingSlider(title: "纤丝宽度", value: $width, limits: 0.6...1.6, step: 0.05,
+                          readout: String(format: "%.2f×", min(1.6, max(0.6, width))))
+                .settingRow()
+            SettingSlider(title: "流光强度", value: $power, limits: 0.5...1.6, step: 0.05,
+                          readout: String(format: "%.0f%%", min(1.6, max(0.5, power)) * 100))
+                .settingRow()
+            previewChoices.settingRow()
         }
-        .padding(14)
-        .background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.hairline, lineWidth: 0.9))
+        HStack {
+            Text("悬浮条、弹窗与聊天").font(.headline)
+            Spacer()
+            Button("重置滑块") {
+                strip = 1
+                card = 1
+                popup = 1
+                power = 1.3
+                width = 1
+                hub.setAdjustments([.radius: HUDAdjustment.radius.presets[1]])
+            }.buttonStyle(.link).foregroundColor(.sky)
+                .help("恢复本页所有滑块的默认值。")
+        }
+        SettingsGroup(hub.theme) {
+            SettingSlider(title: "悬浮条不透明度", value: $strip, limits: 0.3...1).settingRow(first: true)
+            SettingSlider(title: "面板不透明度", value: $card, limits: 0.6...1).settingRow()
+            PopupControls(hub: hub, size: $popup)
+            DisplayChoices(hub: hub, section: 3)
+        }
     }
 }
 
 @MainActor
 private struct Preferences: View {
     var section: Int = -1
-    @AppStorage("chatAvatars") private var avatars = true
-    @AppStorage("chatPetAvatar") private var petAvatar = false
-    @AppStorage("advancedMotion") private var advancedMotion = true
     @ObservedObject var hub: HubState
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(hub.theme) {
+                HStack {
+                    Text("语言")
+                    Spacer()
+                    Text("简体中文").foregroundColor(.dim)
+                }.settingRow(first: true)
+                LoginItemSetting(hub: hub).settingRow()
+                SettingSwitch(title: "在 Dock 显示 AgentHub", isOn: Binding(
+                    get: { hub.showInDock }, set: { hub.setDockVisible($0) }
+                )).help("关闭后仍可点击菜单栏中的水獭图标。").settingRow()
+                DisplayChoices(hub: hub, section: 0)
+            }
+            HStack {
+                Text("展开与收起").font(.headline)
+                Spacer()
+                Button("恢复默认延迟") {
+                    hub.setAdjustments([.enter: 70, .leave: 150, .dismiss: 0])
+                }.buttonStyle(.link).foregroundColor(.sky)
+            }
+            SettingsGroup(hub.theme) {
+                DisplayChoices(hub: hub, section: 4)
+            }
+            Text("悬停图标可查看额度，点按可打开对应会话。")
+                .font(.system(size: 11)).foregroundColor(.muted)
+            SettingsGroup(hub.theme) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("演示模式")
+                        Text("使用示例会话体验问答和审批。")
+                            .font(.system(size: 11)).foregroundColor(.muted)
+                    }
+                    Spacer()
+                    Button(hub.snapshot.demo ? "退出演示" : "进入演示") {
+                        hub.demonstration(!hub.snapshot.demo)
+                    }.buttonStyle(Chip(fg: .sky, bg: Color.actionBlue.opacity(0.12)))
+                }.settingRow(first: true, height: 58)
+            }
+        }
+    }
+
+    private func connectionInfo(_ agent: String, _ title: String, _ detail: String) -> some View {
+        HStack(spacing: 10) {
+            AgentLogo(agent: agent, side: 24).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fontWeight(.medium)
+                Text(detail).font(.system(size: 11.5)).foregroundColor(.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(.vertical, 11)
+    }
+
+    private var connections: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(hub.theme) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("本机观察")
+                        Text("读取本机日志和用量，仅在打开详情时载入聊天记录。")
+                            .font(.system(size: 11)).foregroundColor(.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Toggle("本机观察", isOn: Binding(
+                        get: { hub.snapshot.watching },
+                        set: { _ = hub.perform("watch", ["enabled": $0]) }
+                    )).labelsHidden().controlSize(.small).disabled(hub.snapshot.demo)
+                }.padding(.vertical, 10).settingRow(first: true, height: 58)
+                if hub.snapshot.demo {
+                    HStack {
+                        Text("退出演示后可配置本机会话与问答接入。").font(.callout).foregroundColor(.dim)
+                        Spacer()
+                        Button("退出演示") { hub.demonstration(false) }.buttonStyle(Chip(fg: .sky))
+                    }.settingRow(height: 48)
+                } else {
+                    HStack {
+                        Label(hub.hooksReady ? "本机监听已就绪" : "本机监听未启动，请检查其他实例。",
+                              systemImage: hub.hooksReady ? "link" : "link.badge.plus")
+                            .foregroundColor(hub.hooksReady ? .success : .honey).font(.callout)
+                            .help("外部客户端的交互请求需配置对应 Hook。")
+                        Spacer()
+                        Button("查看智能体接入状态") { hub.open(.usage) }.buttonStyle(Chip(fg: .sky))
+                    }.settingRow(height: 48)
+                }
+            }
+            if hub.snapshot.demo {
+                Text("接入方式").font(.headline)
+                SettingsGroup(hub.theme) {
+                    connectionInfo("Codex", "Codex 桌面端", "本机观察会尝试连接共享服务。仅同步到实时问卷时可在这里作答。")
+                        .settingRow(first: true)
+                    connectionInfo("Antigravity", "Antigravity App", "启用扩展后可回复原会话。问答和命令复核可单独配置。")
+                        .settingRow()
+                    connectionInfo("ZCode", "ZCode", "可在本机接入问答、审批和本轮补充，按需添加即时回复扩展。")
+                        .settingRow()
+                }
+            } else {
+                DesktopSetup(hub: hub)
+            }
+        }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
-                if section <= 0 {
-                    VStack(alignment: .leading, spacing: 11) {
-                        Text("悬浮条与停靠").font(.headline)
-                        DisplayChoices(hub: hub, section: 0)
-                        Divider()
-                        HStack {
-                            Text("展开与收起").font(.headline)
-                            Spacer()
-                            Button("恢复默认延迟") {
-                                hub.setAdjustments([.enter: 70, .leave: 150, .dismiss: 0])
-                            }.buttonStyle(.link)
-                        }
-                        DisplayChoices(hub: hub, section: 4)
-                        Text("悬停图标查看额度，点按可直达对应会话。")
-                            .font(.callout).foregroundColor(.dim).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(14).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13))
-                    Button(hub.snapshot.demo ? "退出演示" : "进入演示") {
-                        hub.demonstration(!hub.snapshot.demo)
-                    }.buttonStyle(Chip())
-                }
-                if section < 0 || section == 1 {
-                    VStack(alignment: .leading, spacing: 11) {
-                        Picker("深色外观", selection: Binding(get: { hub.theme }, set: { hub.chooseTheme($0) })) {
-                            ForEach(HubTheme.allCases) { theme in Text(theme.name).tag(theme) }
-                        }.pickerStyle(.segmented)
-                        Divider()
-                        PopupControls(hub: hub)
-                        Divider()
-                        SettingSwitch(title: "显示聊天头像", isOn: $avatars)
-                        SettingSwitch(title: "用桌宠作为智能体头像", isOn: $petAvatar).disabled(!avatars)
-                        SettingSwitch(title: "高级动画", isOn: $advancedMotion)
-                            .help("展开、切换和收起时播放状态流光，并平滑滚动会话。低功耗或减少动态效果时自动停用。")
-                    }
-                    .padding(14)
-                    .background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.hairline, lineWidth: 0.9))
-                    StripControls(hub: hub)
-                }
-                if section < 0 || section == 2 {
-                    DisplayChoices(hub: hub, section: 1)
-                    NoticePreferences(hub: hub)
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                if section <= 0 { general }
+                if section < 0 || section == 1 { StripControls(hub: hub) }
+                if section < 0 || section == 2 { NoticePreferences(hub: hub) }
                 if section < 0 || section == 3 {
-                    if section < 0 { Toggle("显示桌面宠物", isOn: $hub.pet) }
+                    if section < 0 { SettingSwitch(title: "显示桌面宠物", isOn: $hub.pet) }
                     PetPreferences(hub: hub)
                 }
-                if section < 0 || section == 4 {
-                    Toggle("观察本机会话", isOn: Binding(
-                        get: { hub.snapshot.watching },
-                        set: { _ = hub.perform("watch", ["enabled": $0]) }
-                    )).disabled(hub.snapshot.demo)
-                    Text("读取本机日志与用量，仅在打开详情时载入聊天记录。")
-                        .foregroundColor(.dim).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    if !hub.snapshot.demo {
-                        DesktopSetup(hub: hub)
-                        Button("查看智能体接入状态") { hub.open(.usage) }.buttonStyle(Chip(fg: .sky))
-                        Label(hub.hooksReady ? "本机监听已就绪，外部客户端的交互请求需配置对应 Hook。" : "本机监听未启动，请检查是否有其他实例。",
-                              systemImage: hub.hooksReady ? "link" : "link.badge.plus")
-                            .foregroundColor(.dim).font(.callout)
-                    }
-                }
-                if section < 0 || section == 5 {
-                    AboutAgentHub()
-                    Button("退出 AgentHub") { NSApp.terminate(nil) }.buttonStyle(Chip(fg: .coral))
-                }
+                if section < 0 || section == 4 { connections }
+                if section < 0 || section == 5 { AboutAgentHub(hub: hub) }
             }
             .toggleStyle(.switch).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(section < 0 ? 17 : 2)
+            .padding(.horizontal, section < 0 ? 17 : 22)
+            .padding(.top, section < 0 ? 17 : 0).padding(.bottom, 20)
         }
         .scrollContentBackground(.hidden)
     }
 }
 
+@MainActor
 private struct AboutAgentHub: View {
+    @ObservedObject var hub: HubState
     private let shortcuts = [
-        ("显示会话", "⌘1"), ("查看用量", "⌘2"), ("设置", "⌘,"),
-        ("新建任务", "⌘N"), ("在会话列表搜索", "⌘F"), ("在用量页刷新", "⌘R"),
-        ("回到原会话（支持时）", "⌘O"), ("启动任务", "⌘↩"),
-        ("选择答案", "1–8 ／ ↑ ↓"), ("提交回答", "↩"), ("退出搜索、返回或收起", "Esc")
+        ("显示会话", "⌘ 1"), ("查看用量", "⌘ 2"), ("打开设置", "⌘ ,"),
+        ("新建会话", "⌘ N"), ("搜索会话列表", "⌘ F"), ("在用量页刷新全部", "⌘ R"),
+        ("回到原会话（支持定位时）", "⌘ O"), ("从新建页启动任务", "⌘ ↩"),
+        ("发送聊天消息", "↩  /  ⌘ ↩"), ("聊天输入框换行", "⇧ ↩"),
+        ("选择答案", "1–8  /  ↑ ↓"), ("提交回答", "↩"), ("退出搜索、返回或收起", "Esc")
     ]
+
+    private func binding(_ index: Int) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return HStack {
+            Text(shortcuts[index].0)
+            Spacer()
+            Text(shortcuts[index].1).font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.84)).padding(.horizontal, 7).frame(minWidth: 36, minHeight: 21)
+                .background(Color.white.opacity(0.08), in: shape)
+                .overlay(shape.strokeBorder(Color.white.opacity(0.13)))
+        }.settingRow(first: index == 0, height: 32)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("AgentHub").font(.headline)
-                Spacer()
-                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                    Text("版本 \(version)").foregroundColor(.dim)
-                }
-            }
-            Divider()
-            ForEach(shortcuts.indices, id: \.self) { i in
-                HStack {
-                    Text(shortcuts[i].0).foregroundColor(.dim)
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(hub.theme) {
+                HStack(spacing: 12) {
+                    Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 40, height: 40)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("AgentHub").font(.system(size: 16, weight: .semibold))
+                        Text("macOS · 本机会话与任务助手").font(.system(size: 12)).foregroundColor(.dim)
+                    }
                     Spacer()
-                    Text(shortcuts[i].1).monospacedDigit().padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Color.iconWell, in: RoundedRectangle(cornerRadius: 6))
-                }
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                        Text("v" + version).font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.sky).padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Color.actionBlue.opacity(0.14), in: Capsule())
+                    }
+                }.settingRow(first: true, height: 68)
             }
-        }.padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 13))
+            Text("AgentHub 窗口获得焦点时可用").font(.headline)
+            SettingsGroup(hub.theme) {
+                ForEach(shortcuts.indices, id: \.self) { index in binding(index) }
+            }
+            HStack {
+                Spacer()
+                Button("退出 AgentHub") { NSApp.terminate(nil) }.buttonStyle(Chip(fg: .coral))
+            }
+        }
     }
 }
 
@@ -2938,8 +3146,6 @@ private struct Cards: View {
     }
     var body: some View {
         let notice = message
-        let form = ShellForm.from(placement: hub.placement, hasNotch: false)
-        let surface = FluidShellShape(form: form, earR: 0, cornerR: 24, meniscusBow: 0)
         return VStack(spacing: 0) {
             if displayFooter {
                 // Clean negative space between header and content: zero top header divider line.
@@ -2962,11 +3168,7 @@ private struct Cards: View {
         }
         .padding(.horizontal, hub.panelWidth >= 600 ? 20 : 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Pure Black OLED + Pure Flat zero shadow + zero resting shell border.
-        .background {
-            HubSurface(theme: hub.theme, accent: hub.strip.activity?.accent)
-        }
-        .clipShape(surface, style: FillStyle(antialiased: true))
+
     }
 }
 
@@ -3005,10 +3207,11 @@ struct HUD: View {
                     Cards(hub: hub, page: page)
                 }
             }
-            .environment(\.materialAlpha, cardAlpha)
             .modifier(PanelPresentation(travel: motion.travel, placement: hub.placement,
-                                        size: CGSize(width: hub.panelWidth, height: hub.cardHeight),
-                                        glide: motion.glide, rimController: hub.rimController))
+                                        size: motion.layout?.card?.size ?? CGSize(width: hub.panelWidth, height: hub.cardHeight),
+                                        glide: motion.glide, notch: motion.layout?.notchOrigin,
+                                        theme: hub.theme, rimController: hub.rimController))
+            .environment(\.materialAlpha, cardAlpha)
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)
@@ -3030,10 +3233,10 @@ struct HUD: View {
             // Pin each child to an already aligned screen origin. Centering
             // inside an odd-width parent would introduce a second rounding.
             ZStack(alignment: .topLeading) {
-                if hub.topBand != nil || !hub.expanded || motion.moving {
+                if !layout.joinedNotch && (!hub.expanded || motion.moving) {
                     bar.frame(width: strip.width, height: strip.height)
                         .offset(x: strip.minX, y: strip.minY)
-                        .allowsHitTesting(!hub.expanded || hub.topBand != nil)
+                        .allowsHitTesting(!hub.expanded)
                 }
                 if let popup = layout.card {
                     let card = layout.local(popup)
@@ -3042,7 +3245,7 @@ struct HUD: View {
                 }
             }
             .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)
-        } else if hub.expanded && hub.topBand == nil {
+        } else if hub.expanded {
             attached
         } else if hub.placement.vertical {
             HStack(spacing: 6) {

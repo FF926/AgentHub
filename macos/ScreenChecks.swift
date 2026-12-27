@@ -14,10 +14,16 @@ enum ScreenChecks {
         panel.setContentSize(size)
         host.layoutSubtreeIfNeeded()
         guard host.bounds.size == size else { throw fail }
+        try snapshotView(host, name: name)
+    }
+
+    private static func snapshotView(_ host: NSView, name: String) throws {
+        let fail = HubClient.Failure(message: "原生窗口截图异常 " + name)
+        let size = host.bounds.size
         guard FeedbackChecks.useSnapshot,
               let preview = ProcessInfo.processInfo.environment["AGENTHUB_NOTCH_PREVIEW"] else { return }
         // The production interaction guard temporarily disables approval.
-        let settled = name == "03-approval" || name == "04-question"
+        let settled = name.contains("approval") || name.contains("question")
         RunLoop.current.run(until: Date(timeIntervalSinceNow: settled ? 0.55 : 0.14))
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
@@ -26,7 +32,20 @@ enum ScreenChecks {
         let path = URL(fileURLWithPath: preview).deletingLastPathComponent()
             .appendingPathComponent("agenthub-mac-" + name + ".png")
         try bytes.write(to: path, options: .atomic)
-        if name == "13-question-rim" || name == "04-question" {
+        let joined = name.contains("-notch-")
+        if joined {
+            let scale = CGFloat(rep.pixelsWide) / size.width
+            // Sample both wings outside the compact bar, from the display
+            // edge through the camera's 37 pt inset into the actual body.
+            for fraction: CGFloat in [0.16, 0.5, 0.84] {
+                let x = Int(CGFloat(rep.pixelsWide) * fraction)
+                for y in 0..<Int(46 * scale) {
+                    guard let alpha = rep.colorAt(x: x, y: y)?.alphaComponent, alpha > 0.94 else { throw fail }
+                }
+            }
+            print("AgentHub macOS notch join pixels", name, rep.pixelsWide, rep.pixelsHigh)
+        }
+        if name.hasSuffix("-question-rim") || name == "04-question" {
             // At half travel both filaments are on the vertical edges.
             let band = max(3, Int(4 * CGFloat(rep.pixelsWide) / size.width))
             func litRows(_ start: Int) -> Int {
@@ -42,9 +61,10 @@ enum ScreenChecks {
                 }
                 return count
             }
-            let left = litRows(0), right = litRows(rep.pixelsWide - band)
+            let ear = joined ? Int(TopBand.expandedEar * CGFloat(rep.pixelsWide) / size.width) : 0
+            let left = litRows(ear), right = litRows(rep.pixelsWide - band - ear)
             print("AgentHub rim pixels", name, left, right)
-            if name == "13-question-rim" {
+            if name.hasSuffix("-question-rim") {
                 guard min(left, right) > 40 else { throw fail }
             } else {
                 guard max(left, right) == 0 else { throw fail }
@@ -57,6 +77,74 @@ enum ScreenChecks {
         hub.panelWidth = size.width
         hub.cardHeight = size.height
         try capture(HUD(hub: hub), size: size, in: panel, name: name)
+    }
+
+    private static func checkNotch(_ demo: HubState, question: Session, approval: Session,
+                                   in panel: FloatingPanel) throws {
+        // Hosted Macs have no camera cutout. Pass MacBook display metrics
+        // into the same layout and panel motion used by Windows.place().
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let band = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+                           meters: demo.strip.notchWidths, active: true)
+        demo.topBand = band
+        defer { demo.topBand = nil; demo.collapse(); demo.rimController.stop() }
+        let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
+                                       ("17-notch-approval", .interaction(approval.key))]
+        for (name, page) in pages {
+            demo.open(page)
+            let size = demo.preferredPanelSize
+            demo.panelWidth = size.width
+            demo.cardHeight = size.height
+            let layout = band.layout(in: screen, card: size, scale: 2)
+            let motion = PanelMotion(expanded: true)
+            motion.present(layout, animated: false, at: ProcessInfo.processInfo.systemUptime) {}
+            demo.rimController.stop()
+            if name.hasSuffix("-rim") {
+                demo.rimController.trigger(.expand, startProgress: 0.50, fixedFrame: true)
+            }
+            try capture(HUD(hub: demo, motion: motion), size: layout.frame.size, in: panel, name: name)
+        }
+    }
+
+    private static func checkSettings(_ snapshot: Snapshot) throws {
+        let fail = HubClient.Failure(message: "设置原生窗口尺寸、焦点或悬停保护异常。")
+        let hub = HubState(muted: false)
+        hub.receive(snapshot, alert: false)
+        let pages = [(0, "09-settings"), (1, "12-motion"), (2, "18-notices"), (3, "08-pet"),
+                     (4, "19-connections"), (5, "20-shortcuts")]
+        let windows = FeedbackChecks.useSnapshot ? Windows(hub) : nil
+        defer { windows?.sleep(true) }
+        let window: NSWindow
+        if windows != nil {
+            hub.open(.list)
+            hub.open(.settings)
+            guard let visible = NSApp.windows.first(where: { $0.title == "AgentHub 设置" && $0.isVisible }),
+                  hub.preferencesVisible(), !hub.expanded, !hub.closingHUD else { throw fail }
+            window = visible
+            hub.hover(true)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: hub.enterDelay + 0.08))
+            guard !hub.expanded else { throw fail }
+        } else {
+            window = Windows.settingsWindow(for: hub)
+        }
+        defer { window.close() }
+        guard let content = window.contentView, let frame = content.superview,
+              window.standardWindowButton(.closeButton) != nil else { throw fail }
+        for (index, name) in pages {
+            hub.settingsSection = index
+            frame.layoutSubtreeIfNeeded()
+            guard content.bounds.size == window.frame.size else { throw fail }
+            try snapshotView(frame, name: name)
+        }
+        if windows != nil {
+            hub.open(.usage)
+            guard !window.isVisible, hub.expanded else { throw fail }
+            hub.open(.settings)
+            guard window.isVisible, !hub.expanded else { throw fail }
+            window.close()
+            guard !hub.preferencesVisible() else { throw fail }
+        }
+        print("AgentHub macOS checked native Settings window and six sections")
     }
 
     static func run(_ snapshot: Snapshot, question: Session, approval: Session, in panel: FloatingPanel,
@@ -76,10 +164,7 @@ enum ScreenChecks {
         }
         demo.collapse()
         demo.rimMotionAllowed = true
-        for (index, name) in [(3, "08-pet"), (0, "09-settings"), (1, "12-motion")] {
-            demo.settingsSection = index
-            try capture(SettingsPane(hub: demo), size: CGSize(width: 970, height: 640), in: panel, name: name)
-        }
+        try checkSettings(snapshot)
         try capture(NoticeView(hub: notice, event: event), size: CGSize(width: 365, height: 108),
                     in: panel, name: "10-notice")
         let compact = demo.placement.vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
@@ -94,6 +179,7 @@ enum ScreenChecks {
         flow.trigger(.expand, startProgress: 0.50, fixedFrame: true)
         try card(demo, in: panel, name: "13-question-rim")
         flow.stop()
+        try checkNotch(demo, question: question, approval: approval, in: panel)
         try IslandChecks.checkNativeQuestion(in: panel)
         print("AgentHub macOS checked all 11 native surfaces, motion controls and question rim")
     }

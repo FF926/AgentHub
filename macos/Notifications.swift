@@ -76,16 +76,19 @@ struct MeterBadge: View {
 @MainActor
 struct DisplayChoices: View {
     @ObservedObject var hub: HubState
-    var section = -1
+    let section: Int
+
     private func field(_ key: String) -> Binding<Int> {
         Binding(get: { hub.option(key) }, set: { index in
             _ = hub.perform("displaySettings", [key: index])
         })
     }
+
     private func picker(_ title: String, _ key: String, _ labels: [String]) -> some View {
         SettingSegments(title: title, selection: field(key),
                         options: labels.indices.map { ($0, labels[$0]) }, theme: hub.theme)
     }
+
     private func adjust(_ title: String, _ key: HUDAdjustment, _ unit: String) -> some View {
         let current = hub.adjustment(key)
         let selected = Binding<Double>(get: { Double(hub.adjustment(key)) },
@@ -94,54 +97,80 @@ struct DisplayChoices: View {
         return SettingSlider(title: title, value: selected, limits: key.limits,
                              step: key.step, readout: label)
     }
-    var body: some View {
-        VStack(alignment: .leading,spacing: 10) {
-            if section <= 0 {
-                adjust("光晕大小", .radius, "pt")
-                    .disabled(hub.option("breath_when") == 0)
-                Divider()
-                SettingSegments(title: "悬浮位置", selection: Binding(get: { hub.placement }, set: { side in
-                    if let choose = hub.choosePlacement { choose(side) } else { hub.setPlacement(side) }
-                }), options: Placement.allCases.map { ($0, $0.rawValue) }, theme: hub.theme,
-                   symbols: ["rectangle.topthird.inset.filled", "arrow.up.and.down.and.arrow.left.and.right",
-                             "rectangle.lefthalf.inset.filled", "rectangle.righthalf.inset.filled",
-                             "rectangle.bottomthird.inset.filled"])
-                    .help("拖动图标到屏幕边缘可自动吸附。支持刘海、顶部悬浮、自由悬浮、左右及底部停靠。")
-                SettingSegments(title: "顶部外形", selection: field("notch"),
-                                options: [(0, "胶囊"), (1, "刘海")], theme: hub.theme,
-                                symbols: ["capsule.fill", "rectangle.tophalf.inset.filled"])
-                picker("呼吸效果", "breath_when", ["关闭", "待处理", "运行中", "两者"])
-                Divider()
-                SettingSwitch(title: "在 Dock 显示 AgentHub", isOn: Binding(
-                    get: { hub.showInDock }, set: { hub.setDockVisible($0) }
-                )).help("关闭后仍可点击菜单栏中的水獭图标。")
-            }
-            if section == 4 {
-                adjust("悬停展开", .enter, "ms")
-                adjust("移出收起", .leave, "ms")
-                adjust("完成后收起", .dismiss, "秒")
-            }
-            if section < 0 || section == 2 {
-            picker("桌宠角色", "character", ["水獭","大肥鱼","小码","橘团","双星"])
-            picker("桌宠动作", "action", ["跟随任务","打字","巡视","忙碌"])
-            }
-            if section < 0 || section == 1 {
-            SettingSwitch(title: "系统通知中心", isOn: Binding(get: { hub.option("system") == 1 }, set: { enabled in
-                if !enabled || hub.snapshot.demo {
-                    field("system").wrappedValue = enabled ? 1 : 0
-                } else {
-                    UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
-                        DispatchQueue.main.async {
-                            if allowed { _ = hub.perform("displaySettings", ["system": 1]) }
-                            else { hub.message = "请在系统设置的通知中允许 AgentHub 发出提醒。" }
-                        }
+
+    // The two top forms share a dock. Keep the last top shape when docking
+    // elsewhere, so returning via the menu or dragging restores it.
+    private let positions: [(place: Placement, notch: Int?, label: String)] = [
+        (.top, 1, "刘海"), (.top, 0, "顶部"), (.floating, nil, "自由"),
+        (.left, nil, "左侧"), (.right, nil, "右侧"), (.bottom, nil, "底部")
+    ]
+
+    private var position: Binding<Int> {
+        Binding(get: {
+            positions.firstIndex {
+                $0.place == hub.placement && ($0.notch == nil || $0.notch == hub.option("notch"))
+            } ?? 1
+        }, set: { index in
+            guard positions.indices.contains(index) else { return }
+            let choice = positions[index]
+            if let notch = choice.notch, notch != hub.option("notch"),
+               !hub.perform("displaySettings", ["notch": notch]) { return }
+            if let choose = hub.choosePlacement { choose(choice.place) }
+            else { hub.setPlacement(choice.place) }
+        })
+    }
+
+    private var systemNotifications: Binding<Bool> {
+        Binding(get: { hub.option("system") == 1 }, set: { enabled in
+            if !enabled || hub.snapshot.demo {
+                field("system").wrappedValue = enabled ? 1 : 0
+            } else {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
+                    DispatchQueue.main.async {
+                        if allowed { _ = hub.perform("displaySettings", ["system": 1]) }
+                        else { hub.message = "请在系统设置的通知中允许 AgentHub 发出提醒。" }
                     }
                 }
-            }))
             }
+        })
+    }
+
+    var body: some View {
+        switch section {
+        case 0:
+            SettingSegments(title: "悬浮位置", selection: position,
+                            options: positions.indices.map { ($0, positions[$0].label) }, theme: hub.theme)
+                .help("拖动悬浮条可自由定位，拖到屏幕边缘可自动吸附。")
+                .settingRow(height: 48)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("显示器")
+                    Text("拖动悬浮条到其他显示器即可切换。")
+                        .font(.system(size: 11)).foregroundColor(.muted)
+                }
+                Spacer()
+                Text("自动").foregroundColor(.dim)
+            }.settingRow(height: 54)
+        case 1:
+            SettingSwitch(title: "系统通知中心", isOn: systemNotifications)
+        case 2:
+            VStack(alignment: .leading, spacing: 10) {
+                picker("桌宠角色", "character", ["水獭", "大肥鱼", "小码", "橘团", "双星"])
+                picker("桌宠动作", "action", ["跟随任务", "打字", "巡视", "忙碌"])
+            }
+            .padding(12).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 11))
+        case 3:
+            picker("呼吸效果", "breath_when", ["关闭", "待处理", "运行中", "两者"])
+                .settingRow(height: 46)
+            adjust("光晕大小", .radius, "pt")
+                .disabled(hub.option("breath_when") == 0).settingRow()
+        case 4:
+            adjust("悬停展开", .enter, "ms").settingRow(first: true)
+            adjust("移出收起", .leave, "ms").settingRow()
+            adjust("完成后收起", .dismiss, "秒").settingRow()
+        default:
+            EmptyView()
         }
-        .padding(section == 0 || section == 4 ? 0 : 12)
-        .background(section == 0 || section == 4 ? Color.clear : Color.card, in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -186,46 +215,49 @@ struct NoticePreferences: View {
     }
 
     private var behavior: String {
-        if hub.muted { return "专注模式已开启。只保留待答和未读标记，关闭时不补播通知。" }
-        return "仅在待回复、待审批或任务完成时提醒。关闭对话框和轻提醒后，可点击智能体图标查看。"
+        hub.muted ? "仅保留待办和未读标记，关闭后不补发通知。" : "开启后暂停自动展开、提示音和轻提醒。"
+    }
+
+    private var effect: Binding<String> {
+        Binding(get: { hub.snapshot.options.effect },
+                set: { _ = hub.perform("notificationSettings", ["effect": $0]) })
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        SettingsGroup(hub.theme) {
             HStack {
-                Label("通知与声音", systemImage: "bell")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("专注模式")
+                    Text(behavior).font(.system(size: 11)).foregroundColor(.muted)
+                }
                 Spacer()
-                Toggle("专注模式", isOn: $hub.muted).fixedSize()
-            }
-            .help(behavior)
-            VStack(alignment: .leading, spacing: 9) {
-                Picker("角标动效", selection: Binding(
-                    get: { hub.snapshot.options.effect },
-                    set: { _ = hub.perform("notificationSettings", ["effect": $0]) }
-                )) {
-                    Text("关闭").tag("off")
-                    Text("跳动").tag("bounce")
-                    Text("呼吸").tag("breathe")
-                }.pickerStyle(.segmented)
-                Toggle("播放提示音", isOn: option("sound", \.sound))
-                Toggle("自动弹出对话框", isOn: option("popup", \.popup))
-                HStack(spacing: 16) {
-                    Toggle("待回复或待审批", isOn: option("popupWaiting", \.popupWaiting))
-                    Toggle("任务完成", isOn: option("popupDone", \.popupDone))
-                }.padding(.leading, 21).disabled(!hub.snapshot.options.popup)
-                Toggle("未自动展开时显示角落轻提醒", isOn: option("banner", \.banner))
-            }.disabled(hub.muted)
-            Divider()
-            Toggle("灵动岛显示任务状态和进度", isOn: option("island", \.island))
-            Toggle("显示角标数字", isOn: option("showCounts", \.showCounts))
-            Toggle("显示悬浮条用量数字", isOn: option("showUsage", \.showUsage))
-            if hub.snapshot.demo {
-                Text("演示中的设置仅供预览。").font(.caption).foregroundColor(.honey)
-            }
+                Toggle("专注模式", isOn: $hub.muted).labelsHidden().controlSize(.small)
+            }.settingRow(first: true, height: 54)
+            DisplayChoices(hub: hub, section: 1).disabled(hub.muted).settingRow()
+            SettingSwitch(title: "播放提示音", isOn: option("sound", \.sound))
+                .disabled(hub.muted).settingRow()
         }
-        .padding(13)
-        .background(Color.card, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        SettingsGroup(hub.theme) {
+            SettingSwitch(title: "自动展开悬浮窗", isOn: option("popup", \.popup))
+                .settingRow(first: true)
+            SettingSwitch(title: "待审批或待回答时展开", isOn: option("popupWaiting", \.popupWaiting))
+                .padding(.leading, 16).disabled(!hub.snapshot.options.popup).settingRow()
+            SettingSwitch(title: "任务完成时展开", isOn: option("popupDone", \.popupDone))
+                .padding(.leading, 16).disabled(!hub.snapshot.options.popup).settingRow()
+            SettingSwitch(title: "未自动展开时显示角落轻提醒", isOn: option("banner", \.banner))
+                .settingRow()
+        }.disabled(hub.muted)
+        SettingsGroup(hub.theme) {
+            SettingSegments(title: "角标动效", selection: effect,
+                            options: [("off", "关闭"), ("bounce", "跳动"), ("breathe", "呼吸")], theme: hub.theme)
+                .disabled(hub.muted).settingRow(first: true, height: 46)
+            SettingSwitch(title: "灵动岛显示任务状态和进度", isOn: option("island", \.island)).settingRow()
+            SettingSwitch(title: "显示角标数字", isOn: option("showCounts", \.showCounts)).settingRow()
+            SettingSwitch(title: "显示悬浮条用量数字", isOn: option("showUsage", \.showUsage)).settingRow()
+        }
+        if hub.snapshot.demo {
+            Text("演示中的通知设置仅供预览。").font(.callout).foregroundColor(.honey)
+        }
     }
 }
 

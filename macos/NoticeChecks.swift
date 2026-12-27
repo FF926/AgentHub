@@ -204,6 +204,55 @@ enum NoticeChecks {
         print("AgentHub macOS post-send hover, repeated reply, turn transition and draft recovery passed")
         var baseline = feed(working, seq: 0, events: [])
         baseline.notifications?.showUsage = true
+        // Drive the regular event path with demo rows. The separate settings
+        // window owns focus until the user closes it or chooses another view.
+        do {
+            let blocked = HubClient.Failure(message: "设置窗口被通知打断，或主动切换会话时设置未收起。")
+            let restored = HubClient.Failure(message: "关闭设置后重复弹出旧提醒，或新提醒未自动展开。")
+            guard let question = demo.requests.first(where: { $0.status == "question" }),
+                  let approval = demo.requests.first(where: { $0.status == "approval" }) else { throw blocked }
+            let hub = HubState(muted: false)
+            var visible = false
+            hub.showPreferences = { visible = true }
+            hub.preferencesVisible = { visible }
+            hub.hidePreferences = { visible = false }
+            var finish: (() -> Void)?
+            hub.scheduleCompletion = { finish = $0 }
+            hub.receive(baseline, alert: false)
+            hub.open(.list)
+            hub.open(.settings)
+            guard visible, !hub.expanded else { throw blocked }
+
+            let waiting = event(question, 1, "waiting")
+            hub.receive(feed(question, seq: 1, events: [waiting]), alert: true)
+            guard visible, !hub.expanded, hub.compact == waiting, hub.badge.waiting else { throw blocked }
+            hub.openCompact(waiting)
+            guard !visible, hub.expanded, hub.page == .interaction(question.key),
+                  hub.compact == nil else { throw blocked }
+
+            hub.open(.settings)
+            let completed = event(done, 2, "done")
+            let result = feed(done, seq: 2, events: [completed])
+            hub.receive(result, alert: true)
+            guard let finish else { throw blocked }
+            finish()
+            guard visible, !hub.expanded, hub.compact == completed, hub.unread == [done.key] else { throw blocked }
+            hub.openAllSessions()
+            guard !visible, hub.expanded, hub.page == .list else { throw blocked }
+
+            hub.open(.settings)
+            visible = false // The user closed the settings window directly.
+            hub.scheduleCompletion = { $0() }
+            hub.receive(result, alert: true)
+            guard !hub.expanded else { throw restored }
+            hub.receive(feed(approval, seq: 3, events: [event(approval, 3, "waiting")]), alert: true)
+            guard hub.expanded, hub.page == .interaction(approval.key), hub.compact == nil else { throw restored }
+            hub.collapse()
+            hub.receive(feed(done, seq: 4, events: [event(done, 4, "done")]), alert: true)
+            guard hub.expanded, hub.page == .detail(done.key), hub.unread.isEmpty else { throw restored }
+            hub.collapse()
+            print("AgentHub macOS settings focus, explicit navigation and popup restoration passed")
+        }
         var offline = baseline
         offline.desktop = nil
         guard offline.stripAgents.isEmpty, offline.sorted.isEmpty,

@@ -823,19 +823,16 @@ struct HubPrimary: ViewModifier {
 
 @MainActor struct PopupControls: View {
     @ObservedObject var hub: HubState
-    @AppStorage("popupScale") private var size = 1.0
+    @Binding var size: Double
+    @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("chatPetAvatar") private var petAvatar = false
 
-    private func reset() {
-        size = 1
-    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("面板与聊天").font(.headline)
-                Spacer()
-                Button("重置滑块", action: reset).buttonStyle(.link)
-            }
-            SettingSlider(title: "弹窗大小", value: $size, limits: 0.9...1.4)
-        }.onChange(of: size) { _ in hub.layout() }
+        SettingSlider(title: "弹窗大小", value: $size, limits: 0.9...1.4)
+            .onChange(of: size) { _ in hub.layout() }
+            .settingRow()
+        SettingSwitch(title: "显示聊天头像", isOn: $avatars).settingRow()
+        SettingSwitch(title: "用桌宠作为智能体头像", isOn: $petAvatar)
+            .disabled(!avatars).settingRow()
     }
 }

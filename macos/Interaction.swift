@@ -415,7 +415,6 @@ struct InteractionCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             header
                 .background {
@@ -435,7 +434,6 @@ struct InteractionCard: View {
         }
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(HubSurface(theme: hub.theme, accent: IslandActivity.accent(row.agent))).clipShape(shape)
         .simultaneousGesture(TapGesture().onEnded {
             if hub.expanded && hub.page == .interaction(key) { hub.activateEditor() }
         })
