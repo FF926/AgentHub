@@ -319,7 +319,23 @@ enum ScreenChecks {
                     size: layout.frame.size, in: panel, name: name, camera: camera)
     }
 
-    private static func checkSettings(_ snapshot: Snapshot) throws {
+    // The native sidebar and window title alone can produce a large, valid
+    // PNG. Sample only the scroll viewport, well inside the pane boundaries.
+    private static func settingsPixels(_ rep: NSBitmapImageRep, size: CGSize) -> (opaque: Int, ink: Int) {
+        let scale = CGFloat(rep.pixelsWide) / size.width
+        var opaque = 0, ink = 0
+        for y in stride(from: 65, to: Int(size.height) - 20, by: 4) {
+            for x in stride(from: 245, to: Int(size.width) - 30, by: 4) {
+                guard let c = rep.colorAt(x: Int(CGFloat(x) * scale), y: Int(CGFloat(y) * scale))?.usingColorSpace(.sRGB),
+                      c.alphaComponent > 0.5 else { continue }
+                opaque += 1
+                if max(c.redComponent, c.greenComponent, c.blueComponent) > 0.36 { ink += 1 }
+            }
+        }
+        return (opaque, ink)
+    }
+
+    private static func checkSettings(_ snapshot: Snapshot, in panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "设置原生窗口尺寸、焦点或悬停保护异常。")
         let hub = HubState(muted: false)
         hub.receive(snapshot, alert: false)
@@ -380,7 +396,21 @@ enum ScreenChecks {
             hub.settingsSection = index
             frame.layoutSubtreeIfNeeded()
             guard content.bounds.size == window.frame.size else { throw fail }
-            try snapshotView(frame, name: name)
+            guard let rep = try snapshotView(frame, name: name) else { continue }
+            let size = content.bounds.size
+            var pixels = settingsPixels(rep, size: size)
+            if pixels.opaque == 0 {
+                // A live NSWindow's cacheDisplay can omit the entire composited
+                // scroll layer. Render the same pane in the offscreen host used
+                // for the other native views, without the title bar overlay.
+                print("AgentHub macOS transparent window cache, sampling native SettingsPane", name)
+                guard let pane = try capture(SettingsPane(hub: hub), size: size, in: panel, name: name) else { throw fail }
+                pixels = settingsPixels(pane, size: size)
+            }
+            guard pixels.ink > 80 else {
+                throw HubClient.Failure(message: "设置页缺少可见内容 \(name) \(pixels)")
+            }
+            print("AgentHub macOS settings content pixels", name, pixels.ink)
         }
         if windows != nil {
             hub.open(.usage)
@@ -410,7 +440,7 @@ enum ScreenChecks {
         }
         demo.collapse()
         demo.rimMotionAllowed = true
-        try checkSettings(snapshot)
+        try checkSettings(snapshot, in: panel)
         try capture(NoticeView(hub: notice, event: event), size: CGSize(width: 365, height: 108),
                     in: panel, name: "10-notice")
         let compact = demo.placement.vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
