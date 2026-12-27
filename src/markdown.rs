@@ -1,6 +1,8 @@
-//! Native chat formatting for AppKit and RichEdit. The only output is LF text
-//! and disjoint UTF-16 spans. No HTML renderer, resource loader or link action.
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+//! Native chat formatting for AppKit and RichEdit. Styling and optional link
+//! targets have separate UTF-16 ranges. No HTML renderer or resource loader.
+mod links;
+pub use links::valid_chat_target;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 use serde_json::{json, Value};
 
 const BOLD: u16 = 1;
@@ -17,6 +19,15 @@ const TABLE: u16 = 256;
 // including small inputs that expand to many table cells or native format calls.
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_SPANS: usize = 256;
+const MAX_LINKS: usize = 128;
+
+#[derive(serde::Serialize)]
+struct Link {
+    start: usize,
+    len: usize,
+    kind: &'static str,
+    target: String,
+}
 
 struct Span {
     start: usize,
@@ -29,6 +40,8 @@ struct Document {
     text: String,
     units: usize,
     spans: Vec<Span>,
+    links: Vec<Link>,
+    target_budget: usize,
     gap: usize,
     // Each cell points into the same UTF-16 text as the formatting runs.
     // End offsets are exclusive and omit separators and alignment padding.
@@ -87,6 +100,9 @@ impl Columns {
             }
             doc.text.insert_str(byte, &" ".repeat(pad));
             doc.units += pad;
+            for link in doc.links.iter_mut().rev().take_while(|l| l.start >= units) {
+                link.start += pad;
+            }
             // Attach padding to the next separator's style, not to the
             // preceding bold, link or code. UTF-16 positions shift with it.
             for run in doc.spans.iter_mut().rev() {
@@ -104,6 +120,46 @@ impl Columns {
 }
 
 impl Document {
+    fn begin_link(&mut self, raw: &str, cwd: &str) -> Option<Link> {
+        if self.links.len() >= MAX_LINKS || self.target_budget == 0 {
+            return None;
+        }
+        let (kind, target) = links::resolve(raw, cwd)?;
+        if target.len() > self.target_budget {
+            return None;
+        }
+        self.target_budget -= target.len();
+        self.flush_gap();
+        Some(Link {
+            start: self.units,
+            len: 0,
+            kind,
+            target,
+        })
+    }
+
+    fn end_link(&mut self, mut link: Link) {
+        link.len = self.units - link.start;
+        if link.len != 0 {
+            self.links.push(link);
+        }
+    }
+
+    fn prose(&mut self, s: &str, style: u16) {
+        let mut prev = 0;
+        for (start, end) in links::bare_urls(s) {
+            self.push(&s[prev..start], style);
+            let raw = &s[start..end];
+            if let Some(link) = self.begin_link(raw, "") {
+                self.push(raw, style | LINK);
+                self.end_link(link);
+            } else {
+                self.push(raw, style);
+            }
+            prev = end;
+        }
+        self.push(&s[prev..], style);
+    }
     // Defer block separators so there is neither a leading nor a trailing gap.
     fn line(&mut self, lines: usize) {
         self.gap = self.gap.max(lines);
@@ -162,6 +218,9 @@ impl Document {
         if !self.tables.is_empty() {
             result["tables"] = json!(self.tables);
         }
+        if !self.links.is_empty() {
+            result["links"] = json!(self.links);
+        }
         result
     }
 }
@@ -169,6 +228,10 @@ impl Document {
 /// Style bits are shared by both native renderers. Preserve literal plain
 /// messages (including Windows paths) when there are no Markdown constructs.
 pub fn markdown(raw: &str) -> Value {
+    markdown_in(raw, "", MAX_BYTES)
+}
+
+pub(crate) fn markdown_in(raw: &str, cwd: &str, budget: usize) -> Value {
     let cut = raw.floor_char_boundary(MAX_BYTES.min(raw.len()));
     let text = raw[..cut]
         .replace("\r\n", "\n")
@@ -179,16 +242,23 @@ pub fn markdown(raw: &str) -> Value {
     }
     let plain = || json!({"text":text,"runs":[]});
     let flags = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut doc = Document::default();
+    let make_doc = || Document {
+        target_budget: budget.min(MAX_BYTES),
+        ..Document::default()
+    };
+    let mut doc = make_doc();
     let mut lists = Vec::new();
     let mut stack = Vec::new();
     let mut style = 0;
     let mut formatted = false;
+    let mut link = None;
+    let mut in_link = false;
+    let mut images = 0usize;
     let mut table = Columns::default();
     let mut item_start = false;
     // Delay the dot until the next text, so a task marker can replace it.
     let mut bullet = false;
-    for (i, event) in Parser::new_ext(&text, flags).enumerate() {
+    for (i, event) in TextMergeStream::new(Parser::new_ext(&text, flags)).enumerate() {
         if i >= 16384
             || stack.len() > 32
             || doc.text.len() > MAX_BYTES
@@ -230,8 +300,19 @@ pub fn markdown(raw: &str) -> Value {
                     Tag::Strong => style |= BOLD,
                     Tag::Strikethrough => style |= STRIKE,
                     Tag::CodeBlock(_) => style |= BLOCK,
-                    Tag::Link { .. } => style |= LINK,
-                    Tag::Image { .. } => doc.push("〔图片〕", style),
+                    Tag::Link { dest_url, .. } => {
+                        if images == 0 {
+                            in_link = true;
+                            link = doc.begin_link(&dest_url, cwd);
+                            if link.is_some() {
+                                style |= LINK;
+                            }
+                        }
+                    }
+                    Tag::Image { .. } => {
+                        images += 1;
+                        doc.push("〔图片〕", style);
+                    }
                     Tag::BlockQuote(_) => {
                         style |= QUOTE;
                         doc.push("▎", style);
@@ -274,6 +355,13 @@ pub fn markdown(raw: &str) -> Value {
             Event::End(end) => {
                 style = stack.pop().unwrap_or_default();
                 match end {
+                    TagEnd::Image => images -= 1,
+                    TagEnd::Link if images == 0 => {
+                        in_link = false;
+                        if let Some(link) = link.take() {
+                            doc.end_link(link);
+                        }
+                    }
                     TagEnd::TableCell => table.record(&doc),
                     TagEnd::Table => {
                         table.align(&mut doc);
@@ -304,6 +392,7 @@ pub fn markdown(raw: &str) -> Value {
                 formatted = true;
                 doc.push(&s, style | INLINE);
             }
+            Event::Text(s) if !in_link && images == 0 && style & BLOCK == 0 => doc.prose(&s, style),
             Event::Text(s) => doc.push(&s, style),
             Event::TaskListMarker(done) => doc.push(if done { "☑ " } else { "☐ " }, style),
             Event::Rule => {
@@ -312,8 +401,7 @@ pub fn markdown(raw: &str) -> Value {
                 doc.line(1);
             }
             Event::SoftBreak | Event::HardBreak => doc.line(1),
-            // HTML stays visible as inert literal text. Link destinations and
-            // image URLs intentionally never become clickable attributes.
+            // Keep HTML visible as inert literal text.
             Event::Html(s) | Event::InlineHtml(s) => {
                 formatted = true;
                 if matches!(s.as_ref(), "<br>" | "<br/>" | "<br />") {
@@ -325,11 +413,16 @@ pub fn markdown(raw: &str) -> Value {
             _ => {}
         }
     }
-    if !formatted
-        || doc.text.trim().is_empty()
-        || doc.spans.len() > MAX_SPANS
-        || doc.text.len() > MAX_BYTES
-    {
+    if !formatted {
+        // CommonMark may have unescaped unrelated paths or normalized spaces.
+        // Apply bare links to the literal source instead of changing those bytes.
+        if doc.links.is_empty() {
+            return plain();
+        }
+        doc = make_doc();
+        doc.prose(&text, 0);
+    }
+    if doc.text.trim().is_empty() || doc.spans.len() > MAX_SPANS || doc.text.len() > MAX_BYTES {
         plain()
     } else {
         doc.finish()
@@ -390,13 +483,89 @@ mod tests {
     }
     #[test]
     fn table_heading_and_inert_links() {
-        let v=markdown("|项目|状态|\n|:---|---:|\n|卫星|**正常**|\n\n[本机](file:///secrets) ![远景](https://invalid/img)");
+        let v=markdown("|项目|状态|\n|:---|---:|\n|卫星|**正常**|\n\n[本机](file://server/secrets) ![远景](https://invalid/img)");
         assert_eq!(v["text"], "项目 │ 状态\n卫星 │ 正常\n本机 〔图片〕远景");
         let runs = styles(&v);
         assert!(runs.contains(&("项目 │ 状态".into(), 257)));
         assert!(runs.contains(&("正常".into(), 257)));
-        assert!(runs.contains(&("本机".into(), 32)));
+        assert!(v.get("links").is_none());
+        assert!(!runs.iter().any(|(_, style)| style & 32 != 0));
         assert!(!v.to_string().contains("https://"));
+    }
+    #[test]
+    fn link_ranges_survive_styles_adjacent_targets_and_table_padding() {
+        let v = markdown("🌍 [甲**乙**](https://ex.org/a)[丙][ref]\n\n|名|资料|\n|---|---|\n|[🌏](https://ex.org/c)|[报告](https://ex.org/d)|\n|卫星组|[来源][ref]|\n\n[ref]: https://ex.org/b");
+        let plain = v["text"]
+            .as_str()
+            .unwrap()
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let links = v["links"].as_array().unwrap();
+        assert_eq!(links.len(), 5, "{v}");
+        for (link, (label, path)) in links.iter().zip([
+            ("甲乙", "a"),
+            ("丙", "b"),
+            ("🌏", "c"),
+            ("报告", "d"),
+            ("来源", "b"),
+        ]) {
+            let start = link["start"].as_u64().unwrap() as usize;
+            let len = link["len"].as_u64().unwrap() as usize;
+            assert_eq!(
+                String::from_utf16(&plain[start..start + len]).unwrap(),
+                label
+            );
+            assert_eq!(link["kind"], "web");
+            assert_eq!(link["target"], format!("https://ex.org/{path}"));
+        }
+        assert!(styles(&v).contains(&("乙".into(), 33)));
+    }
+    #[test]
+    fn bare_urls_preserve_plain_text_and_skip_code_markup_and_images() {
+        let raw = r"D:\目录\_abc 参见：https://ex.org/a_b_(c)?x=1&y=2，或（http://ex.org/湖区）。";
+        let v = markdown(raw);
+        assert_eq!(v["text"], raw);
+        assert_eq!(
+            styles(&v),
+            vec![
+                ("https://ex.org/a_b_(c)?x=1&y=2".into(), 32),
+                ("http://ex.org/湖区".into(), 32)
+            ]
+        );
+        let v = markdown("**文档** <https://ex.org/a>。 https://ex.org/b.\n\n`https://ex.org/c` [https://ex.org](javascript:alert) ![https://ex.org/d](https://ex.org/image)\n\n~~~\nhttps://ex.org/e\n~~~\n\n<a href=\"https://ex.org/f\">HTML</a>");
+        assert_eq!(v["links"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["links"][0]["target"], "https://ex.org/a");
+        assert_eq!(v["links"][1]["target"], "https://ex.org/b");
+    }
+    #[test]
+    fn link_metadata_is_bounded_and_rejected_links_have_no_action_style() {
+        let cwd = if cfg!(windows) {
+            "D:/project"
+        } else {
+            "/project"
+        };
+        let v = markdown_in(
+            "[本机](./src/main.rs#L5) [越界](../README.md) [代码](javascript:alert(1))",
+            cwd,
+            MAX_BYTES,
+        );
+        assert_eq!(v["links"][0]["kind"], "file");
+        assert!(valid_chat_target(
+            "file",
+            v["links"][0]["target"].as_str().unwrap()
+        ));
+        assert_eq!(styles(&v), vec![("本机".into(), 32)]);
+        let raw = format!("{}\n\n[ref]: https://ex.org/a", "[a][ref]".repeat(200));
+        assert_eq!(markdown(&raw)["links"].as_array().unwrap().len(), MAX_LINKS);
+        assert_eq!(
+            markdown_in(&raw, cwd, 32)["links"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let inert = markdown_in(&raw, cwd, 0);
+        assert!(inert.get("links").is_none() && styles(&inert).is_empty());
     }
     #[test]
     fn table_padding_preserves_emoji_and_styles_after_the_table() {
@@ -429,12 +598,12 @@ mod tests {
             let end = r[1].as_u64().unwrap() as usize;
             String::from_utf16(&text[start..end]).unwrap()
         };
-        assert_eq!(cell(0,0,0), "城市");
-        assert_eq!(cell(0,1,0), "A");
-        assert_eq!(cell(0,1,1), "a │ b");
-        assert_eq!(cell(0,2,1), "🌐\n已核实");
-        assert_eq!(cell(0,3,0), "");
-        assert_eq!(cell(1,1,1), "2");
+        assert_eq!(cell(0, 0, 0), "城市");
+        assert_eq!(cell(0, 1, 0), "A");
+        assert_eq!(cell(0, 1, 1), "a │ b");
+        assert_eq!(cell(0, 2, 1), "🌐\n已核实");
+        assert_eq!(cell(0, 3, 0), "");
+        assert_eq!(cell(1, 1, 1), "2");
     }
     #[test]
     fn raw_and_complex_input_have_bounded_fallback() {

@@ -43,6 +43,15 @@ impl State {
             }
             let overflow = messages.len().saturating_sub(f.limit);
             if overflow > 0 { messages.drain(..overflow); }
+            // A refresh can reuse the last visible text before a new source
+            // has answered. Don't expose destinations on this stale snapshot.
+            if f.loading {
+                for m in &mut messages {
+                    if let Some(md) = m.get_mut("md").and_then(Value::as_object_mut) {
+                        md.remove("links");
+                    }
+                }
+            }
             row["history"] = Value::Array(messages);
             row["historyLoading"] = json!(f.loading);
             row["historyLimit"] = json!(f.limit);
@@ -168,6 +177,7 @@ pub(super) fn handle(j: &Value) -> Result<(), String> {
 
 struct Read {
     id: String,
+    cwd: String,
     version: u64,
     limit: usize,
     key: Option<String>,
@@ -246,6 +256,7 @@ fn pending(h: &Hub) -> Option<Read> {
         .collect();
     Some(Read {
         id: f.id.clone(),
+        cwd: r["cwd"].as_str().unwrap_or_default().to_owned(),
         version: h.timeline.version,
         limit: f.limit,
         key,
@@ -393,6 +404,7 @@ fn memory_trailers_do_not_leak_into_answers() {
     }
 }
 fn load(task: &Read) -> Page {
+    let mut excerpt = false;
     let mut page = task
         .key
         .as_deref()
@@ -422,7 +434,7 @@ fn load(task: &Read) -> Page {
                 ("user", "把高优先级的记录单列一页。"),
                 (
                     "assistant",
-                    "## 本周近岸预警\n\n已整理 **4 条高优先级记录**。\n\n- 2 条船舶越界\n- 2 条水质异常\n\n其余 14 条记录见 `附表.md`。",
+                    "## 本周近岸预警\n\n已整理 **4 条高优先级记录**。\n\n- 2 条船舶越界\n- 2 条水质异常\n\n其余 14 条记录见 `附表.md`。\n\n[项目主页](https://github.com/FF926/AgentHub)",
                 ),
             ]
             .iter()
@@ -441,6 +453,7 @@ fn load(task: &Read) -> Page {
             append_live(&mut page.messages, &task.live);
         }
         if page.messages.is_empty() && !task.preview.is_empty() {
+            excerpt = true;
             page.messages = task.preview.clone();
             page.hint = "当前只能读取最近的对话节选。".into();
         }
@@ -458,6 +471,9 @@ fn load(task: &Read) -> Page {
         page.messages.drain(..page.messages.len() - task.limit);
     }
     for msg in &mut page.messages {
+        if let Some(object) = msg.as_object_mut() {
+            object.remove("md");
+        }
         if msg["role"] == "assistant" {
             if let Some(Value::String(t)) = msg.get_mut("text") {
                 strip_memory(t);
@@ -467,14 +483,23 @@ fn load(task: &Read) -> Page {
     // Markdown is compiled on the history worker, only for the open conversation.
     let mut remaining = 512 * 1024usize;
     let mut runs = 3072usize;
+    let mut target_bytes = 256 * 1024usize;
     for m in page.messages.iter_mut().rev() {
-        if m["role"] == "assistant" && runs > 0 {
+        if m["role"] == "assistant" && m["form"] != true && runs > 0 {
             if let Some(text) = m["text"].as_str().filter(|v| v.len() <= remaining) {
                 remaining -= text.len();
-                let md = crate::markdown(text);
+                // An excerpt can end part-way through a URL. Never dispatch it.
+                let budget = if excerpt || text.ends_with("（消息过长，完整内容请在原会话中查看）") {
+                    0
+                } else {
+                    target_bytes
+                };
+                let md = crate::markdown::markdown_in(text, &task.cwd, budget);
                 let n = md["runs"].as_array().map_or(0, Vec::len);
                 if n <= runs {
                     runs -= n;
+                    target_bytes -= md["links"].as_array().into_iter().flatten()
+                        .filter_map(|l| l["target"].as_str()).map(str::len).sum::<usize>();
                     m["md"] = md;
                 }
             }
@@ -608,6 +633,29 @@ mod tests {
             10 + n as u64,
         )
         .unwrap()
+    }
+    #[test]
+    fn links_are_derived_only_from_complete_assistant_text() {
+        let mut input = json!({"role":"assistant","text":"[数据](data/report.md)",
+                               "md":{"links":[{"target":"https://forged.example"}]}});
+        let mut form = input.clone();
+        form["form"] = json!(true);
+        let mut user = input.clone();
+        user["role"] = json!("user");
+        let task = Read {
+            id: "unit".into(), version: 1, limit: 32, key: None, observed: false,
+            demo: false, conflict: false, live: vec![user, form, input.clone()],
+            cwd: if cfg!(windows) { "D:/docs" } else { "/docs" }.into(),
+            preview: vec![],
+        };
+        let log = load(&task).messages;
+        assert!(log[0].get("md").is_none() && log[1].get("md").is_none());
+        let link = &log[2]["md"]["links"][0];
+        assert_eq!(link["kind"], "file");
+        assert_eq!(link["target"], if cfg!(windows) { r"D:\docs\data\report.md" } else { "/docs/data/report.md" });
+        input["text"] = json!("https://example.org/partial");
+        let excerpt = load(&Read { live: vec![], preview: vec![input], ..task });
+        assert!(excerpt.messages[0]["md"].get("links").is_none());
     }
     #[test]
     fn matching_reply_keeps_live_state_and_only_public_work_fields() {

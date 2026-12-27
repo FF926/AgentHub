@@ -19,13 +19,27 @@ pub(super) struct Tabs {
 
 // Read the original cell offsets, never the display's em dashes, line breaks,
 // repeated headings or padding. One Markdown reply may contain several tables.
-pub(super) fn fields(md: &Value, ordinal: usize) -> Option<Vec<Vec<String>>> {
+pub(super) fn fields(md: &Value, ordinal: usize) -> Option<TableSnapshot> {
     let table: Table = serde::Deserialize::deserialize(md.get("tables")?.get(ordinal)?).ok()?;
     let text: Vec<_> = s(md, "text").encode_utf16().collect();
     if !valid(&table, &text, 0) { return None; }
-    Some(table.iter().map(|row| row.iter().map(|&[a,b]| {
-        String::from_utf16_lossy(&text[a..b])
-    }).collect()).collect())
+    let links = links::parse(md, &text);
+    let mut cells = Vec::new();
+    let rows = table.iter().enumerate().map(|(i, row)| {
+        row.iter().enumerate().map(|(j, &[a, b])| {
+            let first = links.partition_point(|l| l.start < a as i32);
+            for link in &links[first..] {
+                if link.end > b as i32 { break; }
+                cells.push((i, j, links::Link {
+                    start: link.start - a as i32,
+                    end: link.end - a as i32,
+                    ..link.clone()
+                }));
+            }
+            String::from_utf16_lossy(&text[a..b])
+        }).collect()
+    }).collect();
+    Some(TableSnapshot { rows, links: cells })
 }
 
 pub(super) fn tsv(rows: &[Vec<String>]) -> String {
@@ -92,13 +106,28 @@ fn stops(rows: &Table, text: &[u16], available: i32) -> Option<Vec<i32>> {
 }
 
 #[derive(Default)]
-struct Output {
+struct Output<'a> {
     text: Vec<u16>,
     marks: Vec<Mark>,
     tabs: Vec<Tabs>,
+    source_links: &'a [links::Link],
+    mapped: Vec<links::Link>,
 }
 
-impl Output {
+impl Output<'_> {
+    // Map from the exact substring we emit, never by searching a label.
+    // Stacked rows repeat header cells, so one source can have several spans.
+    fn map_links(&mut self, a: usize, b: usize) {
+        let shift = self.text.len() as i32 - a as i32;
+        let first = self.source_links.partition_point(|link| link.start < a as i32);
+        for link in &self.source_links[first..] {
+            if link.end > b as i32 || self.mapped.len() >= links::MAX_LINKS { break }
+            self.mapped.push(links::Link {
+                start: link.start + shift, end: link.end + shift, ..link.clone()
+            });
+        }
+    }
+
     fn write(&mut self, value: &[u16], style: u32) {
         let start = self.text.len() as i32;
         self.text.extend_from_slice(value);
@@ -112,6 +141,7 @@ impl Output {
     }
 
     fn copy(&mut self, text: &[u16], marks: &[Mark], [a,b]: Cell, extra: u32) {
+        self.map_links(a, b);
         let mut cursor = a;
         let first = marks.partition_point(|m|m.end as usize <= a);
         for m in &marks[first..] {
@@ -162,6 +192,7 @@ impl Output {
                         if a==b {
                             self.write(&format!("第 {} 列", j+1).encode_utf16().collect::<Vec<_>>(), LABEL);
                         } else {
+                            self.map_links(a, b);
                             self.write(&text[a..b], LABEL);
                         }
                         self.text.push(0x2002);
@@ -183,6 +214,7 @@ impl Output {
 pub(super) fn reflow(
     md: &Value, width: i32, text: &mut Vec<u16>, base: usize,
     marks: &mut Vec<Mark>, first: usize, tabs: &mut Vec<Tabs>,
+    links: &mut Vec<links::Link>,
 ) {
     let Some(data) = md.get("tables") else {return};
     let Ok(tables) = <Vec<Table> as serde::Deserialize>::deserialize(data) else {return};
@@ -190,7 +222,7 @@ pub(super) fn reflow(
     let local: Vec<_> = marks[first..].iter().map(|m| Mark {
         start: m.start-base as i32, end: m.end-base as i32, style: m.style,
     }).collect();
-    let mut result = Output::default();
+    let mut result = Output {source_links: links, ..Default::default()};
     let mut cursor = 0;
     for table in tables {
         if !valid(&table, body, cursor) {return}
@@ -216,4 +248,5 @@ pub(super) fn reflow(
         t.end += base as i32;
         tabs.push(t);
     }
+    *links = result.mapped;
 }

@@ -2,6 +2,7 @@
 //! selected cells, never a session handle, EDIT binding or delivery action.
 use super::*;
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
+mod anchors;
 
 thread_local! {
     static VIEWER: RefCell<Option<Reader>> = const { RefCell::new(None) };
@@ -24,6 +25,7 @@ struct Reader {
     offset: [i32; 2],
     columns: Vec<i32>,
     rows: Vec<(i32, Vec<Vec<String>>)>,
+    anchors: anchors::Anchors,
     tsv: String,
     feedback: &'static str,
 }
@@ -32,9 +34,14 @@ const TOP: i32 = 58;
 
 // Wrap by measured glyph width. Split UTF-16 only at a scalar boundary.
 // The copy operation continues to use the original cells.
-unsafe fn wrap(dc: HDC, dpi: i32, cell: &str, width: &mut i32) -> Vec<String> {
+pub(super) unsafe fn wrap(dc: HDC, dpi: i32, cell: &str, width: &mut i32) -> Vec<String> {
     let mut lines = Vec::new();
-    for line in cell.replace('\t', "    ").lines() {
+    for line in cell
+        .replace('\t', "    ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+    {
         let chars = line.encode_utf16().collect::<Vec<_>>();
         let mut tail = chars.as_slice();
         if tail.is_empty() {
@@ -95,12 +102,14 @@ impl Reader {
             offset: [0; 2],
             columns,
             rows,
+            anchors: anchors::Anchors::default(),
             tsv: tables::tsv(values),
             feedback: "",
         }
     }
 
     unsafe fn layout(&mut self) {
+        self.anchors.cancel();
         let mut area = RECT::default();
         GetClientRect(self.hwnd, &mut area);
         self.width = (area.right * 96 + self.dpi - 1) / self.dpi;
@@ -133,12 +142,15 @@ impl Reader {
         Area(self.width - 81, 13, 64, 32)
     }
 
+    fn spare(&self) -> i32 {
+        (self.width - 36 - self.columns.iter().sum::<i32>()).max(0) / self.columns.len() as i32
+    }
+
     fn frame(&self) -> Frame {
         let all = Area(0, 0, self.width, self.height);
         let mut f = Frame::with_size(self.dpi, self.width, self.height, all, None);
         f.fill(all, 0, CHAT_BASE);
-        let spare =
-            (self.width - 36 - self.columns.iter().sum::<i32>()).max(0) / self.columns.len() as i32;
+        let spare = self.spare();
         let mut y = TOP - self.offset[1];
         for (i, (height, fields)) in self.rows.iter().enumerate() {
             if y >= self.height {
@@ -153,7 +165,7 @@ impl Reader {
                         CHAT_INPUT,
                     );
                 }
-                for (lines, width) in fields.iter().zip(&self.columns) {
+                for (col, (lines, width)) in fields.iter().zip(&self.columns).enumerate() {
                     let width = *width + spare;
                     if x > self.width {
                         break;
@@ -165,12 +177,11 @@ impl Reader {
                                 break;
                             }
                             if top + 23 > TOP {
-                                f.text(
-                                    Area(x + 12, top, width - 20, 23),
-                                    line,
-                                    if i == 0 { -14 } else { 14 },
-                                    WHITE,
-                                );
+                                let area = Area(x + 12, top, width - 20, 23);
+                                let size = if i == 0 { -14 } else { 14 };
+                                if !self.anchors.paint(&mut f, (i, col, j), area, size) {
+                                    f.text(area, line, size, WHITE);
+                                }
                             }
                         }
                     }
@@ -274,10 +285,22 @@ unsafe extern "system" fn reader_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let frame = VIEWER.with(|v| v.borrow().as_ref().map(Reader::frame));
             if let Some(frame) = frame {
                 frame.paint(hwnd, false);
+                VIEWER.with(|v| {
+                    if let Some(reader) = v.borrow().as_ref() {
+                        reader.address();
+                    }
+                });
             }
         }
         WM_CLOSE => {
             DestroyWindow(hwnd);
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_CANCELMODE | WM_CAPTURECHANGED | WM_KILLFOCUS => {
+            anchors::pointer(hwnd, msg, w, l);
+            if msg == WM_CANCELMODE {
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
         }
         WM_LBUTTONDOWN | WM_KEYDOWN => {
             let (close, copy) = if msg == WM_LBUTTONDOWN {
@@ -301,17 +324,11 @@ unsafe extern "system" fn reader_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 DestroyWindow(hwnd);
             } else if copy {
                 let text = VIEWER.with(|v| v.borrow().as_ref().unwrap().tsv.clone());
-                let copied = document::copy(hwnd, &text);
-                if owns(hwnd) {
-                    VIEWER.with(|v| {
-                        v.borrow_mut().as_mut().unwrap().feedback =
-                            if copied { "已复制" } else { "复制失败" }
-                    });
-                    SetTimer(hwnd, 1, 1500, None);
-                    invalidate(hwnd);
-                }
+                copy_text(hwnd, &text, "已复制");
             } else if msg == WM_KEYDOWN {
                 VIEWER.with(|v| scroll(v.borrow_mut().as_mut().unwrap(), msg, w));
+            } else {
+                anchors::pointer(hwnd, msg, w, l);
             }
         }
         WM_TIMER if w == 1 => {
@@ -328,7 +345,13 @@ unsafe extern "system" fn reader_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             });
         }
         WM_DPICHANGED => {
-            VIEWER.with(|v| v.borrow_mut().as_mut().unwrap().dpi = (w as u16 as i32).max(96));
+            VIEWER.with(|v| {
+                let mut state = v.borrow_mut();
+                let reader = state.as_mut().unwrap();
+                reader.dpi = (w as u16 as i32).max(96);
+                reader.measure_links();
+                reader.layout();
+            });
             let r = &*(l as *const RECT);
             SetWindowPos(
                 hwnd,
@@ -346,6 +369,18 @@ unsafe extern "system" fn reader_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     0
+}
+
+unsafe fn copy_text(hwnd: HWND, text: &str, success: &'static str) {
+    let copied = document::copy(hwnd, text);
+    if owns(hwnd) {
+        VIEWER.with(|v| {
+            v.borrow_mut().as_mut().unwrap().feedback =
+                if copied { success } else { "复制失败" };
+        });
+        SetTimer(hwnd, 1, 1500, None);
+        invalidate(hwnd);
+    }
 }
 
 unsafe fn create(parent: HWND, values: &[Vec<String>], dpi: i32) -> Option<HWND> {
@@ -398,7 +433,12 @@ unsafe fn create(parent: HWND, values: &[Vec<String>], dpi: i32) -> Option<HWND>
     Some(hwnd)
 }
 
-pub(super) unsafe fn open(parent: HWND, values: Vec<Vec<String>>, smoke: bool) -> bool {
+pub(super) unsafe fn open(
+    parent: HWND,
+    values: Vec<Vec<String>>,
+    links: Vec<(usize, usize, links::Link)>,
+    smoke: bool,
+) -> bool {
     let dpi = if smoke {
         144
     } else {
@@ -407,6 +447,9 @@ pub(super) unsafe fn open(parent: HWND, values: Vec<Vec<String>>, smoke: bool) -
     let Some(hwnd) = create(parent, &values, dpi) else {
         return false;
     };
+    if !links.is_empty() {
+        VIEWER.with(|v| v.borrow_mut().as_mut().unwrap().set_links(&values, links));
+    }
     if smoke {
         let frame = VIEWER.with(|v| v.borrow().as_ref().unwrap().frame());
         let saved = frame.smoke_named(hwnd, "agenthub-detail-table.bmp");

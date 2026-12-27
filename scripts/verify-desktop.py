@@ -71,7 +71,11 @@ def main(executable):
                 assert start<end and end<=len(raw)//2
                 raw[start*2:end*2].decode('utf-16-le')
                 bits|=span['style']
-            assert bits&16 and bits&1 and bits&4
+            assert bits&16 and bits&1 and bits&4 and bits&32
+            link, = doc['links']
+            assert link['kind']=='web' and link['target']=='https://github.com/FF926/AgentHub'
+            assert '[项目主页]('+link['target']+')' in last['text']
+            assert raw[link['start']*2:(link['start']+link['len'])*2].decode('utf-16-le')=='项目主页'
             assert call('historyClose',id='demo-4')['ok']
             assert all('history' not in r for r in call('snapshot')['sessions'])
             assert call('shutdown')['ok']

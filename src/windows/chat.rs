@@ -4,17 +4,23 @@
 use super::*;
 mod tables;
 mod reader;
+pub(super) mod links;
 pub(super) enum TranscriptAction {
     Copy(String),
-    Expand(Vec<Vec<String>>),
+    Expand(TableSnapshot),
+}
+
+pub(super) struct TableSnapshot {
+    rows: Vec<Vec<String>>,
+    links: Vec<(usize, usize, links::Link)>,
 }
 
 pub(super) fn reader_owns(hwnd: HWND) -> bool {
     reader::owns(hwnd)
 }
 
-pub(super) unsafe fn open_table(parent: HWND, rows: Vec<Vec<String>>) -> bool {
-    reader::open(parent, rows, false)
+pub(super) unsafe fn open_table(parent: HWND, table: TableSnapshot) -> bool {
+    reader::open(parent, table.rows, table.links, false)
 }
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
@@ -134,7 +140,6 @@ impl Mark {
             mask: 0xc000000f,
             effects: u32::from(b & (1 | 16 | tables::HEADER) != 0)
                 | (b & 2)
-                | (u32::from(b & 32 != 0) << 2)
                 | (u32::from(b & 128 != 0) << 3),
             height: if title {
                 250
@@ -149,8 +154,6 @@ impl Mark {
                 0xc8c9ce
             } else if code {
                 0xc1dfff
-            } else if b & 32 != 0 {
-                0x70b6ff | RESOLVED
             } else if b & (64 | 128) != 0 {
                 0xb4baca
             } else {
@@ -214,6 +217,7 @@ fn fingerprint(row: &Value) -> u64 {
     s(row, "role").hash(&mut h);
     n(row, "at").hash(&mut h);
     s(row, "text").hash(&mut h);
+    row["md"]["links"].hash(&mut h);
     h.finish()
 }
 
@@ -221,7 +225,8 @@ fn fingerprint(row: &Value) -> u64 {
 /// positions are code-unit offsets, not UTF-8 indices or Unicode characters.
 #[cfg(test)]
 fn transcript(rows:&[Value],_:&str,rich:bool,source:bool,width:i32)->(Vec<u16>,Vec<Span>,Vec<Mark>,Vec<tables::Tabs>){
-    project(rows,&[],rich,source,width,0)
+    let (text, spans, marks, tabs, _) = project(rows,&[],rich,source,width,0);
+    (text, spans, marks, tabs)
 }
 
 fn work_time(seconds: u64) -> String {
@@ -238,12 +243,13 @@ fn project(
     source: bool,
     width: i32,
     fallback_seconds: u64,
-) -> (Vec<u16>, Vec<Span>, Vec<Mark>, Vec<tables::Tabs>) {
+) -> (Vec<u16>, Vec<Span>, Vec<Mark>, Vec<tables::Tabs>, Vec<links::Link>) {
     let br: &[u16] = if rich { &[13] } else { &[13, 10] };
     let mut text = Vec::new();
     let mut spans = Vec::new();
     let mut marks = Vec::new();
     let mut tabs = Vec::new();
+    let mut links = Vec::new();
     let mut skip=0;
     let mut last_end=0;
     for (i,row) in rows.iter().enumerate() {
@@ -341,7 +347,14 @@ fn project(
                     });
                 }
             }
-            tables::reflow(md, width, &mut text, base, &mut marks, first, &mut tabs);
+            let mut local = links::parse(md, units);
+            tables::reflow(md, width, &mut text, base, &mut marks, first, &mut tabs, &mut local);
+            for mut link in local {
+                if links.len() >= links::MAX_LINKS {break}
+                link.start += base as i32;
+                link.end += base as i32;
+                links.push(link);
+            }
         }
         spans.push(Span {
             slot,
@@ -359,7 +372,7 @@ fn project(
         });
     }
     text.push(0);
-    (text, spans, marks, tabs)
+    (text, spans, marks, tabs, links)
 }
 
 // Preserve offsets within a message when earlier history has been prepended.
@@ -395,12 +408,14 @@ thread_local! {
 }
 
 struct Decoration {
+    owner: Option<Target>,
     spans: Vec<Span>,
     agent: String,
     dpi: i32,
     avatar: Avatar,
     rules: Vec<(i32, bool)>,
     tables: Vec<tables::Tabs>,
+    links: Vec<links::Link>,
 }
 
 unsafe fn process_rect(hwnd: HWND, item: &Span, dpi: i32) -> RECT {
@@ -418,6 +433,7 @@ fn inside(rect: RECT, pt: POINT) -> bool {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Hover {
+    Link(usize),
     Fold(usize),
     Message(usize, bool),
     Table(usize, u8), // 0 = table, 1 = copy, 2 = expand
@@ -440,13 +456,14 @@ fn message_button(right: i32, bottom: i32, mine: bool, d: i32, pad: i32) -> RECT
 unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<Hover> {
     DECOR.with(|v| {
         let Ok(state) = v.try_borrow() else { return None };
-        let Some(Decoration {spans, dpi, avatar, tables, ..}) = state.as_ref() else { return None };
+        let Some(Decoration {spans, dpi, avatar, tables, links, ..}) = state.as_ref() else { return None };
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         if mouse.x < 0 || mouse.x >= client.right || mouse.y < 0 || mouse.y >= client.bottom {
             return None;
         }
         let pad = px(*dpi, avatar.inset());
+        if let Some(index) = links::hit(hwnd, links, mouse, *dpi) {return Some(Hover::Link(index))}
         for (i, tab) in tables.iter().enumerate() {
             let [copy, expand] = table_buttons(hwnd, tab, client.right, *dpi);
             if mouse.y < copy.top - px(*dpi, 2) {break}
@@ -554,13 +571,14 @@ unsafe fn fit_bubble(hwnd: HWND, item: &Span, dpi: i32, rect: &mut RECT) {
 }
 
 unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize,_:usize)->LRESULT {
+    if let Some(result) = links::pointer(hwnd, msg, w, l) {return result}
     if msg==WM_ERASEBKGND {
         return 1;
     }
     if msg == WM_SETCURSOR {
         let mut pt = cursor();
         ScreenToClient(hwnd, &mut pt);
-        if matches!(hover_key(hwnd, pt), Some(Hover::Fold(_) | Hover::Table(_,1|2) | Hover::Message(_,true))) {
+        if matches!(hover_key(hwnd, pt), Some(Hover::Link(_) | Hover::Fold(_) | Hover::Table(_,1|2) | Hover::Message(_,true))) {
             SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             return 1;
         }
@@ -680,7 +698,7 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some(Decoration {spans, agent, dpi, avatar, rules, tables}) = state.as_ref() else {return};
+        let Some(Decoration {spans, agent, dpi, avatar, rules, tables, links, ..}) = state.as_ref() else {return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
@@ -694,7 +712,8 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             FillRect(dc, &RECT {left: pad, right: client.right - px(*dpi, 8),
                 top: y, bottom: y + px(*dpi, 1).max(1)}, brush);
         }
-        if let Some(Hover::Table(index, active)) = hover_key(hwnd, mouse) {
+        let hover = hover_key(hwnd, mouse);
+        if let Some(Hover::Table(index, active)) = hover {
             let [copy, expand] = table_buttons(hwnd, &tables[index], client.right, *dpi);
             draw::chat_button(dc, copy, *dpi, "copy", active == 1);
             draw::chat_button(dc, expand, *dpi, "expand", active == 2);
@@ -748,6 +767,9 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                 let x = if item.mine { client.right - px(*dpi,29) } else { px(*dpi,1) };
                 draw::chat_avatar(hwnd,dc,x,top+px(*dpi,2),*dpi,item.mine,agent,*avatar);
             }
+        }
+        if let Some(Hover::Link(index)) = hover {
+            links::address(hwnd, dc, client, &links[index], mouse, *dpi);
         }
     });
 }
@@ -940,7 +962,7 @@ impl Chat {
         if let Some(index) = table {
             let values = tables::fields(&row["md"], index)?;
             Some(if expand {TranscriptAction::Expand(values)}
-                else {TranscriptAction::Copy(tables::tsv(&values))})
+                else {TranscriptAction::Copy(tables::tsv(&values.rows))})
         } else {
             Some(TranscriptAction::Copy(s(row, "text").into()))
         }
@@ -967,6 +989,7 @@ impl Chat {
             return;
         }
         stop_glide(self.hwnd);
+        links::cancel();
         LAST_HOVER.set(None);
         ShowWindow(self.hwnd, SW_HIDE);
         SetWindowTextW(self.hwnd, wide("").as_ptr());
@@ -1012,13 +1035,13 @@ impl Chat {
         if [copy, expand, button].iter().any(|r| self.action(&newer, center(*r)).is_some()) {
             return false;
         }
-        if !tsv.starts_with("区域\t新增面积\t状态\n西岸\t0.7 km²\t已核实") || tsv != tables::tsv(&values) {
+        if !tsv.starts_with("区域\t新增面积\t状态\n西岸\t0.7 km²\t已核实") || tsv != tables::tsv(&values.rows) {
             return false;
         }
         SMOKE_MOUSE.set(Some(center(expand)));
         let ok = capture();
         SMOKE_MOUSE.set(None);
-        ok && reader::open(GetParent(self.hwnd), values, true)
+        ok && reader::open(GetParent(self.hwnd), values.rows, values.links, true)
     }
 
     pub(super) unsafe fn show(
@@ -1031,6 +1054,7 @@ impl Chat {
         agent: &str,
         avatar: Avatar,
         fallback_seconds: u64,
+        owner: Option<&Target>,
     ) -> bool {
         if self.id!=id {self.opened.clear();self.jump_fold=None;}
         let mut h = DefaultHasher::new();
@@ -1041,6 +1065,7 @@ impl Chat {
         draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
         fallback_seconds.hash(&mut h);
+        owner.hash(&mut h);
         for row in rows {
             fingerprint(row).hash(&mut h);
             s(row, "workSummary").hash(&mut h);
@@ -1071,8 +1096,11 @@ impl Chat {
         let [a, b] = range;
         let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (mut content, spans, marks, tabs) = project(rows, &self.opened, self.rich,
+        links::cancel();
+        let (mut content, spans, marks, tabs, mut links) = project(rows, &self.opened, self.rich,
             self.source, area.2 - avatar.inset() - 15, fallback_seconds);
+        // A cached transcript stays readable while the new owner is loading.
+        if owner.is_none() { links.clear() }
         let mut rules = Vec::new();
         if self.rich && !spans.is_empty(){content.insert(content.len()-1,13);}
         // Defer the native paint until ranges, selection and viewport agree.
@@ -1171,12 +1199,13 @@ impl Chat {
                     &fmt as *const _ as isize,
                 );
             }
+            links::format(self, &links);
         }
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
-        DECOR.with(|v|*v.borrow_mut()=Some(Decoration { spans: spans.clone(),
-            agent: agent.to_owned(), dpi, avatar, rules, tables: tabs }));
+        DECOR.with(|v|*v.borrow_mut()=Some(Decoration { owner: owner.cloned(), spans: spans.clone(),
+            agent: agent.to_owned(), dpi, avatar, rules, tables: tabs, links }));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -1266,7 +1295,7 @@ mod tests {
             assert!(chat.rich);
             let font = draw::font(96, 14);
             for (dpi, avatar) in [96, 120, 144].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
-                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0));
+                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0, None));
                 assert_eq!(chat.spans.len(), 3);
                 let point = |i| char_point(chat.hwnd, i);
                 let item = &chat.spans[1];
@@ -1309,7 +1338,7 @@ mod tests {
             let mut chat = Chat::create(host);
             let font = draw::font(96, 14);
             for dpi in [96,120,144,192] {
-                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0));
+                assert!(chat.show(Area(0, 0, 380, 360), dpi, font, "stacked", &rows, "Codex", Avatar::Agent, 0, None));
                 DECOR.with(|state| {
                     let state = state.borrow();
                     let tables = &state.as_ref().unwrap().tables;
@@ -1322,7 +1351,7 @@ mod tests {
                         }
                         let point = POINT{x:expand.left + 2, y:expand.top + 2};
                         let Some(TranscriptAction::Expand(fields)) = chat.action(&rows, point) else {panic!()};
-                        assert_eq!(fields[0][0], ["片区", "姓名"][i]);
+                        assert_eq!(fields.rows[0][0], ["片区", "姓名"][i]);
                     }
                 });
             }
@@ -1386,12 +1415,12 @@ mod tests {
     fn fold_only_intermediate_messages() {
         let rows=[json!({"role":"user","text":"问题"}),json!({"role":"assistant","text":"步骤甲"}),
                   json!({"role":"assistant","text":"步骤乙"}),json!({"role":"assistant","text":"答案"})];
-        let (v,spans,_,_)=project(&rows,&[],true,false,420,0);
+        let (v,spans,_,_,_)=project(&rows,&[],true,false,420,0);
         let body=String::from_utf16(&v).unwrap();
         assert!(body.contains("工作过程"));
         assert!(body.contains("问题") && body.contains("答案") && !body.contains("步骤"));
         assert!(spans.iter().all(|s|!s.process));
-        let (v,open,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420,0);
+        let (v,open,_,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420,0);
         assert_eq!(open.iter().map(|s|s.process).collect::<Vec<_>>(),[false,true,true,false]);
         let body=String::from_utf16(&v).unwrap();
         assert!(!body.contains("收起过程") && !body.contains("条"));
@@ -1406,20 +1435,32 @@ mod tests {
                 "reasoning":"hidden","arguments":"hidden"}),
         ];
         for rich in [false, true] {
-            let (v, spans, _, _) = project(&rows, &[], rich, false, 420, 89);
+            let (v, spans, _, _, _) = project(&rows, &[], rich, false, 420, 89);
             let body = String::from_utf16(&v).unwrap();
             assert!(body.contains("工作用时 12 秒") && body.contains("工作用时 1 分 29 秒"));
             assert!(!body.contains("执行了") && spans[0].fold.is_none());
-            let (v, expanded, _, _) = project(&rows, &[spans[2].fold.unwrap()], rich, false, 420, 89);
+            let (v, expanded, _, _, _) = project(&rows, &[spans[2].fold.unwrap()], rich, false, 420, 89);
             let body = String::from_utf16(&v).unwrap();
             assert!(body.contains("执行了 1 条命令") && !body.contains("hidden"));
             assert_eq!(v[expanded[2].body as usize], '结' as u16);
             assert_eq!(relocate(&spans, &expanded, spans[2].body), Some(expanded[2].body));
-            let (v, _, _, _) = project(&rows, &[], rich, false, 420, 0);
+            let (v, _, _, _, _) = project(&rows, &[], rich, false, 420, 0);
             let body = String::from_utf16(&v).unwrap();
             assert!(body.contains("工作过程") && body.matches("工作用时").count() == 1);
-            let (v, _, _, _) = project(&rows[..2], &[], rich, false, 420, 89);
+            let (v, _, _, _, _) = project(&rows[..2], &[], rich, false, 420, 89);
             assert!(!String::from_utf16(&v).unwrap().contains("1 分 29 秒"));
+        }
+    }
+
+    #[test]
+    fn table_links_use_utf16_offsets_within_each_expanded_cell() {
+        let md = agenthub::markdown("[前言](https://example.org/)\n\n|列|链接|\n|---|---|\n|🌏|🌙[甲](https://example.org/a)[乙](https://example.org/b)|");
+        let table = tables::fields(&md, 0).unwrap();
+        assert_eq!(table.rows[1][1], "🌙甲乙");
+        assert_eq!(table.links.len(), 2);
+        for (i, (row, col, link)) in table.links.iter().enumerate() {
+            assert_eq!((*row, *col, link.start, link.end), (1, 1, i as i32 + 2, i as i32 + 3));
+            assert_eq!(&*link.target, ["https://example.org/a", "https://example.org/b"][i]);
         }
     }
 
@@ -1428,7 +1469,7 @@ mod tests {
         let src = "|片区|备注|\n|---|---|\n|🌙||\n|A\\|B|含\"引号\"<br>第二行|";
         let md = agenthub::markdown(src);
         let values = tables::fields(&md, 0).unwrap();
-        assert_eq!(tables::tsv(&values), "片区\t备注\n🌙\t\nA|B\t\"含\"\"引号\"\"\n第二行\"");
+        assert_eq!(tables::tsv(&values.rows), "片区\t备注\n🌙\t\nA|B\t\"含\"\"引号\"\"\n第二行\"");
         assert!(tables::fields(&md, 1).is_none());
         let bad = json!({"text":"🌏", "tables":[[[[0,1]]]]});
         assert!(tables::fields(&bad, 0).is_none());

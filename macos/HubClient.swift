@@ -12,10 +12,15 @@ struct HistoryMessage: Decodable, Equatable {
         struct Run: Decodable, Equatable {
             let start, len, style: Int
         }
+        struct Link: Decodable, Equatable {
+            let start, len: Int
+            let kind, target: String
+        }
         let text: String
         let runs: [Run]
         // Shared parser supplies UTF-16 [start, end) pairs, excluding padding.
         let tables: [[[[Int]]]]?
+        var links: [Link]? = nil
     }
 
     let role: String

@@ -55,7 +55,7 @@ try {
     $views = @(
         'windows', 'scoped', 'sessions', 'search', 'grouped', 'detail', 'detail-pet',
         'detail-hidden', 'detail-empty', 'detail-running', 'detail-readonly', 'detail-work', 'detail-multiline',
-        'detail-tools', 'detail-table', 'question', 'approval', 'high-risk',
+        'detail-tools', 'detail-table', 'detail-links', 'question', 'approval', 'high-risk',
         'review', 'review-edit', 'usage', 'usage-local', 'start', 'pet', 'studio', 'notifications',
         'settings', 'themes', 'motion-preview', 'motion-paused', 'popup', 'keyboard', 'notice', 'pill', 'preview', 'notch', 'notch-collapsed',
         'left-edge', 'quota', 'edges', 'zcode', 'island', 'island-running', 'island-done',

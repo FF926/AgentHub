@@ -1334,7 +1334,8 @@ impl App {
                 if self
                     .chat
                     .show(area, d, self.font, &key.id, history(row), s(row, "agent"), self.chat_avatar(),
-                        if row["status"] == "done" { n(row, "turnDurationSec") } else { 0 })
+                        if row["status"] == "done" { n(row, "turnDurationSec") } else { 0 },
+                        (row["historyLoading"] != true).then_some(key))
                 {
                     self.chat_target = Some(key.clone());
                 } else {
@@ -2925,6 +2926,9 @@ impl App {
         if !self.chat.smoke_table(history(row), || screenshot("agenthub-detail-tools.bmp", true)) {
             return smoke_failure();
         }
+        if !self.chat.smoke_links(&key, row, || screenshot("agenthub-detail-links.bmp", true)) {
+            return smoke_failure();
+        }
         if !self.chat.smoke_work_toggle() {return smoke_failure()}
         self.refresh();
         if !screenshot("agenthub-detail-work.bmp", true) || !self.chat.smoke_work_toggle() {
@@ -3139,7 +3143,7 @@ impl App {
             ),
             (
                 "能按区域汇总一下吗？",
-                "## 水面变化汇总\n水面共新增 **1.9 km²**，主要集中在北侧河口。\n\n|区域|新增面积|状态|\n|---|---:|---|\n|西岸|0.7 km²|已核实|\n|北侧河口|1.2 km²|待复核|",
+                "## 水面变化汇总\n水面新增 **1.9 km²**，详见 [湖区变化.md](D:/project/湖区变化.md)（[Markdown](https://commonmark.org/)）。\n\n|区域|新增面积|状态|\n|---|---:|---|\n|西岸|0.7 km²|已核实|\n|北侧河口|1.2 km²|待复核|",
             ),
         ]
         .into_iter()
@@ -4171,11 +4175,16 @@ impl App {
             return self.notice_message(m);
         }
         if chat::reader_owns(m.hwnd) {return false}
+        if m.hwnd == self.chat.hwnd && m.message == chat::links::REQUEST {
+            self.chat_link();
+            return true;
+        }
         if m.hwnd == self.chat.hwnd && m.message == WM_LBUTTONDOWN {
             let pt = POINT{x:m.lParam as i16 as i32, y:(m.lParam >> 16) as i16 as i32};
             if let Some(action) = self.chat_target.as_ref()
                 .filter(|key| self.page == Page::Detail((*key).clone()) && self.expanded && !self.hidden)
                 .and_then(|key| resolve(&self.snapshot, key))
+                .filter(|row| row["historyLoading"] != true)
                 .and_then(|row| self.chat.action(history(row), pt)) {
                 match action {
                     chat::TranscriptAction::Copy(text) => {

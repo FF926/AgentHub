@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <stdbool.h>
 #ifdef __OBJC__
 #import <QuartzCore/CALayer.h>
 #endif
@@ -7,6 +8,7 @@
 extern "C" {
 #endif
 char *hub_request(const char *json);
+bool hub_valid_chat_target(const char *kind, const char *target);
 void hub_free(char *out);
 void hub_wake(void (*callback)(void));
 int hub_listen(void);

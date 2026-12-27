@@ -8,7 +8,7 @@ mod extra;
 mod history;
 mod markdown;
 pub mod sidecar;
-pub use markdown::markdown;
+pub use markdown::{markdown, valid_chat_target};
 mod ipc;
 mod observe;
 pub mod pet;
@@ -85,6 +85,21 @@ pub fn forward_hook(provider: &str, event: Value) -> Value {
         });
     rx.recv_timeout(std::time::Duration::from_secs(seconds))
         .unwrap_or_else(|_| json!({}))
+}
+/// Validate before dispatch in AppKit. This function never opens the target.
+/// # Safety
+/// Both arguments must be null or live NUL-terminated strings for this call.
+#[no_mangle]
+pub unsafe extern "C" fn hub_valid_chat_target(kind: *const c_char, target: *const c_char) -> bool {
+    if kind.is_null() || target.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        let kind = unsafe { CStr::from_ptr(kind) }.to_str();
+        let target = unsafe { CStr::from_ptr(target) }.to_str();
+        matches!((kind, target), (Ok(k), Ok(t)) if valid_chat_target(k, t))
+    })
+    .unwrap_or(false)
 }
 /// # Safety
 /// input must be a valid live, NUL-terminated string or null. Release the result once with hub_free.

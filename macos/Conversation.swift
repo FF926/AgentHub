@@ -50,18 +50,20 @@ private enum MessageSpacing {
     static let between = padding * 2 + footer
     static let edge: CGFloat = 11
     static let inset = edge + 7
-    static let avatarInset = inset + ChatAvatar.side + ChatAvatar.gap
+    // Leave 17 pt clear for the expanded overlay scroller on the right.
+    static let avatarInset = edge + 17 + ChatAvatar.side + ChatAvatar.gap
 }
 
 private struct TranscriptTable {
     static let key = NSAttributedString.Key("AgentHub.Table")
-    let fields: [[String]]
+    let fields: [[NSAttributedString]]
     let separateToolbar: Bool
     var range = NSRange(location: NSNotFound, length: 0)
 
     var tsv: String {
         fields.map { row in
-            row.map { value in
+            row.map { field in
+                let value = field.string
                 if value.contains(where: { $0 == "\t" || $0.isNewline || $0 == "\"" }) {
                     return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
                 }
@@ -272,29 +274,20 @@ private struct WorkHeading: Equatable {
 
 // TextKit clips layout-manager background drawing to its text container.
 // Paint the message chrome in the document view, including its avatar gutters.
-@MainActor private final class MessageDocument: NSTextView {
-    private var tracking:NSTrackingArea?
+@MainActor private final class MessageDocument: ChatLinkTextView {
     var activate: ((TranscriptAction) -> Void)?
-    override func updateTrackingAreas(){
-        super.updateTrackingAreas()
-        if let tracking {removeTrackingArea(tracking)}
-        let area=NSTrackingArea(rect:.zero,options:[.activeAlways,.inVisibleRect,.mouseMoved,.mouseEnteredAndExited],owner:self,userInfo:nil)
-        tracking=area
-        addTrackingArea(area)
+    override func actionHint(at point: NSPoint) -> String? {
+        (layoutManager as? BubbleLayout)?.hit(point)?.title
     }
     override func mouseMoved(with event:NSEvent){
         super.mouseMoved(with:event)
         if let layout=layoutManager as? BubbleLayout {
             let p=convert(event.locationInWindow,from:nil)
-            let action = layout.hit(p)
-            if action != nil { NSCursor.pointingHand.set() }
-            if toolTip != action?.title { toolTip = action?.title }
             if layout.pointer != p { layout.pointer = p; setNeedsDisplay(visibleRect) }
         }
     }
     override func mouseExited(with event:NSEvent){
         (layoutManager as? BubbleLayout)?.pointer=nil
-        toolTip = nil
         setNeedsDisplay(visibleRect)
         super.mouseExited(with:event)
     }
@@ -322,7 +315,7 @@ private struct WorkHeading: Equatable {
 }
 
 @MainActor @discardableResult
-private func copyTranscript(_ text: String) -> Bool {
+func copyTranscript(_ text: String) -> Bool {
     let board = NSPasteboard.general
     board.clearContents()
     guard board.setString(text, forType: .string) else { NSSound.beep(); return false }
@@ -387,10 +380,15 @@ private struct ExpandedTable: View {
                         if row > 0 { Divider().gridCellUnsizedAxes(.horizontal) }
                         GridRow {
                             ForEach(table.fields[row].indices, id: \.self) { col in
-                                Text(verbatim: table.fields[row][col])
-                                    .font(.system(size: 14, weight: row == 0 ? .semibold : .regular))
-                                    .frame(minWidth: 72, maxWidth: 320, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                let field = table.fields[row][col]
+                                if field.containsChatTarget {
+                                    ChatLinkCell(value: field, header: row == 0)
+                                } else {
+                                    Text(verbatim: field.string)
+                                        .font(.system(size: 14, weight: row == 0 ? .semibold : .regular))
+                                        .frame(minWidth: 72, maxWidth: 320, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     }
@@ -625,13 +623,12 @@ struct ConversationText: NSViewRepresentable {
         }
 
         // Runs use UTF-16 offsets supplied by the shared Markdown parser.
-        // Links are visual only. No web view, HTML interpretation or requests.
+        // A style bit alone is never a destination.
         private func attributes(_ flags: Int) -> [NSAttributedString.Key: Any] {
             let strong = flags & 1 != 0
             let inline = flags & 4 != 0
             let block = flags & 8 != 0
             let heading = flags & 16 != 0
-            let link = flags & 32 != 0
             let quote = flags & 64 != 0
             let table = flags & 256 != 0
             let weight: NSFont.Weight = strong || heading ? .semibold : .regular
@@ -662,7 +659,6 @@ struct ConversationText: NSViewRepresentable {
             }
             if flags & 2 != 0 { result[.obliqueness] = 0.16 }
             if flags & 128 != 0 { result[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            if link { result[.foregroundColor] = theme.transcriptLink }
             return result
         }
 
@@ -670,6 +666,24 @@ struct ConversationText: NSViewRepresentable {
         // even when the offsets arrive from an incompatible parser.
         private func boundary(_ offset: Int, in value: NSString) -> Bool {
             offset == value.length || !(0xDC00...0xDFFF).contains(value.character(at: offset))
+        }
+
+        // Attach to the original UTF-16 units before TextKit replaces table
+        // separators, repeats wide headers or moves subsequent paragraphs.
+        private func markLinks(_ links: [HistoryMessage.Markdown.Link], in text: NSString,
+                               start: Int, result: NSMutableAttributedString) {
+            var end = 0
+            for link in links.sorted(by: { $0.start < $1.start }) {
+                guard link.start >= end, link.start <= text.length, link.len > 0,
+                      link.len <= text.length - link.start,
+                      boundary(link.start, in: text), boundary(link.start + link.len, in: text),
+                      let destination = ChatDestination(link.target), destination.kind == link.kind else { continue }
+                end = link.start + link.len
+                result.addAttributes([ChatDestination.key: link.target, .foregroundColor: theme.transcriptLink,
+                                      .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                      .cursor: NSCursor.pointingHand, .toolTip: link.target],
+                                     range: NSRange(location: start + link.start, length: link.len))
+            }
         }
 
         // Keep the entire transcript in TextKit so selection, VoiceOver,
@@ -709,7 +723,7 @@ struct ConversationText: NSViewRepresentable {
                 if wide && headerUnits * (rows.count - 1) > 65536 { continue }
                 let fields = rows.map { row in
                     row.map { pair in
-                        text.substring(with: NSRange(location: start + pair[0], length: pair[1] - pair[0]))
+                        result.attributedSubstring(from: NSRange(location: start + pair[0], length: pair[1] - pair[0]))
                     }
                 }
                 let rowCount = wide ? (rows.count - 1) * first.count : rows.count
@@ -740,8 +754,7 @@ struct ConversationText: NSViewRepresentable {
                     let full = NSRange(location: 0, length: value.length)
                     value.addAttribute(.paragraphStyle, value: style, range: full)
                     if header {
-                        value.addAttributes([.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
-                                             .foregroundColor: theme.transcriptInk], range: full)
+                        value.addAttribute(.font, value: NSFont.systemFont(ofSize: 13.5, weight: .semibold), range: full)
                     }
                     output.append(value)
                 }
@@ -862,6 +875,7 @@ struct ConversationText: NSViewRepresentable {
                     }
                 }
                 let count = result.length - start - 1
+                let step = steps.contains(index)
                 if let markup, !markup.text.isEmpty {
                     let units = markup.text as NSString
                     for run in markup.runs where run.style > 0 && run.start >= 0 &&
@@ -871,17 +885,21 @@ struct ConversationText: NSViewRepresentable {
                         byStyle[run.style] = style
                         result.addAttributes(style, range: NSRange(location: start + run.start, length: run.len))
                     }
-                    if let tables = markup.tables, !tables.isEmpty {
-                        formatTables(tables, in: result, start: start, count: count)
-                    }
                 }
-                let step = steps.contains(index)
                 if step && markup?.tables?.isEmpty != false {
                     let stepRange = NSRange(location: start, length: count)
                     let color = summaries.contains(index) ? theme.transcriptSecondary : theme.transcriptInk.withAlphaComponent(0.84)
                     result.addAttribute(.foregroundColor, value: color, range: stepRange)
                     if !source {
                         result.addAttribute(.font, value: NSFont.systemFont(ofSize: 13), range: stepRange)
+                    }
+                }
+                if let markup, !markup.text.isEmpty {
+                    if let links = markup.links, !links.isEmpty {
+                        markLinks(links, in: markup.text as NSString, start: start, result: result)
+                    }
+                    if let tables = markup.tables, !tables.isEmpty {
+                        formatTables(tables, in: result, start: start, count: count)
                     }
                 }
                 let spacing: CGFloat

@@ -772,6 +772,7 @@ private func signalChange() { changes.add(data: 1) }
                                      _ document: NSTextView) throws {
         let fail = HubClient.Failure(message: "表格排版或原文切换失败。")
         try checkWorkRendering(scroll, renderer, document)
+        try ChatLinkChecks.verify(scroll, renderer, document)
         let invalid = HistoryMessage(role: "assistant", text: "🌏原文", at: 0,
             md: HistoryMessage.Markdown(text: "🌏原文", runs: [.init(start: 1, len: 1, style: 16)],
                 tables: [[[[0, 1], [2, 4]]], [[[0, Int.max]]], [[[]]]]))
@@ -793,8 +794,12 @@ private func signalChange() { changes.add(data: 1) }
                 }
                 ranges.append(cells)
             }
+            let links: [HistoryMessage.Markdown.Link] = [
+                .init(start: 0, len: 2, kind: "web", target: ChatLinkChecks.web),
+                .init(start: ranges[1][1][0], len: 5, kind: "file", target: ChatLinkChecks.file)
+            ]
             let message = HistoryMessage(role: "assistant", text: "| 原文 |", at: 0,
-                md: HistoryMessage.Markdown(text: flat, runs: [], tables: [ranges]))
+                md: HistoryMessage.Markdown(text: flat, runs: [], tables: [ranges], links: links))
             let step = HistoryMessage(role:"assistant",text:"中间记录",at:0,md:nil)
             renderer.display(scroll, agent:"Codex",rows:[step,message],jump:0)
             guard document.string.hasPrefix("工作过程\n"), !document.string.contains("中间记录"),
@@ -806,6 +811,9 @@ private func signalChange() { changes.add(data: 1) }
             let anchor = (document.string as NSString).range(of: "东 │ 西")
             let tsv = sample.map { $0.prefix(cols).joined(separator: "\t") }.joined(separator: "\n")
             guard anchor.location != NSNotFound, document.string.contains("🌏"),
+                  ChatLinkChecks.target(in: document, label: "编号") == ChatLinkChecks.web,
+                  ChatLinkChecks.target(in: document, label: "东 │ 西") == ChatLinkChecks.file,
+                  ChatLinkChecks.target(in: document, label: "长字段") == nil,
                   renderer.originalMessage(at: 0) == message.text,
                   renderer.tableTSV(at: 0) == tsv, renderer.tableTSV(at: 1) == nil,
                   renderer.tableTSV(at: -1) == nil, renderer.originalMessage(at: Int.max) == nil,
@@ -821,6 +829,7 @@ private func signalChange() { changes.add(data: 1) }
             }
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, source: true)
             guard document.string.contains(message.text), renderer.tableTSV(at: 0) == nil,
+                  document.textStorage?.containsChatTarget == false,
                   renderer.originalMessage(at: 0) == message.text else { throw fail }
 
             // A table can finish the reply or be followed by prose. Either
@@ -883,14 +892,22 @@ private func signalChange() { changes.add(data: 1) }
             cells.append(offsets)
             summary += "\n"
         }
-        summary += "\n湖区变化.md"
+        let source = summary + "\n[湖区变化.md](\(ChatLinkChecks.file)) · [数据来源](\(ChatLinkChecks.web))"
+        summary += "\n湖区变化.md · 数据来源"
+        let fileLabel = (summary as NSString).range(of: "湖区变化.md")
+        let webLabel = (summary as NSString).range(of: "数据来源")
         let styles = [["start": (summary as NSString).range(of: "1.9 km²").location, "len": 7, "style": 1],
                       ["start": (summary as NSString).range(of: "各区域变化").location, "len": 5, "style": 16],
-                      ["start": summary.utf16.count - 7, "len": 7, "style": 32]]
-        let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells]]
+                      ["start": fileLabel.location, "len": fileLabel.length, "style": 32],
+                      ["start": webLabel.location, "len": webLabel.length, "style": 32]]
+        let links: [[String: Any]] = [
+            ["start": fileLabel.location, "len": fileLabel.length, "kind": "file", "target": ChatLinkChecks.file],
+            ["start": webLabel.location, "len": webLabel.length, "kind": "web", "target": ChatLinkChecks.web]
+        ]
+        let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells], "links": links]
         let prompt: [String: Any] = ["role": "user", "at": 0, "text": "对比两期影像，哪些区域变化最大？"]
         let step: [String: Any] = ["role": "assistant", "at": 0, "text": "我先对齐两期影像，再按区域统计新增水面。"]
-        let history: [String: Any] = ["role": "assistant", "at": Date().timeIntervalSince1970, "text": summary, "md": md,
+        let history: [String: Any] = ["role": "assistant", "at": Date().timeIntervalSince1970, "text": source, "md": md,
                                       "workSummary": "执行了 2 条命令，搜索了 3 次网页"]
         let fields: [String: Any] = [
             "id": key.id, "request": key.request, "agent": "Codex", "project": "湖区变化监测",
@@ -924,8 +941,11 @@ private func signalChange() { changes.add(data: 1) }
                 }
                 guard let document = transcript(in: host),
                       let renderer = document.delegate as? ConversationText.Coordinator,
+                      ChatLinkChecks.target(in: document, label: "湖区变化.md") == ChatLinkChecks.file,
+                      ChatLinkChecks.target(in: document, label: "数据来源") == ChatLinkChecks.web,
                       document.string.contains("工作用时 1 分 29 秒"),
                       renderer.textView(document, clickedOnLink: "fold-1", at: 0),
+                      ChatLinkChecks.target(in: document, label: "数据来源") == ChatLinkChecks.web,
                       document.string.contains("执行了 2 条命令") else {
                     throw HubClient.Failure(message: "详情页工作过程无法展开。")
                 }
@@ -1092,7 +1112,11 @@ private func signalChange() { changes.add(data: 1) }
         document.isRichText = true
         let renderer = ConversationText.Coordinator()
         renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
+        let homepage = "https://github.com/FF926/AgentHub"
         guard let md = rows[5].md, !md.text.isEmpty, md.text != rows[5].text,
+              md.links?.contains(where: { $0.kind == "web" && $0.target == homepage }) == true,
+              ChatLinkChecks.target(in: document, label: "项目主页") == homepage,
+              ChatLinkChecks.target(in: document, label: "附表.md") == nil,
               let heading = md.runs.first(where: { $0.style & 16 != 0 }),
               document.string.contains(rows[0].text), document.string.contains(md.text) else { throw fail }
         let range = (document.string as NSString).range(of: md.text)
@@ -1101,9 +1125,11 @@ private func signalChange() { changes.add(data: 1) }
                                                         effectiveRange: nil) as? NSFont,
               font.pointSize > 14 else { throw fail }
         renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0, source: true)
-        guard document.string.contains(rows[5].text) else { throw fail }
+        guard document.string.contains(rows[5].text), document.textStorage?.containsChatTarget == false
+        else { throw fail }
         renderer.display(scroll, agent: agy.agent, rows: rows, jump: 0)
-        guard document.string.contains(md.text) else { throw fail }
+        guard document.string.contains(md.text),
+              ChatLinkChecks.target(in: document, label: "项目主页") == homepage else { throw fail }
         // Verify that a literal separator, emoji and a long field survive
         // TextKit layout and switching between rendered and source text.
         try checkTableRendering(scroll, renderer, document)
