@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -226,6 +227,7 @@ def serve(root, cli):
             answer = json.loads(next(sys.stdin))
             check(answer["id"] == "layer" and answer["result"] ==
                   dict(action="accept", content=dict(layer="地图")), "Incorrect form reply")
+            (root / "peer-pid").write_text(str(os.getpid()))
             chunk(ANSWER)
             result = {"stopReason": "end_turn"}
         else:
@@ -295,6 +297,8 @@ def run(hub, root, cli, mode):
                 call("send", **response)
                 call("send", success=False, **response)
                 current = wait_for(lambda r: r["status"] == "done" and r.get("detail") == ANSWER)
+                from fixture_cli import assert_peer_exited
+                assert_peer_exited(root)
                 check(current.get("canReply"), (label, "Restored session closed"))
                 call("history", id=current["id"], limit=32)
                 wait_for(lambda r: r["id"] == current["id"] and r.get("historyLoading") is False

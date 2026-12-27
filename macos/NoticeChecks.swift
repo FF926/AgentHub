@@ -102,6 +102,14 @@ enum NoticeChecks {
         let writer = try sample()
         guard checking.checkingReply, !checking.editable, writer.acceptsVerifiedReply(from: checking),
               writer.panelIdentity == checking.panelIdentity else { throw fail }
+        values["id"] = "codex-new-owner"
+        let changedOwner = try sample()
+        guard changedOwner.continuesTranscript(writer), !changedOwner.acceptsVerifiedReply(from: checking)
+            else { throw fail }
+        values["cwd"] = "/tmp/elsewhere"
+        guard try !sample().continuesTranscript(writer) else { throw fail }
+        values["cwd"] = "/tmp/codex"
+        values["id"] = writer.id
         values["request"] = "codex-followup"
         values["relay"] = "delivered"
         let received = try sample()
@@ -166,7 +174,7 @@ enum NoticeChecks {
         // No RPCs here. Deliver the same snapshots the desktop would see
         // while the composer loses focus and a new turn replaces the old one.
         let chat = HubState(muted: true)
-        chat.open(.detail(writer.key), automatic: true)
+        chat.open(.detail(writer.key))
         chat.receive(feed(writer, seq: 0, events: []), alert: false)
         chat.hover(true)
         chat.drafts[writer.key] = "你好"
@@ -416,7 +424,7 @@ enum NoticeChecks {
         reading.playNotice = { _ in duplicateSounds += 1 }
         reading.scheduleCompletion = { $0() }
         reading.receive(baseline, alert: false)
-        reading.open(.detail(done.key), automatic: true)
+        reading.open(.detail(done.key))
         reading.receive(feed(done, seq: 3, events: [completion], opt), alert: true)
         guard reading.page == .detail(done.key), duplicateSounds == 0,
               reading.compact == nil, reading.unread.isEmpty else { throw fail }
@@ -424,7 +432,7 @@ enum NoticeChecks {
         opt.sound = false
         let automatic = HubState(muted: false)
         automatic.playNotice = { tones.append($0) }
-        automatic.open(.detail(working.key), automatic: true)
+        automatic.open(.detail(working.key))
         automatic.receive(baseline, alert: false)
         var automaticFinish: (() -> Void)?
         automatic.scheduleCompletion = { automaticFinish = $0 }

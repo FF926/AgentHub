@@ -452,10 +452,24 @@ fn run(
     message: String,
     target: Option<(String, restore::Lease)>,
 ) -> ResultA<()> {
-    let (w, sid, id, _owner) = if let Some((sid, guard)) = target {
-        let (w, id) = restore::reopen(agent, &sid, path, cwd, guard.turn.as_deref())?;
-        (w, sid, id, Some(guard))
-    } else {
+    if let Some((sid, guard)) = target {
+        let source = format!("{}:{sid}", agent.to_ascii_lowercase());
+        let mut first = true;
+        return converse(c, message, |body| {
+            let mut turn = guard.turn.clone();
+            if !first && agent == "OpenCode" {
+                let row = bridge::acp_observed(&source).ok_or(FAIL)?;
+                if row["agent"] != agent || row["sessionId"] != sid || row["cwd"] != cwd {
+                    return Err(FAIL);
+                }
+                turn = row["turnId"].as_str().map(str::to_string);
+            }
+            first = false;
+            let (w, id) = restore::reopen(agent, &sid, path, cwd, turn.as_deref())?;
+            prompt(agent, c, &w, &sid, id + 1, body, &source)
+        });
+    }
+    let (w, sid, mut id, _owner) = {
         let w = Wire::spawn(agent, path, Path::new(cwd))?;
         let deadline = Instant::now() + Duration::from_secs(45);
         restore::initialize(&w, deadline)?;
@@ -475,32 +489,43 @@ fn run(
         (w, sid, 2u64, lease)
     };
     let source = format!("{}:{sid}", agent.to_ascii_lowercase());
-    converse(agent, c, w, &sid, id, message, &source)
+    converse(c, message, |body| {
+        id += 1;
+        prompt(agent, c, &w, &sid, id, body, &source)
+    })
 }
 
-fn converse(agent: &str, c:&Connection, w:Wire, sid:&str, mut id:u64,
-            mut message:String, source:&str) -> ResultA<()> {
+fn prompt(agent: &str, c: &Connection, w: &Wire, sid: &str, id: u64,
+          message: &str, source: &str) -> ResultA<bool> {
     if !bridge::can_receive() {
         return Err("连接已结束，消息未发送。");
     }
-    loop {
-        id += 1;
+    bridge::update(
+        &c.id,
+        json!({"sourceId":source,"status":"running","summary":"已连接，正在等待回复…","detail":"","petActivity":"thinking"}),
+    );
+    w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
+    bridge::chat(&c.id, "user", message);
+    let end = received(w, c, sid, id, agent)?;
+    if matches!(end["stopReason"].as_str(), Some("cancelled" | "canceled")) {
         bridge::update(
             &c.id,
-            json!({"sourceId":source,"status":"running","summary":"已连接，正在等待回复…","detail":"","petActivity":"thinking"}),
+            json!({"status":"cancelled","summary":"本轮任务已取消","readonly":true}),
         );
-        w.send(json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":message}]}}))?;
-        bridge::chat(&c.id, "user", &message);
-        let end = received(&w, c, sid, id, agent)?;
-        if matches!(end["stopReason"].as_str(), Some("cancelled" | "canceled")) {
-            bridge::update(
-                &c.id,
-                json!({"status":"cancelled","summary":"本轮任务已取消","readonly":true}),
-            );
+        return Ok(false);
+    }
+    if end["stopReason"] != "end_turn" {
+        return Err("本轮未正常完成，请在对应客户端核对。");
+    }
+    Ok(true)
+}
+
+// A resumed client's Wire lives inside the callback. Drop it *before* publishing
+// completion, so the original app can use the session while this card is idle.
+fn converse(c: &Connection, mut message: String, mut turn: impl FnMut(&str) -> ResultA<bool>) -> ResultA<()> {
+    loop {
+        if !turn(&message)? {
             return Ok(());
-        }
-        if end["stopReason"] != "end_turn" {
-            return Err("本轮未正常完成，请在对应客户端核对。");
         }
         let req = bridge::update(
             &c.id,

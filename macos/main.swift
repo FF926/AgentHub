@@ -738,9 +738,45 @@ private func signalChange() { changes.add(data: 1) }
         print("AgentHub macOS pet theme, import, invalid update and reset passed")
     }
 
+    private func checkWorkRendering(_ scroll: NSScrollView, _ renderer: ConversationText.Coordinator,
+                                    _ document: NSTextView) throws {
+        let fail = HubClient.Failure(message: "工作过程、用时或消息原文校验失败。")
+        let summary = "执行了 1 条命令，搜索了 5 次网页"
+        let answer = HistoryMessage(role: "assistant", text: "回复正文", at: 100, md: nil)
+        let next = HistoryMessage(role: "user", text: "继续", at: 300, md: nil)
+        var measured = answer
+        measured.workSummary = summary
+        measured.workSeconds = 89
+        renderer.display(scroll, agent: "Codex", rows: [measured, next, answer], jump: 8, duration: "7 秒")
+        guard document.string == "工作用时 1 分 29 秒\n回复正文\n继续\n工作用时 7 秒\n回复正文\n",
+              !renderer.textView(document, clickedOnLink: "fold-2", at: 0),
+              !renderer.textView(document, clickedOnLink: "fold-9999", at: 0),
+              renderer.textView(document, clickedOnLink: "fold-0", at: 0),
+              document.string.hasPrefix("工作用时 1 分 29 秒\n" + summary + "\n回复正文\n"),
+              document.string.contains("工作用时 7 秒"),
+              renderer.originalMessage(at: 0) == nil, renderer.originalMessage(at: 1) == nil,
+              renderer.originalMessage(at: 2) == answer.text,
+              renderer.textView(document, clickedOnLink: "fold-0", at: 0),
+              !document.string.contains(summary) else { throw fail }
+
+        measured.workSeconds = 0
+        renderer.display(scroll, agent: "Codex", rows: [measured, next], jump: 9, duration: "7 秒")
+        guard document.string == "工作过程\n回复正文\n继续\n",
+              renderer.textView(document, clickedOnLink: "fold-0", at: 0),
+              document.string.contains(summary) else { throw fail }
+        renderer.display(scroll, agent: "Codex", rows: [answer], jump: 10)
+        guard document.string == answer.text + "\n" else { throw fail }
+    }
+
     private func checkTableRendering(_ scroll: NSScrollView, _ renderer: ConversationText.Coordinator,
                                      _ document: NSTextView) throws {
         let fail = HubClient.Failure(message: "表格排版或原文切换失败。")
+        try checkWorkRendering(scroll, renderer, document)
+        let invalid = HistoryMessage(role: "assistant", text: "🌏原文", at: 0,
+            md: HistoryMessage.Markdown(text: "🌏原文", runs: [.init(start: 1, len: 1, style: 16)],
+                tables: [[[[0, 1], [2, 4]]], [[[0, Int.max]]], [[[]]]]))
+        renderer.display(scroll, agent: "Codex", rows: [invalid], jump: 11)
+        guard document.string == invalid.text + "\n", renderer.tableTSV(at: 0) == nil else { throw fail }
         for cols in [2, 5] {
             let sample = [["编号", "描述", "数量", "日期", "状态"],
                           ["🌏", "东 │ 西" + String(repeating: "长字段", count: 28), "", "周一", "有效"]]
@@ -761,14 +797,18 @@ private func signalChange() { changes.add(data: 1) }
                 md: HistoryMessage.Markdown(text: flat, runs: [], tables: [ranges]))
             let step = HistoryMessage(role:"assistant",text:"中间记录",at:0,md:nil)
             renderer.display(scroll, agent:"Codex",rows:[step,message],jump:0)
-            guard !document.string.contains("过程"), !document.string.contains("中间记录"),
+            guard document.string.hasPrefix("工作过程\n"), !document.string.contains("中间记录"),
                   renderer.textView(document,clickedOnLink:"fold-0",at:0),
-                  document.string.hasPrefix("过程\n"), document.string.contains("中间记录"),
+                  document.string.hasPrefix("工作过程\n中间记录\n"),
                   !document.string.contains("收起过程"),
                   (document.string as NSString).range(of:"中间记录").location < (document.string as NSString).range(of:flat.components(separatedBy:" │ ")[0]).location else {throw fail}
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1)
             let anchor = (document.string as NSString).range(of: "东 │ 西")
+            let tsv = sample.map { $0.prefix(cols).joined(separator: "\t") }.joined(separator: "\n")
             guard anchor.location != NSNotFound, document.string.contains("🌏"),
+                  renderer.originalMessage(at: 0) == message.text,
+                  renderer.tableTSV(at: 0) == tsv, renderer.tableTSV(at: 1) == nil,
+                  renderer.tableTSV(at: -1) == nil, renderer.originalMessage(at: Int.max) == nil,
                   let style = document.textStorage?.attribute(.paragraphStyle, at: anchor.location,
                                                               effectiveRange: nil) as? NSParagraphStyle,
                   let block = style.textBlocks.first as? NSTextTableBlock,
@@ -780,7 +820,8 @@ private func signalChange() { changes.add(data: 1) }
                       (document.string as NSString).substring(with: anchor) == "东 │ 西" else { throw fail }
             }
             renderer.display(scroll, agent: "Codex", rows: [message], jump: 1, source: true)
-            guard document.string.contains(message.text) else { throw fail }
+            guard document.string.contains(message.text), renderer.tableTSV(at: 0) == nil,
+                  renderer.originalMessage(at: 0) == message.text else { throw fail }
 
             // A table can finish the reply or be followed by prose. Either
             // way the next turn must clear both bubble edges and the footer.
@@ -827,7 +868,7 @@ private func signalChange() { changes.add(data: 1) }
             panel.appearance = nil
         }
 
-        var summary = "水面共新增 1.9 km²，主要集中在北侧河口。\n\n"
+        var summary = "水面共新增 1.9 km²，主要集中在北侧河口。\n\n各区域变化\n"
         let data = [["区域", "新增面积", "状态"], ["西岸", "0.7 km²", "已核实"],
                     ["北侧河口", "1.2 km²", "待复核"]]
         var cells = [[[Int]]]()
@@ -843,15 +884,19 @@ private func signalChange() { changes.add(data: 1) }
             summary += "\n"
         }
         summary += "\n湖区变化.md"
-        let styles = [["start": 5, "len": 7, "style": 1],
-                      ["start": summary.utf16.count - 7, "len": 7, "style": 4]]
+        let styles = [["start": (summary as NSString).range(of: "1.9 km²").location, "len": 7, "style": 1],
+                      ["start": (summary as NSString).range(of: "各区域变化").location, "len": 5, "style": 16],
+                      ["start": summary.utf16.count - 7, "len": 7, "style": 32]]
         let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells]]
         let prompt: [String: Any] = ["role": "user", "at": 0, "text": "对比两期影像，哪些区域变化最大？"]
-        let history: [String: Any] = ["role": "assistant", "at": 0, "text": summary, "md": md]
+        let step: [String: Any] = ["role": "assistant", "at": 0, "text": "我先对齐两期影像，再按区域统计新增水面。"]
+        let history: [String: Any] = ["role": "assistant", "at": 0, "text": summary, "md": md,
+                                      "workSummary": "执行了 2 条命令，搜索了 3 次网页"]
         let fields: [String: Any] = [
             "id": key.id, "request": key.request, "agent": "Antigravity", "project": "湖区变化监测",
             "title": "两期影像的水面变化", "status": "done", "cwd": "", "summary": "",
-            "detail": "", "options": [], "history": [prompt, history], "canText": true, "canReply": true,
+            "detail": "", "options": [], "history": [prompt, step, history], "turnDurationSec": 89,
+            "canText": true, "canReply": true,
             "readonly": false, "step": 0, "total": 0, "quota": 0, "tokens": 0, "updated": 0
         ]
         let row = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
@@ -869,6 +914,23 @@ private func signalChange() { changes.add(data: 1) }
             storage.set(pet, forKey: "chatPetAvatar")
             try ScreenChecks.card(hub, in: panel, name: name, storage: storage)
             guard hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
+            if name == "02-detail", FeedbackChecks.useSnapshot, let host = panel.contentView {
+                func transcript(in view: NSView) -> NSTextView? {
+                    if let text = view as? NSTextView, text.delegate is ConversationText.Coordinator { return text }
+                    for child in view.subviews {
+                        if let document = transcript(in: child) { return document }
+                    }
+                    return nil
+                }
+                guard let document = transcript(in: host),
+                      let renderer = document.delegate as? ConversationText.Coordinator,
+                      document.string.contains("工作用时 1 分 29 秒"),
+                      renderer.textView(document, clickedOnLink: "fold-1", at: 0),
+                      document.string.contains("执行了 2 条命令") else {
+                    throw HubClient.Failure(message: "详情页工作过程无法展开。")
+                }
+                try ScreenChecks.snapshotView(host, name: "29-work-details")
+            }
         }
         storage.set(true, forKey: "chatAvatars")
         hub.drafts[key] = ""

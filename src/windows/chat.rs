@@ -49,7 +49,6 @@ const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETUNDOLIMIT: u32 = WM_USER + 82;
 const EM_SETZOOM: u32 = WM_USER + 225;
 const FOOTER_DIP: i32 = 20;
-const PROCESS_WIDTH: i32 = 71;
 const SCF_SELECTION: usize = 1;
 const SCF_ALL: usize = 4;
 // Up to 256 rendered 64 KiB messages, including Markdown table padding
@@ -125,11 +124,11 @@ impl Mark {
                 | (u32::from(b & 32 != 0) << 2)
                 | (u32::from(b & 128 != 0) << 3),
             height: if title {
-                235
+                250
             } else if code || table {
-                182
-            } else {
                 195
+            } else {
+                210
             },
             color: rgb(draw::themed(if b & tables::LABEL != 0 {
                 FAINT
@@ -138,7 +137,7 @@ impl Mark {
             } else if code {
                 0xc1dfff
             } else if b & 32 != 0 {
-                SKY
+                0x70b6ff | RESOLVED
             } else if b & (64 | 128) != 0 {
                 0xb4baca
             } else {
@@ -164,7 +163,9 @@ struct Span {
     end: i32, // Exclusive. A CR and a dedicated footer follow each RichEdit body.
     breaks: usize,
     fold: Option<u64>,
+    expanded: bool,
     time_end: i32,
+    body: i32,
     epoch:u64,
     process:bool,
     mine: bool,
@@ -173,7 +174,7 @@ struct Span {
 
 impl Span {
     fn body_start(&self) -> i32 {
-        self.time_end + i32::from(self.time_end > self.start)
+        self.body
     }
 }
 
@@ -206,7 +207,15 @@ fn fingerprint(row: &Value) -> u64 {
 /// positions are code-unit offsets, not UTF-8 indices or Unicode characters.
 #[cfg(test)]
 fn transcript(rows:&[Value],_:&str,rich:bool,source:bool,width:i32)->(Vec<u16>,Vec<Span>,Vec<Mark>,Vec<tables::Tabs>){
-    project(rows,&[],rich,source,width)
+    project(rows,&[],rich,source,width,0)
+}
+
+fn work_time(seconds: u64) -> String {
+    match seconds {
+        0 => "工作过程".into(),
+        1..60 => format!("工作用时 {seconds} 秒"),
+        _ => format!("工作用时 {} 分 {} 秒", seconds / 60, seconds % 60),
+    }
 }
 fn project(
     rows: &[Value],
@@ -214,6 +223,7 @@ fn project(
     rich: bool,
     source: bool,
     width: i32,
+    fallback_seconds: u64,
 ) -> (Vec<u16>, Vec<Span>, Vec<Mark>, Vec<tables::Tabs>) {
     let br: &[u16] = if rich { &[13] } else { &[13, 10] };
     let mut text = Vec::new();
@@ -226,15 +236,30 @@ fn project(
         if i<skip {continue}
         let mut fold=None;
         let mut label=String::new();
+        let mut expanded = false;
+        let mut summary = String::new();
         if i>=last_end && s(row,"role")=="assistant" {
             last_end=i+rows[i..].iter().take_while(|r|s(r,"role")=="assistant").count();
-            let count=last_end-i-1;
-            if count>0 {
+            let answer = &rows[last_end - 1];
+            // Only the bridge's public aggregate and chat messages belong
+            // here. No tool input, model reasoning or inferred wall times.
+            let brief = s(answer, "workSummary").trim();
+            let seconds = answer["workSeconds"].as_u64().filter(|&s| s > 0).unwrap_or_else(|| {
+                if last_end == rows.len() { fallback_seconds } else { 0 }
+            });
+            let has_steps = last_end > i + 1 || !brief.is_empty();
+            if has_steps || seconds > 0 {
+                label = work_time(seconds);
+            }
+            if has_steps {
                 let key=fingerprint(row) ^ (i as u64).rotate_left(32);
-                let expanded=opened.contains(&key);
+                expanded=opened.contains(&key);
                 fold=Some(key);
-                if expanded {label="过程　".to_owned();}
-                if !expanded {skip=last_end-1;}
+                if expanded {
+                    summary = brief.chars().filter(|c| !c.is_control()).take(256).collect();
+                } else {
+                    skip = last_end - 1;
+                }
             }
         }
         let row=&rows[i.max(skip)];
@@ -264,6 +289,10 @@ fn project(
         text.extend(label.encode_utf16());
         let time_end = text.len() as i32;
         if !label.is_empty(){text.extend(br);}
+        if !summary.is_empty() {
+            text.extend(summary.encode_utf16());
+            text.extend(br);
+        }
         let base = text.len();
         let mut was_cr = false;
         for unit in body.encode_utf16() {
@@ -304,7 +333,9 @@ fn project(
             end: text.len() as i32,
             breaks: text[base..].iter().filter(|&&unit| unit == 13).count(),
             fold,
+            expanded,
             time_end,
+            body: base as i32,
             epoch:row["at"].as_f64().unwrap_or_default() as u64,
             process:i+1<last_end && skip<=i,
             mine,
@@ -331,54 +362,63 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
         .enumerate()
         .filter(|(_, p)| p.key == span.key)
         .min_by_key(|(i, _)| i.abs_diff(estimate))
-        .map(|(_, p)| p.start + (at - span.start))
+        .map(|(_, p)| if at >= span.body {
+            // Keep anchors on the blank footer as well as in the body.
+            (p.body + (at - span.body)).min(p.end + 1)
+        } else {
+            (p.start + (at - span.start)).min(p.body)
+        })
 }
 
 thread_local! {
     static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
-    static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
-    static DECOR:RefCell<Option<(Vec<Span>,String,i32,Avatar)>>=const {RefCell::new(None)};
+    static DECOR:RefCell<Option<Decoration>>=const {RefCell::new(None)};
     static LAST_HOVER:Cell<Option<(i32,bool)>>=const {Cell::new(None)};
     static CHAT_BUF:RefCell<Option<draw::ChatBackbuf>>=const {RefCell::new(None)};
 }
 
-/// Compute which message row (if any) and whether the `"过程"` fold button is under `mouse`,
+struct Decoration {
+    spans: Vec<Span>,
+    agent: String,
+    dpi: i32,
+    avatar: Avatar,
+    rules: Vec<(i32, bool)>,
+}
+
+unsafe fn process_rect(hwnd: HWND, item: &Span, dpi: i32) -> RECT {
+    let a = char_point(hwnd, item.start);
+    let b = char_point(hwnd, item.time_end);
+    RECT { left: a.x - px(dpi, 4), top: a.y - px(dpi, 2),
+        right: b.x + px(dpi, 21), bottom: b.y + px(dpi, 21) }
+}
+fn inside(rect: RECT, pt: POINT) -> bool {
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+/// Compute which message row (if any) and whether the work disclosure is under `mouse`,
 /// so `WM_MOUSEMOVE` never invalidates the RichEdit when hover state hasn't changed.
 unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<(i32, bool)> {
     DECOR.with(|v| {
         let Ok(state) = v.try_borrow() else { return None };
-        let Some((spans, _, dpi, avatar)) = state.as_ref() else { return None };
+        let Some(Decoration {spans, dpi, ..}) = state.as_ref() else { return None };
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         if mouse.x < 0 || mouse.x >= client.right || mouse.y < 0 || mouse.y >= client.bottom {
             return None;
         }
-        let pad = px(*dpi, avatar.inset());
         for (i, item) in spans.iter().enumerate() {
             let start = item.body_start();
             if item.end <= start { continue }
             let a = char_point(hwnd, start);
-            if item.time_end > item.start && a.y >= -px(*dpi, 4) && a.y < client.bottom + px(*dpi, 30) {
-                let p = char_point(hwnd, item.start);
-                if mouse.x >= p.x - px(*dpi, 5)
-                    && mouse.x < p.x + px(*dpi, 52)
-                    && mouse.y >= p.y - px(*dpi, 3)
-                    && mouse.y < p.y + px(*dpi, 18)
-                {
-                    return Some((i as i32, true));
-                }
+            if item.fold.is_some() && inside(process_rect(hwnd, item, *dpi), mouse) {
+                return Some((i as i32, true));
             }
             if a.y >= client.bottom { break }
             let bottom = char_point(hwnd, item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
             if footer <= 0 || bottom <= a.y { continue }
             if mouse.y >= a.y && mouse.y < footer {
-                let fold = item.fold.filter(|_| item.time_end == item.start);
-                let hot = fold.is_some()
-                    && mouse.x >= pad
-                    && mouse.x < pad + px(*dpi, PROCESS_WIDTH)
-                    && mouse.y >= bottom;
-                return Some((i as i32, hot));
+                return Some((i as i32, false));
             }
         }
         None
@@ -499,20 +539,19 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
         let cw = client.right - client.left;
         let ch = client.bottom - client.top;
         if cw > 0 && ch > 0 {
-            let has_spans = DECOR.with(|v| v.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|d| !d.0.is_empty())));
+            let has_spans = DECOR.with(|v| v.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|d| !d.spans.is_empty())));
             let mut ps = PAINTSTRUCT::default();
             let dest = BeginPaint(hwnd, &mut ps);
             if !dest.is_null() {
-                HINT.set(None);
                 let mut mouse = cursor();
                 ScreenToClient(hwnd, &mut mouse);
                 // Take ChatBackbuf out of RefCell before DefSubclassProc/decorate (re-entrancy safe).
                 let mut buf = CHAT_BUF
                     .with(|slot| slot.borrow_mut().take())
                     .unwrap_or_else(draw::ChatBackbuf::new);
-                let painted = if let Some(dc) = buf.prepare(cw, ch, themed(BASE)) {
+                let painted = if let Some(dc) = buf.prepare(cw, ch, themed(CHAT_BASE)) {
                     DefSubclassProc(hwnd, WM_PRINTCLIENT, dc as WPARAM, (0x04 | 0x08) as LPARAM);
-                    if has_spans && buf.is_solid(themed(BASE)) {
+                    if has_spans && buf.is_solid(themed(CHAT_BASE)) {
                         render_visible(hwnd, dc, cw, ch);
                     }
                     decorate(hwnd, dc, mouse);
@@ -573,7 +612,6 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
     if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
         return result;
     }
-    HINT.set(None);
     let mut mouse = cursor();
     ScreenToClient(hwnd, &mut mouse);
     let dc = w as HDC;
@@ -585,24 +623,30 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some((spans,agent,dpi,avatar))=state.as_ref() else{return};
+        let Some(Decoration {spans, agent, dpi, avatar, rules}) = state.as_ref() else {return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
+        let pad = px(*dpi, avatar.inset());
+        let brush = GetStockObject(DC_BRUSH) as HBRUSH;
+        for &(at, header) in rules {
+            let y = point(at).y;
+            if y >= client.bottom {break}
+            if y < 0 {continue}
+            SetDCBrushColor(dc, rgb(if header {0x404045} else {0x29292c}));
+            FillRect(dc, &RECT {left: pad, right: client.right - px(*dpi, 8),
+                top: y, bottom: y + px(*dpi, 1).max(1)}, brush);
+        }
         for (i,item) in spans.iter().enumerate(){
             let start = item.body_start();
             if item.end <= start {continue}
             let a=point(start);
-            if item.time_end>item.start && a.y>=-px(*dpi,4) && a.y<client.bottom+px(*dpi,30) {
-                let p=point(item.start);
-                let hot=mouse.x>=p.x-px(*dpi,5) && mouse.x<p.x+px(*dpi,52)
-                    && mouse.y>=p.y-px(*dpi,3) && mouse.y<p.y+px(*dpi,18);
-                draw::process_arrow(dc,p.x+px(*dpi,26),p.y+px(*dpi,2),*dpi,true,hot);
-                if hot {
-                    if let Some(key)=item.fold {
-                        HINT.set(Some((p.x-px(*dpi,5),p.y-px(*dpi,3),p.x+px(*dpi,52),p.y+px(*dpi,18),key)));
-                    }
-                }
+            let top = point(item.start).y;
+            if top >= client.bottom {break}
+            if item.fold.is_some() && top >= -px(*dpi, 24) {
+                let rect = process_rect(hwnd, item, *dpi);
+                draw::process_arrow(dc, rect.right - px(*dpi, 17), top + px(*dpi, 3),
+                    *dpi, item.expanded, inside(rect, mouse));
             }
             if a.y>=client.bottom {break}
             // EM_POSFROMCHAR returns a line origin, not the glyph bottom.
@@ -611,48 +655,33 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             let bottom = point(item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
             if footer <= 0 || bottom <= a.y {continue}
-            let pad=px(*dpi,avatar.inset());
             let mut bubble = RECT {
-                left: if item.mine { px(*dpi, 26) } else { pad },
-                right: client.right - if item.mine { pad } else { px(*dpi, 26) },
-                top: a.y,
-                bottom,
+                left: px(*dpi, 26), right: client.right - pad, top: a.y, bottom,
             };
             if item.process {
-                draw::process_rail(dc,pad+px(*dpi,11),a.y,bottom,*dpi);
-            } else if bottom > 0 {
+                draw::process_rail(dc, pad + px(*dpi, 6), a.y, bottom, *dpi);
+            } else if item.mine && bottom > 0 {
                 fit_bubble(hwnd, item, *dpi, &mut bubble);
-                draw::message_surface(dc,bubble,*dpi,item.mine,client.bottom);
+                draw::message_surface(dc, bubble, *dpi, client.bottom);
             }
             let hover = mouse.x >= 0 && mouse.x < client.right && mouse.y >= a.y && mouse.y < footer;
-            let fold = item.fold.filter(|_| item.time_end == item.start);
-            if hover || fold.is_some() {
-                let line = if hover { local_stamp(item.epoch) } else { String::new() };
-                if !line.is_empty() || fold.is_some() {
-                    let mut r=RECT{left:if item.mine {0}else{pad+px(*dpi,5)},right:if item.mine {bubble.right-px(*dpi,5)}else{client.right},top:bottom,bottom:footer};
+            if hover && !item.process {
+                let line = local_stamp(item.epoch);
+                if !line.is_empty() {
+                    let mut r = RECT {left: if item.mine {0} else {pad},
+                        right: if item.mine {bubble.right - px(*dpi, 5)} else {client.right},
+                        top: bottom, bottom: footer};
                     let small=draw::font(*dpi,11);
                     let old=SelectObject(dc,small);
                     SetBkMode(dc,TRANSPARENT as i32);
-                    if let Some(key) = fold {
-                        let left = r.left;
-                        let right = pad + px(*dpi, PROCESS_WIDTH);
-                        let hot = hover && mouse.x >= pad && mouse.x < right && mouse.y >= bottom;
-                        SetTextColor(dc, rgb(themed(if hot { WHITE } else { SKY_FG })));
-                        DrawTextW(dc, wide("查看过程").as_mut_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-                        draw::process_arrow(dc, left + px(*dpi, 48), bottom + px(*dpi, 4), *dpi, false, hot);
-                        if hot {
-                            HINT.set(Some((pad, bottom, right, footer, key)));
-                        }
-                        r.left = right + px(*dpi, 6);
-                    }
                     SetTextColor(dc,rgb(themed(FAINT)));
                     DrawTextW(dc,wide(&line).as_mut_ptr(),-1,&mut r,DT_SINGLELINE|DT_VCENTER|if item.mine{DT_RIGHT}else{DT_LEFT});
                     SelectObject(dc,old);DeleteObject(small);
                 }
             }
-            if *avatar != Avatar::Hidden && (item.mine || i==0 || spans[i-1].mine) && a.y>=-px(*dpi,28) {
+            if *avatar != Avatar::Hidden && (item.mine || i==0 || spans[i-1].mine) && top>=-px(*dpi,28) {
                 let x = if item.mine { client.right - px(*dpi,29) } else { px(*dpi,1) };
-                draw::chat_avatar(hwnd,dc,x,a.y+px(*dpi,2),*dpi,item.mine,agent,*avatar);
+                draw::chat_avatar(hwnd,dc,x,top+px(*dpi,2),*dpi,item.mine,agent,*avatar);
             }
         }
     });
@@ -692,7 +721,7 @@ impl Chat {
             SetWindowSubclass(hwnd,Some(chat_paint),1,0);
             SendMessageW(hwnd, EM_SETUNDOLIMIT, 0, 0);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0, TRANSCRIPT_LIMIT as isize);
-            SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
+            SendMessageW(hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(CHAT_BASE)) as _);
         } else {
             hwnd = create("EDIT");
             if !hwnd.is_null() {
@@ -723,7 +752,7 @@ impl Chat {
             effects: u32::from(bold),
             height: twips,
             color: rgb(draw::themed(color)),
-            back: rgb(draw::themed(BASE)),
+            back: rgb(draw::themed(CHAT_BASE)),
             ..CharFormat::default()
         };
         SendMessageW(
@@ -743,6 +772,7 @@ impl Chat {
         let mut fmt = ParaFormat {
             mask: 0x10 | 0x40 | 0x80 | 0x100, // tab stops, spacing before/after, native single leading
             tab_count: stops.len() as i16,
+            before: if stops.is_empty() {0} else {75},
             after,
             ..ParaFormat::default()
         };
@@ -799,7 +829,6 @@ impl Chat {
         // RichEdit remains the authority for line breaks, caret and selection.
         // Interpolate between its viewport renders, without truncating large
         // transcripts to EM_GETSCROLLPOS's 16-bit coordinates.
-        HINT.set(None);
         SendMessageW(hwnd,EM_LINESCROLL,0,lines as isize);
         let distance=before.y.saturating_sub(char_point(hwnd,anchor).y).saturating_add(remaining);
         invalidate(hwnd);
@@ -830,18 +859,15 @@ impl Chat {
     pub(super) unsafe fn toggle_process(&mut self,l:LPARAM)->bool {
         stop_glide(self.hwnd);
         let pt=POINT{x:l as i16 as i32,y:(l>>16) as i16 as i32};
-        if let Some((x,y,r,b,key))=HINT.get(){
-            if pt.x>=x && pt.x<r && pt.y>=y && pt.y<b && self.spans.iter().any(|p|p.fold==Some(key)){
-                HINT.set(None);
-                if self.opened.contains(&key){self.opened.retain(|k|*k!=key)}else{self.opened.push(key)}
-                self.jump_fold=Some(key);
-                return true
-            }
-        }
-        let at=if self.rich {SendMessageW(self.hwnd,WM_USER+39,0,&pt as *const _ as isize) as i32}
-            else {(SendMessageW(self.hwnd,0x00d7,0,l)&65535) as i32};
-        let Some(p)=self.spans.iter().find(|p|p.fold.is_some() && at>=p.start && at<p.time_end) else{return false};
-        let key=p.fold.unwrap();
+        let key = if self.rich {
+            self.spans.iter().find_map(|item| {
+                item.fold.filter(|_| inside(process_rect(self.hwnd, item, self.bounds.2), pt))
+            })
+        } else {
+            let at = (SendMessageW(self.hwnd, 0x00d7, 0, l) & 65535) as i32;
+            self.spans.iter().find_map(|item| item.fold.filter(|_| at >= item.start && at < item.time_end))
+        };
+        let Some(key) = key else {return false};
         self.jump_fold=Some(key);
         if self.opened.contains(&key){self.opened.retain(|k|*k!=key)}else{self.opened.push(key)}
         true
@@ -851,7 +877,6 @@ impl Chat {
             return;
         }
         stop_glide(self.hwnd);
-        HINT.set(None);
         LAST_HOVER.set(None);
         ShowWindow(self.hwnd, SW_HIDE);
         SetWindowTextW(self.hwnd, wide("").as_ptr());
@@ -860,6 +885,18 @@ impl Chat {
         DECOR.with(|v|*v.borrow_mut()=None);
         self.last_top = 0;
         self.text_len = 0;
+    }
+
+    pub(super) fn follow_id(&mut self, old: &str, new: &str) {
+        if self.id == old { self.id = new.to_owned(); }
+    }
+
+    pub(super) unsafe fn smoke_work_toggle(&mut self) -> bool {
+        let Some(item) = self.spans.iter().rev().find(|s| s.fold.is_some()) else {return false};
+        let point = char_point(self.hwnd, item.time_end);
+        let mut client = RECT::default();
+        GetClientRect(self.hwnd, &mut client);
+        inside(client, point) && self.toggle_process((point.x | (point.y << 16)) as LPARAM)
     }
 
     pub(super) unsafe fn show(
@@ -871,6 +908,7 @@ impl Chat {
         rows: &[Value],
         agent: &str,
         avatar: Avatar,
+        fallback_seconds: u64,
     ) -> bool {
         if self.id!=id {self.opened.clear();self.jump_fold=None;}
         let mut h = DefaultHasher::new();
@@ -880,8 +918,11 @@ impl Chat {
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
         self.source.hash(&mut h);
+        fallback_seconds.hash(&mut h);
         for row in rows {
             fingerprint(row).hash(&mut h);
+            s(row, "workSummary").hash(&mut h);
+            row["workSeconds"].as_u64().hash(&mut h);
         }
         let signature = h.finish();
         let same = self.id == id && !id.is_empty();
@@ -892,7 +933,6 @@ impl Chat {
             return true;
         }
         stop_glide(self.hwnd);
-        HINT.set(None);
         let first = self.first();
         let anchor = SendMessageW(self.hwnd, EM_LINEINDEX, first as _, 0) as i32;
         let mut range = [0i32; 2];
@@ -909,7 +949,9 @@ impl Chat {
         let [a, b] = range;
         let selected = same && self.source == self.displayed_source && a != b;
         let follow = !same || (first >= self.last_top && !selected);
-        let (mut content, spans, marks, tabs) = project(rows, &self.opened, self.rich, self.source, area.2-if icons {80}else{48});
+        let (mut content, spans, marks, tabs) = project(rows, &self.opened, self.rich,
+            self.source, area.2 - avatar.inset() - 15, fallback_seconds);
+        let mut rules = Vec::new();
         if self.rich && !spans.is_empty(){content.insert(content.len()-1,13);}
         // Defer the native paint until ranges, selection and viewport agree.
         place_child(self.hwnd, area, dpi);
@@ -923,17 +965,24 @@ impl Chat {
             return false;
         }
         if self.rich {
-            SendMessageW(self.hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(BASE)) as _);
+            SendMessageW(self.hwnd, EM_SETBKGNDCOLOR, 0, rgb(draw::themed(CHAT_BASE)) as _);
             // Native twips already include monitor DPI. Apply only the extra
             // zoom used by the popup, including the work-area size cap.
             let native = GetDpiForWindow(self.hwnd).max(1);
             SendMessageW(self.hwnd, EM_SETZOOM, dpi as usize, native as isize);
-            self.format(SCF_ALL, WHITE, 195, false);
+            self.format(SCF_ALL, WHITE, 210, false);
             self.select(0, -1);
             self.paragraphs(&[], 0);
             for tab in &tabs {
                 self.select(tab.start, tab.end);
-                self.paragraphs(&tab.stops, 30);
+                self.paragraphs(&tab.stops, 90);
+                let mut header = true;
+                for at in tab.start..tab.end {
+                    if content[at as usize] == 13 {
+                        rules.push((at + 1, header));
+                        header = false;
+                    }
+                }
             }
             let mut gap_budget = 512;
             for p in &spans {
@@ -942,7 +991,7 @@ impl Chat {
                 self.select(p.start, p.end);
                 self.set_paragraph(ParaFormat {
                     mask: 8 | 1 | 2, // alignment and indents, preserving table stops
-                    indents:if p.mine {[540,if icons{660}else{195},0]}else{[if icons{660}else{195},540,0]},
+                    indents:if p.mine {[540,if icons{660}else{195},0]}else{[avatar.inset()*15,120,0]},
                     alignment:if p.mine {2} else {1}, ..ParaFormat::default()
                 });
                 // Pad the outer edges once per bubble, never every hard break.
@@ -969,14 +1018,20 @@ impl Chat {
                     self.format(SCF_SELECTION,FAINT,178,false);
                     let offset=ParaFormat{
                         size:size_of::<ParaFormat>() as u32,mask:1,
-                        indents:[if icons{900}else{435},0,0],
+                        indents:[(avatar.inset()+20)*15,0,0],
                         ..ParaFormat::default()
                     };
                     SendMessageW(self.hwnd,EM_SETPARAFORMAT,0,&offset as *const _ as isize);
                 }
                 if p.time_end>p.start {
                     self.select(p.start,p.time_end);
-                    self.format(SCF_SELECTION,FAINT,150,false);
+                    self.format(SCF_SELECTION,FAINT,185,false);
+                    self.set_paragraph(ParaFormat {mask: 0x80, after: 65, ..ParaFormat::default()});
+                    if start > p.time_end + 1 {
+                        self.select(p.time_end + 1, start - 1);
+                        self.format(SCF_SELECTION,FAINT,185,false);
+                        self.set_paragraph(ParaFormat {mask: 0x80, after: 45, ..ParaFormat::default()});
+                    }
                 }
             }
             for mark in marks {
@@ -993,7 +1048,8 @@ impl Chat {
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
-        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,avatar)));
+        DECOR.with(|v|*v.borrow_mut()=Some(Decoration { spans: spans.clone(),
+            agent: agent.to_owned(), dpi, avatar, rules }));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -1012,7 +1068,9 @@ impl Chat {
                 // user's place when the whole turn already fits.
                 let top=char_point(self.hwnd,item.start).y;
                 if top<0 || top>=px(dpi,area.3-24) {
-                    self.scroll(self.line(item.start)-self.first());
+                    // The first visible paragraph can itself be clipped by
+                    // RichEdit's fractional scroll. Leave a line of headroom.
+                    self.scroll(self.line(item.start) - self.first() - 1);
                 }
             }
         }
@@ -1055,7 +1113,7 @@ pub(super) unsafe fn render_visible(hwnd: HWND, dc: HDC, width: i32, height: i32
         start: index.max(0),
         end: -1,
     };
-    SetBkColor(dc, rgb(draw::themed(BASE)));
+    SetBkColor(dc, rgb(draw::themed(CHAT_BASE)));
     SetTextColor(dc, rgb(draw::themed(WHITE)));
     SendMessageW(hwnd, EM_FORMATRANGE, 1, &range as *const _ as isize);
     SendMessageW(hwnd, EM_FORMATRANGE, 0, 0);
@@ -1081,7 +1139,7 @@ mod tests {
             assert!(chat.rich);
             let font = draw::font(96, 14);
             for (dpi, avatar) in [96, 120, 144].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
-                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar));
+                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar, 0));
                 assert_eq!(chat.spans.len(), 3);
                 let point = |i| char_point(chat.hwnd, i);
                 let item = &chat.spans[1];
@@ -1089,12 +1147,15 @@ mod tests {
                 let footer = point(item.end + 1).y;
                 let gap = point(chat.spans[2].start).y - footer;
                 assert!((gap - px(dpi, FOOTER_DIP)).abs() <= 1);
-                let mut rect = RECT { left: px(dpi, avatar.inset()),
-                    right: px(dpi, 410), top: point(item.start).y, bottom: footer };
-                fit_bubble(chat.hwnd, item, dpi, &mut rect);
-                assert!(rect.right > point(item.end).x && rect.right < px(dpi, 240));
-                assert!(point(item.start).x >= rect.left + px(dpi, 9));
-                assert!(point(item.start).x <= rect.left + px(dpi, 12));
+                assert!((point(item.start).x - px(dpi, avatar.inset())).abs() <= px(dpi, 4));
+                let hit = process_rect(chat.hwnd, item, dpi);
+                assert!(inside(hit, point(item.time_end)));
+                assert!(!inside(hit, point(item.body)));
+                let mine = &chat.spans[2];
+                let mut rect = RECT { left: px(dpi, 26), right: px(dpi, 436-avatar.inset()),
+                    top: point(mine.start).y, bottom: point(mine.end+1).y };
+                fit_bubble(chat.hwnd, mine, dpi, &mut rect);
+                assert!(rect.left < point(mine.start).x && rect.left > px(dpi, 260));
             }
             chat.hide();
             DestroyWindow(host);
@@ -1156,17 +1217,43 @@ mod tests {
     fn fold_only_intermediate_messages() {
         let rows=[json!({"role":"user","text":"问题"}),json!({"role":"assistant","text":"步骤甲"}),
                   json!({"role":"assistant","text":"步骤乙"}),json!({"role":"assistant","text":"答案"})];
-        let (v,spans,_,_)=project(&rows,&[],true,false,420);
+        let (v,spans,_,_)=project(&rows,&[],true,false,420,0);
         let body=String::from_utf16(&v).unwrap();
-        assert!(!body.contains("过程"));
+        assert!(body.contains("工作过程"));
         assert!(body.contains("问题") && body.contains("答案") && !body.contains("步骤"));
         assert!(spans.iter().all(|s|!s.process));
-        let (v,open,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420);
+        let (v,open,_,_)=project(&rows,&[spans[1].fold.unwrap()],true,false,420,0);
         assert_eq!(open.iter().map(|s|s.process).collect::<Vec<_>>(),[false,true,true,false]);
         let body=String::from_utf16(&v).unwrap();
         assert!(!body.contains("收起过程") && !body.contains("条"));
         assert!(body.find("步骤甲").unwrap()<body.find("步骤乙").unwrap() && body.find("步骤乙").unwrap()<body.find("答案").unwrap());
     }
+    #[test]
+    fn work_summary_uses_only_public_details_and_the_last_turn_measurement() {
+        let rows = [
+            json!({"role":"assistant","text":"旧消息","at":1,"workSeconds":12}),
+            json!({"role":"user","text":"再来一次","at":50}),
+            json!({"role":"assistant","text":"结果","at":77777,"workSummary":"执行了 1 条命令",
+                "reasoning":"hidden","arguments":"hidden"}),
+        ];
+        for rich in [false, true] {
+            let (v, spans, _, _) = project(&rows, &[], rich, false, 420, 89);
+            let body = String::from_utf16(&v).unwrap();
+            assert!(body.contains("工作用时 12 秒") && body.contains("工作用时 1 分 29 秒"));
+            assert!(!body.contains("执行了") && spans[0].fold.is_none());
+            let (v, expanded, _, _) = project(&rows, &[spans[2].fold.unwrap()], rich, false, 420, 89);
+            let body = String::from_utf16(&v).unwrap();
+            assert!(body.contains("执行了 1 条命令") && !body.contains("hidden"));
+            assert_eq!(v[expanded[2].body as usize], '结' as u16);
+            assert_eq!(relocate(&spans, &expanded, spans[2].body), Some(expanded[2].body));
+            let (v, _, _, _) = project(&rows, &[], rich, false, 420, 0);
+            let body = String::from_utf16(&v).unwrap();
+            assert!(body.contains("工作过程") && body.matches("工作用时").count() == 1);
+            let (v, _, _, _) = project(&rows[..2], &[], rich, false, 420, 89);
+            assert!(!String::from_utf16(&v).unwrap().contains("1 分 29 秒"));
+        }
+    }
+
     #[test]
     fn tables_follow_the_viewport_and_keep_the_original_source() {
         let src = "|地区|面积|状态|\n|---|---|---|\n|北岸|1.2 km²|**已核实**|\n|🌏||待复核|\n\n**结尾**";

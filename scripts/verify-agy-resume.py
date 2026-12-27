@@ -5,6 +5,7 @@ Run python3 scripts/verify-agy-resume.py --hub target/debug/agenthub
 """
 import argparse
 import json
+import os
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -86,16 +87,18 @@ def serve(root):
             say(SID, "FORBIDDEN_REPLAY_USER", "user_message_chunk")
             say(SID, "FORBIDDEN_REPLAY_REPLY")
         emit(id=restore, result={})
-    for i in range(2):
-        prompt_id, body = request("session/prompt")
-        check(body["sessionId"] == SID and body["prompt"] == [
-            {"type": "text", "text": MESSAGES[2*i]}], "Wrong conversation or prompt")
-        say(OTHER, "FORBIDDEN_FOREIGN")
-        say(SID, "FORBIDDEN_THOUGHT", "agent_thought_chunk")
-        answer = MESSAGES[2*i+1]
-        say(SID, answer[:2])
-        say(SID, answer[2:])
-        emit(id=prompt_id, result={"stopReason": "end_turn"})
+    # Each prompt reconnects to the exact same session in a fresh peer.
+    i = (root / "trace").read_text().count("session/prompt")
+    (root / "peer-pid").write_text(str(os.getpid()))
+    prompt_id, body = request("session/prompt")
+    check(body["sessionId"] == SID and body["prompt"] == [
+        {"type": "text", "text": MESSAGES[2*i]}], "Wrong conversation or prompt")
+    say(OTHER, "FORBIDDEN_FOREIGN")
+    say(SID, "FORBIDDEN_THOUGHT", "agent_thought_chunk")
+    answer = MESSAGES[2*i+1]
+    say(SID, answer[:2])
+    say(SID, answer[2:])
+    emit(id=prompt_id, result={"stopReason": "end_turn"})
     receive()
     raise AssertionError("Extra request")
 
@@ -188,8 +191,13 @@ def run(hub, root, mode):
                 return
             active = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[1])
             check(active["sourceId"] == card["sourceId"], "Wrong restored identity")
+            from fixture_cli import assert_peer_exited
+            assert_peer_exited(root)
             act("send", active, text=MESSAGES[2])
             completed = wait(lambda r: r["status"] == "done" and r["detail"] == MESSAGES[3])
+            assert_peer_exited(root)
+            check(trace.read_text().count("session/load" if mode == "load" else "session/resume") == 2,
+                  "A follow-up must recheck and restore the original session")
             check(completed["id"] == active["id"], "Second prompt changed session")
             expected = [("user" if i % 2 == 0 else "assistant", msg)
                         for i, msg in enumerate(BEFORE + MESSAGES)]
@@ -233,6 +241,7 @@ def opencode_peer(root):
                                (sid, int(time.time()*1000)+1))
             result = {"sessionId": sid}
         elif method == "session/prompt":
+            (root / "peer-pid").write_text(str(os.getpid()))
             check(mode == "ok" and args["sessionId"] == sid and
                   args["prompt"] == [{"type": "text", "text": "继续测试"}], "wrong prompt")
             result = {"stopReason": "end_turn"}
@@ -287,6 +296,8 @@ def run_opencode(hub, root, mode):
             check(not call("send", **send)["ok"], "duplicate submit")
             if mode == "ok":
                 wait_for(lambda r: r["id"] != first["id"] and r["status"] == "done" and r["canReply"])
+                from fixture_cli import assert_peer_exited
+                assert_peer_exited(root)
             else:
                 wait_for(lambda r: r.get("verifyError"))
             events = trace.read_text().splitlines()

@@ -293,7 +293,7 @@ impl Target {
     }
 }
 
-fn restricted(item: &Value) -> bool {
+pub(super) fn restricted(item: &Value) -> bool {
     [
         "additionalDirectories",
         "additionalDirs",
@@ -400,6 +400,32 @@ fn run(t: &Target, path: &Path, c: &Connection, message: String) -> ResultA<()> 
     if matches!(t.agent.as_str(), "Pi" | "Step Code") {
         return pi_rpc::run(t, path, c, message);
     }
+    let mut first = true;
+    let mut directory = None;
+    converse(c, message, |body| {
+        let latest;
+        let selected = if first {
+            first = false;
+            t
+        } else {
+            let row = bridge::acp_observed(&t.source).ok_or(CHANGED)?;
+            latest = Target::from_row(&row).ok_or(CHANGED)?;
+            if latest.id != t.id || latest.agent != t.agent || latest.sid != t.sid
+                || latest.source != t.source || latest.cwd != t.cwd {
+                return Err(CHANGED);
+            }
+            &latest
+        };
+        let (w, id, dir) = open_session(selected, path, directory.as_deref())?;
+        if selected.cwd.is_empty() {
+            bridge::update(&c.id, json!({"cwd":dir}));
+        }
+        directory = Some(dir);
+        prompt(&selected.agent, c, &w, &selected.sid, id + 1, body, &selected.source)
+    })
+}
+
+fn open_session(t: &Target, path: &Path, expected: Option<&str>) -> ResultA<(Wire, u64, String)> {
     let file = t.current()?;
     let start = if t.cwd.is_empty() {
         home().ok_or(MISSING)?
@@ -416,7 +442,7 @@ fn run(t: &Target, path: &Path, c: &Connection, message: String) -> ResultA<()> 
     } else {
         t.cwd.clone()
     };
-    if t.current()? != file {
+    if expected.is_some_and(|old| old != dir) || t.current()? != file {
         return Err(CHANGED);
     }
     id += 1;
@@ -428,13 +454,10 @@ fn run(t: &Target, path: &Path, c: &Connection, message: String) -> ResultA<()> 
         Instant::now() + Duration::from_secs(45),
     )?;
     restore::validate(&result, &t.sid, &dir)?;
-    if restricted(&result) || restricted(&result["_meta"]) || t.current()? != file {
+    if t.current()? != file {
         return Err(CHANGED);
     }
-    if t.cwd.is_empty() {
-        bridge::update(&c.id, json!({"cwd":dir}));
-    }
-    converse(&t.agent, c, w, &t.sid, id, message, &t.source)
+    Ok((w, id, dir))
 }
 
 pub(crate) fn resume(target: Target, message: String) -> Result<(), String> {

@@ -190,8 +190,68 @@ fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -
     Some(head.len() as u64)
 }
 
+// Rollouts are read backwards. Only attach counters after seeing both
+// boundaries of the same successful turn, and only to its final public reply.
+// Never pass tool names, arguments, results or reasoning to the renderer.
+#[derive(Default)]
+struct Work {
+    reply: Option<usize>,
+    seconds: Option<u64>,
+    calls: HashSet<u64>,
+    commands: usize,
+    searches: usize,
+}
+
+impl Work {
+    fn record(&mut self, p: &Value) {
+        let counter = match p["type"].as_str() {
+            Some("function_call")
+                if matches!(
+                    p["name"].as_str(),
+                    Some("exec_command" | "shell" | "shell_command" | "local_shell")
+                ) =>
+            {
+                &mut self.commands
+            }
+            Some("local_shell_call") => &mut self.commands,
+            Some("web_search_call") if p["action"]["type"] == "search" => &mut self.searches,
+            _ => return,
+        };
+        if let Some(id) = p["call_id"]
+            .as_str()
+            .or_else(|| p["id"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if !self.calls.insert(hash(&id)) {
+                return;
+            }
+        }
+        *counter += 1;
+    }
+
+    fn finish(self, items: &mut [Value]) {
+        let Some(reply) = self.reply.and_then(|i| items.get_mut(i)) else {
+            return;
+        };
+        if let Some(seconds) = self.seconds {
+            reply["workSeconds"] = seconds.into();
+        }
+        let mut summary = Vec::new();
+        if self.commands > 0 {
+            summary.push(format!("执行了 {} 条命令", self.commands));
+        }
+        if self.searches > 0 {
+            summary.push(format!("搜索了 {} 次网页", self.searches));
+        }
+        if !summary.is_empty() {
+            reply["workSummary"] = summary.join("，").into();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Chat {
+    work: Option<Work>,
     items: Vec<Value>,
     seen: HashSet<u64>,
     turn: Option<u64>,
@@ -234,16 +294,51 @@ impl Chat {
                 self.checkpoint = None;
                 return;
             }
+            let turn_id = || {
+                p["turn_id"]
+                    .as_str()
+                    .filter(|id| identity::uuid(id))
+                    .map(|id| hash(&id.to_ascii_lowercase()))
+            };
+            if p["turn_id"].is_string() && self.turn != turn_id() {
+                self.work = None;
+            }
+            if v["type"] == "response_item" {
+                if let Some(work) = &mut self.work {
+                    work.record(p);
+                }
+            }
             if v["type"] == "event_msg" {
-                // The reader visits a completed turn from its end to its start.
-                self.turn = match p["type"].as_str() {
-                    Some("task_started" | "turn_started") => None,
-                    Some("task_complete" | "turn_complete" | "turn_completed") => p["turn_id"]
-                        .as_str()
-                        .filter(|id| identity::uuid(id))
-                        .map(|id| hash(&id.to_ascii_lowercase())),
+                match p["type"].as_str() {
+                    Some("task_started" | "turn_started") => {
+                        if let Some(work) = self.work.take() {
+                            if self.turn == turn_id() {
+                                work.finish(&mut self.items);
+                            }
+                        }
+                        self.turn = None;
+                    }
+                    Some("task_complete" | "turn_complete" | "turn_completed") => {
+                        self.turn = turn_id();
+                        self.work = self
+                            .turn
+                            .filter(|_| {
+                                matches!(p["status"].as_str(), None | Some("completed" | "success"))
+                            })
+                            .map(|_| Work {
+                                seconds: record::reported_duration(&p["duration_ms"]),
+                                ..Work::default()
+                            });
+                    }
+                    Some(
+                        "turn_aborted" | "turn_failed" | "task_failed" | "error" | "turn_cancelled"
+                        | "task_cancelled" | "turn_canceled" | "task_canceled",
+                    ) => {
+                        self.work = None;
+                        return;
+                    }
                     _ => return self.add_visible(source, &v),
-                };
+                }
                 self.occurrences.clear();
                 self.previous = None;
                 self.checkpoint = None;
@@ -345,6 +440,11 @@ impl Chat {
             return;
         }
         if let Some(row) = message(role, &text, at) {
+            if let Some(work) = &mut self.work {
+                if role == "assistant" {
+                    work.reply.get_or_insert(self.items.len());
+                }
+            }
             self.items.push(row);
         }
     }
@@ -360,6 +460,7 @@ impl Chat {
         budget: &mut u64,
     ) -> io::Result<()> {
         self.turn = None;
+        self.work = None;
         self.occurrences.clear();
         self.previous = None;
         self.checkpoint = None;
@@ -392,6 +493,41 @@ impl Chat {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_complete_turns_have_public_work_metadata() {
+    let mut chat = Chat::default();
+    let id = "5d73e780-2b40-4619-bbe4-bb2a0039bc54";
+    for (turn, body, status, start) in [
+        (id, "final", "completed", id),
+        (id, "final", "completed", id), // replay
+        (id, "error", "failed", id),
+        (id, "partial", "completed", "other"),
+    ] {
+        for item in [
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":turn,"status":status,"duration_ms":88980}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":body}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"secret"}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec_command"}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"web_search_call","action":{"type":"search","query":"secret"}}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"web_search_call","action":{"type":"open_page"}}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":start}}),
+        ] {
+            chat.add(Source::Codex, id, item.to_string().as_bytes());
+        }
+    }
+    assert_eq!(chat.items.len(), 3);
+    assert_eq!(
+        chat.items[0]["workSummary"],
+        "执行了 1 条命令，搜索了 1 次网页"
+    );
+    assert_eq!(chat.items[0]["workSeconds"], 89);
+    for row in &chat.items[1..] {
+        assert!(row.get("workSeconds").is_none() && row.get("workSummary").is_none());
+    }
+    assert!(!format!("{:?}", chat.items).contains("secret"));
 }
 
 #[cfg(test)]

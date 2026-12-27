@@ -1489,31 +1489,27 @@ impl App {
         }
     }
 
-    fn chat_toolbar(&self, f: &mut Frame, x: i32, y: i32, key: &Target) -> i32 {
-        rule(f, x, y);
-        let a = Area(x + W - 142, y + 3, 126, COMPOSER_NOTE - 6);
-        f.text(Area(a.0 + 4, a.1, 29, a.3), "头像", 12, FAINT);
-        f.card(Area(a.0 + 36, a.1 + 3, 90, a.3 - 6), 7, TILE, BORDER_1);
-        f.center(Area(a.0 + 39, a.1, 68, a.3), self.chat_avatar().label(), 12, WHITE);
-        f.glyph(Area(a.0 + 107, a.1 + (a.3 - 13) / 2, 13, 13), "down", FAINT);
-        f.hit(a, Cmd::ChatAvatarMenu(key.clone()));
-        a.0 - 8
-    }
+    fn chat_editor(&self, f: &mut Frame, x: i32, y: i32, key: &Target, lines: i32, can_send: bool) -> Area {
+        let height = editor_height(lines);
+        f.card(Area(x + 16, y, W - 32, height), 16, CHAT_INPUT, 0x363639 | RESOLVED);
+        f.input = Some(Area(x + 31, y + 12, W - 62, height - 54));
 
-    fn chat_editor(&self, f: &mut Frame, x: i32, y: i32, lines: i32, can_send: bool) {
-        let extra = (lines - 1) * 22;
-        let field = y + COMPOSER_NOTE;
-        f.card(Area(x + 16, field, W - 32, 52 + extra), 16, INPUT, BORDER_2);
-        f.input = Some(Area(x + 31, field + 15, W - if can_send { 98 } else { 62 }, 24 + extra));
+        let bottom = y + height - 39;
+        let menu = Area(x + 24, bottom, 100, 32);
+        f.center(Area(menu.0 + 2, bottom, 75, 32), self.chat_avatar().label(), 12, WHITE);
+        f.glyph(Area(menu.0 + 78, bottom + 10, 13, 13), "down", FAINT);
+        f.hit(menu, Cmd::ChatAvatarMenu(key.clone()));
         if can_send {
             let ready = self.has_draft();
-            let action = Area(x + W - 58, field + 9 + extra, 34, 34);
-            f.fill(action, 17, if ready { 0x0a84ff | RESOLVED } else { THUMB });
-            f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", if ready { WHITE } else { MUTED });
+            let action = Area(x + W - 56, bottom - 1, 32, 32);
+            f.fill(action, 16, if ready { ON_COLOR } else { 0x4a4a4e | RESOLVED });
+            f.glyph(Area(action.0 + 6, action.1 + 6, 20, 20), "send",
+                if ready { ON_PRIMARY } else { 0xa0a0a5 | RESOLVED });
             if ready {
-                f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
+                f.hit(Area(action.0 - 4, action.1 - 4, 40, 40), Cmd::Send(self.page.clone()));
             }
         }
+        Area(menu.0 + menu.2 + 5, bottom, W - if can_send { 197 } else { 159 }, 32)
     }
 
     fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value, lines: i32) {
@@ -1551,32 +1547,37 @@ impl App {
         } else {
             "未连接原会话。草稿已保留，可复制到原窗口。"
         };
-        let mut right = self.chat_toolbar(f, x, y, k);
-        if z_draft {
-            let settings = Area(right - 44, y + 3, 44, COMPOSER_NOTE - 6);
-            f.center(settings, "设置", 12, SKY_FG);
-            f.hit(settings, Cmd::Settings);
-            right -= 46;
-            if connected {
-                f.button(Area(right - 80, y + 4, 80, COMPOSER_NOTE - 8),
-                    if self.feedback == Some(Feedback::Checking) { "核对中…" } else { "重新核对" },
-                    SKY, BTN, Cmd::Recheck(k.clone()));
-                right -= 84;
-            }
-        }
-        let note = Area(x + 20, y + 1, right - x - 20, COMPOSER_NOTE - 2);
-        f.text(note, hint.replace('\n', " "), 12, if error.is_empty() { FAINT } else { AMBER });
-        f.hit(note, Cmd::Notice(hint.into()));
         let can_send = !zcode && (can_edit(t) || matches!(s(t, "relay"), "agyCheck" | "agyChecking"));
         f.reply_hint = if zcode {
-            "写草稿，切回 ZCode 后在原任务粘贴…"
+            "写草稿，切回 ZCode 后在原任务粘贴…".into()
         } else if can_send {
-            "输入给 Antigravity 的消息…"
+            format!("向 {} 发送消息…", s(t, "agent"))
         } else {
-            "写好回复后，复制到原窗口…"
-        }.into();
-        self.chat_editor(f, x, y, lines, can_send);
-        let row = y + COMPOSER_NOTE + 60 + 22 * (lines - 1);
+            "写好回复后，复制到原窗口…".into()
+        };
+        let mut note = self.chat_editor(f, x, y, k, lines, can_send);
+        if z_draft {
+            let settings = Area(note.0 + note.2 - 44, note.1, 44, note.3);
+            f.center(settings, "设置", 12, SKY_FG);
+            f.hit(settings, Cmd::Settings);
+            note.2 -= 46;
+            if connected {
+                f.button(Area(note.0 + note.2 - 80, note.1 + 2, 80, note.3 - 4),
+                    if self.feedback == Some(Feedback::Checking) { "核对中…" } else { "重新核对" },
+                    SKY, BTN, Cmd::Recheck(k.clone()));
+                note.2 -= 84;
+            }
+        }
+        let label = if !error.is_empty() {
+            error.replace('\n', " ")
+        } else if can_send {
+            "发送时核对原会话".into()
+        } else {
+            "只读 · 复制到原窗口发送".into()
+        };
+        f.text(note, label, 12, if error.is_empty() { FAINT } else { AMBER });
+        f.hit(note, Cmd::Notice(hint.into()));
+        let row = y + editor_height(lines) + 8;
         f.button(
             Area(x + 25, row, if z_draft { 76 } else { 92 }, 31),
             if self.feedback == Some(Feedback::Draft) {
@@ -1724,6 +1725,10 @@ impl App {
     }
 
     fn detail(&self, f: &mut Frame, x: i32, y: i32, ph: i32, key: &Target) {
+        let chat = resolve(&self.snapshot, key).is_some_and(|t| shows_history(self, t));
+        if chat {
+            f.fill(Area(x, y, W, ph), PANEL_RADIUS, CHAT_BASE);
+        }
         tool_btn(f, x + 14, y + 14, "back", WHITE, false, Cmd::Back);
         let Some(t) = resolve(&self.snapshot, key) else {
             f.text(
@@ -1746,7 +1751,6 @@ impl App {
         };
         let relay = s(t, "relay");
         let editable = can_draft(t);
-        let chat = shows_history(self, t);
         let mut top = y + DETAIL_HEAD;
         tool_btn(f, x + W - 48, y + 14, "more", WHITE, false, Cmd::DetailMenu(key.clone()));
 
@@ -1808,7 +1812,11 @@ impl App {
             f.text(Area(x + 92, y + 9, width, 23), headline(t), -15, WHITE);
             f.text(Area(x + 92, y + 32, width, 19), source, 12, FAINT);
         }
-        rule(f, x, y + DETAIL_HEAD - 8);
+        if chat {
+            f.fill(Area(x + 16, y + DETAIL_HEAD - 8, W - 32, 1), 0, 0x303034 | RESOLVED);
+        } else {
+            rule(f, x, y + DETAIL_HEAD - 8);
+        }
         if let Some((note, ink)) = self.detail_warning(t) {
             let area = Area(x + 24, top - 4, W - 48, 26);
             f.text(area, note, 13, ink);
@@ -1923,27 +1931,27 @@ impl App {
             FAINT
         };
         if editable {
-            let mut right = self.chat_toolbar(f, x, form, key);
-            if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
-                let link = Area(right - 92, form + 3, 92, COMPOSER_NOTE - 6);
-                f.center(link, "连接原会话  ›", 12, SKY_FG);
-                f.hit(link, Cmd::Verify(key.clone()));
-                right -= 96;
-            }
-            let note = Area(x + 20, form + 1, right - x - 20, COMPOSER_NOTE - 2);
-            let label = if hint_color == FAINT && matches!(relay, "desktop" | "resume" | "") {
-                format!("草稿自动保留  ·  {hint}")
+            let note = self.chat_editor(f, x, form, key, lines, true);
+            let label = if hint_color == AMBER {
+                hint
             } else {
-                hint.to_owned()
+                match relay {
+                    "sending" => "正在发送…",
+                    "verifying" | "agyChecking" => "正在核对原会话…",
+                    "queue" => "本轮结束后发送",
+                    "delivered" => "已送达",
+                    "desktop" => "原窗口",
+                    _ if verify_command(t).is_some() => "发送时核对原会话",
+                    _ => "当前会话",
+                }
             };
             f.text(note, label, 12, hint_color);
             f.hit(note, Cmd::Notice(hint.into()));
             f.reply_hint = if t["status"] == "running" {
                 "补充指令…".into()
             } else {
-                format!("回复 {}…", s(t, "agent"))
+                format!("向 {} 发送消息…", s(t, "agent"))
             };
-            self.chat_editor(f, x, form, lines, true);
         } else {
             f.text(Area(x + 24, form + 6, W - 48, 34), hint, 13, hint_color);
         }
@@ -1951,7 +1959,9 @@ impl App {
 }
 
 const DETAIL_HEAD: i32 = 66;
-const COMPOSER_NOTE: i32 = 36;
+fn editor_height(lines: i32) -> i32 {
+    96 + (lines - 2).max(0) * 22
+}
 
 fn shows_history(app: &App, t: &Value) -> bool {
     !history(t).is_empty() && (app.reading || !pending(t))
@@ -1961,9 +1971,9 @@ fn form_height(t: &Value, lines: i32) -> i32 {
     if t["delivery"] == "pending" {
         60
     } else if local_composer(t) {
-        COMPOSER_NOTE + 103 + 22 * (lines - 1)
+        editor_height(lines) + 51
     } else if can_draft(t) {
-        68 + 22 * (lines - 1) + COMPOSER_NOTE
+        editor_height(lines) + 16
     } else {
         60
     }

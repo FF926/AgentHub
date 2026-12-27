@@ -119,7 +119,6 @@ enum Cmd {
     StartWith(&'static str),
     Refresh(Option<&'static str>),
     CancelQueue(Target),
-    Verify(Target),
     Recheck(Target),
     CopyDiagnostic,
     LoadEarlier(Target),
@@ -460,10 +459,10 @@ unsafe fn paint_reply_hint(hwnd: HWND, dc: HDC, hint: &str) {
     let saved = SaveDC(dc);
     if saved == 0 { return; }
     SelectObject(dc, font);
-    SetBkColor(dc, rgb(draw::themed(INPUT)));
+    SetBkColor(dc, rgb(draw::themed(CHAT_INPUT)));
     SetTextColor(dc, rgb(draw::themed(MUTED)));
     // Leave the empty editor's insertion caret unobstructed while focused.
-    area.left += (area.bottom - area.top).clamp(12, 60) / 6;
+    area.left += (area.bottom - area.top).clamp(12, 42) / 14;
     DrawTextW(dc, wide(hint).as_mut_ptr(), -1, &mut area,
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     RestoreDC(dc, saved);
@@ -539,7 +538,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             EDIT_REVISION.set(EDIT_REVISION.get().wrapping_add(1));
             // EN_CHANGE may be delivered during refresh. Defer geometry changes.
             let lines = edit_lines(l as HWND);
-            let filled = GetWindowTextLengthW(l as HWND) != 0;
+            let filled = !read_text(l as HWND).trim().is_empty();
             let changed = EDIT_HAS_TEXT.replace(filled) != filled;
             if changed {
                 // EDIT can invalidate just one character when typing starts.
@@ -554,8 +553,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let dc = w as HDC;
             SetTextColor(dc, rgb(draw::themed(WHITE)));
             let bg = rgb(draw::themed(match GetDlgCtrlID(l as HWND) {
+                11 if VIEW.with(|v| v.try_borrow().is_ok_and(|f| !f.reply_hint.is_empty())) => CHAT_INPUT,
                 11 | 14 => INPUT,
-                13 => BASE,
+                13 => CHAT_BASE,
                 _ => TILE,
             }));
             SetBkColor(dc, bg);
@@ -629,7 +629,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 }
 
 unsafe fn edit_lines(hwnd: HWND) -> i32 {
-    (SendMessageW(hwnd, windows_sys::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0) as i32).clamp(1, 3)
+    (SendMessageW(hwnd, windows_sys::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0) as i32).clamp(1, 4)
 }
 
 impl App {
@@ -640,9 +640,9 @@ impl App {
     fn has_draft(&self) -> bool {
         if self.bound.as_ref() == Some(&self.page) {
             // This is the actual native draft, which can be newer than the saved copy.
-            unsafe { GetWindowTextLengthW(self.input) != 0 }
+            unsafe { !read_text(self.input).trim().is_empty() }
         } else {
-            self.drafts.get(&self.page).is_some_and(|text| !text.is_empty())
+            self.drafts.get(&self.page).is_some_and(|text| !text.trim().is_empty())
         }
     }
     fn draft_lines(&self) -> i32 {
@@ -650,7 +650,7 @@ impl App {
             // SAFETY: the app owns this EDIT and all layout calls are on its UI thread.
             unsafe { edit_lines(self.input) }
         } else {
-            self.drafts.get(&self.page).map_or(1, |s|s.lines().count().clamp(1,3) as i32)
+            self.drafts.get(&self.page).map_or(1, |s|s.lines().count().clamp(1,4) as i32)
         }
     }
     fn demo(&self) -> bool {
@@ -739,11 +739,31 @@ impl App {
                 && !self.awaiting.contains_key(id) {
                 continue;
             }
-            let Some(new) = next_chat(old, &self.snapshot) else {
+            let Some(mut new) = next_chat(old, &self.snapshot) else {
                 continue;
             };
             let next = Page::Detail(target(new));
+            if self.page == old_page && self.history_id.as_deref() == Some(id)
+                && old["agent"] == "Codex" && !history(old).is_empty() && history(new).is_empty()
+                && (new["historyLoading"] == true || new["history"].is_null())
+                && (new["id"] != old["id"] || old["historyLoading"] == true)
+            {
+                // A freshly selected owner has no page until its asynchronous
+                // read returns. Retain only the visible text, never actions.
+                let index = sessions(&self.snapshot).iter().position(|r| std::ptr::eq(r, new)).unwrap();
+                let row = &mut self.snapshot["sessions"][index];
+                row["history"] = old["history"].clone();
+                row["historyLimit"] = old["historyLimit"].clone();
+                row["historyLoading"] = json!(true);
+                new = row;
+            }
             if self.page == old_page && old_page != next {
+                if id != s(new, "id") {
+                    self.chat.follow_id(id, s(new, "id"));
+                    self.checked_send = None;
+                    self.press = None;
+                    self.choice = None;
+                }
                 self.page = next.clone();
                 if self.bound.as_ref() == Some(&old_page) {
                     self.bound = Some(next.clone());
@@ -977,7 +997,6 @@ impl App {
         if event.popup && popup_allowed {
             self.error.clear();
             self.navigate(Page::Detail(event.key.clone()), false);
-            self.check_open_thread(&event.key);
             let ms = self.timing_ms(Slider::Dismiss);
             if !event.waiting && ms > 0 {
                 self.dismiss_at = Some((
@@ -1314,7 +1333,8 @@ impl App {
             if let Some(row) = resolve(&self.snapshot, key) {
                 if self
                     .chat
-                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"), self.chat_avatar())
+                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"), self.chat_avatar(),
+                        if row["status"] == "done" { n(row, "turnDurationSec") } else { 0 })
                 {
                     self.chat_target = Some(key.clone());
                 } else {
@@ -1473,13 +1493,14 @@ impl App {
                 }
                 if verify_command(t).is_some() || matches!(s(t, "relay"), "verifying" | "agyChecking") {
                     if self.demo() { return; }
-                    let intent = CheckedSend::new(t, typed, EDIT_REVISION.get());
+                    // Merely opening a thread must never claim its write lock.
+                    let Some(intent) = CheckedSend::new(t, typed, EDIT_REVISION.get()) else { return };
                     if let Some(cmd) = verify_command(t) {
                         if !self.operation(cmd) { return; }
                     } else if !matches!(s(t, "relay"), "verifying" | "agyChecking") {
                         return;
                     }
-                    self.checked_send = intent;
+                    self.checked_send = Some(intent);
                     return;
                 }
                 if matches!(s(t, "relay"), "sending" | "agyUnsupported") {
@@ -1664,14 +1685,6 @@ impl App {
     unsafe fn in_preferences(&self)->bool {
         !self.prefs.hwnd.is_null() && GetForegroundWindow()==self.prefs.hwnd
     }
-    // Manual and automatic opens use the same read-only preparation path.
-    fn check_open_thread(&mut self, key: &Target) {
-        if self.demo() || provider(&self.snapshot, "Codex")["canStart"] != true { return; }
-        let request = resolve(&self.snapshot, key)
-            .filter(|t| t["agent"] == "Codex" && !pending(t) && s(t, "verifyError").is_empty())
-            .and_then(verify_command);
-        if let Some(req) = request { self.operation(req); }
-    }
 
     unsafe fn act(&mut self, c: Cmd) {
         if c==Cmd::Settings && !self.prefs.smoke {self.show_settings();return}
@@ -1706,7 +1719,6 @@ impl App {
                 | Cmd::Project(_)
                 | Cmd::WithContext(_)
                 | Cmd::ReviewContext(_, false)
-                | Cmd::Verify(_)
                 | Cmd::Recheck(_)
                 | Cmd::Other(_)
         );
@@ -1766,8 +1778,7 @@ impl App {
                 self.page(Page::Tasks);
             }
             Cmd::Open(key) => {
-                self.page(Page::Detail(key.clone()));
-                self.check_open_thread(&key);
+                self.page(Page::Detail(key));
             }
             Cmd::Jump(link) => {
                 let request = navigation_request(&self.snapshot, &link);
@@ -1798,15 +1809,6 @@ impl App {
                 let note = s(&self.snapshot["desktop"], "diagnosis").to_owned();
                 if !note.is_empty() {
                     self.copy_source(&note, Feedback::Diagnostic);
-                }
-            }
-            Cmd::Verify(key) => {
-                if self.page == Page::Detail(key.clone()) && !self.demo() {
-                    if let Some(req) = resolve(&self.snapshot, &key).and_then(verify_command) {
-                        self.operation(req);
-                    } else {
-                        self.error = "会话已更新，请重新确认目标。".into();
-                    }
                 }
             }
             Cmd::Latest(key) => {
@@ -1955,8 +1957,7 @@ impl App {
                 self.scope_list(Some(name));
                 if collapsed { self.tab = 0; }
                 if let Some(key) = direct {
-                    self.page(Page::Detail(key.clone()));
-                    self.check_open_thread(&key);
+                    self.page(Page::Detail(key));
                 } else {
                     self.page(Page::Tasks);
                 }
@@ -2920,12 +2921,20 @@ impl App {
         self.act(Cmd::ChatAvatar(key.clone(), chat::Avatar::Agent));
         self.chat.bottom();
         if !screenshot("agenthub-detail.bmp", true) { return false; }
+        if !self.chat.smoke_work_toggle() {return smoke_failure()}
+        self.refresh();
+        if !screenshot("agenthub-detail-work.bmp", true) || !self.chat.smoke_work_toggle() {
+            return smoke_failure();
+        }
+        self.refresh();
+        self.chat.bottom();
         self.chat.scroll(-4);
         let first = self.chat.first();
         SendMessageW(self.input, EM_SETSEL, 2, 4);
         self.act(Cmd::ChatAvatar(key.clone(), chat::Avatar::Pet));
         if self.chat.first() != first || SendMessageW(self.input, EM_GETSEL, 0, 0) != (2 | (4 << 16)) {
-            return false;
+            eprintln!("avatar scroll {first} -> {}, selection {}", self.chat.first(), SendMessageW(self.input, EM_GETSEL, 0, 0));
+            return smoke_failure();
         }
         SendMessageW(self.input, EM_SETSEL, usize::MAX, -1);
         self.chat.bottom();
@@ -2937,14 +2946,22 @@ impl App {
             if self.chat_avatar() != mode || self.bound.as_ref() != Some(&page)
                 || self.chat_target.as_ref() != Some(&key) || read_text(self.input) != draft
                 || !screenshot(name, true) {
-                return false;
+                return smoke_failure();
             }
         }
         self.act(Cmd::ChatAvatar(key.clone(), original));
+        SetWindowTextW(self.input, wide("请对比变化前后的影像，\r\n标出有明显差异的区域，\r\n再按面积排序。").as_ptr());
+        self.refresh();
+        if self.draft_lines() != 3 || !screenshot("agenthub-detail-multiline.bmp", true) {
+            return smoke_failure();
+        }
+        SetWindowTextW(self.input, wide("   ").as_ptr());
+        self.refresh();
+        if self.has_draft() {return smoke_failure()}
         SetWindowTextW(self.input, wide("").as_ptr());
         self.refresh();
         let revision = EDIT_REVISION.get();
-        if visible_reply_hint(self.input).as_deref() != Some("回复 Antigravity…")
+        if visible_reply_hint(self.input).as_deref() != Some("向 Antigravity 发送消息…")
             || !screenshot("agenthub-detail-empty.bmp", false) {
             return false;
         }
@@ -3126,7 +3143,13 @@ impl App {
         {
             let stamp = 1800000000u64 + idx as u64 * 120;
             history.push(json!({"role":"user","text":user,"at":stamp}));
-            history.push(json!({"role":"assistant","text":agent,"at":stamp+45,"md":agenthub::markdown(agent)}));
+            let mut answer = json!({"role":"assistant","text":agent,"at":stamp+89,"md":agenthub::markdown(agent)});
+            if idx == 4 {
+                history.push(json!({"role":"assistant","text":"正在核对西岸和北侧河口的新增面积。","at":stamp+20}));
+                answer["workSeconds"] = json!(89);
+                answer["workSummary"] = json!("执行了 1 条命令，搜索了 5 次网页");
+            }
+            history.push(answer);
         }
         let sample = json!({
             "id":"display-only","agent":"Antigravity","project":"湖区变化监测","title":"两期影像的水面变化",

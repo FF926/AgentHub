@@ -89,7 +89,7 @@ fn duration_seconds(ms: u64) -> Option<u64> {
     (ms > 0).then(|| (ms.saturating_add(500) / 1000).max(1))
 }
 
-fn reported_duration(value: &Value) -> Option<u64> {
+pub(super) fn reported_duration(value: &Value) -> Option<u64> {
     let ms = u64::try_from(value.as_i64()?).ok()?;
     duration_seconds(ms)
 }

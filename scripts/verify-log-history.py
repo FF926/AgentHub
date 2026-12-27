@@ -48,16 +48,18 @@ def fixture(root):
         for i in range(start, end):
             user, answer = f"第 {i} 个问题", f"回答 {i}"
             expected.extend([("user", user), ("assistant", answer)])
+            turn = str(uuid.uuid4())
             records.extend([
-                dict(type="event_msg", payload=dict(type="task_started", turn_id=str(uuid.uuid4()))),
+                dict(type="event_msg", payload=dict(type="task_started", turn_id=turn)),
                 dict(type="event_msg", payload=dict(type="user_message", message=user)),
                 dict(type="response_item", payload=dict(type="message", role="user",
                      content=[dict(type="input_text", text=user)])),
+                dict(type="response_item", payload=dict(type="function_call", name="exec_command", arguments="ARG_SECRET")),
                 dict(type="response_item", payload=dict(type="function_call_output", output="TOOL_SECRET")),
                 dict(type="response_item", payload=dict(type="message", role="assistant",
                      content=[dict(type="output_text", text=answer)])),
                 dict(type="event_msg", payload=dict(type="agent_message", message=answer)),
-                dict(type="event_msg", payload=dict(type="task_complete")),
+                dict(type="event_msg", payload=dict(type="task_complete", turn_id=turn, duration_ms=(i + 1) * 1000)),
             ])
         # Same envelope as the real CLI's thread/compact/start. The title
         # itself is arbitrary model output, not a reliable classification.
@@ -127,6 +129,12 @@ def verify(hub):
                 else:
                     raise AssertionError("Transcript load timed out")
                 check(row["historyMore"] == more, "Wrong pagination state")
+                for msg in row["history"]:
+                    if key == codex and msg["role"] == "assistant":
+                        check(msg.get("workSeconds") == int(msg["text"].split()[-1]) + 1 and
+                              msg.get("workSummary") == "执行了 1 条命令", "Wrong work attachment")
+                    else:
+                        check("workSeconds" not in msg and "workSummary" not in msg, "Work crossed a boundary")
                 got = [(m["role"], m["text"]) for m in row["history"]]
                 check(got == messages, f"Wrong {key} timeline ({len(got)} vs {len(messages)} messages)")
 

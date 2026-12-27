@@ -44,6 +44,94 @@ fn evidence(t: &Ticket) -> VerifiedThread {
         writer_open: true,
     }
 }
+
+fn borrowed() -> (Hub, Connection, String) {
+    let mut h = entry();
+    let t = check(&mut h);
+    let mut v = evidence(&t);
+    v.status = "done";
+    v.writer_open = false;
+    finish(&mut h, &t, Ok(Receipt::Checked(v)));
+    let row = &mut h.items.get_mut("original").unwrap().row;
+    let c = claim(row, "original", "hello".into());
+    h.timeline.select("original", 32);
+    assert!(borrow(&mut h, &c.id, "different directory", SID).is_err());
+    let (live, shadow) = borrow(&mut h, &c.id, &c.cwd, SID).unwrap();
+    assert_eq!(live.id, "original");
+    assert_eq!(h.cards().len(), 1);
+    assert!(h.visible(&live.id) && !h.visible(&shadow));
+    assert_eq!(h.items[&live.id].row["sessionId"], SID);
+    assert!(h.items[&live.id].row["verified"].is_null());
+    assert!(borrow(&mut h, &c.id, &c.cwd, SID).is_err());
+    (h, live, shadow)
+}
+
+#[test]
+fn borrowed_writer_returns_only_its_current_turn_and_expires_old_grants() {
+    const NEXT: &str = "e2442dd9-bf39-44c5-8ee9-ef31f29b101e";
+    let (mut h, live, shadow) = borrowed();
+    let patch = json!({"status":"done","previousTurn":TURN,"turnId":NEXT,
+                      "lastAssistant":"answer","readonly":true});
+    restore(&mut h, &live.id, &shadow, patch.clone()).unwrap();
+    assert!(matches!(
+        live.rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert_eq!(h.items.len(), 1);
+    let row = &h.items[&live.id].row;
+    assert_eq!(row["id"], "original");
+    assert_eq!(row["lastAssistant"], "answer");
+    assert_eq!(row["turnId"], NEXT);
+    assert_eq!(row["relay"], "resume");
+    assert!(row["verified"].is_null() && row["verifiedTurn"].is_null());
+    assert_eq!(h.timeline.focused_id(), Some("original"));
+    assert!(restore(&mut h, &live.id, &shadow, patch.clone()).is_none());
+
+    let (mut h, live, shadow) = borrowed();
+    let row = &mut h.items.get_mut(&shadow).unwrap().row;
+    row["turnId"] = json!("a-newer-turn");
+    row["status"] = json!("running");
+    restore(&mut h, &live.id, &shadow, patch).unwrap();
+    let row = &h.items[&live.id].row;
+    assert_eq!(row["turnId"], "a-newer-turn");
+    assert_eq!(row["relay"], "queue");
+    assert!(row["lastAssistant"].is_null());
+}
+
+#[test]
+fn timeout_and_interruption_drop_the_writer_without_replaying_the_send() {
+    for patch in [
+        json!({"status":"error","summary":"timeout"}),
+        json!({"status":"cancelled","summary":"interrupted"}),
+        Value::Null,
+    ] {
+        let (mut h, live, shadow) = borrowed();
+        restore(&mut h, &live.id, &shadow, patch).unwrap();
+        assert!(matches!(
+            live.rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        let row = &h.items[&live.id].row;
+        assert_eq!(row["relay"], "verify");
+        assert_eq!(row["canReply"], false);
+        assert!(row["verified"].is_null());
+        assert!(nonempty(row, "verifyError").is_some());
+        assert!(h.queued.is_empty());
+    }
+}
+
+#[test]
+fn disabling_observation_keeps_the_active_turn_without_reviving_a_log_card() {
+    let (mut h, live, shadow) = borrowed();
+    h.stop_watch();
+    assert!(matches!(live.rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    let patch = json!({"status":"done","readonly":true,"summary":"finished"});
+    assert!(restore(&mut h, &live.id, &shadow, patch).is_none());
+    assert_eq!(h.items.len(), 1);
+    assert!(h.items[&live.id].key.is_none() && h.items[&live.id].sender.is_none());
+    assert_eq!(h.items[&live.id].row["canReply"], false);
+}
+
 #[test]
 fn verification_and_submission_require_distinct_one_shot_actions() {
     let mut h = entry();

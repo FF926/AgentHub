@@ -42,6 +42,142 @@ pub(super) fn busy(row: &Value) -> bool {
     matches!(row["relay"].as_str(), Some("verifying" | "sending"))
 }
 
+// Keep the selected id and its timeline while a private stdio client runs one
+// turn. The observer keeps sampling the same log under a temporary id, with
+// no access to the private client's action channel or approval tokens.
+pub(crate) fn borrow_codex(
+    id: &str,
+    cwd: &str,
+    session: &str,
+) -> Result<(Connection, String), String> {
+    mutate(|h| borrow(h, id, cwd, session))
+}
+
+fn borrow(h: &mut Hub, id: &str, cwd: &str, session: &str) -> Result<(Connection, String), String> {
+    let source = format!("codex:{session}");
+    let e = h.items.get(id).ok_or("找不到原会话。")?;
+    if h.watch.is_none()
+        || h.stopping
+        || h.testing
+        || !h.visible(id)
+        || h.queued.contains_key(id)
+        || e.key.as_deref() != Some(&source)
+        || e.row["cwd"] != cwd
+        || e.row["sessionId"] != session
+        || target(&e.row) != Some(session)
+        || route(&e.row) != "resume"
+        || busy(&e.row)
+        || h.items
+            .values()
+            .any(|other| other.sender.is_some() && other.row["sourceId"] == source)
+    {
+        return Err("原会话状态已改变，消息未发送。请刷新后重试。".into());
+    }
+    let shadow = h.token();
+    let mut observed = h.items.remove(id).unwrap();
+    observed.row["id"] = json!(shadow);
+    observed.row["borrowedTurn"] = observed.row["turnId"].clone();
+    let mut row = empty(id);
+    for field in [
+        "agent",
+        "cwd",
+        "project",
+        "sourceId",
+        "sessionId",
+        "turnId",
+        "title",
+        "lastUser",
+    ] {
+        if let Some(v) = observed.row.get(field) {
+            row[field] = v.clone();
+        }
+    }
+    h.items.insert(shadow.clone(), observed);
+    let (tx, rx) = mpsc::channel();
+    h.items.insert(
+        id.into(),
+        Entry {
+            row,
+            sender: Some(tx),
+            key: None,
+        },
+    );
+    h.timeline.invalidate(id);
+    h.changed();
+    Ok((Connection { id: id.into(), rx }, shadow))
+}
+
+// Called only after dropping the private process and the local writer lease.
+// Never re-enable a private sender or transplant a grant into a newer turn.
+pub(crate) fn release_codex(id: &str, shadow: &str, patch: Value) {
+    let source = mutate(|h| restore(h, id, shadow, patch));
+    if let Some(source) = source {
+        crate::observe::refresh_thread(&source);
+    }
+}
+
+fn restore(h: &mut Hub, id: &str, shadow: &str, patch: Value) -> Option<String> {
+    let live = h
+        .items
+        .get_mut(id)
+        .filter(|e| e.sender.is_some() && e.key.is_none())?;
+    let source = nonempty(&live.row, "sourceId")?.to_owned();
+    let cwd = live.row["cwd"].clone();
+    let tokens = live.row["tokens"].as_u64().unwrap_or_default();
+    let turn = live.row["turnId"].clone();
+    merge(&mut live.row, &patch, String::new(), false);
+    // Stopping observation or dismissing a child must not resurrect its card.
+    if h.hidden_children.contains_key(&source)
+        || !h.items.get(shadow).is_some_and(|entry| {
+            entry.key.as_ref() == Some(&source)
+                && entry.row["sourceId"] == source
+                && entry.row["cwd"] == cwd
+                && entry.sender.is_none()
+        })
+    {
+        h.close_connection(id);
+        return None;
+    }
+    let mut observed = h.items.remove(shadow).unwrap();
+    let row = &mut observed.row;
+    row["id"] = json!(id);
+    let prior = row.as_object_mut().unwrap().remove("borrowedTurn");
+    for key in ["verified", "verifiedTurn", "submissionId"] {
+        row.as_object_mut().unwrap().remove(key);
+    }
+    let current = nonempty(row, "turnId");
+    if status(&patch) == "done" {
+        if target(row).is_some()
+            && current.is_none_or(|turn| patch["previousTurn"] == turn || patch["turnId"] == turn)
+        {
+            merge(row, &patch, String::new(), false);
+            if tokens > row["tokens"].as_u64().unwrap_or_default() {
+                row["tokens"] = json!(tokens);
+            }
+        }
+        set_route(row, route(row), h.token());
+    } else if current.is_some_and(|id| turn != id && prior.as_ref().is_none_or(|p| p != id)) {
+        set_route(row, route(row), h.token());
+    } else {
+        // On a timeout the turn may already have been accepted. The old
+        // sender, grants and request must not survive an uncertain receipt.
+        let message = patch["summary"]
+            .as_str()
+            .unwrap_or("连接已结束，请核对原会话。");
+        let mode = if target(row).is_some() { "verify" } else { "" };
+        set_route(row, mode, h.token());
+        row["verifyError"] = json!(message);
+        row["replyHint"] = json!(message);
+        if !mode.is_empty() {
+            row["summary"] = json!(message);
+        }
+    }
+    h.items.insert(id.into(), observed);
+    h.timeline.invalidate(id);
+    h.changed();
+    Some(source)
+}
+
 fn reserve(h: &mut Hub, j: &Value, sending: bool) -> Result<Ticket, String> {
     if h.testing || h.stopping || h.watch.is_none() {
         return Err("请打开本机观察，退出演示后重试。".into());

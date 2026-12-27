@@ -20,6 +20,8 @@ Windows 本机运行了 AgentHub、标准输入输出桥接、命名管道和 Co
 | Antigravity | App、IDE、agy 命令 | App 模拟 Sidecar 安装、备份、卸载、只投递一次。CLI 恢复覆盖分页、两轮、历史合并、重放过滤和忙碌等 10 例。独立 IDE 仅回看。并发审批、跳过、撤销以及配额报告已测。 |
 | OpenCode | 目录 | SQLite 记录与 ACP 原会话恢复共 4 例，覆盖匹配、错误目录、发送前新回合和子会话。重复请求被拦截。 |
 
+Antigravity CLI、OpenCode 与下列 25 个 ACP 入口在外部续聊结束时关闭本轮的子进程。测试会检查模拟进程已经退出。Antigravity CLI 还会在同一张卡片连续发送两轮，检查第二轮重新核对并恢复同一会话，历史无重复。
+
 ## 25 个 ACP 原会话入口
 
 [恢复测试](../scripts/verify-native-resume.py)逐个启动模拟客户端，核对可执行参数、会话编号和工作目录。每个入口都验证以下五种情况，共 125 例。Qwen Code 额外 4 例，合计 **129 例通过**。

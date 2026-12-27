@@ -22,6 +22,8 @@ pub(super) const BTN: u32 = 0x15151d;
 pub(super) const PRIMARY: u32 = 0xffffff;
 pub(super) const SELECTED: u32 = 0x1c1c26;
 pub(super) const INPUT: u32 = 0x15151c;
+pub(super) const CHAT_INPUT: u32 = 0x252527 | RESOLVED;
+pub(super) const CHAT_BASE: u32 = 0x18181a | RESOLVED;
 pub(super) const ON_COLOR: u32 = 0xffffff;
 pub(super) const ON_PRIMARY: u32 = 0x000000;
 pub(super) const PANEL_RADIUS: i32 = 22;
@@ -3623,7 +3625,7 @@ impl TranscriptImage {
 
 pub(super) unsafe fn process_arrow(dc:HDC,x:i32,y:i32,d:i32,open:bool,over:bool) {
     let edge=px(d,12);
-    if let Some(mut dib)=Dib::new(edge,edge,themed(BASE)){
+    if let Some(mut dib)=Dib::new(edge,edge,themed(CHAT_BASE)){
         dib.surface().glyph(Area(0,0,12,12).scaled(d),if open{"down"}else{"right"},themed(if over{WHITE}else{FAINT}));
         BitBlt(dc,x,y,edge,edge,dib.dc,0,0,SRCCOPY);
     }
@@ -3634,7 +3636,7 @@ pub(super) unsafe fn process_rail(dc:HDC,x:i32,top:i32,bottom:i32,d:i32) {
     let width=px(d,1).max(1);
     let dot=px(d,2);
     let mid=top+px(d,8);
-    SetDCBrushColor(dc,rgb(themed(mix(BASE,FAINT,0.30))));
+    SetDCBrushColor(dc,rgb(themed(mix(themed(CHAT_BASE),FAINT,0.30))));
     FillRect(dc,&RECT{left:x,top:mid,right:x+width,bottom},brush);
     SetDCBrushColor(dc,rgb(themed(FAINT)));
     let old=SelectObject(dc,brush);
@@ -3646,7 +3648,7 @@ pub(super) unsafe fn process_rail(dc:HDC,x:i32,top:i32,bottom:i32,d:i32) {
 
 pub(super) unsafe fn chat_avatar(hwnd: HWND, dc: HDC, x: i32, y: i32, d: i32, mine: bool, agent: &str, avatar: chat::Avatar) {
     let side=px(d,28);
-    let Some(mut dst)=Dib::new(side,side,themed(BASE)) else{return};
+    let Some(mut dst)=Dib::new(side,side,themed(CHAT_BASE)) else{return};
     let a=Area(0,0,28,28);
     let mut f=Frame::with_size(d,28,28,a,None);
     match (avatar, mine) {
@@ -3664,7 +3666,7 @@ pub(super) unsafe fn chat_avatar(hwnd: HWND, dc: HDC, x: i32, y: i32, d: i32, mi
     f.render(&mut dst,true);
     BitBlt(dc,x,y,side,side,dst.dc,0,0,SRCCOPY);
 }
-pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
+pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,height:i32) {
     let top=r.top.max(0);
     let bottom=r.bottom.min(height);
     // Keep allocations bounded by the viewport even for long markdown answers.
@@ -3673,16 +3675,11 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
     let r=RECT{top,bottom,..r};
     let (w,h)=(r.right-r.left,r.bottom-r.top);
     if w <= 0 || h <= 0 { return; }
-    let base=themed(BASE);
-    let (tint, border) = if mine {
-        (0x006cdc, 0x1477e1)
-    } else {
-        (themed(TILE), themed(BORDER_1))
-    };
+    let base=themed(CHAT_BASE);
+    let tint = 0x28282c;
     let rad = (px(d, 13).min(span / 2).min(w / 2).max(1)) as f32;
     let hw = w as f32 * 0.5;
     let hh = span as f32 * 0.5;
-    let lw = (d as f32 / 96.0).clamp(1.0, 1.5);
     let offset=top-original_top;
     let mut cached = BUBBLE_BUF.with(|slot| slot.borrow_mut().take());
     let need_new = cached.as_ref().is_none_or(|b| b.width < w || b.height < h);
@@ -3716,12 +3713,7 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
                         continue;
                     }
                     let fill_cov = (dist + 0.5).clamp(0.0, 1.0);
-                    let mut col = blend(base, tint, fill_cov);
-                    let stroke_cov = (dist + 0.5).min(lw + 0.5 - dist).clamp(0.0, 1.0);
-                    if stroke_cov > 0.01 {
-                        col = blend(col, border, stroke_cov);
-                    }
-                    *p = col;
+                    *p = blend(base, tint, fill_cov);
                 }
             }
             BitBlt(dc, r.left, r.top, w, h, dst.dc, 0, 0, SRCCOPY);

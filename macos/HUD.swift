@@ -986,15 +986,66 @@ private struct EditorScroller: NSViewRepresentable {
 }
 
 @MainActor
+private struct ChatAvatarPicker: View {
+    @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("chatPetAvatar") private var petAvatar = false
+    private var avatar: ChatAvatar { avatars ? (petAvatar ? .pet : .agent) : .hidden }
+
+    var body: some View {
+        Picker("聊天头像", selection: Binding(get: { avatar }, set: { selection in
+            if selection != .hidden { petAvatar = selection == .pet }
+            avatars = selection != .hidden
+        })) {
+            ForEach(ChatAvatar.allCases, id: \.self) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.inline)
+    }
+}
+
+@MainActor
 private struct ReplyEditor: View {
     @ObservedObject var hub: HubState
     @Binding var text: String
+    let row: Session
     let label: String
     let valid: Bool
     var placeholder = "输入消息…"
     var busy = false
     let action: () -> Void
     @FocusState private var focused: Bool
+    @AppStorage("chatAvatars") private var avatars = true
+    @AppStorage("chatPetAvatar") private var petAvatar = false
+
+    private var route: String {
+        if label == "已复制" { return label }
+        if label == "复制草稿" { return "只读 · 复制到原窗口发送" }
+        if busy || row.verifying { return "正在核对原会话…" }
+        if row.relay == "queue" || row.zSupplement { return "本轮结束后发送" }
+        if row.checkingReply { return "发送时核对原会话" }
+        if row.relay == "delivered" || row.delivery == "accepted" { return "已送达" }
+        return "当前会话"
+    }
+
+    private var avatarMenu: some View {
+        let mode: ChatAvatar = avatars ? (petAvatar ? .pet : .agent) : .hidden
+        return Menu {
+            ChatAvatarPicker()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: avatars ? (petAvatar ? "pawprint" : "person.crop.circle") : "person.crop.circle.badge.minus")
+                    .font(.system(size: 15))
+                Text(mode.rawValue)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .frame(minHeight: 28).contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("聊天头像").accessibilityValue(Text(mode.rawValue))
+        .help("切换聊天头像")
+    }
+
     private var editorSymbol: String {
         if label == "连接原会话" { return "link" }
         if label == "复制草稿" { return "doc.on.doc" }
@@ -1017,7 +1068,7 @@ private struct ReplyEditor: View {
         let edge = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let enabled = valid && !busy
         let shortcut = label == "复制草稿" || label == "已复制" ? "  ⌘↩" : "  ↩  ·  ⇧↩ 换行"
-        return HStack(alignment: .bottom, spacing: 8) {
+        return VStack(spacing: 6) {
             // Keep the same TextEditor (and its input method) while the draft grows.
             Text(text.isEmpty ? " " : text + " ")
                 .font(.system(size: 14))
@@ -1045,32 +1096,40 @@ private struct ReplyEditor: View {
                         .accessibilityLabel(Text(placeholder))
                         .simultaneousGesture(TapGesture().onEnded { focusEditor() })
                 }
-                .padding(.vertical, 6)
-            Button { perform() } label: {
-                Group {
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: editorSymbol)
-                            .font(.system(size: editorSymbol == "arrow.up" ? 17 : 14, weight: .semibold))
+                .padding(.horizontal, 1)
+            HStack(spacing: 9) {
+                avatarMenu
+                Circle().frame(width: 3, height: 3).opacity(0.65).accessibilityHidden(true)
+                Text(route).lineLimit(1).help(row.guidance)
+                Spacer(minLength: 0)
+                Button { perform() } label: {
+                    Group {
+                        if busy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: editorSymbol)
+                                .font(.system(size: editorSymbol == "arrow.up" ? 16 : 14, weight: .bold))
+                        }
                     }
+                    .frame(width: 30, height: 30)
+                    .foregroundColor(enabled ? Color(rgb: 0x18181A) : Color(rgb: 0xB0B0B5))
+                    .background(enabled ? Color.white : Color(rgb: 0x414145), in: Circle())
+                    .contentShape(Circle())
                 }
-                .frame(width: 34, height: 34)
-                .foregroundColor(enabled ? .white : .dim)
-                .background(enabled ? hub.theme.controlTint : Color.white.opacity(0.09), in: Circle())
-                .contentShape(Circle())
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .accessibilityLabel(Text(label)).help(label + shortcut)
+                .disabled(!enabled)
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: .command)
-            .accessibilityLabel(Text(label)).help(label + shortcut)
-            .disabled(!enabled)
+            .font(.system(size: 12)).foregroundColor(Color(rgb: 0xB0B0B5))
+            .padding(.leading, 5)
         }
-        .padding(.leading, 11).padding(.trailing, 8).padding(.vertical, 8)
+        .padding(.horizontal, 9).padding(.top, 12).padding(.bottom, 8)
         .background {
-            edge.fill(hub.theme.inputSurface).contentShape(edge).onTapGesture { focusEditor() }
+            edge.fill(Color(rgb: 0x252527)).contentShape(edge).onTapGesture { focusEditor() }
         }
-        .overlay(edge.strokeBorder(focused ? hub.theme.controlTint.opacity(0.84) : Color.hairlineStrong,
-                                   lineWidth: 1).allowsHitTesting(false))
+        .overlay(edge.strokeBorder(Color.white.opacity(focused ? 0.28 : 0.10), lineWidth: 1)
+            .allowsHitTesting(false))
     }
 }
 
@@ -1089,7 +1148,7 @@ private struct ConversationPane: View {
             if !rows.isEmpty {
                 GeometryReader { size in
                     ConversationText(agent: row.agent, avatar: avatar, petRevision: hub.snapshot.pet?.revision ?? 0,
-                                     viewportSize: size.size, rows: rows, jump: jump, source: source,
+                                     viewportSize: size.size, rows: rows, jump: jump, duration: row.turnDuration, source: source,
                                      theme: hub.theme, motionAllowed: MotionPolicy.current(hub.snapshot.pet) == .normal)
                         .frame(width: size.size.width, height: size.size.height)
                 }
@@ -1250,9 +1309,9 @@ private struct AgyComposer: View {
             if !copyOnly || (row.agyOrigin == "app" && !hub.snapshot.demo) || !hub.canCreateAgy(row) {
                 actions
             }
-            ReplyEditor(hub: hub, text: $draft, label: title,
+            ReplyEditor(hub: hub, text: $draft, row: row, label: title,
                         valid: ready && (canConnect || row.verifying || copyOnly || canReply),
-                        placeholder: copyOnly ? "写好回复后，复制到原窗口…" : "输入给 Antigravity 的消息…",
+                        placeholder: copyOnly ? "写好回复后，复制到原窗口…" : "向 Antigravity 发送消息…",
                         busy: hub.awaitingVerification(row)) {
                 if canConnect || row.verifying || canReply { hub.submit(row.key) }
                 else if copyOnly { copy() }
@@ -1275,49 +1334,6 @@ private struct Detail: View {
     @State private var showEarlierTurns = false
 
     private var avatar: ChatAvatar { avatars ? (petAvatar ? .pet : .agent) : .hidden }
-    private var avatarPicker: some View {
-        Picker("聊天头像", selection: Binding(get: { avatar }, set: { selection in
-            if selection != .hidden { petAvatar = selection == .pet }
-            avatars = selection != .hidden
-        })) {
-            ForEach(ChatAvatar.allCases, id: \.self) { mode in
-                Text(mode.rawValue).tag(mode)
-            }
-        }
-        .pickerStyle(.inline)
-    }
-
-    private var avatarMenu: some View {
-        Menu {
-            avatarPicker
-        } label: {
-            HStack(spacing: 5) {
-                Text("头像 · \(avatar.rawValue)")
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-            }
-            .frame(minHeight: 22).contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("聊天头像").accessibilityValue(Text(avatar.rawValue))
-        .help("切换聊天头像")
-    }
-
-    private func draftBar(_ row: Session) -> some View {
-        let copying = !row.editable && !row.checkingReply
-        let route = copying ? "复制到原窗口" : (row.checkingReply ? "核对后发送" : row.replyTitle)
-        let keys = copying ? "⌘↩ 复制" : "↩ 发送　⇧↩ 换行"
-        return HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                Text("草稿自动保留  ·  \(route)  ·  \(keys)")
-                Text("草稿自动保留  ·  \(route)")
-                Text(route)
-            }
-            .lineLimit(1).foregroundColor(.muted)
-            Spacer(minLength: 4)
-            avatarMenu.foregroundColor(.dim)
-        }
-        .font(.system(size: 11.5)).padding(.horizontal, 4)
-    }
 
     private var draft: Binding<String> {
         Binding(get: { hub.drafts[key] ?? "" }, set: { hub.drafts[key] = $0 })
@@ -1363,7 +1379,7 @@ private struct Detail: View {
                 }
             }
             Divider()
-            Menu("聊天头像") { avatarPicker }
+            Menu("聊天头像") { ChatAvatarPicker() }
             historyActions(row)
             Divider()
             PanelCommands(hub: hub)
@@ -1506,9 +1522,8 @@ private struct Detail: View {
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     .foregroundColor(mine ? .white : hub.theme.ink)
             }
-            .padding(.horizontal, 13).padding(.vertical, 9)
-            .background(mine ? hub.theme.controlTint : hub.theme.cardSurface, in: shape)
-            .overlay(shape.stroke(Color.hairline, lineWidth: 1).allowsHitTesting(false))
+            .padding(.horizontal, mine ? 13 : 0).padding(.vertical, mine ? 9 : 3)
+            .background(mine ? Color(rgb: 0x28282C) : Color.clear, in: shape)
             if mine { portrait }
         }
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
@@ -1558,8 +1573,8 @@ private struct Detail: View {
         let eligible = checking ? !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty :
             hub.answer(for: row) != nil
         let label = row.status == "question" ? "提交回答" : (checking ? "发送" : row.replyTitle)
-        return ReplyEditor(hub: hub, text: draft, label: label, valid: eligible,
-                           placeholder: row.status == "running" ? "补充指令…" : "回复 \(row.agent)…",
+        return ReplyEditor(hub: hub, text: draft, row: row, label: label, valid: eligible,
+                           placeholder: row.status == "running" ? "补充指令…" : "向 \(row.agent) 发送消息…",
                            busy: hub.awaitingVerification(row)) {
             hub.submit(key)
         }
@@ -1646,7 +1661,7 @@ private struct Detail: View {
                 }
                 zcodeLinks(row, ready: ready)
             }
-            ReplyEditor(hub: hub, text: draft, label: copiedDraft ? "已复制" : "复制草稿",
+            ReplyEditor(hub: hub, text: draft, row: row, label: copiedDraft ? "已复制" : "复制草稿",
                         valid: ready, placeholder: "写草稿，切回 ZCode 后在原任务粘贴…", busy: false) {
                 _ = copyZDraft(row)
             }.onChange(of: draft.wrappedValue) { _ in copiedDraft = false }
@@ -1792,13 +1807,7 @@ private struct Detail: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    Divider()
                     VStack(alignment: .leading, spacing: 7) {
-                        if !row.pending && row.nativePending != true && !row.zQueued && !row.sendingDesktop &&
-                            (row.editable || row.checkingReply || row.externalAgy ||
-                             (row.localZCode && row.readonly && !hub.snapshot.demo)) {
-                            draftBar(row)
-                        }
                         if showEarlierTurns && row.pending && row.nativeQuestion == nil {
                             Button("返回当前请求") { showEarlierTurns = false }.buttonStyle(Chip(fg: .sky))
                         } else {
@@ -3268,6 +3277,7 @@ private struct Cards: View {
         }
         .padding(.horizontal, hub.panelWidth >= 600 ? 20 : 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(displayFooter ? Color.clear : Color(rgb: 0x18181A))
     }
 }
 
@@ -3339,6 +3349,11 @@ struct HUD: View {
                     let card = layout.local(popup)
                     attached.frame(width: card.width, height: card.height)
                         .offset(x: card.minX, y: card.minY)
+                    if layout.joinedNotch, hub.expanded, !motion.moving, motion.glide == nil,
+                       let band = hub.topBand, band.gap > 4 {
+                        ExpandedBand(hub: hub, band: band, popup: popup)
+                            .offset(x: card.minX, y: card.minY)
+                    }
                 }
                 // Only the compact icons dissolve across the first third of
                 // travel. The single underlying shell owns the fill and rim.

@@ -233,7 +233,7 @@ enum IslandChecks {
         motion.open(.usage)
         guard rim.active, rim.mode == .expand, rim.state == .done else { throw fail }
         rim.stop()
-        motion.open(.interaction(question.key), automatic: true)
+        motion.open(.interaction(question.key))
         guard rim.active, rim.state == .question else { throw fail }
         motion.open(.start)
         rim.stop()

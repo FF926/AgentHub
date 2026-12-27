@@ -5,7 +5,8 @@ import SwiftUI
 /// Both architectures perform layout. CI captures pixels on Apple Silicon.
 @MainActor
 enum ScreenChecks {
-    private static func capture<V: View>(_ view: V, size: CGSize, in panel: FloatingPanel, name: String) throws {
+    private static func capture<V: View>(_ view: V, size: CGSize, in panel: FloatingPanel, name: String,
+                                         camera: CGRect? = nil) throws {
         let fail = HubClient.Failure(message: "原生界面布局或截图异常 " + name)
         let host = HUDHost(rootView: view)
         host.usePanelGeometry()
@@ -14,10 +15,10 @@ enum ScreenChecks {
         panel.setContentSize(size)
         host.layoutSubtreeIfNeeded()
         guard host.bounds.size == size else { throw fail }
-        try snapshotView(host, name: name)
+        try snapshotView(host, name: name, camera: camera)
     }
 
-    private static func snapshotView(_ host: NSView, name: String) throws {
+    static func snapshotView(_ host: NSView, name: String, camera: CGRect? = nil) throws {
         let fail = HubClient.Failure(message: "原生窗口截图异常 " + name)
         let size = host.bounds.size
         guard FeedbackChecks.useSnapshot,
@@ -34,18 +35,19 @@ enum ScreenChecks {
         try bytes.write(to: path, options: .atomic)
         if name == "02-detail" || name.contains("-chat-") {
             // Same short reply, avatar modes and empty hints. Text should
-            // start near the leading inset. The space left of Send should
-            // match the editor surface even with legacy system scrollbars.
+            // start at the leading inset, above the 30 pt action row. A
+            // legacy scrollbar must not paint over the right inset.
             let scale = CGFloat(rep.pixelsWide) / size.width
             func green(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
                 rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)?.greenComponent ?? 0
             }
             var leadingInk = false
-            for y in 30...48 {
+            let margin: CGFloat = size.width >= 600 ? 24 : 17
+            for y in 60...79 {
                 let row = size.height - CGFloat(y)
-                if (38...49).contains(where: { green(CGFloat($0), row) > 0.36 }) { leadingInk = true }
-                let fill = green(size.width - 180, row)
-                if abs(green(size.width - 81, row) - fill) > 0.04 {
+                if (14...27).contains(where: { green(margin + CGFloat($0), row) > 0.36 }) { leadingInk = true }
+                let fill = green(size.width - margin - 85, row)
+                if abs(green(size.width - margin - 16, row) - fill) > 0.04 {
                     throw HubClient.Failure(message: "回复框有多余滚动槽 " + name)
                 }
             }
@@ -63,6 +65,24 @@ enum ScreenChecks {
                     guard let alpha = rep.colorAt(x: x, y: y)?.alphaComponent, alpha > 0.94 else { throw fail }
                 }
             }
+            guard let camera, camera.minX > 15, camera.maxX < size.width - 15 else { throw fail }
+            // Exclude the rim and sample the full interior of the camera band.
+            // The shell is black here even with transparent panels enabled.
+            var left = 0, right = 0, center = 0
+            for y in Int(5 * scale)..<Int((camera.height - 5) * scale) {
+                for x in Int(15 * scale)..<Int((size.width - 15) * scale) {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          max(c.redComponent, c.greenComponent, c.blueComponent) > 0.36 else { continue }
+                    let position = CGFloat(x) / scale
+                    if position < camera.minX { left += 1 }
+                    else if position > camera.maxX { right += 1 }
+                    else { center += 1 }
+                }
+            }
+            guard min(left, right) > 30, center == 0 else {
+                throw HubClient.Failure(message: "刘海两侧信息或摄像头留白异常 \(name) 左 \(left) 中 \(center) 右 \(right)")
+            }
+            print("AgentHub macOS notch readouts", name, left, center, right)
             print("AgentHub macOS notch join pixels", name, rep.pixelsWide, rep.pixelsHigh)
         }
         if name.hasSuffix("-question-rim") || name == "04-question" {
@@ -123,8 +143,11 @@ enum ScreenChecks {
             try capture(Bar(hub: task, vertical: false), size: CGSize(width: compact.width, height: compact.height),
                         in: panel, name: "25-camera-active")
         }
+        guard let completed = demo.snapshot.sessions.first(where: { $0.status == "done" }) else {
+            throw HubClient.Failure(message: "缺少已完成的演示会话，无法检查刘海详情。")
+        }
         let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
-                                       ("17-notch-approval", .interaction(approval.key))]
+                                       ("17-notch-approval", .interaction(approval.key)), ("28-notch-detail", .detail(completed.key))]
         for (name, page) in pages {
             demo.open(page)
             let size = demo.preferredPanelSize
@@ -137,7 +160,8 @@ enum ScreenChecks {
             if name.hasSuffix("-rim") {
                 demo.rimController.trigger(.expand, startProgress: 0.50, fixedFrame: true)
             }
-            try capture(HUD(hub: demo, motion: motion), size: layout.frame.size, in: panel, name: name)
+            let camera = CGRect(x: band.lens - layout.frame.minX - band.gap / 2, y: 0, width: band.gap, height: band.height)
+            try capture(HUD(hub: demo, motion: motion), size: layout.frame.size, in: panel, name: name, camera: camera)
         }
     }
 
@@ -175,7 +199,8 @@ enum ScreenChecks {
                     throw HubClient.Failure(message: "刘海窗口偏离顶边或摄像头。收起 \(resting) 展开 \(panel.frame) 目标内容高度 \(hub.cardHeight)")
                 }
                 hub.rimController.stop()
-                try snapshotView(content, name: "21-notch-window")
+                let camera = CGRect(x: band.lens - panel.frame.minX - band.gap / 2, y: 0, width: band.gap, height: band.height)
+                try snapshotView(content, name: "21-notch-window", camera: camera)
                 print("AgentHub macOS native HUD at display lip", resting, panel.frame)
             }
             hub.open(.settings)

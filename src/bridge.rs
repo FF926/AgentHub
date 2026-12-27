@@ -11,6 +11,7 @@ mod review;
 mod timeline;
 use crate::codex::is_thread_id as is_uuid;
 pub(crate) use cards::notify;
+pub(crate) use original::{borrow_codex, release_codex};
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
@@ -712,6 +713,19 @@ struct Continuation {
     turn: Option<String>,
     text: String,
 }
+// A fresh explicit ACP follow-up must revalidate the observed revision, never
+// restore the session by title or select a different client from its project.
+pub(crate) fn acp_observed(source: &str) -> Option<Value> {
+    let h = guard();
+    if h.stopping || h.testing || h.watch.is_none() {
+        return None;
+    }
+    let mut matches = h.items.values().filter(|e| e.key.as_deref() == Some(source));
+    let row = &matches.next()?.row;
+    (matches.next().is_none() && status(row) == "done" && row["sourceId"] == source
+        && !h.hidden(row) && row["inputSignal"] != true).then(|| row.clone())
+}
+
 pub(crate) fn native_current(target: &crate::acp::native::Target) -> bool {
     let h = guard();
     !h.stopping
@@ -821,10 +835,7 @@ fn set_route(row: &mut Value, relay: &str, request: String) {
 }
 fn launch(c: Continuation) -> Result<(), String> {
     let res = match c.agent.as_str() {
-        "Codex" if c.turn.is_some() => {
-            crate::codex::resume_checked(c.cwd, c.session, c.text, c.turn)
-        }
-        "Codex" => crate::codex::resume(c.cwd, c.session, c.text),
+        "Codex" => crate::codex::resume(&c.id, c.cwd, c.session, c.text, c.turn),
         "Claude Code" => crate::claude_cli::start(c.cwd, Some(c.session), c.text),
         "Antigravity" => crate::acp::resume_agy(c.cwd, c.session, c.text),
         "OpenCode" => crate::acp::resume_opencode(c.cwd, c.session, c.text, c.turn),
@@ -836,7 +847,7 @@ fn launch(c: Continuation) -> Result<(), String> {
     if let Err(ref msg) = res {
         mutate(|h| {
             let request = h.token();
-            if let Some(e) = h.items.get_mut(&c.id) {
+            if let Some(e) = h.items.get_mut(&c.id).filter(|e| e.key.is_some()) {
                 let mode = route(&e.row);
                 set_route(&mut e.row, mode, request);
                 e.row["summary"] = json!(short(msg, 220));

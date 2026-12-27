@@ -182,14 +182,7 @@ pub(super) fn directory(page: &Value, session: &str) -> ResultA<Option<String>> 
     };
     if matching.next().is_some()
         || !item["_meta"]["opencode/child-session"].is_null()
-        || !item["parentId"].is_null() || !item["parentID"].is_null()
-        || item["archived"] == true
-        || item["locked"] == true
-        || item["busy"] == true
-        || matches!(
-            item["status"].as_str(),
-            Some("running" | "active" | "busy" | "locked")
-        )
+        || native::restricted(item) || native::restricted(&item["_meta"])
     {
         return Err(CONFLICT);
     }
@@ -257,8 +250,7 @@ pub fn resolve_agy(session: &str) -> Result<String, String> {
 pub(super) fn validate(result: &Value, session: &str, cwd: &str) -> ResultA<()> {
     if result.get("sessionId").is_some_and(|v| v != session)
         || result.get("cwd").is_some_and(|v| v != cwd)
-        || result["locked"] == true
-        || result["busy"] == true
+        || native::restricted(result) || native::restricted(&result["_meta"])
     {
         return Err(CONFLICT);
     }

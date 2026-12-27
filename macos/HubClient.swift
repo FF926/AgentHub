@@ -22,6 +22,8 @@ struct HistoryMessage: Decodable, Equatable {
     let text: String
     let at: Double
     var md: Markdown?
+    var workSummary: String? = nil
+    var workSeconds: UInt64? = nil
 
     var mine: Bool { role == "user" }
     var displayTime: String? { AgentInfo.time(at) }
@@ -74,6 +76,9 @@ struct Session: Decodable, Identifiable {
     var reportedCost: String? { AgentInfo.usd(costUsd) }
     var turnDuration: String? {
         guard status == "done", let value = turnDurationSec, value > 0 else { return nil }
+        return Self.formatDuration(value)
+    }
+    static func formatDuration(_ value: UInt64) -> String {
         return value < 60 ? "\(value) 秒" : "\(value / 60) 分 \(value % 60) 秒"
     }
     let quota, updated: Double
@@ -223,9 +228,13 @@ struct Session: Decodable, Identifiable {
     // A conversation can outlive its current turn. This only moves the
     // transcript and the unsent draft, never a send intent or a decision.
     func continuesTranscript(_ prior: Session) -> Bool {
-        guard !pending, !prior.pending, !id.isEmpty, id == prior.id,
+        guard !pending, !prior.pending, !id.isEmpty, !prior.id.isEmpty,
               sameConversation(as: prior) else { return false }
-        if follows(prior) { return true }
+        if id != prior.id {
+            guard agent == "Codex", nativePending != true, prior.nativePending != true,
+                  let sid = sessionId, !sid.isEmpty, sid == prior.sessionId,
+                  sourceId == "codex:" + sid, !cwd.isEmpty, cwd == prior.cwd else { return false }
+        } else if follows(prior) { return true }
         guard nativePending != true, prior.nativePending != true,
               cwd == prior.cwd, sourceId == prior.sourceId else { return false }
         return ["running", "done", "stale", "error"].contains(status)

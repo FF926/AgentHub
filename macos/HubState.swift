@@ -832,14 +832,8 @@ enum HUDAdjustment: String {
                 // The non-activating panel stays in the background until clicked.
                 open(.interaction(row.key))
             } else if !expanded || !sameDetail {
-                open(.detail(row.key), automatic: true)
-                // Prepare the read-only route while the user reads the reply.
-                // Only the composer can create an intent to send a draft.
-                if !event.waiting {
-                    scheduleResultClose(row.key)
-                    if let current = focusedConversation, current.key == row.key, current.canVerify,
-                       current.verifyError?.isEmpty != false { verify(row.key) }
-                }
+                open(.detail(row.key))
+                if !event.waiting { scheduleResultClose(row.key) }
             } else { layout() }
             return
         }
@@ -912,9 +906,15 @@ enum HUDAdjustment: String {
         if case .detail(let key) = page { tracked.insert(key.id) }
         for key in drafts.keys { tracked.insert(key.id) }
         guard !tracked.isEmpty else { return }
-        for row in next.sessions where tracked.contains(row.id) && !row.pending {
-            guard let old = previous.sessions.first(where: { $0.id == row.id }),
-                  row.continuesTranscript(old) else { continue }
+        for old in previous.sessions where tracked.contains(old.id) && !old.pending {
+            let matches = next.sessions.filter { $0.continuesTranscript(old) }
+            guard matches.count == 1, let row = matches.first else { continue }
+            if row.id != old.id {
+                // A shared client can exchange owners. Do not transfer a send
+                // intent, receipt, or an answer to a different request.
+                guard !next.sessions.contains(where: { $0.id == old.id }),
+                      previous.sessions.filter({ row.continuesTranscript($0) }).count == 1 else { continue }
+            }
             if row.key != old.key, let text = drafts[old.key], drafts[row.key] == nil {
                 drafts[row.key] = text
                 drafts.removeValue(forKey: old.key)
@@ -931,7 +931,17 @@ enum HUDAdjustment: String {
                     }
                 }
             }
-            if page == .detail(old.key) && old.key != row.key { page = .detail(row.key) }
+            if page == .detail(old.key) && old.key != row.key {
+                page = .detail(row.key)
+                if row.id != old.id, historyID == old.id {
+                    // History requests synchronously refresh the snapshot.
+                    // Wait for receive() to finish installing this revision.
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.page == .detail(row.key) else { return }
+                        self.syncHistory()
+                    }
+                }
+            }
         }
         waitingReceipt = waitingReceipt.filter { _, sent in
             next.find(sent.key) != nil
@@ -966,16 +976,6 @@ enum HUDAdjustment: String {
         let limit = max(32, row.historyLimit ?? 32, row.history?.count ?? 0)
         guard limit < 256 else { return }
         _ = perform("history", ["id": key.id, "limit": min(256, limit + 32)])
-    }
-
-    func checkAgy(_ key: RequestKey) {
-        guard let row = snapshot.find(key), row.canCheckAgy, !snapshot.demo else { return }
-        _ = perform("checkAgy", ["id": key.id, "request": key.request])
-    }
-
-    func verify(_ key: RequestKey) {
-        guard let row = snapshot.find(key), row.canVerify, !snapshot.demo else { return }
-        _ = perform("verifyThread", ["id": key.id, "request": key.request])
     }
 
     // A focus request never types into another app or claims delivery. Only
@@ -1052,7 +1052,7 @@ enum HUDAdjustment: String {
     var preferencesVisible: () -> Bool = { false }
     var hidePreferences: () -> Void = {}
     var closingHUD = false
-    func open(_ target: Page, automatic: Bool = false) {
+    func open(_ target: Page) {
         followingReply = false
         if page != target { pendingSend = nil }
         if target == .settings, let showPreferences {
@@ -1094,10 +1094,8 @@ enum HUDAdjustment: String {
         syncHistory()
         layout()
         if leavingSettings { activateEditor() }
-        if !automatic, case .detail(let key) = target, let row = snapshot.find(key), row.canVerify,
-           row.verifyError?.isEmpty != false {
-            verify(key)
-        }
+        // Viewing a transcript, even from a completion popup, only reads history.
+        // The composer starts the connection check on an explicit send.
     }
 
     func collapse() {
@@ -1188,7 +1186,7 @@ enum HUDAdjustment: String {
             activateEditor()
         } else {
             // Navigation alone must not launch a verification or reply.
-            open(.detail(row.key), automatic: true)
+            open(.detail(row.key))
             activateEditor()
         }
     }

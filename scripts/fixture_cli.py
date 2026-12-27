@@ -23,6 +23,31 @@ def isolated_env(root):
     return env
 
 
+def assert_peer_exited(root):
+    """The temporary peer must release the session before a follow-up or hub exit."""
+    pid = int((root / "peer-pid").read_text())
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x00100000, False, pid))
+        if not handle:
+            if ctypes.get_last_error() == 87:  # no such process
+                return
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if kernel.WaitForSingleObject(handle, 2000) == 0:
+                return
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)  # existence check only
+        except ProcessLookupError:
+            return
+    raise AssertionError(f"Idle external ACP peer {pid} still holds the session")
+
+
 def hub_path(path):
     path = Path(path)
     return (path.with_suffix(".exe") if os.name == "nt" else path).resolve(strict=True)

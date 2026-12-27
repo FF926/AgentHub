@@ -37,13 +37,10 @@ pub fn start(cwd: String, text: String) -> Result<(), String> {
     launch(cwd, None, text, None)
 }
 
-pub fn resume(cwd: String, thread_id: String, text: String) -> Result<(), String> {
-    resume_checked(cwd, thread_id, text, None)
-}
-
 /// Preserve the last verified turn across a UI delay or a local queue.
 /// An unrelated new turn invalidates the pending continuation.
-pub fn resume_checked(
+pub fn resume(
+    card: &str,
     cwd: String,
     thread_id: String,
     text: String,
@@ -56,12 +53,12 @@ pub fn resume_checked(
     {
         return Err(BAD_REPLY.into());
     }
-    launch(cwd, Some(thread_id), text, expected_turn)
+    launch(cwd, Some((card, thread_id)), text, expected_turn)
 }
 
 fn launch(
     cwd: String,
-    target: Option<String>,
+    origin: Option<(&str, String)>,
     text: String,
     expected_turn: Option<String>,
 ) -> Result<(), String> {
@@ -74,22 +71,27 @@ fn launch(
     {
         return Err("请选择有效的项目目录并填写消息。".into());
     }
-    let lease = target.as_deref().map(resume::Lease::claim).transpose()?;
-    let project = dir.file_name().and_then(|n| n.to_str()).unwrap_or(&cwd);
-    let initial = target.as_ref().map_or(
-        Value::Null,
-        |sid| json!({"sourceId":format!("codex:{sid}"),"summary":"正在核对原会话…"}),
-    );
-    let (Connection { id, rx }, _) = bridge::connect("Codex", &cwd, project, initial);
+    let (Connection { id, rx }, target, lease, shadow) = if let Some((card, sid)) = origin {
+        let lease = resume::Lease::claim(&sid)?;
+        let (connection, shadow) = bridge::borrow_codex(card, &cwd, &sid)?;
+        (connection, Some(sid), Some(lease), Some(shadow))
+    } else {
+        let project = dir.file_name().and_then(|n| n.to_str()).unwrap_or(&cwd);
+        let (connection, _) = bridge::connect("Codex", &cwd, project, Value::Null);
+        (connection, None, None, None)
+    };
     if id.is_empty()
         || matches!(
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         )
     {
-        return Err("无法建立新的 Codex 会话。".into());
+        let error = "无法建立新的 Codex 会话。";
+        finish(&id, shadow.as_deref(), Err(error));
+        return Err(error.into());
     }
     let key = id.clone();
+    let observer = shadow.clone();
     thread::Builder::new()
         .name("codex-session".into())
         .spawn(move || {
@@ -98,23 +100,31 @@ fn launch(
                 driver.previous = expected_turn;
                 driver.run(target, lease, text)
             });
-            match result {
-                Err(INTERRUPTED) => {
-                    bridge::update(
-                        &key,
-                        json!({"status":"cancelled","summary":INTERRUPTED,"readonly":true}),
-                    );
-                    bridge::closed(&key);
-                }
-                Err(e) => bridge::report(&key, e),
-                Ok(()) => bridge::closed(&key),
-            }
+            finish(&key, observer.as_deref(), result);
         })
         .map_err(|_| {
-            bridge::report(&id, "无法启动 Codex 工作线程。");
-            "无法启动 Codex 工作线程。".to_owned()
+            let error = "无法启动 Codex 工作线程。";
+            finish(&id, shadow.as_deref(), Err(error));
+            error.to_owned()
         })?;
     Ok(())
+}
+
+fn finish(id: &str, shadow: Option<&str>, result: Result<Option<Value>, Failure>) {
+    let patch = match result {
+        Ok(Some(done)) => done,
+        Ok(None) => Value::Null,
+        Err(INTERRUPTED) => json!({"status":"cancelled","summary":INTERRUPTED,"readonly":true}),
+        Err(e) => json!({"status":"error","summary":e,"detail":e,"readonly":true}),
+    };
+    if let Some(shadow) = shadow {
+        bridge::release_codex(id, shadow, patch);
+    } else {
+        if !patch.is_null() {
+            bridge::update(id, patch);
+        }
+        bridge::closed(id);
+    }
 }
 
 fn identifier(v: &Value) -> Result<String, Failure> {
@@ -195,12 +205,19 @@ fn sandbox(r: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+enum Session {
+    Managed,
+    Borrowed,
+    Finished(Value),
+}
+
 struct Driver<'a> {
     id: &'a str,
     cwd: &'a str,
     io: Transport,
     thread_id: String,
     lease: Option<resume::Lease>,
+    session: Session,
     target: Option<String>,
     previous: Option<String>,
     writer_waits: usize,
@@ -226,6 +243,7 @@ impl<'a> Driver<'a> {
             io,
             thread_id: String::new(),
             lease: None,
+            session: Session::Managed,
             target: None,
             previous: None,
             writer_waits: 0,
@@ -258,7 +276,10 @@ impl<'a> Driver<'a> {
         target: Option<String>,
         lease: Option<resume::Lease>,
         text: String,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Value>, Failure> {
+        if target.is_some() {
+            self.session = Session::Borrowed;
+        }
         self.target = target;
         self.lease = lease;
         self.pending_text = text;
@@ -270,20 +291,29 @@ impl<'a> Driver<'a> {
                 "item/fileChange/outputDelta","item/reasoning/textDelta","item/reasoning/summaryTextDelta"]}
         }))?;
         loop {
+            if let Session::Finished(patch) = self.session {
+                return Ok(Some(patch));
+            }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                if matches!(self.session, Session::Borrowed) {
+                    if let Some(done) = self.completed.take() {
+                        self.complete(&done, true)?;
+                        continue;
+                    }
+                }
                 if self.writer_waits != 0 && self.target.is_some() && self.waiting.is_none() {
                     self.latest(Rpc::Latest)?;
                     continue;
                 }
-                return self.timeout();
+                return self.timeout().map(|()| None);
             }
             let event = match self.io.recv(remaining) {
                 Err(_) if Instant::now() >= self.deadline => continue,
                 other => other?,
             };
             match event {
-                Event::End => return Ok(()),
+                Event::End => return Ok(None),
                 Event::Failed(e) => return Err(e),
                 Event::Action(a) => self.action(a)?,
                 Event::Rpc(msg) if msg.get("method").is_some() => self.notify(&msg)?,
@@ -469,7 +499,8 @@ impl<'a> Driver<'a> {
         self.deadline = Instant::now() + INACTIVE;
         let token = bridge::update(
             self.id,
-            json!({"status":"running","canReply":true,"summary":label,"petActivity":"thinking"}),
+            json!({"status":"running","canReply":true,"summary":label,"petActivity":"thinking",
+                   "turnId":self.turn_id}),
         );
         if token.is_empty() {
             return Err(BAD_REPLY);
@@ -584,7 +615,12 @@ impl<'a> Driver<'a> {
         if m == "turn/completed" {
             if p["turn"]["id"] == *self.turn_id.as_ref().unwrap() {
                 if matches!(self.waiting, Some(Rpc::Steer)) {
-                    self.completed = Some(json!({"status":p["turn"]["status"]}));
+                    self.completed = Some(
+                        json!({"status":p["turn"]["status"], "durationMs":p["turn"]["durationMs"]}),
+                    );
+                    if matches!(self.session, Session::Borrowed) {
+                        self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(1));
+                    }
                 } else {
                     self.complete(&p["turn"], false)?;
                 }
@@ -678,7 +714,7 @@ impl<'a> Driver<'a> {
         Ok(())
     }
     fn complete(&mut self, turn: &Value, unconfirmed: bool) -> Result<(), Failure> {
-        self.previous = self.turn_id.take();
+        let previous = std::mem::replace(&mut self.previous, self.turn_id.take());
         self.steer = None;
         self.prompts.clear();
         self.changes.clear();
@@ -696,6 +732,18 @@ impl<'a> Driver<'a> {
             .lines()
             .find(|s| !s.trim().is_empty())
             .unwrap_or("本轮已完成");
+        // A resumed desktop thread belongs to its original client. Publish
+        // completion only after returning from run drops both Transport and
+        // Lease. The 15-minute reply channel belongs to new managed tasks.
+        if matches!(self.session, Session::Borrowed) {
+            self.session = Session::Finished(json!({
+                "status":"done", "previousTurn":previous, "turnId":self.previous,
+                "turnDurationSec":turn["durationMs"].as_u64().map(|d| d.div_ceil(1000)),
+                "summary":summary.chars().take(140).collect::<String>(),
+                "detail":self.output,"lastAssistant":self.output,"readonly":true
+            }));
+            return Ok(());
+        }
         let token = bridge::update(
             self.id,
             json!({"status":"done","summary":summary.chars().take(140).collect::<String>(),

@@ -307,6 +307,14 @@ pub fn next_chat<'a>(old: &Value, snapshot: &'a Value) -> Option<&'a Value> {
         return None;
     }
     let mut candidates = sessions(snapshot).iter().filter(|row| {
+        if old["agent"] == "Codex" && old["id"] != row["id"] {
+            return !pending(row)
+                && !s(row, "id").is_empty()
+                && s(old, "sourceId").strip_prefix("codex:") == Some(s(old, "sessionId"))
+                && ["agent", "sourceId", "sessionId", "cwd"].iter().all(|k| {
+                    !s(old, k).is_empty() && old[*k] == row[*k]
+                });
+        }
         !pending(row)
             && same_notice_thread(old, row)
             && (old["cwd"] == row["cwd"] || follows_thread(old, row))
@@ -1815,6 +1823,29 @@ fn following_a_reply_never_redirects_a_checked_send() {
                          ("cwd","C:/other"), ("agent","Other"), ("status","approval")] {
         let mut wrong = rows.clone();
         wrong["sessions"][0][key] = json!(value);
+        assert!(next_chat(&old, &wrong).is_none());
+    }
+}
+
+#[test]
+fn codex_transcript_follows_only_a_unique_matching_owner() {
+    let old = json!({"id":"observer","agent":"Codex","sourceId":"codex:a","sessionId":"a",
+        "turnId":"one","cwd":"C:/work","request":"first","status":"done","relay":"verify"});
+    let mut managed = old.clone();
+    managed["id"] = json!("owner");
+    managed["agyOrigin"] = json!("");
+    let rows = json!({"sessions":[managed]});
+    let observer = json!({"sessions":[old]});
+    assert_eq!(next_chat(&old, &rows), Some(&managed));
+    assert_eq!(next_chat(&managed, &observer), Some(&old));
+    assert!(!follows_thread(&old, &managed));
+    let intent = CheckedSend::new(&old, "draft".into(), 7).unwrap();
+    assert!(!intent.matches(&old, &managed, "draft", 7));
+    assert!(next_chat(&old, &json!({"sessions":[old,managed]})).is_none());
+    for (k, v) in [("sessionId",""), ("sessionId","b"), ("id",""), ("agent","Other"),
+                   ("cwd",""), ("cwd","D:/work"), ("sourceId","codex:b"), ("status","approval")] {
+        let mut wrong = rows.clone();
+        wrong["sessions"][0][k] = json!(v);
         assert!(next_chat(&old, &wrong).is_none());
     }
 }

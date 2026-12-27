@@ -24,6 +24,7 @@ FOLLOW = "follow-up-749"
 RESUME = "resume-184"
 STEER = "steer-287"
 NEXT = "next-450"
+FAILED = "fail-636"
 EXTERNAL = "external-627"
 QUEUED = "queued-702"
 CANCELLED = "cancelled-331"
@@ -54,6 +55,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             check(not follow or marker == "probe-M-821", "New turn targeted the wrong thread")
             answers = [i["output"] for i in items if i.get("type") == "function_call_output"]
             check(CANCELLED not in body, "A cancelled message was submitted")
+            if FAILED in body:
+                check(marker == "probe-N-394" and body.count(FAILED) == 1, "Failure was misrouted")
+                self.server.failed.set()
+                self.send_error(400, "Synthetic model rejected this turn")
+                return
             if marker == NATIVE and "CONTEXT CHECKPOINT COMPACTION" in body:
                 stage = "compact"
                 item = dict(type="message", id="msg_" + uuid.uuid4().hex, role="assistant",
@@ -198,7 +204,7 @@ class Peer:
         while time.monotonic() < end:
             msg = self.read()
             if msg.get("id") == key and "method" not in msg:
-                check("result" in msg, "Codex RPC failed: " + method)
+                check("result" in msg, f"Codex RPC failed: {method}: {msg.get('error')}")
                 return msg["result"]
         raise TimeoutError(method)
 
@@ -326,6 +332,18 @@ enabled = false
         hub.hub("watch", enabled=True)
         origin = second["sourceId"]
 
+        def reopen():
+            # A fresh official app-server must be able to acquire the writer
+            # immediately, while AgentHub is still running and watching.
+            tid = origin.split(":", 1)[1]
+            with Peer([codex, "app-server"], env, workspace) as other:
+                other.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_reopen", version="0.1.0"),
+                                                  capabilities=dict(experimentalApi=True)))
+                other.write({"method": "initialized"})
+                resumed = other.rpc(2, "thread/resume", dict(threadId=tid, excludeTurns=True))
+                check(resumed["thread"]["id"] == tid, "Reopened wrong Codex thread")
+                other.rpc(3, "thread/unsubscribe", dict(threadId=tid))
+
         def find(predicate):
             until = time.monotonic() + 30
             rows = []
@@ -340,16 +358,24 @@ enabled = false
                     if predicate(row):
                         return row
                 time.sleep(0.05)
-            raise TimeoutError("Resume state missing: " + str([(r["status"],r["summary"]) for r in rows]))
+            raise TimeoutError("Resume state missing: " + str([
+                (r["status"], r["summary"], r.get("lastAssistant"), r.get("relay"), r.get("verifyError"))
+                for r in rows if r.get("sourceId") == origin]))
 
         row = find(lambda r: r["status"] == "done" and r["request"])
         check(hub.timeline(row) == [("user", "probe-N-394"), ("assistant", "answered probe-N-394")],
               "Restarted Codex transcript includes tool data or another thread")
+        hub.hub("history", id=row["id"], limit=32)
+        hub.hub("verifyThread", id=row["id"], request=row["request"])
+        row = find(lambda r: r.get("verified") and r.get("relay") == "resume")
+        reopen()
+        print("PASS: opening history and verifying a finished thread leave its writer available.")
         request = dict(id=row["id"], request=row["request"], text=RESUME)
         hub.hub("send", **request)
         hub.hub("send", ok=False, **request)
         check(fixture.started.wait(15), "Resumed turn did not reach model")
         active = find(lambda r: r["status"] == "running" and r["canReply"] and r["request"])
+        check(active["id"] == row["id"], "Resuming a thread replaced the selected card")
         action = dict(id=active["id"], request=active["request"], text=STEER)
         hub.hub("send", **action)
         hub.hub("send", ok=False, **action)
@@ -357,10 +383,20 @@ enabled = false
             find(lambda r: r["id"] == active["id"] and "已接收本轮补充" in r["summary"])
         finally:
             fixture.release.set()
-        done = find(lambda r: r["id"] == active["id"] and r["status"] == "done" and r["canReply"])
-        check(done["summary"] == "steered probe-N-394", "Steering did not reach the provider")
+        done = find(lambda r: r["id"] == active["id"] and r["status"] == "done" and r["canReply"]
+                    and r.get("relay") == "resume")
+        check(done.get("lastAssistant") == "steered probe-N-394", "Steering did not reach the provider")
+        check(done.get("turnId") != row["turnId"] and done["request"] != action["request"]
+              and "history" in done, "Lost timeline, reused sender or restored stale turn")
+        hub.hub("send", ok=False, **action)
+        reopen()
+        done = find(lambda r: r["id"] == active["id"] and r["status"] == "done" and r.get("relay") == "resume")
         hub.hub("send", id=done["id"], request=done["request"], text=NEXT)
-        find(lambda r: r["id"] == active["id"] and r["summary"] == "next probe-N-394" and r["status"] == "done")
+        latest = find(lambda r: r["id"] == active["id"] and r.get("lastAssistant") == "next probe-N-394"
+                      and r["status"] == "done" and r.get("relay") == "resume")
+        reopen()
+        hub.hub("historyClose", id=latest["id"])
+        print("PASS: two resumed turns returned the writer immediately, keeping card id and history focus.")
         with Peer([codex, "app-server"], env, workspace) as reader:
             reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_check", version="0.1.0")))
             reader.write({"method": "initialized"})
@@ -401,8 +437,9 @@ enabled = false
                 fixture.external_release.set()
             # Recent Codex versions hold the writer lease until the original
             # client closes. No writer may be displaced, even on a finished turn.
-            find(lambda r: "原客户端占用会话" in r["summary"] or r["summary"] == "queued " + EXTERNAL)
-        find(lambda r: r["summary"] == "queued " + EXTERNAL and r["status"] == "done")
+            find(lambda r: "原客户端占用会话" in r["summary"] or r.get("lastAssistant") == "queued " + EXTERNAL)
+        find(lambda r: r.get("lastAssistant") == "queued " + EXTERNAL and r["status"] == "done")
+        reopen()
         with Peer([codex, "app-server"], env, workspace) as reader:
             reader.rpc(1, "initialize", dict(clientInfo=dict(name="agenthub_check", version="0.2.0")))
             reader.write({"method": "initialized"})
@@ -477,6 +514,13 @@ enabled = false
             check(not any(a["id"] == compact["id"] for a in hub.hub("snapshot").get("alerts", [])),
                   "Compaction generated a completion notice")
             check(fixture.failures.empty(), "Unexpected native fixture error")
+        origin = second["sourceId"]
+        idle = find(lambda r: r["status"] == "done" and r.get("relay") == "resume")
+        hub.hub("send", id=idle["id"], request=idle["request"], text=FAILED)
+        check(fixture.failed.wait(15), "Failed turn did not reach the synthetic model")
+        find(lambda r: r["id"] == idle["id"] and (r.get("verifyError") or r.get("relay") in ("queue", "verify", "resume")))
+        reopen()
+        print("PASS: original client could immediately reopen a rejected turn.")
         hub.hub("shutdown")
     print("PASS: external running CLI, queue, cancel and exact-once continuation after completion.")
     print("PASS: CLI thread/compact/start recorded a checkpoint without a new chat message or completion alert.")
@@ -505,6 +549,7 @@ def main():
         server.native_started = threading.Event()
         server.native_release = threading.Event()
         server.started = threading.Event()
+        server.failed = threading.Event()
         server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:

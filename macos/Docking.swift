@@ -73,6 +73,19 @@ struct TopBand: Equatable {
     static func shoulder(_ height: CGFloat) -> CGFloat {
         min(8, max(5, height * 0.1875))
     }
+    /// Camera alignment is absolute on the screen. A popup clamped to a
+    /// display edge can have two different usable widths above its content.
+    func expandedWings(in popup: CGRect) -> (left: CGRect, right: CGRect)? {
+        guard gap > 4 else { return nil }
+        let center = lens - popup.minX
+        let margin = Self.shoulder(height) + 20
+        let end = floor(center - gap / 2) - 6
+        let start = ceil(center + gap / 2) + 6
+        return (
+            CGRect(x: margin, y: 0, width: max(0, end - margin), height: height),
+            CGRect(x: start, y: 0, width: max(0, popup.width - start - margin), height: height)
+        )
+    }
     static func contour(height: CGFloat, expansion: CGFloat = 0, bow: CGFloat = 0) -> FluidShellShape {
         let lower = min(12, height * 0.30)
         return FluidShellShape(form: .notch, earR: shoulder(height),
@@ -309,6 +322,101 @@ struct NotchStrip: View {
     }
 }
 
+/// Only the settled, joined shell paints these non-interactive readouts.
+/// Keep the hardware gap empty even for long names and localized quota labels.
+@MainActor
+struct ExpandedBand: View {
+    @ObservedObject var hub: HubState
+    let band: TopBand
+    let popup: CGRect
+
+    private struct Metric {
+        let symbol: String
+        let text: String
+        let color: Color
+        init(_ symbol: String, _ text: String, _ color: Color) {
+            self.symbol = symbol
+            self.text = text
+            self.color = color
+        }
+    }
+
+    private func metrics() -> (left: [Metric], right: [Metric]) {
+        switch hub.page {
+        case .detail(let key), .interaction(let key):
+            if let row = hub.snapshot.find(key) {
+                let project = row.project.prefix(160).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                let left = Metric("folder.fill", project.isEmpty ? row.agent : project, .sky)
+                var right = [Metric]()
+                if let agent = hub.snapshot.agents.first(where: { $0.agent == row.agent }),
+                   let value = agent.leading {
+                    let period = agent.primary == value ? agent.shortCaption : agent.longCaption
+                    right.append(Metric("gauge.medium", "\(period) 余 \(value.text)", readingTint(value)))
+                }
+                if let duration = row.turnDuration {
+                    right.append(Metric("timer", duration, .dim))
+                } else if let part = row.questionIndex, let count = row.questionCount,
+                          count > 1, (1...count).contains(part) {
+                    right.append(Metric("questionmark.bubble.fill", "\(part)/\(count)", row.tint))
+                } else if row.total > 0, row.step > 0, row.step <= row.total {
+                    right.append(Metric("list.number", "\(row.step)/\(row.total)", .sky))
+                } else if let price = row.reportedCost {
+                    right.append(Metric("dollarsign.circle", price, .dim))
+                }
+                if right.isEmpty { right.append(Metric("cpu", row.agent, row.agentTint)) }
+                return ([left], right)
+            }
+        default: break
+        }
+        let rows = hub.page == .list ? hub.scopedRows : hub.snapshot.sorted
+        let active = rows.filter { $0.status == "running" }.count
+        let pending = rows.filter(\.pending).count
+        let unread = rows.filter { hub.unread.contains($0.key) }.count
+        return (
+            [Metric("bubble.left.and.bubble.right.fill", "会话 \(rows.count)", .dim),
+             Metric("waveform", "活跃 \(active)", active > 0 ? .actionBlue : .muted)],
+            [Metric("tray.full.fill", "待处理 \(pending)", pending > 0 ? .honey : .muted),
+             Metric("envelope.fill", "未读 \(unread)", unread > 0 ? AgentVisualState.unread.palette.color : .muted)]
+        )
+    }
+
+    private func label(_ metric: Metric) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: metric.symbol).foregroundColor(metric.color).accessibilityHidden(true)
+            Text(verbatim: metric.text).lineLimit(1).truncationMode(.middle)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func wing(_ values: [Metric], in area: CGRect, alignment: Alignment) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 17) {
+                ForEach(values.indices, id: \.self) { i in label(values[i]) }
+            }.fixedSize()
+            if let first = values.first { label(first) }
+        }
+        .frame(width: area.width, height: area.height, alignment: alignment)
+        .clipped()
+        .offset(x: area.minX)
+    }
+
+    var body: some View {
+        if let wings = band.expandedWings(in: popup) {
+            let values = metrics()
+            ZStack(alignment: .topLeading) {
+                if wings.left.width >= 48 { wing(values.left, in: wings.left, alignment: .leading) }
+                if wings.right.width >= 48 { wing(values.right, in: wings.right, alignment: .trailing) }
+            }
+            .frame(width: popup.width, height: band.height, alignment: .topLeading)
+            .font(.system(size: 12, weight: .medium)).monospacedDigit()
+            .foregroundColor(Color(rgb: 0xD9DCE3))
+            .environment(\.colorScheme, .dark)
+            .allowsHitTesting(false)
+            .transition(.identity)
+        }
+    }
+}
+
 @MainActor
 enum DockChecks {
     private static func checkPixels(_ band: TopBand, in screen: CGRect, lens: CGFloat?) throws {
@@ -367,6 +475,16 @@ enum DockChecks {
 
     static func run(_ hub: HubState, panel: FloatingPanel) throws {
         let fail = HubClient.Failure(message: "顶部灵动岛或侧边吸附位置不正确。")
+        // Non-centered camera on an external screen with a negative desktop
+        // origin, and a panel wide enough to be clamped to that screen.
+        let edgeScreen = CGRect(x: -1000, y: 40, width: 1000, height: 800)
+        let asymmetric = TopBand(frame: edgeScreen, safeTop: 37, leftWidth: 245, rightWidth: 555, meters: [30])
+        let wide = asymmetric.layout(in: edgeScreen, card: CGSize(width: 880, height: 510), scale: 2)
+        let plain = TopBand(frame: edgeScreen, safeTop: 0, leftWidth: nil, rightWidth: nil, meters: [])
+        guard let popup = wide.card, let wings = asymmetric.expandedWings(in: popup),
+              wings.left.width < wings.right.width, plain.expandedWings(in: popup) == nil,
+              popup.minX + wings.left.maxX < asymmetric.lens - asymmetric.gap / 2,
+              popup.minX + wings.right.minX > asymmetric.lens + asymmetric.gap / 2 else { throw fail }
         for screen in [CGRect(x: 0,y: 0,width: 1512,height: 982),
                        CGRect(x: -1728,y: 90,width: 1728,height: 1117),
                        CGRect(x: -683,y: -143,width: 1365,height: 901)] {
