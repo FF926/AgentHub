@@ -30,6 +30,8 @@ pub(super) struct Record {
     questions: VecDeque<PendingInput>,
     turn_started_ms: Option<(String, u64)>,
     turn_duration_sec: Option<u64>,
+    final_answer_ms: Option<u64>,
+    live_activity: Option<String>,
     transcript_revision: u64,
     preview: Preview,
     // A standalone /compact has its own task_started + task_complete, just
@@ -45,6 +47,7 @@ pub(super) struct Record {
     pet_activity: &'static str,
     plan: (usize, usize),
     updated: u64,
+    pub(super) activity_ms: u64,
     tokens: u64,
     limits: Value,
     cost: Option<f64>,
@@ -269,6 +272,10 @@ impl Record {
             }
             if matches!(status, "stale" | "error") {
                 self.turn_started_ms = None;
+                self.final_answer_ms = None;
+            }
+            if status != "running" {
+                self.live_activity = None;
             }
             // Only these fixed provider labels reach this point, before the
             // timeline replaces the preview with any user or assistant text.
@@ -285,9 +292,29 @@ impl Record {
                 "本轮任务已暂停" => "paused",
                 _ => "",
             };
+            if source == Source::Codex && status == "running" && summary != "正在检索资料" {
+                // In desktop rollouts a typed web result and the generic
+                // tool acknowledgement often arrive in the same flush.
+                if summary != "已收到工具结果"
+                    || !self.live_activity.as_deref().is_some_and(|v| v.starts_with("已搜索网页"))
+                {
+                    self.live_activity = Some(match summary {
+                        "已请求运行命令" => "正在运行命令",
+                        "已请求修改文件" => "正在编辑文件",
+                        "正在更新计划" => "正在更新计划",
+                        "已收到助手消息" => "正在思考",
+                        _ => crate::codex::activity::phase(self.pet_activity),
+                    }.into());
+                }
+            }
             self.status = status;
             self.summary = summary;
             self.updated = at;
+            // Keep public timestamps in seconds. A late filesystem touch
+            // must not outrank newer activity in the same second.
+            self.activity_ms = turn_time_ms(&Value::Null, &v["timestamp"])
+                .filter(|t| *t / 1000 == at)
+                .unwrap_or_else(|| at.saturating_mul(1000));
         }
     }
 
@@ -352,6 +379,8 @@ impl Record {
                         self.questions.clear();
                     }
                     self.turn_duration_sec = None;
+                    self.final_answer_ms = None;
+                    self.live_activity = None;
                     if self
                         .turn_started_ms
                         .as_ref()
@@ -426,6 +455,9 @@ impl Record {
         let timestamp = &v["timestamp"];
         let kind = p["type"].as_str()?;
         if ty == "event_msg" {
+            if let Some(start) = super::transcript::final_answer_ms(p) {
+                self.final_answer_ms = Some(start);
+            }
             match kind {
                 // Desktop can persist this typed item after the tool call has
                 // fallen outside the tail scan. Its text goes through preview's
@@ -454,6 +486,7 @@ impl Record {
         }
         match (ty, kind) {
             ("event_msg", "task_started" | "turn_started") => {
+                self.final_answer_ms = None;
                 self.turn_started_ms = p["turn_id"]
                     .as_str()
                     .filter(|id| identifier(id))
@@ -469,15 +502,16 @@ impl Record {
                 // Codex can include both Unix times in the terminal event,
                 // even when a bounded log tail omitted the start.
                 let start = self.turn_started_ms.take();
-                self.turn_duration_sec = reported_duration(&p["duration_ms"]).or_else(|| {
-                    let end = turn_time_ms(&p["completed_at"], timestamp)?;
-                    let begin = turn_time_ms(&p["started_at"], &Value::Null).or_else(|| {
-                        let (id, at) = start?;
-                        id.eq_ignore_ascii_case(p["turn_id"].as_str()?)
-                            .then_some(at)
-                    })?;
-                    duration_seconds(end.checked_sub(begin)?)
+                let begin = turn_time_ms(&p["started_at"], &Value::Null).or_else(|| {
+                    let (id, at) = start?;
+                    id.eq_ignore_ascii_case(p["turn_id"].as_str()?).then_some(at)
                 });
+                self.turn_duration_sec = super::transcript::codex_work_seconds(
+                    begin,
+                    self.final_answer_ms.take(),
+                    turn_time_ms(&p["completed_at"], timestamp),
+                    p["duration_ms"].as_u64(),
+                );
                 if let Some(previous) = self.previous_answer.take() {
                     if self.maintenance {
                         self.preview.assistant = previous;
@@ -546,7 +580,11 @@ impl Record {
                     }
                     Some("exec_command" | "shell" | "shell_command") => "已请求运行命令",
                     Some("apply_patch" | "write_file" | "edit_file") => "已请求修改文件",
-                    Some("read_file" | "list_dir" | "grep_files" | "view_image" | "web_search") => {
+                    Some("web_search" | "web.run") => {
+                        self.live_activity = Some("正在搜索网页".into());
+                        "正在检索资料"
+                    }
+                    Some("read_file" | "list_dir" | "grep_files" | "view_image") => {
                         "正在查阅项目文件"
                     }
                     Some("request_user_input" | "request_user_input_async") => {
@@ -577,7 +615,21 @@ impl Record {
                 }
                 Some(("running", "已收到工具结果"))
             }
-            ("response_item", "web_search_call") => Some(("running", "正在检索资料")),
+            ("event_msg", "item_started" | "item_completed")
+                if self.status == "running" && !self.maintenance
+                    && crate::codex::activity::search_item(&p["item"]) =>
+            {
+                self.live_activity = Some(crate::codex::activity::web(&p["item"], kind == "item_completed"));
+                Some(("running", "正在检索资料"))
+            }
+            ("event_msg", "web_search_begin" | "web_search_end")
+            | ("response_item", "web_search_call")
+                if !matches!(self.status, "done" | "error" | "stale") =>
+            {
+                let done = kind == "web_search_end" || p["status"] == "completed";
+                self.live_activity = Some(crate::codex::activity::web(p, done));
+                Some(("running", "正在检索资料"))
+            }
             ("event_msg", "agent_message") => Some(("running", "已收到助手消息")),
             _ => None,
         }
@@ -760,6 +812,11 @@ impl Record {
         row["lastAssistant"] = json!(self.preview.assistant);
         if source == Source::Codex {
             row["maintenance"] = json!(self.maintenance);
+            if status == "running" && !self.maintenance {
+                if let Some(label) = &self.live_activity {
+                    row["liveActivity"] = json!(label);
+                }
+            }
             if status == "running" && !self.questions.is_empty() {
                 let active = self
                     .questions

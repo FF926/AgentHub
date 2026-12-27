@@ -29,10 +29,35 @@ enum ScreenChecks {
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw fail }
         host.cacheDisplay(in: host.bounds, to: rep)
-        guard let bytes = rep.representation(using: .png, properties: [:]), bytes.count > 1024 else { throw fail }
+        let runningStrip = camera != nil && name.contains("-camera-")
+        guard let bytes = rep.representation(using: .png, properties: [:]),
+              bytes.count > (runningStrip ? 256 : 1024) else { throw fail }
         let path = URL(fileURLWithPath: preview).deletingLastPathComponent()
             .appendingPathComponent("agenthub-mac-" + name + ".png")
         try bytes.write(to: path, options: .atomic)
+        if runningStrip, let camera {
+            // Capture only the isolated demo strip. Count real glyph/ring
+            // pixels and reject a cropped circle or ink in the camera gap.
+            let scale = CGFloat(rep.pixelsWide) / size.width
+            var left = 0, right = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          c.alphaComponent > 0.5, max(c.redComponent, c.greenComponent, c.blueComponent) > 0.36
+                    else { continue }
+                    guard y > 0, y < rep.pixelsHigh - 1 else {
+                        throw HubClient.Failure(message: "运行环触及刘海上下边界 " + name)
+                    }
+                    let position = (CGFloat(x) + 0.5) / scale
+                    if position < camera.minX { left += 1 }
+                    else if position >= camera.maxX { right += 1 }
+                    else { throw HubClient.Failure(message: "运行环进入摄像头留白 " + name) }
+                }
+            }
+            let single = name == "25-camera-active"
+            guard left > 10, single ? right == 0 : right > 10 else { throw fail }
+            print("AgentHub macOS running dial clearance", name, left, right)
+        }
         if name == "02-detail" || name.contains("-chat-") {
             // Same short reply, avatar modes and empty hints. Text should
             // start at the leading inset, above the 30 pt action row. A
@@ -133,15 +158,25 @@ enum ScreenChecks {
         demo.rimController.stop()
         try capture(Bar(hub: demo, vertical: false), size: CGSize(width: band.width, height: band.height),
                     in: panel, name: "24-camera-strip")
-        if let running = demo.snapshot.sessions.first(where: { $0.status == "running" }) {
-            let task = HubState(muted: true)
-            task.receive(Snapshot(sessions: [running], notice: "", revision: 1, demo: true, watching: false),
-                         alert: false)
-            let compact = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+        let active = try IslandChecks.session("Codex", "running")
+        let sending = try IslandChecks.session("Codex", "done", fields: ["id": "sending", "liveActivity": "等待开始"])
+        let done = try IslandChecks.session("ZCode", "done", fields: ["id": "done"])
+        let samples: [(String, CGFloat, [Session])] = [
+            ("25-camera-active", 32, [active, done]),
+            ("30-camera-compact", 24, [active, sending, done]),
+            ("31-camera-dual", 37, [active, sending, done])
+        ]
+        for (name, height, rows) in samples {
+            let task = HubState(muted: false)
+            task.receive(Snapshot(sessions: rows, notice: "", revision: 1, demo: true, watching: false), alert: false)
+            task.rimMotionAllowed = true
+            task.rimController.stop()
+            let compact = TopBand(frame: screen, safeTop: height, leftWidth: 656, rightWidth: 656,
                                   meters: task.strip.notchWidths)
             task.topBand = compact
+            let camera = CGRect(x: compact.leftWing, y: 0, width: compact.gap, height: compact.height)
             try capture(Bar(hub: task, vertical: false), size: CGSize(width: compact.width, height: compact.height),
-                        in: panel, name: "25-camera-active")
+                        in: panel, name: name, camera: camera)
         }
         let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
                                        ("17-notch-approval", .interaction(approval.key))]

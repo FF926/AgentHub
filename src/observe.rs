@@ -32,7 +32,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-pub(crate) use transcript::{history, refresh_thread};
+pub(crate) use transcript::{codex_work_seconds, focus_thread, history, refresh_thread};
 
 // Apply the same inactivity limit to all local logs. Live adapters report their own state.
 pub(crate) const RUNNING_TTL: u64 = 24 * 3600;
@@ -43,7 +43,7 @@ const MAX_LINE: usize = 128 * 1024;
 // Large desktop instructions can push session_meta over the normal line limit.
 // This exception applies to the header alone, never to large tool results.
 const MAX_HEADER: usize = 512 * 1024;
-const DEBOUNCE: Duration = Duration::from_millis(175);
+const DEBOUNCE: Duration = Duration::from_millis(55);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Source {
@@ -414,11 +414,11 @@ impl Reader {
                         path: path.clone(),
                         account: c.record.account,
                         modified: c.modified,
-                        updated: v["updated"].as_u64().unwrap_or_default(),
+                        updated: c.record.activity_ms,
                     });
                 identity::annotate(&id, *src, path, &mut v);
                 let rank = (
-                    v["updated"].as_u64().unwrap_or_default(),
+                    c.record.activity_ms,
                     c.modified,
                     path.as_path(),
                 );
@@ -641,7 +641,7 @@ impl FollowUps {
         requests: HashSet<PathBuf>,
         reader: &Reader,
     ) -> HashSet<PathBuf> {
-        const FAST: Duration = Duration::from_millis(200);
+        const FAST: Duration = Duration::from_millis(100);
         for path in requests {
             if !reader.files.contains_key(&path) {
                 continue;
@@ -702,7 +702,7 @@ fn focused_refresh_is_bounded_coalesced_and_stops_when_no_longer_indexed() {
         .insert(path.clone(), (Source::Codex, Cursor::default()));
     assert_eq!(follow.poll(start, selected.clone(), &reader), selected);
     assert!(follow.poll(start, selected.clone(), &reader).is_empty());
-    assert_eq!(follow.wake(), Some(start + Duration::from_millis(200)));
+    assert_eq!(follow.wake(), Some(start + Duration::from_millis(100)));
     follow.poll(start + Duration::from_secs(4), HashSet::new(), &reader);
     assert_eq!(follow.wake(), Some(start + Duration::from_secs(5)));
     follow.poll(start + Duration::from_secs(30), HashSet::new(), &reader);

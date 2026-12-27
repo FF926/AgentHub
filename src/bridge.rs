@@ -224,6 +224,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         // Don't inherit a tool, cancellation or pause from the previous turn.
         if let Some(map) = row.as_object_mut() {
             map.remove("petActivity");
+            map.remove("liveActivity");
             map.remove("turnDurationSec");
         }
     }
@@ -240,6 +241,7 @@ fn merge(row: &mut Value, delta: &Value, token: String, readonly: bool) {
         ("detail", 4096),
         ("status", 16),
         ("petActivity", 16),
+        ("liveActivity", 140),
         ("sourceId", 256),
         ("sessionId", 128),
         ("nativeRevision", 128),
@@ -452,6 +454,7 @@ impl Hub {
         self.timeline.decorate(&mut result);
         if let Some(rows) = result["sessions"].as_array_mut() {
             for row in rows {
+                original::decorate_activity(row);
                 for k in ["lastAssistant", "summary", "detail"] {
                     if let Some(Value::String(t)) = row.get_mut(k) {
                         timeline::strip_memory(t);
@@ -637,7 +640,7 @@ impl Hub {
                 .map_err(|_| "请求已失效")?;
             merge(
                 r,
-                &json!({"status":"running","summary":"已提交至连接器，等待确认…","detail":""}),
+                &json!({"status":"running","summary":"已提交至连接器，等待确认…","detail":"", "liveActivity":"正在发送消息"}),
                 token,
                 false,
             );
@@ -862,6 +865,10 @@ fn claim(r: &mut Value, id: &str, text: String) -> Continuation {
     r["verifyError"] = json!("");
     r["readonly"] = json!(true);
     r["summary"] = json!("正在核对原始会话…");
+    if r["agent"] == "Codex" {
+        r["liveActivity"] = json!("正在核对原会话");
+        crate::observe::refresh_thread(r["sourceId"].as_str().unwrap_or_default());
+    }
     Continuation {
         native: crate::acp::native::Target::from_row(r),
         id: id.into(),
@@ -960,6 +967,26 @@ impl Hub {
         Ok(continuation)
     }
 }
+// Only an already-verified subscription can provide a transient action.
+// Never use an action to start a turn or change the current reply channel.
+pub(crate) fn codex_search(sid: &str, turn: &str, cwd: &str, label: &str) {
+    mutate(|h| {
+        if h.stopping || h.testing || h.watch.is_none() || !is_uuid(turn) {
+            return;
+        }
+        let source = format!("codex:{sid}");
+        if let Some(entry) = h.items.values_mut().find(|entry| {
+            entry.key.as_deref() == Some(&source) && entry.row["cwd"] == cwd
+                && entry.row["turnId"] == turn && entry.row["sessionId"] == sid
+                && status(&entry.row) == "running" && entry.row["maintenance"] != true
+        }) {
+            entry.row["liveActivity"] = json!(label);
+            entry.row["petActivity"] = json!("reading");
+            h.changed();
+        }
+    })
+}
+
 // Match a live resolution only to the same thread, turn and tool call.
 // The log may trail the server; a replay must not reopen an answered card.
 fn input_key(source: &str, turn: &str, call: u64) -> u64 {

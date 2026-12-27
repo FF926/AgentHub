@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 pub(super) struct Segment {
     pub path: PathBuf,
     pub account: Option<u64>,
+    // Millisecond event rank, independent of the public seconds field.
     pub updated: u64,
     pub modified: Option<SystemTime>,
 }
@@ -19,6 +20,7 @@ struct Catalog {
     owner: Option<thread::Thread>,
     index: Index,
     requested: HashSet<PathBuf>,
+    focused: Option<String>,
 }
 static INDEX: LazyLock<Mutex<Catalog>> = LazyLock::new(Default::default);
 
@@ -43,7 +45,16 @@ impl Scope {
     pub(super) fn requests(&self) -> HashSet<PathBuf> {
         let mut state = INDEX.lock().unwrap_or_else(|e| e.into_inner());
         if state.owner.as_ref().map(thread::Thread::id) == Some(self.0) {
-            std::mem::take(&mut state.requested)
+            let mut requested = std::mem::take(&mut state.requested);
+            // FSEvents can batch notifications. Keep just the newest known
+            // segment of the visible conversation hot while it stays open.
+            if let Some(segment) = state.focused.as_ref()
+                .and_then(|key| state.index.get(key))
+                .and_then(|parts| parts.iter().max_by_key(|s| (s.updated, s.modified, &s.path)))
+            {
+                requested.insert(segment.path.clone());
+            }
+            requested
         } else {
             HashSet::new()
         }
@@ -64,6 +75,14 @@ pub(super) fn publish(next: Index) {
     }
 }
 
+pub(crate) fn focus_thread(key: Option<&str>) {
+    let mut catalog = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    catalog.focused = key.filter(|s| s.starts_with("codex:")).map(str::to_owned);
+    if let Some(owner) = &catalog.owner {
+        owner.unpark();
+    }
+}
+
 /// Request a short follow-up on known log segments only. The observer owns
 /// all I/O. Never accept a path from a client or block a caller on a scan.
 pub(crate) fn refresh_thread(key: &str) {
@@ -73,6 +92,7 @@ pub(crate) fn refresh_thread(key: &str) {
             owner,
             index,
             requested,
+            ..
         } = &mut *catalog;
         let Some(segments) = index.get(key) else {
             return;
@@ -190,13 +210,54 @@ fn body_start(file: &mut File, source: Source, id: &str, account: Option<u64>) -
     Some(head.len() as u64)
 }
 
+// The desktop's work interval ends when the final answer starts streaming.
+// A question or commentary item can precede it by many minutes. Read only
+// the provider's item timing, never infer it from the message text or mtime.
+pub(super) fn final_answer_ms(payload: &Value) -> Option<u64> {
+    let item = &payload["item"];
+    if !matches!(
+        payload["type"].as_str(),
+        Some("item_completed" | "item_started")
+    ) || item["type"] != "AgentMessage"
+        || item["phase"] != "final_answer"
+        || item["delivery"] == "async"
+        || item["questions"].as_array().is_some_and(|q| !q.is_empty())
+    {
+        return None;
+    }
+    let start = payload["started_at_ms"].as_u64()?;
+    let end = payload["completed_at_ms"].as_u64().filter(|&t| t > 0);
+    (start > 0 && end.is_none_or(|end| start <= end)).then_some(start)
+}
+
+/// All inputs are milliseconds. Codex's started_at/completed_at turn fields
+/// have whole-second precision, while item start times retain milliseconds.
+/// Preserve the full-turn fallback for older logs without final item timing.
+pub(crate) fn codex_work_seconds(
+    start_ms: Option<u64>,
+    final_ms: Option<u64>,
+    end_ms: Option<u64>,
+    duration_ms: Option<u64>,
+) -> Option<u64> {
+    let reported = duration_ms.filter(|&ms| ms > 0 && ms <= i64::MAX as u64);
+    if let (Some(start), Some(answer)) = (start_ms, final_ms) {
+        let limit = end_ms.or_else(|| start.checked_add(reported?));
+        let in_turn = limit.is_none_or(|end| answer / 1000 <= end / 1000);
+        if in_turn && answer > start && answer < 253_402_300_800_000 {
+            return Some(((answer - start) / 1000).max(1));
+        }
+    }
+    record::duration_seconds(reported.or_else(|| end_ms?.checked_sub(start_ms?))?)
+}
+
 // Rollouts are read backwards. Only attach counters after seeing both
 // boundaries of the same successful turn, and only to its final public reply.
 // Never pass tool names, arguments, results or reasoning to the renderer.
 #[derive(Default)]
 struct Work {
     reply: Option<usize>,
-    seconds: Option<u64>,
+    duration_ms: Option<u64>,
+    final_ms: Option<u64>,
     start_ms: Option<u64>,
     end_ms: Option<u64>,
     calls: HashSet<u64>,
@@ -217,6 +278,8 @@ impl Work {
             }
             Some("local_shell_call") => &mut self.commands,
             Some("web_search_call") if p["action"]["type"] == "search" => &mut self.searches,
+            _ if crate::codex::activity::search_item(p) && p["action"]["type"] == "search" =>
+                &mut self.searches,
             _ => return,
         };
         if let Some(id) = p["call_id"]
@@ -235,13 +298,12 @@ impl Work {
         let Some(reply) = self.reply.and_then(|i| items.get_mut(i)) else {
             return;
         };
-        let duration = self.seconds.or_else(|| {
-            let begin = self.start_ms.or_else(|| {
-                record::turn_time_ms(&start["payload"]["started_at"], &start["timestamp"])
-            })?;
-            record::duration_seconds(self.end_ms?.checked_sub(begin)?)
-        });
-        if let Some(seconds) = duration {
+        let begin = self
+            .start_ms
+            .or_else(|| record::turn_time_ms(&start["payload"]["started_at"], &start["timestamp"]));
+        if let Some(seconds) =
+            codex_work_seconds(begin, self.final_ms, self.end_ms, self.duration_ms)
+        {
             reply["workSeconds"] = seconds.into();
         }
         let mut summary = Vec::new();
@@ -318,6 +380,17 @@ impl Chat {
             }
             if v["type"] == "event_msg" {
                 match p["type"].as_str() {
+                    Some("item_completed" | "item_started") => {
+                        if let Some(work) = &mut self.work {
+                            if p["type"] == "item_completed" && crate::codex::activity::search_item(&p["item"]) {
+                                work.record(&p["item"]);
+                            }
+                            if self.turn == turn_id() && work.final_ms.is_none() {
+                                work.final_ms = final_answer_ms(p);
+                            }
+                        }
+                        return self.add_visible(source, &v);
+                    }
                     Some("task_started" | "turn_started") => {
                         if let Some(work) = self.work.take() {
                             if self.turn == turn_id() {
@@ -334,7 +407,7 @@ impl Chat {
                                 matches!(p["status"].as_str(), None | Some("completed" | "success"))
                             })
                             .map(|_| Work {
-                                seconds: record::reported_duration(&p["duration_ms"]),
+                                duration_ms: p["duration_ms"].as_u64(),
                                 start_ms: record::turn_time_ms(&p["started_at"], &Value::Null),
                                 end_ms: record::turn_time_ms(&p["completed_at"], &v["timestamp"]),
                                 ..Work::default()

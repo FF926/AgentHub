@@ -99,10 +99,20 @@ fn all_sources_filter_readonly_cards_and_remove_disconnected_rows() {
                 "{agent}/{status}"
             );
             assert_eq!(
-                strip_agents(&view, 0).contains(&agent),
-                visible,
+                strip_agents(&view, &Alerts::default()).contains(&agent),
+                visible && status != "done",
                 "{agent}/{status}"
             );
+            if status == "done" {
+                let mut alerts = Alerts::default();
+                alerts.observe(&view, false);
+                let next = json!({"sessions":[card], "alertSeq":1,
+                    "alerts":[{"seq":1,"id":"s","request":"q","kind":"done"}]});
+                alerts.observe(&next, false);
+                assert!(strip_agents(&next, &alerts).contains(&agent), "{agent} unread");
+                alerts.read(&target(&card), &next);
+                assert!(strip_agents(&next, &alerts).is_empty(), "{agent} read");
+            }
             assert!(!actionable(&card), "{agent}/{status}");
             assert!(submitted(&card, "yes").is_none(), "{agent}/{status}");
             assert!(prompt_queue(&view).is_empty(), "{agent}/{status}");

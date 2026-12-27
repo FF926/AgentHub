@@ -258,7 +258,6 @@ struct App {
     grouping: GroupMode,
     scope: Option<&'static str>,
     dismiss_at: Option<(Target, std::time::Instant)>,
-    preview: Option<&'static str>,
     hover_exit: kinetics::HoverExit,
     outside_held:bool,
     watching_outside: bool,
@@ -1060,7 +1059,6 @@ impl App {
         self.cancel_exit();
         self.dismiss_at = None;
         KillTimer(self.hwnd, FINISHED_CLOSE);
-        self.preview = None;
         self.expanded = false;
         self.pinned = false;
     }
@@ -1140,7 +1138,6 @@ impl App {
         self.pinned = true;
         self.expanded = true;
         self.hidden = false;
-        self.preview = None;
         self.focused = None;
         if focus {
             SetFocus(self.hwnd);
@@ -1731,7 +1728,6 @@ impl App {
             self.feedback = None;
         }
         self.focused = None;
-        self.preview = None;
         match c {
             Cmd::Toggle | Cmd::Fold => {
                 if self.hidden || !self.expanded || (c == Cmd::Toggle && !self.pinned) {
@@ -2635,7 +2631,8 @@ impl App {
             return crate::windows::smoke_failure();
         }
         let usage = self.layout(96);
-        if usage.hits.iter().filter(|(_,c)| matches!(c,Cmd::Meter(_))).count() < AGENTS.len()
+        if usage.hits.iter().filter(|(_,c)| matches!(c,Cmd::Meter(_))).count()
+            != strip_agents(&self.snapshot, &self.alerts).len()
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("MCP 剩余 0 / 100 次") && text.contains("模型额度未知")))
             || !usage.hits.iter().any(|(_,c)| matches!(c,Cmd::Notice(text) if text.contains("剩余 0") && text.contains("剩余 451"))) {
             return crate::windows::smoke_failure();
@@ -2883,14 +2880,15 @@ impl App {
         if GetUpdateRect(self.hwnd, null_mut(), 0) != 0 {
             return smoke_failure();
         }
+        let page = self.page.clone();
         self.mouse(&dwell);
         self.refresh();
-        if self.preview.is_none() || !unchanged() || !isolated() {
+        if self.page != page || !unchanged() || !isolated() {
             return smoke_failure();
         }
         self.pointer_left(POINT::default(), self.chat.hwnd);
         self.mouse(&dwell); // previously queued hover, now stale
-        if self.preview.is_some()
+        if self.page != page
             || !self.expanded
             || !isolated()
             || VIEW.with(|v| v.borrow().hover.is_some())
@@ -2990,6 +2988,34 @@ impl App {
             || revision != EDIT_REVISION.get() {
             return false;
         }
+        // Use an isolated Codex fixture. A live tool hint reserves one line
+        // from the transcript, never from the native composer or the draft.
+        let saved = self.snapshot["sessions"][index].take();
+        let mut codex = saved.clone();
+        for (field, value) in [
+            ("agent", json!("Codex")), ("status", json!("running")),
+            ("sourceId", json!("codex:fixture")), ("relay", json!("enqueue")),
+            ("verified", json!(true)), ("readonly", json!(false)),
+            ("canReply", json!(true)), ("canText", json!(true)),
+        ] { codex[field] = value; }
+        self.snapshot["sessions"][index] = codex;
+        let quiet = self.layout(144);
+        let search = "正在搜索网页 · Sentinel-2 水面提取与季节变化对比";
+        self.snapshot["sessions"][index]["liveActivity"] = json!(search);
+        self.refresh();
+        let active = self.layout(144);
+        let captured = screenshot("agenthub-detail-search.bmp", false);
+        self.chat.source = true;
+        let raw = self.layout(144);
+        self.chat.source = false;
+        self.snapshot["sessions"][index] = saved;
+        if !captured || quiet.input != active.input || raw.chat != quiet.chat
+            || !active.smoke_has_text(search) || raw.smoke_has_text(search)
+            || self.layout(144).smoke_has_text("已完成")
+            || !quiet.chat.zip(active.chat).is_some_and(|(a, b)| a.3 - b.3 == 27)
+        {
+            return smoke_failure();
+        }
         SetWindowTextW(self.input, wide(draft).as_ptr());
         self.refresh();
         self.chat_avatar() == original && read_text(self.input) == draft
@@ -3027,13 +3053,12 @@ impl App {
         {
             return crate::windows::smoke_failure();
         }
-        // Validate input-free, nonactivating hover previews on each docking edge,
-        // plus fused Top Notch (collapsed & expanded) and Left Edge silhouettes.
+        // Dwell opens the inbox without taking focus, for each docking edge.
+        // Verify the fused Top Notch and Left Edge silhouettes as well.
         let old_dock = self.dock;
         {
             self.dock = Dock::Top;
             self.expanded = false;
-            self.preview = None;
             let collapsed_notch = self.layout(144);
             if !collapsed_notch.notch
                 || !collapsed_notch.smoke_named(self.hwnd, "agenthub-notch-collapsed.bmp")
@@ -3073,10 +3098,34 @@ impl App {
             }
             self.expanded = false;
         }
-        self.preview = Some("Codex");
+        self.dock = old_dock;
+        self.refresh();
+        let Some(hit) = VIEW.with(|v| {
+            let f = v.borrow();
+            let (a, _) = f.hits.iter().find(|(_, c)| matches!(c, Cmd::Meter(_)))?;
+            Some(a.scaled(f.dpi))
+        }) else { return smoke_failure(); };
+        for message in [WM_MOUSEMOVE, WM_MOUSEHOVER] {
+            let (x, y) = ((hit.left + hit.right) / 2, (hit.top + hit.bottom) / 2);
+            self.mouse(&MSG {
+                hwnd: self.hwnd,
+                message,
+                lParam: (x | (y << 16)) as isize,
+                ..MSG::default()
+            });
+        }
+        if !self.can_auto_fold() || self.page != Page::Tasks || self.scope.is_some() || self.tab != 0 {
+            return smoke_failure();
+        }
         for dock in [Dock::Free, Dock::Top, Dock::Bottom, Dock::Left, Dock::Right] {
             self.dock = dock;
             let tip = self.layout(144);
+            if !tip.hits.iter().any(|(_, c)| matches!(c, Cmd::Open(_)))
+                || !tip.hits.iter().any(|(_, c)| matches!(c, Cmd::Usage))
+                || tip.smoke_has_text("已完成") || tip.smoke_has_text("用量概览")
+            {
+                return smoke_failure();
+            }
             if dock == Dock::Free && !tip.smoke_named(self.hwnd, "agenthub-preview.bmp") {
                 return smoke_failure();
             }
@@ -3117,7 +3166,7 @@ impl App {
             }
         }
         self.dock = old_dock;
-        self.preview = None;
+        self.fold();
         if !self.smoke_context_review() {
             return smoke_failure();
         }
@@ -3154,7 +3203,7 @@ impl App {
             let mut answer = json!({"role":"assistant","text":agent,"at":stamp+89,"md":agenthub::markdown(agent)});
             if idx == 4 {
                 history.push(json!({"role":"assistant","text":"正在核对西岸和北侧河口的新增面积。","at":stamp+20}));
-                answer["workSeconds"] = json!(89);
+                answer["workSeconds"] = json!(174);
                 answer["workSummary"] = json!("执行了 1 条命令，搜索了 5 次网页");
             }
             history.push(answer);
@@ -3673,12 +3722,9 @@ impl App {
         if dest == self.input || dest == self.detail || dest == self.search_edit || dest == self.chat.hwnd {
             // Moving from the panel into a native child isn't leaving the HUD.
             self.cancel_exit();
-            if self.expanded && self.preview.take().is_some() {
-                self.refresh();
-            }
             return;
         }
-        if self.press.is_some() || (self.preview.is_none() && !self.can_auto_fold()) {
+        if self.press.is_some() || !self.can_auto_fold() {
             return;
         }
         ScreenToClient(self.hwnd, &mut pt);
@@ -3816,22 +3862,6 @@ impl App {
                     }) { return true; }
                     self.cancel_exit();
                     self.track_pointer();
-                    if self.preview.is_some() {
-                        match hit() {
-                            Some(Cmd::Meter(name)) if self.preview != Some(name) => {
-                                self.preview = Some(name);
-                                self.refresh();
-                            }
-                            // The two-pixel padding between meters belongs
-                            // to the strip, not to the panel footer.
-                            Some(Cmd::Meter(_) | Cmd::Toggle) => {}
-                            _ if self.expanded => {
-                                self.preview = None;
-                                self.refresh();
-                            }
-                            _ => {}
-                        }
-                    }
                     VIEW.with(|v| {
                         let mut frame = v.borrow_mut();
                         let h = if self.scroll.moving() { None } else { frame.at(x, y) };
@@ -3890,7 +3920,6 @@ impl App {
                             taskbar::persist_free_anchor(self.position, self.prefs.smoke);
                         }
                     }
-                    self.preview = None;
                     self.refresh();
                 } else if pet {
                     // Matching both edges of the press prevents a new review
@@ -3907,27 +3936,20 @@ impl App {
                     self.act(p.cmd);
                 }
             }
-            WM_MOUSEHOVER if !pet && self.press.is_none() => {
+            WM_MOUSEHOVER if !pet && !self.expanded && self.press.is_none() => {
                 // Ignore an old hover timer fired after leaving/reflow.
                 if !VIEW.with(|v| {
                     let f = v.borrow();
-                    (self.expanded || PtInRect(&f.strip.scaled(f.dpi),POINT{x,y})!=0)
+                    PtInRect(&f.strip.scaled(f.dpi), POINT { x, y }) != 0
                         && f.hover.is_some() && f.hover == f.at(x, y)
                 }) {
                     return true;
                 }
-                // A meter previews quota without claiming focus, resetting a
-                // filter, or replacing an open editor. Only a click navigates.
-                if let Some(Cmd::Meter(name)) = hit() {
-                    if self.preview != Some(name) {
-                        self.preview = Some(name);
-                        self.refresh();
-                    }
-                } else if !self.expanded
-                    && matches!(hit(), Some(Cmd::Toggle | Cmd::Open(_)))
-                {
-                    self.preview = None;
+                // Dwell reveals all sessions without focusing the HUD. Provider
+                // filtering and the usage page require an explicit click.
+                if matches!(hit(), Some(Cmd::Meter(_) | Cmd::AllAgents | Cmd::Toggle | Cmd::Open(_))) {
                     self.scope_list(None);
+                    self.tab = 0;
                     self.page = Page::Tasks;
                     self.expanded = true;
                     self.pinned = false;
@@ -4334,12 +4356,8 @@ impl App {
                 self.cancel_exit();
                 let at = WindowFromPoint(cursor());
                 if self.press.is_none() && at != self.hwnd && IsChild(self.hwnd, at) == 0 {
-                    let hide_tip = self.preview.take().is_some();
-                    let fold = self.can_auto_fold();
-                    if fold {
+                    if self.can_auto_fold() {
                         self.expanded = false;
-                    }
-                    if fold || hide_tip {
                         self.refresh();
                     }
                 }
@@ -4556,7 +4574,6 @@ unsafe fn create(smoke: bool) -> Option<App> {
         tab: 0,
         scope: None,
         dismiss_at: None,
-        preview: None,
         hover_exit: kinetics::HoverExit::default(),
         outside_held:false,
         watching_outside: false,

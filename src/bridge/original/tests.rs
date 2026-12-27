@@ -293,3 +293,54 @@ fn ordinary_reply_tracks_new_turn_but_never_another_target_or_request() {
     h.items.get_mut("original").unwrap().row["request"] = json!("replaced");
     assert!(!bind_write(&mut h, &t, TURN, "running"));
 }
+
+#[test]
+fn sending_and_queued_are_visible_before_the_log_advances_without_fake_completion() {
+    let mut h = entry();
+    let t = check(&mut h);
+    let mut v = evidence(&t);
+    v.status = "done";
+    finish(&mut h, &t, Ok(Receipt::Checked(v)));
+    h.items.get_mut("original").unwrap().row["turnDurationSec"] = json!(174);
+    let j = req(&h);
+    let send = reserve(&mut h, &j, true).unwrap();
+    let mut view = h.items["original"].row.clone();
+    decorate_activity(&mut view);
+    assert_eq!(view["liveActivity"], "正在发送消息");
+    assert!(view.get("turnDurationSec").is_none());
+    finish(&mut h, &send, Ok(Receipt::Submitted(Submission::Queued("ok".into()))));
+    let mut view = h.items["original"].row.clone();
+    decorate_activity(&mut view);
+    assert_eq!(view["status"], "done");
+    assert_eq!(view["liveActivity"], "已排队，等待原会话开始");
+    assert_eq!(view["request"], h.items["original"].row["request"]);
+    assert_eq!(h.items["original"].row["turnDurationSec"], 174);
+}
+
+#[test]
+fn log_work_time_survives_receipt_for_the_same_turn() {
+    let (mut h, live, shadow) = borrowed();
+    let row = &mut h.items.get_mut(&shadow).unwrap().row;
+    row["turnId"] = json!("e2442dd9-bf39-44c5-8ee9-ef31f29b101e");
+    row["status"] = json!("done");
+    row["turnDurationSec"] = json!(174);
+    let patch = json!({"status":"done","turnId":row["turnId"],"previousTurn":TURN,"turnDurationSec":184});
+    restore(&mut h, &live.id, &shadow, patch).unwrap();
+    assert_eq!(h.items[&live.id].row["turnDurationSec"], 174);
+}
+
+#[test]
+fn search_is_exclusive_to_the_open_running_chat() {
+    for state in ["done", "stale", "question", "approval", "running", "error"] {
+        let mut row = json!({"status":state,"agent":"Codex","liveActivity":"正在搜索网页 · 样例"});
+        let mut closed = row.clone();
+        decorate_activity(&mut closed);
+        assert!(closed.get("liveActivity").is_none());
+        row["history"] = json!([]);
+        decorate_activity(&mut row);
+        assert_eq!(row["liveActivity"].is_string(), state == "running");
+        row["inputSignal"] = json!(true);
+        decorate_activity(&mut row);
+        assert!(row.get("liveActivity").is_none());
+    }
+}

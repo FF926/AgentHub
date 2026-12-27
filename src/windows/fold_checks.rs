@@ -8,7 +8,7 @@ fn same_host(a: RECT, b: RECT) -> bool {
 
 impl App {
     pub(super) unsafe fn smoke_fold_layout(&mut self) -> bool {
-        let saved = (self.position, self.dock, self.expanded, self.preview);
+        let saved = (self.position, self.dock, self.expanded);
         // A secondary monitor left of and above the origin, taskbar excluded.
         let r = RECT {
             left: -2560,
@@ -28,7 +28,6 @@ impl App {
             self.dock = dock;
             for d in [96, 120, 144, 192] {
                 self.expanded = true;
-                self.preview = None;
                 let (opened, host) = self.anchored_layout(d, r);
                 if r.left > host.left
                     || r.right < host.right
@@ -38,9 +37,8 @@ impl App {
                 {
                     return smoke_failure();
                 }
-                for (show, tip) in [(false, None), (false, Some("Codex")), (true, None)] {
+                for show in [false, true] {
                     self.expanded = show;
-                    self.preview = tip;
                     let (next, frame) = self.anchored_layout(d, r);
                     let strip = next.strip_bounds();
                     if matches!(dock, Dock::Top | Dock::Bottom)
@@ -52,7 +50,7 @@ impl App {
                         || next.strip != opened.strip
                         || px(d, next.width) > frame.right - frame.left
                         || px(d, next.height) > frame.bottom - frame.top
-                        || next.panel.is_some() != (show || tip.is_some())
+                        || next.panel.is_some() != show
                         || next.hits.iter().any(|(a, _)| {
                             a.0 < 0 || a.1 < 0 || a.0 + a.2 > next.width || a.1 + a.3 > next.height
                         })
@@ -62,7 +60,7 @@ impl App {
                 }
             }
         }
-        (self.position, self.dock, self.expanded, self.preview) = saved;
+        (self.position, self.dock, self.expanded) = saved;
         true
     }
 

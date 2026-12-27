@@ -253,11 +253,11 @@ impl App {
         let iy = (icon.top + icon.bottom) / 2;
         self.handle(&msg(WM_MOUSEMOVE, ix, iy));
         self.handle(&msg(WM_MOUSEHOVER, ix, iy));
-        if self.preview != Some("Codex") || self.scope.is_some() || self.tab != 2 {
+        if !over(&meter) || self.page != Page::Tasks || self.scope.is_some() || self.tab != 2 {
             return smoke_failure();
         }
         self.handle(&msg(WM_MOUSEMOVE, x, y));
-        if self.preview.is_some() || !over(&first) || geometry() != before || a.bottom != b.top {
+        if !over(&first) || geometry() != before || a.bottom != b.top {
             return smoke_failure();
         }
         redraw_panel(hwnd);
@@ -405,7 +405,8 @@ impl App {
                             .is_some_and(|i| &f.hits[i].1 == cmd);
                 }
             }
-            passed &= meters == 6;
+            // Approval, unread completion and running. Read results are list-only.
+            passed &= meters == 3;
         }
         self.alerts = alerts;
         self.grouping = grouping;

@@ -219,6 +219,16 @@ pub(super) fn px(d: i32, x: i32) -> i32 {
 #[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Area(pub i32, pub i32, pub i32, pub i32);
 impl Area {
+    // The running glyph in the reference occupies 24/44 or 20/36 of its ring.
+    pub fn slot_logo(self, state: attention::AgentState) -> Self {
+        let inset = if state == attention::AgentState::Running {
+            self.2 * 10 / 44
+        } else {
+            (self.2 - 22) / 2
+        };
+        Area(self.0 + inset, self.1 + inset, self.2 - 2 * inset, self.3 - 2 * inset)
+    }
+
     pub fn contains(self, x: i32, y: i32) -> bool {
         x >= self.0 && x < self.0 + self.2 && y >= self.1 && y < self.1 + self.3
     }
@@ -1238,9 +1248,8 @@ impl Frame {
         }
     }
 
-    /// Meter previews change only the footer while the panel is open.
-    /// Compare display operations, including removed items, instead of
-    /// invalidating the full window on a model tick or preview change.
+    /// Compare display operations, including removed items, so model ticks
+    /// only invalidate the affected parts of the window.
     pub unsafe fn invalidate_changes(&self, hwnd: HWND, old: &Self) {
         // Switching from an empty filter to a populated list also changes
         // the header fade, even when the outer panel has the same size.
@@ -1266,9 +1275,8 @@ impl Frame {
             ) && self.strip.contains(op.area().0, op.area().1)
         };
         let mut strip_dirty = old.lead_tint != self.lead_tint;
-        // Skip dynamic strip-slot ops (ring phase / breathing / stardust) in the
-        // prefix match so a ticking strip slot + a footer preview update NEVER
-        // causes the prefix/suffix diff to mark the entire panel dirty!
+        // Isolate animated icons from the prefix match. Otherwise a simultaneous
+        // ring tick and footer update can mark the entire panel dirty.
         let common = self
             .ops
             .iter()
@@ -2645,8 +2653,10 @@ impl Surface<'_> {
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let scale = (dpi as f32 / 96.0).max(0.75);
         let half = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
-        let rad = (half - 1.4 * scale).max(2.0);
-        let ring_hw = 1.0 * scale;
+        // CSS radial mask fades in across the innermost 0.5 of its outer 2 px.
+        let running = opt.state == AgentState::Running;
+        let ring_hw = if running { 0.875 * scale } else { scale };
+        let rad = (half - if running { ring_hw } else { 1.4 * scale }).max(2.0);
         let tau = std::f32::consts::TAU;
         let pal = opt.state.palette();
         let accent1 = pal.hex;
@@ -2656,8 +2666,9 @@ impl Surface<'_> {
         // A soft radial lobe approximates the blurred CSS ambient layer.
         // Keep enough light outside the logo matte to see the breath.
         if motion.ambient > 0.0 {
-            let pad = (6.0 * scale).ceil() as i32;
-            let inv_r2 = (half + 6.0 * scale).powi(2).recip();
+            let halo = if running { 0.0 } else { 6.0 * scale };
+            let pad = halo.ceil() as i32;
+            let inv_r2 = (half + halo).powi(2).recip();
             for y in (r.top - pad).max(0)..(r.bottom + pad).min(self.h) {
                 let dy = y as f32 + 0.5 - cy;
                 for x in (r.left - pad).max(0)..(r.right + pad).min(self.w) {
@@ -2812,6 +2823,13 @@ impl Surface<'_> {
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let half = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
         let sc = half / 22.0;
+        // Constrain the *whole* particle inside the slot. Moving its center
+        // inward keeps star tips round instead of clipping the glow at an edge.
+        let center = |x: f32, y: f32, radius: f32| {
+            let distance = (x * x + y * y).sqrt().max(0.01);
+            let k = sc.min((half - radius).max(0.0) / distance);
+            (cx + x * k, cy + y * k)
+        };
 
         let add_px = |dst: u32, rgb: u32, a: f32| -> u32 {
             let a = a.clamp(0.0, 1.0);
@@ -2831,9 +2849,8 @@ impl Surface<'_> {
             if e.alpha <= 0.01 {
                 continue;
             }
-            let ex = cx + e.x * sc;
-            let ey = cy + e.y * sc;
             let er = (e.r * sc).max(0.55);
+            let (ex, ey) = center(e.x, e.y, er + 0.5);
             let pad = (er + 1.5).ceil() as i32;
             for py in ((ey as i32) - pad).max(0)..((ey as i32) + pad + 1).min(self.h) {
                 let dy = py as f32 + 0.5 - ey;
@@ -2852,9 +2869,8 @@ impl Surface<'_> {
             if g.alpha <= 0.01 {
                 continue;
             }
-            let gx = cx + g.x * sc;
-            let gy = cy + g.y * sc;
             let p_len = (g.len * sc).max(1.5);
+            let (gx, gy) = center(g.x, g.y, p_len);
             let s_len = p_len * 0.48;
             let pad = (p_len + 1.5).ceil() as i32;
             for py in ((gy as i32) - pad).max(0)..((gy as i32) + pad + 1).min(self.h) {
@@ -3499,7 +3515,7 @@ mod tests {
                 f.slot_ring(Area(6, 6, 32, 32), "Codex", SlotOptics {
                     state, ..SlotOptics::idle(Some(62))
                 });
-                f.logo_scaled(Area(11, 11, 22, 22), "Codex", true, breath_scale(state, 0.0), 255);
+                f.logo_scaled(Area(6, 6, 32, 32).slot_logo(state), "Codex", true, breath_scale(state, 0.0), 255);
                 unsafe { f.render_clipped(&mut dst, false, f.strip_bounds()) };
                 let before = dst.surface().data.to_vec();
                 // Exercise the real display list update, without particles that
@@ -3515,6 +3531,33 @@ mod tests {
                 } else {
                     assert_eq!(changed, 0, "{state:?} moved at {dpi} dpi");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn running_ring_and_particles_stay_within_the_slot_at_every_scale() {
+        use attention::{AgentState, EmberDraw, GlintDraw};
+        for dpi in [96, 120, 144, 192] {
+            let dim = px(dpi, 48);
+            let mut pixels = vec![0; (dim * dim) as usize];
+            let mut surf = Surface { w: dim, h: dim, data: &mut pixels };
+            let ring = Area(8, 8, 32, 32).scaled(dpi);
+            surf.slot_ring(ring, SlotOptics {
+                state: AgentState::Running, phase_s: 0.65, ..SlotOptics::idle(None)
+            }, dpi);
+            for (x, y) in [(0.0, -24.0), (24.0, 0.0), (0.0, 24.0), (-24.0, 0.0)] {
+                surf.stardust(ring,
+                    &[EmberDraw { x, y, r: 1.4, alpha: 1.0, rgb: 0xffffff }],
+                    &[GlintDraw { x, y, len: 3.6, alpha: 1.0 }],
+                    dpi,
+                );
+            }
+            assert!(surf.data.iter().any(|&c| c != 0));
+            for (i, &c) in surf.data.iter().enumerate().filter(|(_, c)| **c != 0) {
+                let (x, y) = (i as i32 % dim, i as i32 / dim);
+                assert!((ring.left..ring.right).contains(&x) && (ring.top..ring.bottom).contains(&y),
+                    "{dpi} dpi spill at ({x}, {y}): {c:x}");
             }
         }
     }
@@ -3585,6 +3628,10 @@ mod tests {
 }
 
 impl Frame {
+    pub(super) fn smoke_has_text(&self, value: &str) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Text(_, text, ..) if text == value))
+    }
+
     /// Check the actual strip display list, not just the user's preference.
     pub(super) fn smoke_running_icon(&self, agent: &str, animated: bool) -> bool {
         let Some(opt) = self.ops.iter().find_map(|op| match op {

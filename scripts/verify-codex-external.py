@@ -97,22 +97,90 @@ def mock_rpc(listener):
 
 LIVE_SID = "019ba000-0000-7000-8888-afaafbfcfdd3"
 LIVE_TURN = "019ba000-0000-7000-8888-afaafbfcfdd4"
+WORK_SID = "019ba000-0000-7000-8888-afaafbfcfdd6"
+WORK_TURN = "019ba000-0000-7000-8888-afaafbfcfdd7"
 
 
-def seed_steering(root):
+def session_event(sid, turn, when, kind, **fields):
+    return dict(type="event_msg", timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when)),
+                payload=dict(type=kind, thread_id=sid, turn_id=turn, **fields))
+
+
+def seed_session(root, sid, turn, begin):
     # Seed before the observer's initial scan. A later FSEvents notification
     # under /tmp can arrive with the canonical /private/tmp prefix on macOS.
-    sid, turn = LIVE_SID, LIVE_TURN
     logs = root / "sessions" / time.strftime("%Y/%m/%d")
     logs.mkdir(parents=True, exist_ok=True)
     path = logs / f"rollout-2026-12-22T12-00-00-{sid}.jsonl"
     events = [
         dict(type="session_meta", payload=dict(id=sid, cwd=str(root))),
-        dict(type="event_msg", payload=dict(type="task_started", turn_id=turn)),
-        dict(type="event_msg", payload=dict(type="item_completed", thread_id=sid, turn_id=turn,
-             item=dict(type="UserMessage", content=[dict(type="text", text="本轮问题")]))),
+        session_event(sid, turn, begin, "task_started", started_at=begin),
+        session_event(sid, turn, begin, "item_completed",
+                      item=dict(type="UserMessage", content=[dict(type="text", text="本轮问题")])),
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in events))
+    return path
+
+
+def check_work_activity(call, path, begin):
+    sid, turn = WORK_SID, WORK_TURN
+    query = "湖区遥感样例"
+    search = dict(type="Extension", kind="web.search", id="search-1",
+                  action=dict(type="search", query=query))
+    answer = dict(type="AgentMessage", phase="final_answer", id="answer-1",
+                  content=[dict(type="Text", text="本轮结果")])
+    timings = []
+
+    def observed(phase, ready):
+        until = time.monotonic() + 9
+        row = None
+        while time.monotonic() < until:
+            row = next((r for r in call("snapshot")["sessions"] if r.get("sourceId") == "codex:" + sid), None)
+            if row and not row.get("historyLoading") and ready(row):
+                return row
+            time.sleep(.01)
+        raise TimeoutError((phase, row))
+
+    def append(phase, record, ready):
+        with path.open("a") as output:
+            output.write(json.dumps(record) + "\n")
+        start = time.monotonic()
+        row = observed(phase, ready)
+        timings.append("%s %.0f ms" % (phase, (time.monotonic() - start) * 1000))
+        return row
+
+    def transcript(row):
+        return [(m["role"], m["text"]) for m in row.get("history", [])]
+
+    row = observed("seed", lambda r: r.get("turnId") == turn and r["status"] == "running")
+    session = row["id"]
+    expected = [("user", "本轮问题")]
+    call("history", id=session)
+    observed("open", lambda r: transcript(r) == expected)
+    # Identical event seconds and identical transcript. Only the activity changes.
+    for kind, label in [("item_started", "正在搜索网页"), ("item_completed", "已搜索网页")]:
+        row = append(kind, session_event(sid, turn, begin, kind, item=search),
+                     lambda r: r.get("liveActivity") == label + " · " + query)
+        assert row["updated"] == begin and row["status"] == "running"
+        assert transcript(row) == expected
+    call("historyClose", id=session)
+    closed = call("snapshot")
+    assert query not in json.dumps(closed, ensure_ascii=False)
+    assert any(r["id"] == session and "history" not in r and "liveActivity" not in r for r in closed["sessions"])
+    call("history", id=session)
+    observed("reopen", lambda r: transcript(r) == expected)
+    expected.append(("assistant", "本轮结果"))
+    final = session_event(sid, turn, begin + 182, "item_completed", item=answer,
+                          started_at_ms=begin * 1000 + 174925, completed_at_ms=begin * 1000 + 182925)
+    row = append("answer", final, lambda r: transcript(r) == expected)
+    assert row["status"] == "running" and query not in row.get("liveActivity", "")
+    done = session_event(sid, turn, begin + 184, "task_complete", started_at=begin,
+                         completed_at=begin + 184, duration_ms=184120, time_to_first_token_ms=4210)
+    row = append("complete", done, lambda r: r["status"] == "done" and transcript(r) == expected)
+    assert "liveActivity" not in row and row["lastAssistant"] == "本轮结果"
+    assert row["turnDurationSec"] == row["history"][-1]["workSeconds"] == 174
+    call("historyClose", id=session)
+    print("PASS Codex focused search and final work time 174 s, write-to-snapshot: " + ", ".join(timings))
 
 
 def check_steering(listener, call, root):
@@ -151,7 +219,7 @@ def check_steering(listener, call, root):
     row = observed("enqueue")
     assert row["verified"] and row["verifiedTurn"] == turn
     ids = set()
-    path, = (root / "sessions").rglob("rollout-*.jsonl")
+    path, = (root / "sessions").rglob(f"rollout-*-{sid}.jsonl")
     for i, text in enumerate(["你好", "你好", "继续", "未确认"]):
         if i == 2:
             # The client has advanced, but the observer still has the previous turn.
@@ -197,27 +265,34 @@ def check_steering(listener, call, root):
 
 def check_async(call, wait, root, file, emit, reply):
     sid, turn, item = LIVE_SID, LIVE_TURN, "call_async"
-    path, = (root / "sessions").rglob("rollout-*.jsonl")
+    path, = (root / "sessions").rglob(f"rollout-*-{sid}.jsonl")
     start = dict(type="function_call", name="request_user_input_async", call_id=item,
                  arguments='{"private":"log only"}')
     ack = dict(type="function_call_output", call_id=item, output='{"accepted":true}')
 
-    def append_signal():
+    def append_signal(searching=False):
         with path.open("a") as output:
             for payload in (start, ack):
                 output.write(json.dumps(dict(type="response_item", payload=payload)) + "\n")
+            if searching:
+                search = dict(type="WebSearch", action=dict(type="search", query="问卷期间检索"))
+                record = session_event(sid, turn, time.time(), "item_started", item=search)
+                output.write(json.dumps(record) + "\n")
 
     def observed():
         return next(r for r in call("snapshot")["sessions"] if r["sourceId"] == "codex:" + sid)
 
-    append_signal()
+    call("history", id=observed()["id"])
+    append_signal(searching=True)
     meta = dict(id=sid, cwd=str(root), source="appServer", ephemeral=False,
                 status=dict(type="active", activeFlags=[]))
     read = read_rpc(file)
     assert read["method"] == "thread/read" and read["params"] == dict(threadId=sid, includeTurns=False)
     notice = observed()
     assert notice["inputSignal"] and not notice.get("canReply") and not notice.get("liveHook")
+    assert "history" in notice and "liveActivity" not in notice
     assert "log only" not in json.dumps(notice)
+    call("historyClose", id=notice["id"])
     emit(dict(id=read["id"], result=dict(thread=meta)))
     page = reply("thread/turns/list", dict(data=[dict(id=turn, status="inProgress")]))
     assert page == dict(threadId=sid, sortDirection="desc", limit=1, itemsView="notLoaded")
@@ -239,6 +314,7 @@ def check_async(call, wait, root, file, emit, reply):
     emit(dict(method="thread/status/changed", params=dict(threadId=sid, status=meta["status"])))
     row = wait("question")
     assert row["turnId"] == turn and row["summary"] == "是否继续？" and row["canText"]
+    assert "liveActivity" not in row
     send = dict(id=row["id"], request=row["request"], text="继续")
     call("send", **send)
     call("send", ok=False, **send)
@@ -325,7 +401,9 @@ def check(hub, root):
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "CODEX_HOME"):
         env[key] = str(root)
     env["AGENTHUB_CODEX"] = str(root / "missing.exe")
-    seed_steering(root)
+    seed_session(root, LIVE_SID, LIVE_TURN, int(time.time()))
+    begin = int(time.time()) - 184
+    work_log = seed_session(root, WORK_SID, WORK_TURN, begin)
     directory = root / "app-server-control"
     directory.mkdir(mode=0o700)
     listener = control_socket(directory / "app-server-control.sock")
@@ -360,6 +438,7 @@ def check(hub, root):
             while call("snapshot")["desktop"]["codexLive"] != "unavailable" and time.monotonic() < until:
                 time.sleep(.03)
             assert call("snapshot")["desktop"]["codexLive"] == "unavailable"
+            check_work_activity(call, work_log, begin)
             event = dict(hook_event_name="PermissionRequest", session_id=SID, turn_id="t1",
                          tool_name="Bash", tool_input={"command": "echo hello"}, cwd=str(root))
             wait(None)

@@ -405,3 +405,27 @@ fn codex_long_log_keeps_first_prompt_and_last_visible_user() {
     assert_eq!(v["title"], "遥感数据处理");
     assert_eq!(v["lastUser"], "下一步");
 }
+
+#[test]
+fn latest_event_wins_over_an_older_segment_touched_within_the_same_second() {
+    let mut reader = Reader::default();
+    let id = "e2442dd9-bf39-44c5-8ee9-ef31f29b101e";
+    for (name, ms, kind, touched) in [("older", "110", "task_complete", 4), ("newer", "720", "task_started", 1)] {
+        let mut cursor = Cursor {
+            modified: Some(UNIX_EPOCH + Duration::from_secs(touched)),
+            ..Default::default()
+        };
+        for line in [
+            serde_json::json!({"type":"session_meta","payload":{"id":id}}),
+            serde_json::json!({"timestamp":format!("2026-01-01T00:00:01.{ms}Z"),"type":"event_msg","payload":{"type":kind}}),
+        ] {
+            cursor.record.line(Source::Codex, line.to_string().as_bytes(), 1800000000, false);
+        }
+        reader.files.insert(PathBuf::from(name), (Source::Codex, cursor));
+    }
+    let mut rows = Vec::new();
+    reader.emit(1767225601, |_, row| rows.push(row));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["status"], "running");
+    assert_eq!(rows[0]["updated"], 1767225601);
+}

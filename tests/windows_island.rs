@@ -20,7 +20,11 @@ fn view(state: &str) -> Value {
 fn chip_follows_the_cores_exact_live_target_and_retains_quota_access() {
     for state in ["question", "approval", "running", "done"] {
         let mut v = view(state);
-        let ids = strip_agents(&v, 0);
+        let alerts = Alerts::default();
+        let ids = strip_agents(&v, &alerts);
+        assert_eq!(ids.contains(&"Codex"), state != "done");
+        assert!(!ids.contains(&"Claude Code"));
+        assert_eq!(account_agents(&v), ["Codex", "Claude Code"]);
         let row = island_row(&v).expect("default is active");
         assert_eq!(row["id"], "selected");
         v["notifications"] = json!({"showUsage":false,"showCounts":false,"sound":false});
@@ -28,7 +32,8 @@ fn chip_follows_the_cores_exact_live_target_and_retains_quota_access() {
         v["notifications"]["island"] = json!(false);
         assert!(island_row(&v).is_none());
         assert_eq!(activity_row(&v).unwrap()["id"], "selected");
-        assert_eq!(strip_agents(&v, 0), ids);
+        assert_eq!(strip_agents(&v, &alerts), ids);
+        assert_eq!(account_agents(&v), ["Codex", "Claude Code"]);
         v["notifications"]["island"] = json!(true);
         assert_eq!(island_row(&v).unwrap()["status"], state);
         v["pet"]["request"] = json!("old");

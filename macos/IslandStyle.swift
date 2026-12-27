@@ -101,7 +101,7 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
         case "running":
             return .running
         case "done":
-            return .done
+            return session.showsCompletion ? .done : .running
         case "error":
             return .error
         case "stale" where session.liveHook != true:

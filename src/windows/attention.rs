@@ -179,6 +179,7 @@ pub fn row_agent_state(row: &Value) -> AgentState {
         }
         "question" => AgentState::Dialogue,
         "running" => AgentState::Running,
+        "done" if live_activity(row).is_some() => AgentState::Idle,
         "done" => AgentState::Done,
         "error" => AgentState::Error,
         "stale" if row["liveHook"] != true => AgentState::Error,

@@ -274,7 +274,7 @@ enum NoticeChecks {
         values["turnDurationSec"] = 125
         values["costUsd"] = 0.001
         let measured = try sample()
-        guard localRow.turnDuration == nil, measured.turnDuration == "2 分 5 秒",
+        guard localRow.turnDuration == nil, measured.turnDuration == "2分钟 5秒",
               measured.reportedCost == "<$0.01" else { throw fail }
         var passive = feed(localRow, seq: 0, events: [])
         passive.desktop = nil

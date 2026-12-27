@@ -19,8 +19,8 @@ enum IslandChecks {
         "TRAE CN", "QoderWork", "QwenWork", "iFlow CLI",
     ]
 
-    private static func session(_ agent: String, _ status: String, request: String = "q",
-                                fields: [String: Any] = [:]) throws -> Session {
+    static func session(_ agent: String, _ status: String, request: String = "q",
+                        fields: [String: Any] = [:]) throws -> Session {
         var values: [String: Any] = [
             "id": "s", "sourceId": agent + ":same", "agent": agent, "project": "same",
             "cwd": "/Projects/Example", "request": request, "status": status, "readonly": true,
@@ -64,13 +64,11 @@ enum IslandChecks {
             guard hub.listRows.count == (waiting ? 1 : 0) else { throw fail }
             hub.filter = 2
             guard hub.listRows.count == (status == "running" ? 1 : 0) else { throw fail }
-            if visible {
-                hub.previewSlot(row, inside: true)
-                hub.settlePreview()
-                guard hub.hoveredSession == row.key, hub.preview?.agent == agent else { throw fail }
-                hub.previewSlot(row, inside: false)
-                hub.settlePreview()
-            } else {
+            let inBand: [RequestKey] = status == "done" ? [] : expected
+            guard hub.strip.notchSessions.map(\.key) == inBand,
+                  status != "done" || (hub.strip.notchWidths.isEmpty && hub.strip.notchAgents.isEmpty)
+            else { throw fail }
+            if !visible {
                 hub.openSlot(row)
                 guard !hub.expanded else { throw fail }
             }
@@ -194,6 +192,7 @@ enum IslandChecks {
 
     static func run(_ demo: Snapshot) throws {
         try checkSources()
+        try checkNextTurn()
         let fail = HubClient.Failure(message: "灵动岛状态、点击目标或移入预览异常。")
         guard demo.demo, let question = demo.nextWaiting,
               let first = IslandActivity(demo), first.phase == .question,
@@ -286,7 +285,8 @@ enum IslandChecks {
               classic.notchWidths.count == classic.agents.count,
               shown.agents.count == 4, !shown.sessions.isEmpty,
               shown.sessions.map(\.key) == labelled.sorted.prefix(6).map(\.key),
-              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.sessions.count),
+              shown.notchSessions.map(\.key) == labelled.sorted.filter({ !$0.showsCompletion }).prefix(6).map(\.key),
+              shown.notchWidths == Array(repeating: CGFloat(34), count: shown.notchSessions.count),
               StripMetrics.horizontalSize == CGSize(width: 468, height: 62),
               StripMetrics.verticalSize == CGSize(width: 64, height: 368) else { throw fail }
 
@@ -376,28 +376,78 @@ enum IslandChecks {
         guard pet.visualState(for: done) == .done, !pet.needsAttention(done),
               pet.unread.isEmpty else { throw fail }
         probe.receive(demo, alert: false)
-        var updates = 0
+        probe.open(.usage)
+        probe.collapse()
+        var updates = 0, activations = 0
         probe.layout = { updates += 1 }
-        let a = shown.agents[0].agent, b = shown.agents[1].agent
+        probe.activateEditor = { activations += 1 }
         for _ in 0..<100 {
-            probe.previewQuota(a, inside: true)
-            probe.previewQuota(a, inside: false)
+            probe.hover(true)
+            probe.hoverSlot(.session(running.key), inside: true)
+            probe.hoverSlot(.session(running.key), inside: false)
+            probe.hover(false)
         }
-        probe.settlePreview()
-        guard updates == 0, probe.preview == nil else { throw fail }
-        probe.previewQuota(a, inside: true)
-        probe.settlePreview()
-        guard updates == 1, probe.preview?.agent == a else { throw fail }
-        for _ in 0..<50 {
-            probe.previewQuota(b, inside: true)
-            probe.previewQuota(a, inside: false)
-            probe.previewQuota(b, inside: false)
-            probe.previewQuota(a, inside: true)
+        probe.settleHover()
+        guard updates == 0, !probe.expanded else { throw fail }
+        probe.hover(true)
+        probe.settleHover()
+        guard probe.page == .list, probe.expanded, !probe.pinned, probe.scope == nil else { throw fail }
+        probe.hover(false)
+        probe.finishHoverExit()
+        guard !probe.expanded else { throw fail }
+
+        let replaced = RequestKey(id: running.id, request: "replaced-request")
+        probe.hover(true)
+        probe.hoverSlot(.session(replaced), inside: true)
+        probe.settleHover()
+        guard !probe.expanded else { throw fail }
+        probe.hoverSlot(.session(running.key), inside: true)
+        probe.hoverSlot(.session(replaced), inside: false)
+        probe.settleHover()
+        guard probe.expanded, !probe.pinned, probe.page == .detail(running.key) else { throw fail }
+        probe.hover(false)
+        probe.finishHoverExit()
+        guard !probe.expanded else { throw fail }
+
+        let single = Snapshot(sessions: [running], notice: "", revision: 1, demo: true, watching: false)
+        probe.receive(single, alert: false)
+        probe.hoverSlot(.agent(running.agent), inside: true)
+        probe.hover(true)
+        probe.settleHover()
+        guard probe.page == .detail(running.key), probe.scope == running.agent, !probe.pinned else { throw fail }
+        probe.collapse()
+        let second = try session(running.agent, "running", fields: ["id": running.id + "-other"])
+        let multiple = Snapshot(sessions: [running, second], notice: "", revision: 2, demo: true, watching: false)
+        probe.receive(multiple, alert: false)
+        probe.hover(true)
+        probe.hoverSlot(.agent(running.agent), inside: true)
+        probe.settleHover()
+        guard probe.expanded, probe.page == .list, probe.scope == running.agent, probe.listRows.count == 2,
+              !probe.pinned, activations == 0 else { throw fail }
+        probe.collapse()
+        print("AgentHub macOS island states, progress, camera filtering and conversation hover passed")
+    }
+
+    private static func checkNextTurn() throws {
+        let hub = HubState(muted: true)
+        let fail = HubClient.Failure(message: "发送新消息时刘海仍显示上一轮的完成状态或工作耗时。")
+        let completed = try session("Codex", "done", fields: ["turnDurationSec": 174])
+        let sending = try session("Codex", "done", fields: ["delivery": "pending", "turnDurationSec": 174])
+        let queued = try session("Codex", "done", fields: ["liveActivity": "等待开始", "turnDurationSec": 174])
+        guard completed.turnDuration == "2分钟 54秒", Session.formatDuration(7) == "7秒" else { throw fail }
+        for row in [sending, queued] {
+            hub.receive(frame("Codex", [row]), alert: false)
+            hub.filter = 2
+            guard !row.editable, row.status == "done", row.turnDuration == nil,
+                  hub.visualState(for: row) == .running, row.statusTitle != "已完成",
+                  hub.strip.notchSessions.map(\.key) == [row.key], hub.listRows.map(\.key) == [row.key]
+            else { throw fail }
         }
-        guard updates == 1, probe.preview?.agent == a else { throw fail }
-        probe.previewQuota(a, inside: false)
-        probe.settlePreview()
-        guard updates == 2, probe.preview == nil else { throw fail }
-        print("AgentHub macOS island states, progress, exact click targets and stable quota hover passed")
+        hub.receive(frame("Codex", [completed]), alert: false)
+        guard hub.strip.notchWidths.isEmpty, hub.listRows.isEmpty else { throw fail }
+        let history = try (0..<6).map { try session("Codex", "done", fields: ["id": "a\($0)"]) }
+        let recent = try session("Codex", "idle", fields: ["id": "z"])
+        hub.receive(frame("Codex", history + [recent]), alert: false)
+        guard hub.strip.notchSessions.map(\.key) == [recent.key] else { throw fail }
     }
 }

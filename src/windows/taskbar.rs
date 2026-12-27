@@ -37,7 +37,7 @@ fn capsule_motion(
     frame.fill(Area(x + 13, y + 10, 24, 24), 0, BASE);
     let ring = Area(x + 9, y + 6, 32, 32);
     frame.slot_ring(ring, agent, SlotOptics { state, percent: None, phase_s, done_s: 0.0 });
-    frame.logo_scaled(Area(x + 14, y + 11, 22, 22), agent, true, breath_scale(state, phase_s), 255);
+    frame.logo_scaled(ring.slot_logo(state), agent, true, breath_scale(state, phase_s), 255);
     let (embers, glints) = dust.snapshot_for(agent);
     frame.slot_stardust(ring, agent, embers, glints);
     true
@@ -460,7 +460,6 @@ impl App {
                 && WindowFromPoint(cursor())==m.hwnd && !Self::mouse_down_now()
                 && !self.motion.panel.moving()=>{
                 self.band.armed=false;
-                self.preview=None;
                 self.cancel_exit();
                 self.scope_list(None);
                 self.page=Page::Tasks;

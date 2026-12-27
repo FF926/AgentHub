@@ -229,11 +229,12 @@ fn transcript(rows:&[Value],_:&str,rich:bool,source:bool,width:i32)->(Vec<u16>,V
     (text, spans, marks, tabs)
 }
 
-fn work_time(seconds: u64) -> String {
+pub(super) fn work_time(seconds: u64) -> String {
     match seconds {
         0 => "工作过程".into(),
-        1..60 => format!("工作用时 {seconds} 秒"),
-        _ => format!("工作用时 {} 分 {} 秒", seconds / 60, seconds % 60),
+        1..60 => format!("用时 {seconds}秒"),
+        _ if seconds % 60 == 0 => format!("用时 {}分钟", seconds / 60),
+        _ => format!("用时 {}分钟 {}秒", seconds / 60, seconds % 60),
     }
 }
 fn project(
@@ -1437,7 +1438,7 @@ mod tests {
         for rich in [false, true] {
             let (v, spans, _, _, _) = project(&rows, &[], rich, false, 420, 89);
             let body = String::from_utf16(&v).unwrap();
-            assert!(body.contains("工作用时 12 秒") && body.contains("工作用时 1 分 29 秒"));
+            assert!(body.contains("用时 12秒") && body.contains("用时 1分钟 29秒"));
             assert!(!body.contains("执行了") && spans[0].fold.is_none());
             let (v, expanded, _, _, _) = project(&rows, &[spans[2].fold.unwrap()], rich, false, 420, 89);
             let body = String::from_utf16(&v).unwrap();
@@ -1446,9 +1447,14 @@ mod tests {
             assert_eq!(relocate(&spans, &expanded, spans[2].body), Some(expanded[2].body));
             let (v, _, _, _, _) = project(&rows, &[], rich, false, 420, 0);
             let body = String::from_utf16(&v).unwrap();
-            assert!(body.contains("工作过程") && body.matches("工作用时").count() == 1);
+            assert!(body.contains("工作过程") && body.matches("用时").count() == 1);
             let (v, _, _, _, _) = project(&rows[..2], &[], rich, false, 420, 89);
-            assert!(!String::from_utf16(&v).unwrap().contains("1 分 29 秒"));
+            assert!(!String::from_utf16(&v).unwrap().contains("1分钟 29秒"));
+            let mut measured = rows.clone();
+            measured[2]["workSeconds"] = json!(174);
+            let (v, _, _, _, _) = project(&measured, &[], rich, false, 420, 184);
+            let body = String::from_utf16(&v).unwrap();
+            assert!(body.contains("用时 2分钟 54秒") && !body.contains("3分钟 4秒"));
         }
     }
 

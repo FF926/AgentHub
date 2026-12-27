@@ -138,7 +138,6 @@ impl App {
         let jump = Cmd::Jump(native_link(&row).unwrap());
         self.snapshot = json!({"sessions":[row]});
         self.page = Page::Tasks;
-        self.preview = None;
         self.scroll = scroll::Scroll::default();
         self.task_order.clear();
         self.tab = 0;

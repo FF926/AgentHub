@@ -8,7 +8,7 @@ impl App {
         [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|k| GetAsyncKeyState(*k as i32)<0)
     }
     pub(super) unsafe fn watch_outside(&mut self) {
-        let active = (self.expanded || self.preview.is_some()) && !self.hidden;
+        let active = self.expanded && !self.hidden;
         if self.watching_outside == active {
             return;
         }
@@ -34,7 +34,7 @@ impl App {
     }
 
     pub(super) unsafe fn outside_input(&mut self, msg: &MSG) {
-        if (!self.expanded && self.preview.is_none()) || self.hidden {
+        if !self.expanded || self.hidden {
             return;
         }
         let mut data = RAWINPUT::default();
@@ -71,7 +71,7 @@ impl App {
     }
 
     pub(super) unsafe fn outside_click(&mut self, under: HWND) {
-        if (!self.expanded && self.preview.is_none())
+        if !self.expanded
             || self.hidden
             || (self.press.is_some() && GetCapture()==self.hwnd)
             || IsWindowEnabled(self.hwnd) == 0

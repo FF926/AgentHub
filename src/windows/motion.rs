@@ -378,11 +378,7 @@ impl App {
     /// handoff loop. Strictly kills `SLOT_ANIM` and clears stardust when all slots are `Idle`/`Error`.
     pub(super) unsafe fn sync_slots(&mut self) {
         let now = Instant::now();
-        let unix_now = std::time::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs();
-        let visible = strip_agents(&self.snapshot, unix_now);
+        let visible = strip_agents(&self.snapshot, &self.alerts);
         let mut active_pairs: Vec<(&'static str, attention::AgentState)> = Vec::with_capacity(visible.len());
         for agent in visible {
             let raw = attention::agent_raw_state(&self.snapshot, &self.alerts, agent);
@@ -442,11 +438,7 @@ impl App {
             self.refresh();
             return;
         }
-        let unix_now = std::time::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs();
-        let visible = strip_agents(&self.snapshot, unix_now);
+        let visible = strip_agents(&self.snapshot, &self.alerts);
         let pairs: Vec<(&'static str, attention::AgentState)> = visible
             .into_iter()
             .map(|a| (a, self.motion.debouncer.state_of(a)))

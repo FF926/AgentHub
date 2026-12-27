@@ -532,7 +532,7 @@ struct ConversationText: NSViewRepresentable {
                 if interactive || elapsed != nil {
                     let open = interactive && opened.contains(start)
                     headings[visible.count] = WorkHeading(index: start, interactive: interactive, expanded: open)
-                    let title = elapsed.map { "工作用时 " + $0 } ?? "工作过程"
+                    let title = elapsed.map { "用时 " + $0 } ?? "工作过程"
                     visible.append(HistoryMessage(role: "fold-\(start)", text: title, at: 0, md: nil))
                     if open {
                         let first = visible.count

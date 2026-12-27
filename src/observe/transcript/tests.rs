@@ -55,6 +55,75 @@ fn bodies(page: &Page) -> Vec<(&str, &str)> {
         .map(|v| (v["role"].as_str().unwrap(), v["text"].as_str().unwrap()))
         .collect()
 }
+
+#[test]
+fn codex_work_stops_at_the_final_answer_even_after_a_question_and_mirrored_reply() {
+    let temp = Temp::new();
+    let event = |p: Value| json!({"type":"event_msg","payload":p});
+    let begin = 1_800_000_000u64;
+    let agent = |phase: &str, delivery: &str, offset: u64, content: &str| {
+        event(json!({"type":"item_completed","turn_id":ID,
+            "started_at_ms":begin*1000+offset,"completed_at_ms":begin*1000+offset+8000,
+            "item":{"type":"AgentMessage","phase":phase,"delivery":delivery,
+                "content":[{"type":"Text","text":content}]}}))
+    };
+    let log = temp.codex(
+        "",
+        1,
+        &[
+            event(json!({"type":"task_started","turn_id":ID,"started_at":begin})),
+            user("request"),
+            agent("commentary", "async", 8000, "question"),
+            user("answer"),
+            agent("commentary", "normal", 63000, "progress"),
+            agent("final_answer", "normal", 174_925, "result"),
+            assistant("result"),
+            event(
+                json!({"type":"task_complete","turn_id":ID,"started_at":begin,
+            "completed_at":begin+184,"duration_ms":184_120,"time_to_first_token_ms":4_210}),
+            ),
+        ],
+    );
+    let page = read(&temp.0, Source::Codex, ID, vec![log], 32).unwrap();
+    assert_eq!(page.messages.len(), 5);
+    assert!(page.messages[..4]
+        .iter()
+        .all(|m| m.get("workSeconds").is_none()));
+    assert_eq!(page.messages[4]["text"], "result");
+    assert_eq!(page.messages[4]["workSeconds"], 174);
+}
+
+#[test]
+fn codex_work_rejects_nonfinal_items_and_impossible_timestamps() {
+    let item = json!({"type":"item_completed","started_at_ms":24_950,"completed_at_ms":26_000,
+        "item":{"type":"AgentMessage","phase":"final_answer"}});
+    assert_eq!(final_answer_ms(&item), Some(24_950));
+    for (key, value) in [
+        ("phase", json!("commentary")),
+        ("delivery", json!("async")),
+        ("questions", json!([{}])),
+        ("type", json!("UserMessage")),
+    ] {
+        let mut p = item.clone();
+        p["item"][key] = value;
+        assert_eq!(final_answer_ms(&p), None);
+    }
+    let mut broken = item;
+    broken["started_at_ms"] = json!(27_000);
+    assert_eq!(final_answer_ms(&broken), None);
+    let work = |answer| codex_work_seconds(Some(20_000), answer, Some(26_000), Some(6_821));
+    assert_eq!(work(Some(24_950)), Some(4));
+    assert_eq!(work(Some(26_900)), Some(6)); // End rounded down to Unix seconds.
+    for stale in [None, Some(19_000), Some(27_000), Some(u64::MAX)] {
+        assert_eq!(work(stale), Some(7));
+    }
+    assert_eq!(
+        codex_work_seconds(Some(20_000), Some(24_950), None, None),
+        Some(4)
+    );
+    assert_eq!(codex_work_seconds(None, Some(24_950), None, None), None);
+}
+
 #[test]
 fn only_confirmed_compaction_is_hidden_from_history_and_preview() {
     let t = Temp::new();

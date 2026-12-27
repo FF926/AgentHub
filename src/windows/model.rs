@@ -122,6 +122,43 @@ pub fn resolve<'a>(snapshot: &'a Value, key: &Target) -> Option<&'a Value> {
 pub fn pending(t: &Value) -> bool {
     matches!(s(t, "status"), "question" | "approval")
 }
+// Only use the core's sanitized activity. Tool arguments, draft text and
+// transcript excerpts are not safe substitutes for an absent signal.
+pub fn live_activity(t: &Value) -> Option<&str> {
+    let text = s(t, "liveActivity").trim();
+    if t["agent"] != "Codex" || text.is_empty() || pending(t) { return None; }
+    // The previous turn can still be marked done while the new send is
+    // verified or queued. That is a transport hint, not a running turn.
+    (t["status"] == "running" || t["delivery"] == "pending"
+        || matches!(s(t, "relay"), "verifying" | "sending" | "delivered")
+        || (t["readonly"] == true && text == "正在核对原会话"))
+        .then_some(text)
+}
+
+#[test]
+fn codex_activity_requires_a_live_turn_or_send() {
+    let mut t = json!({"agent":"Codex","status":"running","summary":"private details"});
+    assert_eq!(live_activity(&t), None);
+    t["liveActivity"] = json!("正在搜索网页 · Rust");
+    assert_eq!(live_activity(&t), Some("正在搜索网页 · Rust"));
+    t["status"] = json!("done");
+    assert_eq!(live_activity(&t), None);
+    t["relay"] = json!("verifying");
+    t["liveActivity"] = json!("正在核对原会话");
+    assert_eq!(live_activity(&t), Some("正在核对原会话"));
+    t["relay"] = json!("delivered");
+    t["liveActivity"] = json!("已排队，等待原会话开始");
+    assert_eq!(live_activity(&t), Some("已排队，等待原会话开始"));
+    t["relay"] = Value::Null;
+    t["delivery"] = json!("pending");
+    t["liveActivity"] = json!("正在发送消息");
+    assert_eq!(live_activity(&t), Some("正在发送消息"));
+    for status in ["question", "approval"] {
+        t["status"] = json!(status);
+        assert_eq!(live_activity(&t), None);
+    }
+}
+
 pub fn can_write(t: &Value) -> bool {
     t["readonly"] == false && !s(t, "request").is_empty() && !s(t, "id").is_empty()
 }
@@ -1115,14 +1152,26 @@ fn direct_open_requires_exactly_one_visible_session_for_the_agent() {
     assert_eq!(single_session(&v, "Codex"), None);
 }
 
-pub fn strip_agents(snapshot: &Value, _now: u64) -> Vec<&'static str> {
+pub fn strip_agents(snapshot: &Value, alerts: &Alerts) -> Vec<&'static str> {
     let mut result = account_agents(snapshot);
-    if snapshot["demo"] == true {return result}
-    for r in sessions(snapshot).iter().filter(|r| visible_session(snapshot,r)) {
-        if let Some(&(name,_)) = OBSERVED.iter().find(|(name,_)| *name == s(r,"agent")) {
-            if !result.contains(&name) { result.push(name) }
+    if snapshot["demo"] != true {
+        for r in sessions(snapshot).iter().filter(|r| visible_session(snapshot,r)) {
+            if let Some(&(name,_)) = OBSERVED.iter().find(|(name,_)| *name == s(r,"agent")) {
+                if !result.contains(&name) { result.push(name) }
+            }
         }
     }
+    // Connected accounts with no sessions remain reachable. Retire the icon
+    // when the last visible conversation finishes and its reply has been read.
+    result.retain(|&name| {
+        let mut rows = sessions(snapshot).iter()
+            .filter(|r| r["agent"] == name && visible_session(snapshot, r))
+            .peekable();
+        rows.peek().is_none() || rows.any(|r| {
+            r["status"] != "done" || r["delivery"] == "pending"
+                || live_activity(r).is_some() || alerts.is_unread(r)
+        })
+    });
     if result.len()>AGENTS.len() {
         // Keep the bar compact. Pending / running work has priority over inactive history.
         result.sort_by_key(|&name| sessions(snapshot).iter()
@@ -1142,10 +1191,27 @@ fn observed_sources_have_separate_filters_not_commands() {
         assert!(refresh_command(&snapshot,Some(name)).is_none());
     }
     snapshot["sessions"][4]["status"]=json!("running");
-    assert_eq!(strip_agents(&snapshot,1).len(),5);
-    assert_eq!(strip_agents(&snapshot,1)[0],"Kiro CLI");
+    assert_eq!(strip_agents(&snapshot, &Alerts::default()), ["Kiro CLI"]);
     assert_eq!(filtered(&snapshot,0).len(),5);
     assert!(account_agents(&snapshot).is_empty());
+}
+
+#[test]
+fn strip_retires_only_read_completions_and_preserves_history() {
+    let mut alerts = Alerts::default();
+    let mut snapshot = json!({"sessions":[{"id":"chat","status":"done","agent":"Codex"}]});
+    assert!(strip_agents(&snapshot, &alerts).is_empty());
+    assert_eq!(account_agents(&snapshot), ["Codex"]);
+    assert_eq!(filtered(&snapshot, 0).len(), 1);
+    alerts.unread.insert("chat".into(), (1, String::new()));
+    assert_eq!(strip_agents(&snapshot, &alerts), ["Codex"]);
+    alerts.unread.clear();
+    snapshot["sessions"][0]["delivery"] = json!("pending");
+    assert_eq!(strip_agents(&snapshot, &alerts), ["Codex"]);
+    snapshot["sessions"][0]["delivery"] = Value::Null;
+    snapshot["sessions"].as_array_mut().unwrap()
+        .push(json!({"agent":"Codex", "status":"approval"}));
+    assert_eq!(strip_agents(&snapshot, &alerts), ["Codex"]);
 }
 
 /// A log event alone cannot authorize a response. Only a host with a live

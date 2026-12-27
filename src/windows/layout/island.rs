@@ -58,7 +58,7 @@ pub(super) fn capsule_title(
 }
 
 pub(super) fn capsule_padding(live: Option<&Value>, counts: bool) -> i32 {
-    if live.is_none() { 80 }
+    if live.is_none_or(|row| row["status"] == "done") { 60 }
     else if counts && live.and_then(island_progress).is_some() { 104 }
     else { 84 }
 }
@@ -74,7 +74,6 @@ pub(super) fn capsule(
         let ink = if wait > 0 { AMBER } else { SKY };
         f.glyph(Area(x + 14, y + 11, 22, 22), "pulse", ink);
         f.text(Area(x + 46, y, width, H), title, -14, WHITE);
-        f.glyph(Area(x + w - 31, y + 14, 16, 16), "right", FAINT);
         return;
     };
     let agent = s(row, "agent");
@@ -86,7 +85,7 @@ pub(super) fn capsule(
     let (_, glyph, ink, _) = style(row).unwrap_or(("详情", "right", FAINT, BTN));
     if let Some(p) = progress.filter(|_| counts) {
         f.center(Area(x + w - 54, y, 43, H - 2), format!("{p}%"), -12, SKY);
-    } else {
+    } else if row["status"] != "done" {
         f.glyph(Area(x + w - 32, y + 13, 18, 18), glyph, ink);
     }
     if let Some(p) = progress {
@@ -239,7 +238,7 @@ impl App {
                             .iter()
                             .filter(|(_, cmd)| matches!(cmd, Cmd::Meter(_)))
                             .count()
-                            != AGENTS.len()
+                            != AGENTS.len() - usize::from(state == "done")
                         || frame
                             .hits
                             .iter()
@@ -250,7 +249,7 @@ impl App {
                     }
                     if dock == Dock::Free
                         && d == 144
-                        && (width.replace(frame.width).is_some_and(|w| w != frame.width)
+                        && ((state != "done" && width.replace(frame.width).is_some_and(|w| w != frame.width))
                             || !frame.smoke_named(self.hwnd, name))
                     {
                         return smoke_failure();
@@ -280,6 +279,16 @@ impl App {
             {
                 return smoke_failure();
             }
+        }
+        self.snapshot["demo"] = json!(false);
+        self.snapshot["desktop"] = Value::Null;
+        self.snapshot["sessions"] = json!([{"agent":"Codex","id":"read","status":"done"}]);
+        let empty = self.layout(96);
+        if empty.hits.iter().any(|(_, c)| matches!(c, Cmd::Meter(_)))
+            || !empty.hits.iter().any(|(_, c)| matches!(c, Cmd::AllAgents))
+            || !empty.smoke_named(self.hwnd, "agenthub-island-empty.bmp")
+        {
+            return smoke_failure();
         }
         self.snapshot = original;
         self.sync_slots();

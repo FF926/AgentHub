@@ -209,13 +209,13 @@ fn independent_tool_reading_and_one_shot_expiry_ignore_old_deadlines() {
     let z = provider(&snapshot, "ZCode");
     assert!(pill_value(z, 119).is_empty());
     assert_eq!(usage_detail(z, 119), "MCP 剩余 0 次");
-    assert!(strip_agents(&snapshot, 119).is_empty());
+    assert!(strip_agents(&snapshot, &Alerts::default()).is_empty());
     assert_eq!(usage_detail(z, 120), "");
     let newer_detail =
         json!({"usageDetail":"MCP","detailAt":100,"expiresAt":110,"detailExpiresAt":120});
     assert_eq!(usage_detail(&newer_detail, 119), "MCP");
     assert_eq!(usage_detail(&newer_detail, 120), "");
-    assert!(strip_agents(&snapshot, 120).is_empty());
+    assert!(strip_agents(&snapshot, &Alerts::default()).is_empty());
     for (now, next) in [
         (119, Some(120)),
         (120, Some(140)),
@@ -361,11 +361,11 @@ fn draft_never_moves_to_a_different_thread_directory_agent_or_approval() {
 #[test]
 fn cached_readings_and_installation_alone_are_not_connections() {
     let snapshot = json!({"providers":[{"agent":"Codex","weekly":86},{"agent":"ZCode","costUsd":3.73},{"agent":"Claude Code","detected":true},{"agent":"Antigravity","detected":false}]});
-    assert!(strip_agents(&snapshot, 0).is_empty());
+    assert!(strip_agents(&snapshot, &Alerts::default()).is_empty());
     assert_eq!(pill_value(provider(&snapshot, "Codex"), 0), "周 86%");
     assert_eq!(pill_value(provider(&snapshot, "ZCode"), 0), "$3.73");
     assert_eq!(pill_value(provider(&snapshot, "Claude Code"), 0), "");
-    assert!(strip_agents(&json!({}), 0).is_empty());
+    assert!(strip_agents(&json!({}), &Alerts::default()).is_empty());
 }
 
 #[test]
@@ -386,20 +386,25 @@ fn disconnected_rows_are_hidden_but_drafts_and_live_work_survive() {
         ],
         "pet":{"id":"ag","request":"","state":"done"}
     });
-    assert_eq!(strip_agents(&view, 0), ["Codex"]);
+    let alerts = Alerts::default();
+    assert_eq!(account_agents(&view), ["Codex"]);
+    assert!(strip_agents(&view, &alerts).is_empty());
     assert_eq!(filtered(&view, 0), [&view["sessions"][0]]);
     assert!(island_row(&view).is_none());
     let disconnected = target(&view["sessions"][1]);
     assert!(resolve(&view, &disconnected).is_some());
     view["desktop"]["agyConnected"] = json!(true);
-    assert_eq!(strip_agents(&view, 0), ["Codex", "Antigravity"]);
+    assert_eq!(account_agents(&view), ["Codex", "Antigravity"]);
+    assert!(strip_agents(&view, &alerts).is_empty());
     assert_eq!(island_row(&view), Some(&view["sessions"][2]));
     view["sessions"][1]["status"] = json!("question");
     view["sessions"][1]["nativePending"] = json!(true);
     assert_eq!(filtered(&view, 1), [&view["sessions"][1]]);
-    assert_eq!(strip_agents(&view, 0), ["Codex", "ZCode", "Antigravity"]);
+    assert_eq!(account_agents(&view), ["Codex", "ZCode", "Antigravity"]);
+    assert_eq!(strip_agents(&view, &alerts), ["ZCode"]);
     view["demo"] = json!(true);
-    assert_eq!(strip_agents(&view, 0), AGENTS);
+    assert_eq!(account_agents(&view), AGENTS);
+    assert_eq!(strip_agents(&view, &alerts), ["Claude Code", "ZCode"]);
     assert_eq!(filtered(&view, 0).len(), 4);
 }
 

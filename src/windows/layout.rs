@@ -8,6 +8,15 @@ pub(super) use prompt::{previous_prompt, GROUP};
 pub(super) use review::review_document;
 
 fn status(t: &Value) -> (&'static str, u32, u32) {
+    if t["status"] == "done" && live_activity(t).is_some() {
+        let label = match s(t, "relay") {
+            "delivered" => "已排队",
+            "sending" => "发送中",
+            _ if t["delivery"] == "pending" => "发送中",
+            _ => "连接中",
+        };
+        return (label, SKY_FG, SKY_BG);
+    }
     let state = attention::row_agent_state(t);
     let label = match s(t, "status") {
         "idle" => "近期",
@@ -266,7 +275,8 @@ fn panel_size(app: &App, count: usize) -> i32 {
             }
             let body = expanded_text_height(&disclosure(t));
             let note = if app.detail_warning(t).is_some() { 28 } else { 0 };
-            DETAIL_HEAD + note + body + 34 + form_height(t, app.draft_lines())
+            let activity = if live_activity(t).is_some() { ACTIVITY_HEIGHT } else { 0 };
+            DETAIL_HEAD + note + body + 34 + activity + form_height(t, app.draft_lines())
         }),
     }
 }
@@ -418,7 +428,7 @@ impl App {
             .elapsed()
             .unwrap_or_default()
             .as_secs();
-        let active = strip_agents(&self.snapshot, now);
+        let active = strip_agents(&self.snapshot, &self.alerts);
         let capsule = self.dock == Dock::Taskbar;
         let fused_notch = self.dock == Dock::Top && self.option("notch") == 1 && !capsule;
         let fused_bottom = self.dock == Dock::Bottom && !capsule;
@@ -479,14 +489,7 @@ impl App {
             taskbar::content_width(d, label, if target.is_some() { 14 } else { -14 },
                                    island::capsule_padding(target, counts), capacity)
         } else { extent };
-        const TIP: i32 = 348;
-        const TIP_HEIGHT: i32 = 160;
-        let tooltip = self.preview.filter(|_| !open);
-        let card = if open {
-            Some((W, ph))
-        } else {
-            tooltip.map(|_| (TIP, TIP_HEIGHT))
-        };
+        let card = open.then_some((W, ph));
         let (strip, panel, canvas_w, canvas_h) = if side {
             // Fused Left/Right Edge Dock: zero gap between vertical icon rail and expanded deck,
             // with EDGE_EAR_PAD reserved above and below for top/bottom concave ears at screen edge!
@@ -594,10 +597,16 @@ impl App {
             Dock::Free => outline::ShellForm::FreeFloat,
         };
         if let Some(label) = title {
-            f.hit(strip, if selected.is_some() { Cmd::Fold } else { Cmd::Toggle });
+            f.hit(strip, if selected.is_some() {
+                Cmd::Fold
+            } else if target.is_none() && !open {
+                Cmd::AllAgents
+            } else {
+                Cmd::Toggle
+            });
             island::capsule(&mut f, target, counts, label, wait, selected.is_some());
         } else {
-            f.hit(strip, Cmd::Toggle);
+            f.hit(strip, if empty_strip && !open { Cmd::AllAgents } else { Cmd::Toggle });
             if empty_strip { f.otter(Area(strip.0+(strip.2-28)/2,strip.1+(strip.3-28)/2,28,28)); }
             if let Some(row) = live {
                 island::draw(&mut f, row, show_badge(&self.snapshot), side);
@@ -651,7 +660,7 @@ impl App {
                 if matches!(p, Some(Reading::Amount(_))) && !slot_state.is_active() {
                     f.logo_scaled(Area(x + 3, y + 3, 26, 26), name, false, breath, opacity);
                 } else {
-                    f.logo_scaled(Area(x + 5, y + 5, 22, 22), name, true, breath, opacity);
+                    f.logo_scaled(Area(x, y, 32, 32).slot_logo(slot_state), name, true, breath, opacity);
                 }
                 // Layer 3: HiDPI optical stardust (active states only; zero work in Idle/Error).
                 if animate_icon && slot_state.animates_icon() {
@@ -718,10 +727,6 @@ impl App {
         let Some(Area(x, y, ..)) = panel else {
             return f;
         };
-        if let Some(name) = tooltip {
-            self.quota_popover(&mut f, Area(x, y, TIP, TIP_HEIGHT), name, now);
-            return f;
-        }
         if let Some(prompt) = prompt {
             prompt.draw(self, &mut f, x, y);
             return f;
@@ -755,73 +760,6 @@ impl App {
         }
         self.footer(&mut f, x, y + ph - FOOT);
         f
-    }
-
-    fn preview_quota(&self, f: &mut Frame, x: i32, y: i32, name: &str, now: u64) {
-        let v = provider(&self.snapshot, name);
-        let short = reading(v, false, now);
-        let weekly = reading(v, true, now);
-        let price = cost(v);
-        f.logo(Area(x + 14, y + 12, 20, 20), name, true);
-        if !AGENTS.contains(&name) {
-            let count = n(v, "tokens");
-            let desc = if count == 0 { "查看会话".into() } else { format!("{} tokens",token_text(count)) };
-            f.text(Area(x + 43, y + 6, 279, 32), format!("{name}   ·   {desc}"), 12, FAINT);
-            return;
-        }
-        if short.is_none() && weekly.is_none() && !usage_detail(v, now).is_empty() {
-            f.text(
-                Area(x + 43, y + 6, 285, 32),
-                usage_detail(v, now).lines().next().unwrap_or(""),
-                12,
-                SKY,
-            );
-            return;
-        }
-        if short.is_none() && weekly.is_none() && price.is_none() {
-            f.text(
-                Area(x + 43, y + 6, 279, 32),
-                format!("{name}   ·   尚无读数，点击查看接入"),
-                12,
-                FAINT,
-            );
-            return;
-        }
-        for (dx, caption, q) in [
-            (42, period(v, false), short),
-            (133, period(v, true), weekly),
-        ] {
-            let caption = match caption {
-                "5 小时" => "5h",
-                "本周" | "每周" => "周",
-                "剩余额度" => "额度",
-                other => other,
-            };
-            f.text(Area(x + dx, y + 5, 41, 34), caption, 12, FAINT);
-            let amount = matches!(q, Some(Reading::Amount(_)));
-            f.text(
-                Area(x + dx + 39, y + 5, 48, 34),
-                q.map_or_else(
-                    || "—".into(),
-                    |r| {
-                        if amount {
-                            format!("余{}", r.compact())
-                        } else {
-                            r.label()
-                        }
-                    },
-                ),
-                if amount { -11 } else { -14 },
-                reading_color(q),
-            );
-        }
-        f.text(Area(x + 218, y + 5, 31, 34), "费用", 12, FAINT);
-        f.center(
-            Area(x + 250, y + 5, 80, 34),
-            price.as_deref().unwrap_or("—"),
-            -13,
-            if price.is_some() { WHITE } else { FAINT },
-        );
     }
 
     fn header(&self, f: &mut Frame, x: i32, y: i32, counts: [usize; 3]) {
@@ -1457,21 +1395,12 @@ impl App {
         };
         let watch = msg.is_empty() && !self.watching() && !self.demo()
             && matches!(self.page, Page::Tasks | Page::Usage);
-        let labels = list && self.preview.is_none() && msg.is_empty() && !watch;
+        let labels = list && msg.is_empty() && !watch;
         f.glyph(Area(x + 20, y + 13, 17, 17), "gear", if setting { SKY_FG } else { FAINT });
         if labels {
             f.text(Area(x + 44, y + 6, 38, 32), "设置", 13, FAINT);
         }
         f.hit(Area(x + 12, y + 6, if labels { 74 } else { 34 }, 32), Cmd::Settings);
-        if let Some(name) = self.preview {
-            let now = std::time::UNIX_EPOCH
-                .elapsed()
-                .unwrap_or_default()
-                .as_secs();
-            self.preview_quota(f, x + 37, y, name, now);
-            tool_btn(f, x + 437, y + 6, "stats", FAINT, false, Cmd::Usage);
-            return;
-        }
         if !msg.is_empty() {
             let a = Area(x + 54, y + 7, 332, 30);
             f.text(a, msg, 12, if self.error.is_empty() { FAINT } else { DENY_FG });
@@ -1689,9 +1618,15 @@ impl App {
         if let Some(amount) = cost(t) {
             info.push_str(&format!("\r\n会话已上报费用 {amount}"));
         }
-        let seconds = n(t, "turnDurationSec");
-        if seconds > 0 {
-            info.push_str(&format!("\r\n本轮用时 {} 分 {} 秒", seconds / 60, seconds % 60));
+        if t["status"] == "done" && live_activity(t).is_none() {
+            let seconds = history(t).last()
+                .filter(|answer| answer["role"] == "assistant")
+                .map(|answer| n(answer, "workSeconds")).filter(|&n| n > 0)
+                .unwrap_or_else(|| n(t, "turnDurationSec"));
+            if seconds > 0 {
+                info.push_str("\r\n");
+                info.push_str(&chat::work_time(seconds));
+            }
         }
         if !s(t, "historyHint").is_empty() {
             info.push_str("\r\n");
@@ -1754,64 +1689,61 @@ impl App {
         let mut top = y + DETAIL_HEAD;
         tool_btn(f, x + W - 48, y + 14, "more", WHITE, false, Cmd::DetailMenu(key.clone()));
 
-        // Hovering a meter temporarily replaces the header only. This leaves
-        // the native editor, caret, selection, and scroll position untouched.
-        if let Some(name) = self.preview {
-            let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
-            self.preview_quota(f, x + 55, y + 8, name, now);
-            f.hit(Area(x + 55, y + 8, 347, 44), Cmd::Usage);
+        let visual = attention::display_state(t, &self.alerts);
+        let (state, ink) = if visual == attention::AgentState::Unread {
+            ("未读回复", visual.palette().hex | RESOLVED)
         } else {
-            let visual = attention::display_state(t, &self.alerts);
-            let (state, ink) = if visual == attention::AgentState::Unread {
-                ("未读回复", visual.palette().hex | RESOLVED)
-            } else {
-                let (label, color, _) = status(t);
-                (label, color)
-            };
-            let feedback = match self.feedback {
-                Some(Feedback::Markdown) => "已复制",
-                Some(Feedback::Saved) => "已保存",
-                _ if t["historyLoading"] == true => "读取中…",
-                _ if chat && self.chat.source => "原文",
-                _ => state,
-            };
-            let history_link = pending(t) && !chat && !history(t).is_empty();
-            let target = Area(x + 330, y + 14, 102, 32);
-            let right = if history_link {
-                f.outlined_button(Area(x + 344, y + 16, 82, 28), "历史消息", SKY_FG, SKY_BG, SKY_BD, Cmd::HistoryView(key.clone()));
-                336
-            } else if !self.demo() && (chat || !pending(t)) && origin_control(f, target, t) {
-                326
-            } else {
-                426
-            };
-            let (fg, bg, bd) = if matches!(self.feedback, Some(Feedback::Markdown | Feedback::Saved)) {
-                (ALLOW_FG, ALLOW_BG, ALLOW_BD)
-            } else if feedback == state {
-                status_chip_style(ink)
-            } else {
-                (FAINT, NEUTRAL_BG, NEUTRAL_BD)
-            };
-            let wave = feedback == state && visual == attention::AgentState::Running;
-            let chip = if wave { 34 } else if feedback.chars().count() >= 4 { 72 } else { 58 };
-            let badge = Area(x + right - chip, y + 18, chip, 24);
-            if wave {
-                running_chip(f, badge, ink);
-            } else {
-                f.chip(badge, feedback, fg, bg, bd);
-            }
-            let agent = s(t, "agent");
-            let project = s(t, "project").trim();
-            let source = if project.is_empty() || project == headline(t) || project == agent {
-                agent.to_owned()
-            } else {
-                format!("{agent} · {project}")
-            };
-            f.logo(Area(x + 55, y + 18, 24, 24), agent, false);
-            let width = right - chip - 100;
-            f.text(Area(x + 92, y + 9, width, 23), headline(t), -15, WHITE);
-            f.text(Area(x + 92, y + 32, width, 19), source, 12, FAINT);
+            let (label, color, _) = status(t);
+            (label, color)
+        };
+        let feedback = match self.feedback {
+            Some(Feedback::Markdown) => "已复制",
+            Some(Feedback::Saved) => "已保存",
+            _ if t["historyLoading"] == true => "读取中…",
+            _ if chat && self.chat.source => "原文",
+            _ => state,
+        };
+        let history_link = pending(t) && !chat && !history(t).is_empty();
+        let target = Area(x + 330, y + 14, 102, 32);
+        let right = if history_link {
+            f.outlined_button(Area(x + 344, y + 16, 82, 28), "历史消息", SKY_FG, SKY_BG, SKY_BD, Cmd::HistoryView(key.clone()));
+            336
+        } else if !self.demo() && (chat || !pending(t)) && origin_control(f, target, t) {
+            326
+        } else {
+            426
+        };
+        let (fg, bg, bd) = if matches!(self.feedback, Some(Feedback::Markdown | Feedback::Saved)) {
+            (ALLOW_FG, ALLOW_BG, ALLOW_BD)
+        } else if feedback == state {
+            status_chip_style(ink)
+        } else {
+            (FAINT, NEUTRAL_BG, NEUTRAL_BD)
+        };
+        let wave = feedback == state && visual == attention::AgentState::Running;
+        let chip = match visual {
+            attention::AgentState::Done if feedback == state => 0,
+            _ if wave => 34,
+            _ if feedback.chars().count() >= 4 => 72,
+            _ => 58,
+        };
+        let badge = Area(x + right - chip, y + 18, chip, 24);
+        if wave {
+            running_chip(f, badge, ink);
+        } else if chip != 0 {
+            f.chip(badge, feedback, fg, bg, bd);
         }
+        let agent = s(t, "agent");
+        let project = s(t, "project").trim();
+        let source = if project.is_empty() || project == headline(t) || project == agent {
+            agent.to_owned()
+        } else {
+            format!("{agent} · {project}")
+        };
+        f.logo(Area(x + 55, y + 18, 24, 24), agent, false);
+        let width = right - chip - 100;
+        f.text(Area(x + 92, y + 9, width, 23), headline(t), -15, WHITE);
+        f.text(Area(x + 92, y + 32, width, 19), source, 12, FAINT);
         if chat {
             f.fill(Area(x + 16, y + DETAIL_HEAD - 8, W - 32, 1), 0, 0x303034 | RESOLVED);
         } else {
@@ -1826,8 +1758,14 @@ impl App {
         let foot = y + ph;
         let lines = self.draft_lines();
         let form = foot - form_height(t, lines);
+        let mut end = if pending(t) { foot - 60 } else { form };
+        if let Some(activity) = live_activity(t).filter(|_| !self.chat.source) {
+            end -= ACTIVITY_HEIGHT;
+            let icon = if activity.starts_with("正在搜索") { "search" } else { "pulse" };
+            f.glyph(Area(x + 23, end + 3, 15, 15), icon, FAINT);
+            f.text(Area(x + 45, end, W - 66, 21), activity, 12, FAINT);
+        }
         if chat {
-            let end = if pending(t) { foot - 60 } else { form };
             f.chat = Some(Area(x + 18, top, W - 36, end - top - 9));
             if pending(t) {
                 f.button(
@@ -1841,7 +1779,7 @@ impl App {
             }
         } else {
             let body = disclosure(t);
-            let body_h = expanded_text_height(&body);
+            let body_h = expanded_text_height(&body).min((end - top - 34).max(1));
             f.card(Area(x + 16, top, W - 32, body_h + 18), 13, TILE, BORDER_1);
             f.detail = Some((Area(x + 30, top + 10, W - 60, body_h), body));
         }
@@ -1959,6 +1897,7 @@ impl App {
 }
 
 const DETAIL_HEAD: i32 = 66;
+const ACTIVITY_HEIGHT: i32 = 27;
 fn editor_height(lines: i32) -> i32 {
     96 + (lines - 2).max(0) * 22
 }

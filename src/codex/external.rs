@@ -633,6 +633,10 @@ impl Connection {
             self.request(msg, sid);
             return Some(());
         }
+        if matches!(method, "turn/started" | "turn/completed" | "thread/status/changed") {
+            // A server notice is a wake-up, not a grant to join the thread.
+            crate::observe::refresh_thread(&format!("codex:{sid}"));
+        }
         match method {
             "thread/status/changed" if waiting(&p["status"]) => self.schedule(sid),
             "thread/status/changed"
@@ -711,6 +715,12 @@ impl Connection {
                     p["turnId"].as_str(),
                     p["item"]["id"].as_str(),
                 ) {
+                    if bound.only_turn.as_deref().is_none_or(|id| id == turn)
+                        && super::activity::search_item(&p["item"])
+                    {
+                        let label = super::activity::web(&p["item"], method == "item/completed");
+                        bridge::codex_search(sid, turn, &bound.cwd, &label);
+                    }
                     let key = (turn.into(), item.into());
                     if method == "item/completed" {
                         bound.changes.remove(&key);

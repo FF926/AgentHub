@@ -150,7 +150,14 @@ fn restore(h: &mut Hub, id: &str, shadow: &str, patch: Value) -> Option<String> 
         if target(row).is_some()
             && current.is_none_or(|turn| patch["previousTurn"] == turn || patch["turnId"] == turn)
         {
+            // A typed final-answer timestamp in the log is more precise
+            // than the whole-turn duration in the private RPC receipt.
+            let measured = (row["turnId"] == patch["turnId"] && status(row) == "done")
+                .then(|| row["turnDurationSec"].as_u64()).flatten();
             merge(row, &patch, String::new(), false);
+            if let Some(seconds) = measured {
+                row["turnDurationSec"] = json!(seconds);
+            }
             if tokens > row["tokens"].as_u64().unwrap_or_default() {
                 row["tokens"] = json!(tokens);
             }
@@ -176,6 +183,34 @@ fn restore(h: &mut Hub, id: &str, shadow: &str, patch: Value) -> Option<String> 
     h.timeline.invalidate(id);
     h.changed();
     Some(source)
+}
+
+// Delivery is not proof that a new turn started. Keep the real status,
+// permissions and completion notifications independent of this display hint.
+pub(super) fn decorate_activity(row: &mut Value) {
+    let label = row.as_object_mut().and_then(|obj| obj.remove("liveActivity"));
+    if row["agent"] != "Codex" || waiting(row) || row["maintenance"] == true
+        || row["inputSignal"] == true || row["nativePending"] == true
+    {
+        return;
+    }
+    let delivery = match row["relay"].as_str() {
+        Some("verifying") => Some("正在核对原会话"),
+        Some("sending") => Some("正在发送消息"),
+        Some("delivered") if status(row) == "done" && row["replyHint"] == "已交给原会话队列" =>
+            Some("已排队，等待原会话开始"),
+        _ if row["delivery"] == "pending" => Some("正在发送消息"),
+        _ if label.as_ref().is_some_and(|v| v == "正在核对原会话") && row["readonly"] == true =>
+            Some("正在核对原会话"),
+        _ => None,
+    };
+    if let Some(text) = delivery {
+        row["liveActivity"] = json!(text);
+        row.as_object_mut().unwrap().remove("turnDurationSec");
+    } else if status(row) == "running" && row["history"].is_array() {
+        row["liveActivity"] = label.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            .unwrap_or_else(|| json!(crate::codex::activity::phase(row["petActivity"].as_str().unwrap_or_default())));
+    }
 }
 
 fn reserve(h: &mut Hub, j: &Value, sending: bool) -> Result<Ticket, String> {
@@ -289,7 +324,9 @@ fn bind_write(h: &mut Hub, t: &Ticket, actual: &str, state: &str) -> bool {
     {
         return false;
     }
-    if actual != prior {
+    if actual != prior || status(r) != state {
+        r.as_object_mut().unwrap().remove("turnDurationSec");
+        r.as_object_mut().unwrap().remove("liveActivity");
         r["turnId"] = json!(actual);
         r["verifiedTurn"] = json!(actual);
         r["status"] = json!(state);
@@ -342,6 +379,10 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
     });
     match result {
         Ok(Receipt::Checked(v)) => {
+            if r["turnId"] != v.turn_id || status(r) != v.status {
+                r.as_object_mut().unwrap().remove("turnDurationSec");
+                r.as_object_mut().unwrap().remove("liveActivity");
+            }
             r["sessionId"] = json!(v.session_id);
             r["status"] = json!(v.status);
             r["verified"] = json!(true);
@@ -361,6 +402,8 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
                 Submission::Queued(id) => (id, true),
             };
             // The observer can see the subsequent turn before the acknowledgement.
+            let advanced = nonempty(r, "verifiedTurn").zip(nonempty(r, "turnId"))
+                .is_some_and(|(old, new)| old != new);
             if let Some(latest) = nonempty(r, "turnId")
                 .filter(|id| is_uuid(id))
                 .map(str::to_owned)
@@ -369,7 +412,7 @@ fn finish(h: &mut Hub, t: &Ticket, result: Result<Receipt, String>) {
             }
             set_route(r, "delivered", nonce);
             r["submissionId"] = json!(short(&id, 128));
-            r["replyHint"] = json!(if queued {
+            r["replyHint"] = json!(if queued && !advanced {
                 "已交给原会话队列"
             } else {
                 ""

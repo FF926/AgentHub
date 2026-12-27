@@ -78,13 +78,18 @@ struct Session: Decodable, Identifiable {
     let tokens: UInt64
     let costUsd: Double?
     let turnDurationSec: UInt64?
+    let liveActivity: String?
     var reportedCost: String? { AgentInfo.usd(costUsd) }
+    // A client can still report the previous turn's completion while
+    // confirming delivery of a new prompt. Only change its presentation.
+    var showsCompletion: Bool { status == "done" && liveActivity == nil && !sendingDesktop }
+    var showsActivity: Bool { status == "running" || (status == "done" && !showsCompletion) }
     var turnDuration: String? {
-        guard status == "done", let value = turnDurationSec, value > 0 else { return nil }
+        guard showsCompletion, let value = turnDurationSec, value > 0 else { return nil }
         return Self.formatDuration(value)
     }
     static func formatDuration(_ value: UInt64) -> String {
-        return value < 60 ? "\(value) 秒" : "\(value / 60) 分 \(value % 60) 秒"
+        return value < 60 ? "\(value)秒" : "\(value / 60)分钟 \(value % 60)秒"
     }
     let quota, updated: Double
 
@@ -333,7 +338,7 @@ struct Session: Decodable, Identifiable {
         switch status {
         case "question": return "待回答"
         case "approval": return AgentVisualState.from(session: self).palette.label
-        case "done": return "已完成"
+        case "done": return showsCompletion ? "已完成" : AgentVisualState.running.palette.label
         case "running": return AgentVisualState.running.palette.label
         case "error": return "异常"
         case "idle": return "近期"
@@ -586,18 +591,24 @@ struct StripMetrics {
     static let horizontalSize = CGSize(width: 468, height: 62)
     static let verticalSize = CGSize(width: 64, height: 368)
     let sessions: [Session]
+    let notchSessions: [Session]
     let agents: [AgentInfo]
+    // A completed conversation stays in the list. Do not bring it back as a
+    // provider icon when the last active slot disappears.
+    var notchAgents: [AgentInfo] { sessions.isEmpty ? agents : [] }
     let activity: IslandActivity?
     let showUsage: Bool
     var notchWidths: [CGFloat] {
-        if !sessions.isEmpty { return Array(repeating: 34, count: sessions.count) }
-        return agents.map { showUsage ? $0.stripWidth : 30 }
+        if !notchSessions.isEmpty { return Array(repeating: 34, count: notchSessions.count) }
+        return notchAgents.map { showUsage ? $0.stripWidth : 30 }
     }
 
     init(_ snapshot: Snapshot) {
         // Each visible slot owns a request key. Two conversations in the
         // same client stay independently reachable, including on the notch.
-        sessions = snapshot.options.island ? Array(snapshot.sorted.prefix(6)) : []
+        let rows = snapshot.options.island ? snapshot.sorted : []
+        sessions = Array(rows.prefix(6))
+        notchSessions = Array(rows.lazy.filter { !$0.showsCompletion }.prefix(6))
         agents = snapshot.stripAgents
         activity = snapshot.options.island ? IslandActivity(snapshot) : nil
         showUsage = snapshot.options.showUsage
@@ -642,11 +653,11 @@ struct Snapshot: Decodable {
         requests.first(where: { $0.activeWaiting }) ??
             sessions.first(where: { $0.activeWaiting && $0.nativePending == true })
     }
-    var running: Int { sessions.filter { $0.status == "running" && visibleSession($0) }.count }
+    var running: Int { sessions.filter { $0.showsActivity && visibleSession($0) }.count }
     var sorted: [Session] {
         func rank(_ s: Session) -> Int {
             if s.pending { return s.interactive ? 0 : 1 }
-            return s.status == "running" ? 2 : 3
+            return s.showsActivity ? 2 : 3
         }
         return sessions.filter(visibleSession).sorted { a, b in
             let left = rank(a), right = rank(b)

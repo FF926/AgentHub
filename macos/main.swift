@@ -80,7 +80,7 @@ private func signalChange() { changes.add(data: 1) }
         changes.setEventHandler { [weak self] in
             guard let self, !self.scheduled else { return }
             self.scheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55)) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
                 self?.scheduled = false
                 self?.hub.refresh()
             }
@@ -747,20 +747,20 @@ private func signalChange() { changes.add(data: 1) }
         var measured = answer
         measured.workSummary = summary
         measured.workSeconds = 89
-        renderer.display(scroll, agent: "Codex", rows: [measured, next, answer], jump: 8, duration: "7 秒")
-        guard document.string == "工作用时 1 分 29 秒\n回复正文\n继续\n工作用时 7 秒\n回复正文\n",
+        renderer.display(scroll, agent: "Codex", rows: [measured, next, answer], jump: 8, duration: "7秒")
+        guard document.string == "用时 1分钟 29秒\n回复正文\n继续\n用时 7秒\n回复正文\n",
               !renderer.textView(document, clickedOnLink: "fold-2", at: 0),
               !renderer.textView(document, clickedOnLink: "fold-9999", at: 0),
               renderer.textView(document, clickedOnLink: "fold-0", at: 0),
-              document.string.hasPrefix("工作用时 1 分 29 秒\n" + summary + "\n回复正文\n"),
-              document.string.contains("工作用时 7 秒"),
+              document.string.hasPrefix("用时 1分钟 29秒\n" + summary + "\n回复正文\n"),
+              document.string.contains("用时 7秒"),
               renderer.originalMessage(at: 0) == nil, renderer.originalMessage(at: 1) == nil,
               renderer.originalMessage(at: 2) == answer.text,
               renderer.textView(document, clickedOnLink: "fold-0", at: 0),
               !document.string.contains(summary) else { throw fail }
 
         measured.workSeconds = 0
-        renderer.display(scroll, agent: "Codex", rows: [measured, next], jump: 9, duration: "7 秒")
+        renderer.display(scroll, agent: "Codex", rows: [measured, next], jump: 9, duration: "7秒")
         guard document.string == "工作过程\n回复正文\n继续\n",
               renderer.textView(document, clickedOnLink: "fold-0", at: 0),
               document.string.contains(summary) else { throw fail }
@@ -943,7 +943,7 @@ private func signalChange() { changes.add(data: 1) }
                       let renderer = document.delegate as? ConversationText.Coordinator,
                       ChatLinkChecks.target(in: document, label: "湖区变化.md") == ChatLinkChecks.file,
                       ChatLinkChecks.target(in: document, label: "数据来源") == ChatLinkChecks.web,
-                      document.string.contains("工作用时 1 分 29 秒"),
+                      document.string.contains("用时 1分钟 29秒"),
                       renderer.textView(document, clickedOnLink: "fold-1", at: 0),
                       ChatLinkChecks.target(in: document, label: "数据来源") == ChatLinkChecks.web,
                       document.string.contains("执行了 2 条命令") else {
@@ -958,11 +958,15 @@ private func signalChange() { changes.add(data: 1) }
         try ScreenChecks.card(hub, in: panel, name: "26-chat-empty", storage: storage)
         var activeFields = fields
         activeFields["status"] = "running"
+        activeFields["history"] = [prompt, step]
+        activeFields["liveActivity"] = "正在搜索网页 · 湖区水面变化 遥感监测 数据来源"
+        activeFields.removeValue(forKey: "turnDurationSec")
         let activeRow = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: activeFields))
         let historySnapshot = hub.snapshot
         hub.receive(Snapshot(sessions: [activeRow], notice: "", revision: previous.revision, demo: true, watching: false),
                     alert: false)
-        guard hub.foregroundVisualState == .running, hub.drafts[key]?.isEmpty != false else { throw fail }
+        guard hub.foregroundVisualState == .running, hub.drafts[key]?.isEmpty != false,
+              activeRow.turnDuration == nil, activeRow.liveActivity?.hasPrefix("正在搜索网页") == true else { throw fail }
         try ScreenChecks.card(hub, in: panel, name: "27-chat-active", storage: storage)
         hub.receive(historySnapshot, alert: false)
         hub.drafts[key] = draft
@@ -1076,19 +1080,19 @@ private func signalChange() { changes.add(data: 1) }
         panel.setContentSize(NSSize(width: quotaProbe.panelWidth, height: quotaProbe.cardHeight))
         quotaView.layoutSubtreeIfNeeded()
         guard quotaView.bounds.width > 0 else { throw fail }
-        if let provider = hub.snapshot.stripAgents.first {
-            hub.previewQuota(provider.agent, inside: true)
-            hub.settlePreview()
-            guard hub.preview?.id == provider.id else { throw fail }
-            let host = NSHostingView(rootView: HUD(hub: hub))
-            host.sizingOptions = []
-            panel.contentView = host
-            panel.setContentSize(NSSize(width: max(hub.stripWidth, 282), height: 87))
-            host.layoutSubtreeIfNeeded()
-            guard host.bounds.width > 0 else { throw fail }
-            hub.previewQuota(provider.agent, inside: false)
-            hub.settlePreview()
-        }
+        hub.hover(true)
+        hub.hoverSlot(.session(question.key), inside: true)
+        hub.settleHover()
+        guard hub.expanded, !hub.pinned, hub.page == .detail(question.key) else { throw fail }
+        let hoverHost = NSHostingView(rootView: HUD(hub: hub))
+        hoverHost.sizingOptions = []
+        panel.contentView = hoverHost
+        panel.setContentSize(hub.preferredPanelSize)
+        hoverHost.layoutSubtreeIfNeeded()
+        guard hoverHost.bounds.width > 0 else { throw fail }
+        hub.hover(false)
+        hub.finishHoverExit()
+        guard !hub.expanded else { throw fail }
         // Open and close the in-memory transcript through the same Rust bridge
         // as a real conversation. No live CLI, clipboard or user folder is used.
         guard let agy = hub.snapshot.sessions.first(where: { $0.agent == "Antigravity" }) else { throw fail }

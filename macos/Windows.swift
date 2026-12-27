@@ -887,35 +887,31 @@ struct PanelPresentation: ViewModifier {
         if hub.panelWidth != size.width { hub.panelWidth = size.width }
         if hub.cardHeight != size.height { hub.cardHeight = size.height }
 
-        // Keep the pill centered and stationary when a tooltip appears. The
-        // transparent window is otherwise no larger than its interactive views.
-        let card: CGSize? = hub.expanded ? size : (hub.preview != nil ? CGSize(width: 300, height: 122) : nil)
+        // Hover and click use the same conversation surface and geometry.
+        let card: CGSize? = hub.expanded ? size : nil
         let compact = vertical ? StripMetrics.verticalSize : StripMetrics.horizontalSize
         let layout: HUDLayout
         if let band {
-            layout = band.layout(in: screen.frame, card: card, scale: backing, preview: !hub.expanded)
+            layout = band.layout(in: screen.frame, card: card, scale: backing)
         } else {
             let anchor = freeCenter ?? NSPoint(x: visible.midX, y: visible.midY)
             let merged = hub.expanded
-            // The compact strip and expanded content occupy one shell. Only
-            // the passive hover card gets its own rectangle beside the strip.
-            let preview = merged ? nil : card
             let bounds = merged ? size : compact
             let position: HUDLayout
             if vertical {
                 position = HUDLayout.vertical(in: visible, right: hub.placement == .right,
-                                              size: bounds, card: preview, scale: backing)
+                                              size: bounds, card: nil, scale: backing)
             } else if hub.placement == .bottom {
                 position = HUDLayout.bottom(in: visible, anchorX: visible.midX,
-                                            size: bounds, card: preview, scale: backing)
+                                            size: bounds, card: nil, scale: backing)
             } else if hub.placement == .floating {
                 position = HUDLayout.freeFloating(in: visible, center: anchor,
-                                                  size: bounds, card: preview, scale: backing)
+                                                  size: bounds, card: nil, scale: backing)
             } else {
                 let inset: CGFloat = hub.option("notch") == 1 ? 0 : 20
                 position = HUDLayout.horizontal(in: visible,
                     anchor: NSPoint(x: visible.midX, y: visible.maxY - inset),
-                    size: bounds, card: preview, scale: backing)
+                    size: bounds, card: nil, scale: backing)
             }
             layout = merged ? position.expanding(from: compact, at: hub.placement, scale: backing) : position
         }

@@ -1,5 +1,6 @@
 //! Managed Codex threads. A private stdio process is the only authority for a
 //! connection. Completed external threads can be resumed via the same CLI.
+pub(crate) mod activity;
 pub(crate) mod external;
 pub(crate) use external::{live_status, question_hint};
 mod observed;
@@ -217,7 +218,41 @@ enum Session {
 #[derive(Default)]
 struct EarlyTurn {
     answer: Option<String>,
+    final_ms: Option<u64>,
     terminal: Option<Value>,
+}
+
+// Delayed receipts must not retain the whole item list or command output.
+fn receipt(turn: &Value) -> Result<Value, Failure> {
+    let mut receipt = json!({"status":identifier(&turn["status"])?,
+        "durationMs":turn["durationMs"].as_u64()});
+    for field in ["startedAt", "completedAt"] {
+        if let Some(value) = turn[field].as_u64() {
+            receipt[field] = json!(value);
+        }
+    }
+    Ok(receipt)
+}
+
+fn final_ms(item: &Value, start: &Value) -> Option<u64> {
+    if item["type"] != "agentMessage" || item["phase"] != "final_answer"
+        || item["delivery"] == "async" || item["questions"].as_array().is_some_and(|v| !v.is_empty())
+        || crate::history::compaction_output(item)
+    {
+        return None;
+    }
+    let at = item["startedAtMs"].as_u64().or_else(|| start.as_u64())?;
+    (at > 0 && item["completedAtMs"].as_u64().is_none_or(|end| at <= end)).then_some(at)
+}
+
+fn work_seconds(turn: &Value, begin: Option<u64>, answer: Option<u64>) -> Option<u64> {
+    let unix_ms = |t: &Value| t.as_u64().filter(|n| *n > 0)?.checked_mul(1000);
+    let answer = answer.or_else(|| turn["items"].as_array()?.iter().rev()
+        .find_map(|item| final_ms(item, &Value::Null)));
+    crate::observe::codex_work_seconds(
+        unix_ms(&turn["startedAt"]).or(begin), answer, unix_ms(&turn["completedAt"]),
+        turn["durationMs"].as_u64(),
+    )
 }
 
 #[derive(Default)]
@@ -244,12 +279,9 @@ impl Starting {
         let early = self.0.entry(id).or_default();
         if early.terminal.is_none() {
             if msg["method"] == "turn/completed" {
-                let turn = &p["turn"];
-                early.terminal = Some(json!({
-                    "status":identifier(&turn["status"])?,
-                    "durationMs":turn["durationMs"].as_u64()
-                }));
+                early.terminal = Some(receipt(&p["turn"])?);
             } else {
+                early.final_ms = final_ms(&p["item"], &Value::Null).or(early.final_ms);
                 early.answer = displayed_answer(&p["item"]).map(str::to_owned);
             }
         }
@@ -274,6 +306,8 @@ struct Driver<'a> {
     provider: String,
     pending_text: String,
     turn_id: Option<String>,
+    begin_ms: Option<u64>,
+    answer_ms: Option<u64>,
     serial: u64,
     waiting: Option<Rpc>,
     steer: Option<String>,
@@ -301,6 +335,8 @@ impl<'a> Driver<'a> {
             provider: String::new(),
             pending_text: String::new(),
             turn_id: None,
+            begin_ms: None,
+            answer_ms: None,
             serial: 0,
             waiting: None,
             steer: None,
@@ -335,7 +371,7 @@ impl<'a> Driver<'a> {
         self.target = target;
         self.lease = lease;
         self.pending_text = text;
-        bridge::update(self.id, json!({"summary":"正在连接本机 Codex…"}));
+        bridge::update(self.id, json!({"summary":"正在连接本机 Codex…","liveActivity":"正在连接 Codex"}));
         self.call(Rpc::Init,json!({
             "clientInfo":{"name":"agenthub","title":"AgentHub","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,
@@ -392,7 +428,7 @@ impl<'a> Driver<'a> {
         self.changes.clear();
         bridge::update(
             self.id,
-            json!({"summary":"等待 Codex 接收新一轮…","detail":"","step":0,"total":0}),
+            json!({"summary":"等待 Codex 接收新一轮…","liveActivity":"正在发送消息","detail":"","step":0,"total":0}),
         );
         self.pending_text = text;
         self.call(Rpc::Turn,json!({"threadId":self.thread_id,"input":[{"type":"text","text":self.pending_text,"text_elements":[]}]}))
@@ -531,6 +567,9 @@ impl<'a> Driver<'a> {
                 }
                 let early = self.starting.acknowledge(&id);
                 self.turn_id = Some(id);
+                self.begin_ms = r["turn"]["startedAt"].as_u64().filter(|n| *n > 0)
+                    .and_then(|n| n.checked_mul(1000));
+                self.answer_ms = early.final_ms;
                 // Only show a submitted input once Codex has acknowledged the turn.
                 bridge::chat(self.id, "user", &std::mem::take(&mut self.pending_text));
                 if let Some(text) = early.answer {
@@ -677,9 +716,7 @@ impl<'a> Driver<'a> {
         if m == "turn/completed" {
             if p["turn"]["id"] == *self.turn_id.as_ref().unwrap() {
                 if matches!(self.waiting, Some(Rpc::Steer)) {
-                    self.completed = Some(
-                        json!({"status":p["turn"]["status"], "durationMs":p["turn"]["durationMs"]}),
-                    );
+                    self.completed = Some(receipt(&p["turn"])?);
                     if matches!(self.session, Session::Borrowed) {
                         self.deadline = self.deadline.min(Instant::now() + Duration::from_secs(1));
                     }
@@ -707,6 +744,7 @@ impl<'a> Driver<'a> {
                         patch = json!({"step":patch["step"],"total":patch["total"]});
                     } else {
                         patch["petActivity"] = json!("thinking");
+                        patch["liveActivity"] = json!("正在更新计划");
                     }
                     bridge::update(self.id, patch);
                 }
@@ -715,6 +753,7 @@ impl<'a> Driver<'a> {
                 if !crate::history::compaction_output(msg)
                     && !crate::history::compaction_output(p) =>
             {
+                self.answer_ms = final_ms(&p["item"], &p["startedAtMs"]).or(self.answer_ms);
                 self.item(&p["item"], m == "item/completed")?
             }
             _ => {}
@@ -733,6 +772,16 @@ impl<'a> Driver<'a> {
             }
             _ => "",
         };
+        let activity = match kind {
+            _ if activity::search_item(item) => activity::web(item, done),
+            _ if done => "正在思考".into(),
+            "commandExecution" => "正在运行命令".into(),
+            "fileChange" => "正在编辑文件".into(),
+            "plan" => "正在更新计划".into(),
+            "imageView" => "正在查看图片".into(),
+            "imageGeneration" => "正在生成图片".into(),
+            _ => activity::phase(phase).into(),
+        };
         let summary = match kind {
             "agentMessage" if done => {
                 let Some(text) = displayed_answer(item) else {
@@ -748,6 +797,9 @@ impl<'a> Driver<'a> {
                 let id = identifier(&item["id"])?;
                 if done {
                     self.changes.remove(&id);
+                    if show {
+                        bridge::update(self.id, json!({"petActivity":"thinking","liveActivity":activity}));
+                    }
                     return Ok(());
                 }
                 if self.changes.len() < 16
@@ -761,8 +813,9 @@ impl<'a> Driver<'a> {
                 "正在准备文件修改…"
             }
             _ => {
-                if show && !done && !phase.is_empty() {
-                    bridge::update(self.id, json!({"petActivity":phase}));
+                if show && (!phase.is_empty() || activity::search_item(item)) {
+                    let pose = if done { "thinking" } else { phase };
+                    bridge::update(self.id, json!({"petActivity":pose,"liveActivity":activity}));
                 }
                 return Ok(());
             }
@@ -770,12 +823,13 @@ impl<'a> Driver<'a> {
         if show && !summary.is_empty() {
             bridge::update(
                 self.id,
-                json!({"summary":summary.chars().take(140).collect::<String>(),"petActivity":phase}),
+                json!({"summary":summary.chars().take(140).collect::<String>(),"petActivity":phase,"liveActivity":activity}),
             );
         }
         Ok(())
     }
     fn complete(&mut self, turn: &Value, unconfirmed: bool) -> Result<(), Failure> {
+        let duration = work_seconds(turn, self.begin_ms.take(), self.answer_ms.take());
         let previous = std::mem::replace(&mut self.previous, self.turn_id.take());
         self.steer = None;
         self.prompts.clear();
@@ -800,7 +854,7 @@ impl<'a> Driver<'a> {
         if matches!(self.session, Session::Borrowed) {
             self.session = Session::Finished(json!({
                 "status":"done", "previousTurn":previous, "turnId":self.previous,
-                "turnDurationSec":turn["durationMs"].as_u64().map(|d| d.div_ceil(1000)),
+                "turnDurationSec":duration,
                 "summary":summary.chars().take(140).collect::<String>(),
                 "detail":self.output,"lastAssistant":self.output,"readonly":true
             }));
@@ -808,7 +862,7 @@ impl<'a> Driver<'a> {
         }
         let token = bridge::update(
             self.id,
-            json!({"status":"done","summary":summary.chars().take(140).collect::<String>(),
+            json!({"status":"done","turnDurationSec":duration,"summary":summary.chars().take(140).collect::<String>(),
             "detail":self.output,"canReply":true,"canText":false,"options":[]}),
         );
         if token.is_empty() {
@@ -830,6 +884,17 @@ fn displayed_answer(item: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn work_time_uses_the_start_of_the_final_reply_only() {
+        let item = json!({"type":"agentMessage","phase":"final_answer","startedAtMs":274925});
+        let turn = json!({"status":"completed","startedAt":100,"completedAt":284,"durationMs":184120,"items":[item]});
+        assert_eq!(work_seconds(&turn, None, None), Some(174));
+        let early = receipt(&turn).unwrap();
+        assert_eq!(work_seconds(&early, None, final_ms(&item, &Value::Null)), Some(174));
+        assert_eq!(work_seconds(&early, None, None), Some(184));
+        assert_eq!(final_ms(&json!({"type":"agentMessage","phase":"commentary"}), &json!(274925)), None);
+    }
+
     #[test]
     fn early_completion_binds_to_the_acknowledged_turn_only() {
         let mut pending = Starting::default();

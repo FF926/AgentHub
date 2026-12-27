@@ -171,50 +171,40 @@ private struct StardustOverlay: View {
             let pal = state.palette.sd
             guard !pal.isEmpty else { return }
             let cx = size.width * 0.5, cy = size.height * 0.5
-            let ringR: CGFloat = 12.2
-            let period: Double
-            switch state {
-            case .thinking: period = 3.8
-            case .running: period = 2.4
-            case .pending: period = 2.8
-            case .highRisk: period = 1.9
-            case .question: period = 2.4
-            default: period = 3.4
-            }
+            let scale = 26.0 / 44.0
+            let ringR = CGFloat(19.5 * scale)
             ctx.blendMode = .plusLighter
-            // Deterministic tangent embers emitted along active spinner tip (7/s, life 0.85..1.15s).
-            let slotIndex = Int(floor(elapsed * 7.0))
-            for k in max(0, slotIndex - 8)...slotIndex {
-                let birth = Double(k) / 7.0
-                let life = 0.78 + Double((k &* 37) % 10) * 0.04
+            // Fixed birth slots keep the same trail across redraws and skipped frames.
+            let slotIndex = Int(floor(elapsed * 6))
+            for k in max(0, slotIndex - 7)...slotIndex {
+                let birth = Double(k) / 6
+                let life = 0.7 + Double((k &* 37) % 101) * 0.004
                 let age = elapsed - birth
                 guard age >= 0 && age < life else { continue }
                 let seed = Double((k &* 131) % 997) / 997.0
-                let ea = state == .pending
-                    ? (-Double.pi / 2 + (seed - 0.5) * 2.0)
-                    : ((birth / period) * 2 * Double.pi - Double.pi / 2)
-                let vx = -sin(ea) * 3.4 + cos(ea) * 1.7
-                let vy = cos(ea) * 3.4 + sin(ea) * 1.7
+                let ea = (birth / 2.8) * 2 * Double.pi - Double.pi / 2
+                let vx = (-sin(ea) * 4.5 + cos(ea) * 2) * scale
+                let vy = (cos(ea) * 4.5 + sin(ea) * 2) * scale
                 let px = cx + CGFloat(cos(ea)) * ringR + CGFloat(vx * age)
                 let py = cy + CGFloat(sin(ea)) * ringR + CGFloat(vy * age)
-                let er = CGFloat(0.45 + seed * 0.45)
+                let er = CGFloat((0.48 + seed * 0.5) * scale)
                 let alpha = sin((age / life) * Double.pi) * 0.85
                 let col = Color(rgb: pal[abs(k) % pal.count]).opacity(alpha)
                 ctx.fill(Path(ellipseIn: CGRect(x: px - er, y: py - er, width: er * 2, height: er * 2)), with: .color(col))
             }
-            // Up to 2 crisp four-point optical glints (life 2.0s).
+            // Two staggered glints with the prototype's 1.8s fade.
             for slot in 0..<2 {
-                let offset = Double(slot) * 1.13
-                let cycle = floor((elapsed + offset) / 2.2)
-                let age = (elapsed + offset) - cycle * 2.2
-                guard age >= 0 && age < 2.0 else { continue }
+                let offset = Double(slot) * 1.33
+                let cycle = floor((elapsed + offset) / 2.66)
+                let age = (elapsed + offset) - cycle * 2.66
+                guard age >= 0 && age < 1.8 else { continue }
                 let ga = fmod(cycle * 2.39996 + Double(slot) * 3.1, 2 * Double.pi)
                 let gx = cx + CGFloat(cos(ga)) * ringR * 1.04
                 let gy = cy + CGFloat(sin(ga)) * ringR * 1.04
-                let a = sin((age / 2.0) * Double.pi)
-                let p = CGFloat(2.6 * (0.65 + 0.35 * a))
+                let a = sin((age / 1.8) * Double.pi)
+                let p = CGFloat(3.6 * scale * (0.65 + 0.35 * a))
                 let s = p * 0.48
-                let w: CGFloat = 0.35
+                let w: CGFloat = 0.45
                 var star = Path()
                 star.move(to: CGPoint(x: gx, y: gy - p))
                 star.addQuadCurve(to: CGPoint(x: gx + s, y: gy), control: CGPoint(x: gx + w, y: gy - w))
@@ -225,7 +215,7 @@ private struct StardustOverlay: View {
                 ctx.fill(star, with: .color(Color.white.opacity(a * 0.92)))
             }
         }
-        .frame(width: 40, height: 40)
+        .frame(width: 32, height: 32)
         .allowsHitTesting(false)
     }
 }
@@ -245,8 +235,7 @@ private struct Ring: View {
     private func breathScale(elapsed: Double) -> CGFloat {
         guard breathRadius != nil else { return 1 }
         switch state {
-        case .thinking: return CGFloat(1.0 - 0.06 * cos(elapsed / 3.8 * 2 * Double.pi))
-        case .running:  return CGFloat(1.0015 - 0.0285 * cos(elapsed / 2.4 * 2 * Double.pi))
+        case .thinking, .running: return CGFloat(1 - 0.055 * cos(elapsed / 2.6 * 2 * Double.pi))
         default:        return 1.0
         }
     }
@@ -269,42 +258,33 @@ private struct Ring: View {
                 let u = (elapsed / 2.8).truncatingRemainder(dividingBy: 1.0)
                 let ease = 1 - pow(1 - u, 2)
                 Circle().stroke(spec.color, lineWidth: 1.1)
-                    .scaleEffect(1.0 + 0.36 * ease).opacity(0.78 * (1 - ease))
+                    .scaleEffect(1.0 + 0.17 * ease).opacity(0.78 * (1 - ease))
             } else if state == .highRisk {
                 ForEach([0.0, 0.56], id: \.self) { stagger in
                     let u = ((elapsed + stagger) / 2.3).truncatingRemainder(dividingBy: 1.0)
                     let ease = 1 - pow(1 - u, 2)
                     Circle().stroke(stagger == 0 ? spec.color : spec.highlight, lineWidth: 1.1)
-                        .scaleEffect(1.0 + 0.36 * ease).opacity(0.78 * (1 - ease))
+                        .scaleEffect(1.0 + 0.17 * ease).opacity(0.78 * (1 - ease))
                 }
             }
 
             switch state {
-            case .thinking:
-                Circle().stroke(AngularGradient(
+            case .thinking, .running:
+                // CSS conic gradients start at 12 o'clock. Rotate only the
+                // gradient to avoid resampling a rotating, subpixel stroke.
+                let phase = elapsed.truncatingRemainder(dividingBy: 2.6) / 2.6
+                Circle().strokeBorder(AngularGradient(
                     stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: .clear, location: 0.43),
-                        .init(color: spec.color, location: 0.65),
-                        .init(color: spec.highlight, location: 0.85),
-                        .init(color: Color.white.opacity(0.95), location: 0.96),
-                        .init(color: .clear, location: 1.0),
-                    ], center: .center), lineWidth: 2.0)
-                    .rotationEffect(.degrees((elapsed / 3.8) * 360 - 90))
-            case .running:
-                Circle().stroke(AngularGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: .clear, location: 0.17),
-                        .init(color: spec.color.opacity(0.35), location: 0.26),
-                        .init(color: spec.highlight, location: 0.43),
-                        .init(color: .white, location: 0.49),
-                        .init(color: .clear, location: 0.51),
-                        .init(color: .clear, location: 0.83),
-                        .init(color: spec.highlight.opacity(0.48), location: 0.92),
-                        .init(color: .clear, location: 0.99),
-                    ], center: .center), lineWidth: 2.0)
-                    .rotationEffect(.degrees((elapsed / 2.4) * 360 - 90))
+                        .init(color: .clear, location: 0),
+                        .init(color: .clear, location: 65.0 / 360),
+                        .init(color: spec.color.opacity(0.42), location: 115.0 / 360),
+                        .init(color: spec.highlight, location: 175.0 / 360),
+                        .init(color: Color(rgb: spec.coreHex), location: 205.0 / 360),
+                        .init(color: .clear, location: 220.0 / 360),
+                        .init(color: .clear, location: 300.0 / 360),
+                        .init(color: spec.highlight.opacity(0.45), location: 338.0 / 360),
+                        .init(color: .clear, location: 1),
+                    ], center: .center, angle: .degrees(phase * 360 - 90)), lineWidth: 1.4)
             case .pending:
                 let u = (elapsed / 2.8).truncatingRemainder(dividingBy: 1.0)
                 let beat: Double = u < 0.18 ? 0.55 + 0.45 * (u / 0.18)
@@ -352,13 +332,18 @@ private struct Ring: View {
             }
 
             AgentLogo(agent: item.agent, side: 16, breathScale: breathScale(elapsed: elapsed), iconOpacity: 1.0)
-            StardustOverlay(state: state, elapsed: elapsed)
         }
+        // The canvas and ambient light may extend beyond the dial, but
+        // neither participates in measuring the 26pt stroke and its mask.
+        .frame(width: 26, height: 26)
+        .overlay { StardustOverlay(state: state, elapsed: elapsed) }
         .background {
             if let breathRadius {
-                let period = state == .running ? 2.4 : 2.8
-                let pulse = 0.19 - 0.09 * cos(elapsed / period * 2 * Double.pi)
-                let radius = 10 + breathRadius
+                let active = state == .running || state == .thinking
+                let period = active ? 2.6 : 2.8
+                let wave = cos(elapsed / period * 2 * Double.pi)
+                let pulse = active ? 0.25 - 0.13 * wave : 0.19 - 0.09 * wave
+                let radius = min(16, 10 + breathRadius * 6 / 13)
                 Circle().fill(RadialGradient(colors: [spec.color.opacity(pulse), .clear],
                                             center: .center, startRadius: 0, endRadius: radius))
                     .frame(width: radius * 2, height: radius * 2)
@@ -466,59 +451,10 @@ struct Quota: View {
         .overlay(DragSurface(click: openQuota, moved: { hub.moveHUD(false) }))
         .onHover { inside in
             hover = inside
-            hub.previewQuota(item.agent, inside: inside)
+            hub.hoverSlot(.agent(item.agent), inside: inside)
         }
         .accessibilityLabel(Text(item.summary))
         .accessibilityHint("单个会话直接打开，多个会话显示列表")
-    }
-}
-
-@MainActor
-private struct Peek: View {
-    let item: AgentInfo
-    let theme: HubTheme
-    let row: Session?
-    let state: AgentVisualState
-    private func amount(_ name: String, _ value: QuotaReading?, _ reset: Double?) -> some View {
-        HStack(spacing: 8) {
-            Text(name).foregroundColor(.dim).frame(width: 55, alignment: .leading)
-            if let p = value?.percent {
-                GeometryReader { geo in
-                    Capsule().fill(Color.hairline).overlay(alignment: .leading) {
-                        Capsule().fill(readingTint(value)).frame(width: geo.size.width * CGFloat(p) / 100)
-                    }
-                }.frame(height: 4)
-            } else { Spacer(minLength: 0) }
-            Text(value?.compact ?? "—").foregroundColor(readingTint(value))
-            Text(AgentInfo.time(value == nil ? nil : reset).map { "\($0) 重置" } ?? "—")
-                .foregroundColor(.dim).frame(width: 94, alignment: .trailing)
-        }
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                AgentLogo(agent: item.agent, side: 16)
-                Text(item.agent).fontWeight(.semibold)
-                Spacer()
-                if let row { SessionStatus(item: row, state: state) }
-                else { Text(item.price ?? "点按查看会话").foregroundColor(.muted) }
-            }
-            if let row {
-                Text(row.panelTitle + (row.project.isEmpty ? "" : "  ·  " + row.project))
-                    .font(.system(size: 11)).foregroundColor(.dim).truncationMode(.middle)
-            }
-            if item.leading == nil {
-                Text(item.detail ?? item.hint ?? "暂无可用的额度数据").foregroundColor(.dim).lineLimit(2)
-            } else {
-                amount(item.shortCaption, item.primary, item.resetAt)
-                amount(item.longCaption, item.secondary, item.weeklyResetAt)
-            }
-        }
-        .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
-        .minimumScaleFactor(0.8).padding(.horizontal, 14).frame(width: 300, height: 122)
-        .background(theme.cardSurface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(Color.hairline))
-        .allowsHitTesting(false)
     }
 }
 
@@ -534,7 +470,7 @@ struct SessionSlot: View {
         let account = hub.account(for: row)
         return Button { hub.openSlot(row) } label: {
             Ring(item: account, state: state,
-                 phaseStart: hub.phaseStartFor(row.agent), doneStart: hub.doneStartFor(row.agent),
+                 phaseStart: hub.phaseStartFor(row), doneStart: hub.doneStartFor(row.agent),
                  allowMotion: hub.allowsRim && state != .done, breathRadius: slotBreathRadius(hub, state))
                 .scaleEffect(compact ? 1 : 1.5)
                 .frame(width: side, height: side)
@@ -550,7 +486,7 @@ struct SessionSlot: View {
         }
         .buttonStyle(.plain)
         .overlay(DragSurface(click: { hub.openSlot(row) }, moved: { hub.moveHUD(false) }))
-        .onHover { hub.previewSlot(row, inside: $0) }
+        .onHover { hub.hoverSlot(.session(row.key), inside: $0) }
         .accessibilityLabel(Text("\(row.agent)，\(row.panelTitle)，\(state.palette.label)"))
         .accessibilityHint("打开此会话")
     }
@@ -595,7 +531,10 @@ struct Bar: View {
             if let band = hub.topBand, hub.placement == .top {
                 let contour = TopBand.contour(height: band.height)
                 NotchStrip(hub: hub, band: band)
-                    .background(Color.black.clipShape(TopSilhouette()))
+                    .background {
+                        Color.black.clipShape(TopSilhouette())
+                        DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
+                    }
                     .overlay(IslandRim(hub: hub, shell: contour).padding(.horizontal, contour.earR))
             } else {
                 Group {
@@ -611,6 +550,13 @@ struct Bar: View {
                     DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) })
                 }
                 .overlay(IslandRim(hub: hub, shell: shell))
+            }
+        }
+        .contextMenu {
+            Button("全部会话") { hub.openAllSessions() }
+            Button("用量与接入") {
+                hub.usageAnchor = nil
+                hub.open(.usage)
             }
         }
     }
@@ -729,7 +675,7 @@ private struct SessionCard: View {
     }
 
     private var slot: some View {
-        Ring(item: hub.account(for: item), state: state, phaseStart: hub.phaseStartFor(item.agent),
+        Ring(item: hub.account(for: item), state: state, phaseStart: hub.phaseStartFor(item),
              doneStart: hub.doneStartFor(item.agent), allowMotion: hub.allowsRim && state != .done,
              breathRadius: nil)
             .scaleEffect(1.2)
@@ -1161,6 +1107,19 @@ private struct ConversationPane: View {
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if !source, !row.pending, let activity = row.liveActivity, !activity.isEmpty {
+                HStack(spacing: 7) {
+                    Image(systemName: activity.contains("搜索网页") ? "magnifyingglass" :
+                            activity.contains("命令") ? "terminal" : "ellipsis")
+                        .font(.system(size: 12, weight: .medium)).frame(width: 15)
+                        .accessibilityHidden(true)
+                    Text(verbatim: activity).font(.system(size: 13))
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .foregroundColor(.dim).help(activity)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+            }
             if let hint = row.historyHint, !hint.isEmpty, hint != row.guidance {
                 Text(hint).font(.system(size: 12)).foregroundColor(.dim)
                     .lineLimit(rows.isEmpty ? 3 : 1).help(hint).textSelection(.enabled)
@@ -1412,7 +1371,9 @@ private struct Detail: View {
                 Text("原文").font(.caption).foregroundColor(.dim)
             }
             if row.historyLoading == true { ProgressView().controlSize(.small) }
-            SessionStatus(item: row, state: hub.visualState(for: row))
+            if row.status != "done" {
+                SessionStatus(item: row, state: hub.visualState(for: row))
+            }
             if hub.canCreateAgy(row) && hub.panelWidth >= 670 {
                 Button("新建独立会话…") { prepareIndependent(row, withContext: false) }
                     .buttonStyle(Chip()).fixedSize()
@@ -2642,7 +2603,7 @@ private struct Preferences: View {
             SettingsGroup(hub.theme) {
                 DisplayChoices(hub: hub, section: 4)
             }
-            Text("悬停图标可查看额度，点按可打开对应会话。")
+            Text("悬停图标可预览会话，点按可固定打开。右键可查看全部会话或用量。")
                 .font(.system(size: 11)).foregroundColor(.muted)
             SettingsGroup(hub.theme) {
                 HStack {
@@ -3322,9 +3283,6 @@ struct HUD: View {
             .transition(.identity)
             .allowsHitTesting(hub.expanded && !motion.moving)
             .accessibilityHidden(!hub.expanded || motion.moving)
-        } else if let item = hub.preview {
-            let row = hub.hoveredSession.flatMap { hub.snapshot.find($0) }
-            Peek(item: item, theme: hub.theme, row: row, state: row.map { hub.visualState(for: $0) } ?? .idle)
         }
     }
 

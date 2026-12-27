@@ -174,9 +174,17 @@ enum HUDAdjustment: String {
     }
     func stateFor(_ agent: String) -> AgentVisualState { slotStates[agent] ?? .idle }
     func phaseStartFor(_ agent: String) -> TimeInterval { debouncer.phaseStart(of: agent) }
+    func phaseStartFor(_ row: Session) -> TimeInterval {
+        let start = phaseStartFor(row.agent)
+        guard row.showsActivity else { return start }
+        // Equivalent to the individual negative CSS animation delays. Keep
+        // each conversation's phase stable as slots move between wings.
+        let tenths = row.id.utf8.reduce(0) { ($0 * 31 + Int($1)) % 26 }
+        return start - Double(tenths) / 10
+    }
     func doneStartFor(_ agent: String) -> TimeInterval { debouncer.doneStart(of: agent) }
     func visualState(for row: Session) -> AgentVisualState {
-        if row.status == "done", unread.contains(row.key) { return .unread }
+        if row.showsCompletion, unread.contains(row.key) { return .unread }
         return AgentVisualState.from(session: row)
     }
     var foregroundVisualState: AgentVisualState {
@@ -295,8 +303,8 @@ enum HUDAdjustment: String {
         let groups = Dictionary(grouping: rows) { item -> String in
             guard groupByStatus else { return item.agent }
             if item.pending { return titles[0] }
-            if unread.contains(item.key) { return titles[1] }
-            return titles[item.status == "running" ? 2 : 3]
+            if item.showsCompletion && unread.contains(item.key) { return titles[1] }
+            return titles[item.showsActivity ? 2 : 3]
         }
         // Stable agent order, including providers absent from the built-in catalog.
         let names = AgentInfo.names + groups.keys.filter { !AgentInfo.names.contains($0) }.sorted()
@@ -366,11 +374,11 @@ enum HUDAdjustment: String {
         layout()
     }
     func needsAttention(_ row: Session) -> Bool { row.pending || unread.contains(row.key) }
-    var listRows: [Session] { scopedRows.filter { filter == 1 ? needsAttention($0) : filter == 2 ? $0.status == "running" : true } }
+    var listRows: [Session] { scopedRows.filter { filter == 1 ? needsAttention($0) : filter == 2 ? $0.showsActivity : true } }
     func preferList(_ name: String?) {
         scope = name
         let rows = scopedRows
-        filter = rows.contains(where: needsAttention) ? 1 : rows.contains(where: { $0.status == "running" }) ? 2 : 0
+        filter = rows.contains(where: needsAttention) ? 1 : rows.contains(where: \.showsActivity) ? 2 : 0
     }
     func openList(_ name: String?) {
         preferList(name)
@@ -454,8 +462,6 @@ enum HUDAdjustment: String {
         !snapshot.demo && selectedProvider?.canStart == true &&
         !folder.isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    @Published private(set) var hoverAgent: String?
-    @Published private(set) var hoveredSession: RequestKey?
     var reviewKey: RequestKey? { review?.key }
     @Published var review: (key: RequestKey, draft: AgyDraft)? {
         didSet {
@@ -483,13 +489,6 @@ enum HUDAdjustment: String {
     @Published var cardHeight: CGFloat = 480
     @Published var panelWidth: CGFloat = 482
     var coverHeight: CGFloat { min(132, max(82, cardHeight * 0.23)) }
-    var preview: AgentInfo? {
-        guard !expanded, let name = hoverAgent else { return nil }
-        if let key = hoveredSession, let row = snapshot.find(key), row.agent == name {
-            return account(for: row)
-        }
-        return snapshot.stripAgents.first { $0.agent == name }
-    }
     var focusedConversation: Session? {
         guard expanded, case .detail(let key) = page else { return nil }
         return snapshot.find(key)
@@ -565,8 +564,12 @@ enum HUDAdjustment: String {
     }
     private var hoverWork: DispatchWorkItem?
     private var dismissWork: DispatchWorkItem?
-    private var previewWork: DispatchWorkItem?
-    private var hoveredMeter: String?
+    enum HoverSlot: Equatable {
+        case session(RequestKey)
+        case agent(String)
+    }
+    private var hoveredSlot: HoverSlot?
+    private var hoverPreview = false
     private var hovering = false
     var listScrolling = false
     private var loaded = false
@@ -1051,7 +1054,13 @@ enum HUDAdjustment: String {
     var showPreferences: (() -> Void)?
     var preferencesVisible: () -> Bool = { false }
     var hidePreferences: () -> Void = {}
-    var closingHUD = false
+    var closingHUD = false {
+        didSet {
+            // A fresh pointer entry can occur while the old card rolls up.
+            // Wait for its actual slot to become interactive again.
+            if oldValue && !closingHUD && hovering && !expanded { scheduleExpand() }
+        }
+    }
     func open(_ target: Page) {
         followingReply = false
         if page != target { pendingSend = nil }
@@ -1088,7 +1097,8 @@ enum HUDAdjustment: String {
         // A screen switch should play even if the two screens have the same colour.
         if expanded { replayRim() }
         pinned = true
-        resetPreview()
+        hoveredSlot = nil
+        hoverPreview = false
         expanded = true
         message = ""
         syncHistory()
@@ -1110,7 +1120,8 @@ enum HUDAdjustment: String {
         hoverWork?.cancel()
         dismissWork?.cancel()
         pinned = false
-        resetPreview()
+        hoveredSlot = nil
+        hoverPreview = false
         expanded = false
         resignEditor()
         closeHistory()
@@ -1233,78 +1244,70 @@ enum HUDAdjustment: String {
         if pinned { dismissWork?.cancel() } else { scheduleCollapse(after: leaveDelay) }
     }
 
-    private func resetPreview() {
-        previewWork?.cancel()
-        previewWork = nil
-        hoveredMeter = nil
-        if hoverAgent != nil { hoverAgent = nil }
-        if hoveredSession != nil { hoveredSession = nil }
-    }
-
-    // One intent per crossing. Skimming the bar should never resize the
-    // panel. Between adjacent meters, keep the current preview mounted and
-    // replace its contents without passing through a zero-height frame.
-    func previewSlot(_ row: Session, inside: Bool) {
+    // A late exit from one icon must not cancel the next icon, even when
+    // both conversations belong to the same agent.
+    func hoverSlot(_ slot: HoverSlot, inside: Bool) {
         guard !expanded, !panelAsleep, !closingHUD, !preferencesVisible() else { return }
         if inside {
-            hoveredSession = row.key
-        } else if hoveredSession != row.key {
-            return
-        }
-        previewQuota(row.agent, inside: inside)
-    }
-
-    func previewQuota(_ agent: String, inside: Bool) {
-        if inside && (closingHUD || preferencesVisible()) { return }
-        guard !expanded, !panelAsleep else { return }
-        if inside {
-            hoverWork?.cancel()
-            guard hoveredMeter != agent else { return }
-            hoveredMeter = agent
+            guard hoveredSlot != slot else { return }
+            hoveredSlot = slot
         } else {
-            guard hoveredMeter == agent else { return }
-            hoveredMeter = nil
+            guard hoveredSlot == slot else { return }
+            hoveredSlot = nil
         }
-        previewWork?.cancel()
-        if inside && hoverAgent != nil {
-            settlePreview()
-        } else {
-            let work = DispatchWorkItem { [weak self] in self?.settlePreview() }
-            previewWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-        }
-    }
-
-    func settlePreview() {
-        previewWork?.cancel()
-        previewWork = nil
-        guard !expanded, !panelAsleep else { return }
-        let wasVisible = preview != nil
-        if hoverAgent != hoveredMeter { hoverAgent = hoveredMeter }
-        if hoveredMeter == nil && hoveredSession != nil { hoveredSession = nil }
-        if wasVisible != (preview != nil) { layout() }
-        if hovering && hoveredMeter == nil { scheduleExpand() }
+        scheduleExpand()
     }
 
     private func scheduleExpand() {
         hoverWork?.cancel()
-        guard !closingHUD && !expanded && !preferencesVisible() && hoveredMeter == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            // A press belongs to the clicked control until mouse-up. Do not
-            // unmount the control during a click or drag.
-            guard let self, self.hovering, !self.expanded, !self.panelAsleep, !self.preferencesVisible(),
-                  NSEvent.pressedMouseButtons == 0,
-                  self.hoveredMeter == nil, self.hoverAgent == nil else { return }
-            if self.page == .list { self.scope = nil; self.filter = 0 }
-            self.expanded = true
-            if case .detail(let key) = self.page { self.markViewed(key) }
-            self.syncHistory()
-            self.layout()
-        }
+        guard hovering, !closingHUD, !expanded, !panelAsleep, !preferencesVisible() else { return }
+        let work = DispatchWorkItem { [weak self] in self?.settleHover() }
         hoverWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + enterDelay, execute: work)
     }
 
+    func settleHover() {
+        hoverWork?.cancel()
+        hoverWork = nil
+        // Leave the original button mounted until mouse-up during a click or drag.
+        guard hovering, !expanded, !panelAsleep, !closingHUD, !preferencesVisible(),
+              NSEvent.pressedMouseButtons == 0 else { return }
+        let target: Page
+        let name: String?
+        switch hoveredSlot {
+        case .session(let key):
+            guard let row = snapshot.find(key), snapshot.visibleSession(row),
+                  topBand == nil || !row.showsCompletion else { return }
+            name = nil
+            target = .detail(key)
+        case .agent(let agent):
+            guard snapshot.stripAgents.contains(where: { $0.agent == agent }) else { return }
+            let rows = snapshot.sorted.filter { $0.agent == agent }
+            name = agent
+            if rows.count == 1, let row = rows.first {
+                target = .detail(row.key)
+            } else {
+                target = .list
+            }
+        case nil:
+            name = nil
+            target = .list
+        }
+        // Hover reads the transcript without activating the app, selecting
+        // any approval option, or restoring a previously opened usage page.
+        hoveredSlot = nil
+        hoverPreview = true
+        scope = name
+        filter = 0
+        usageAnchor = nil
+        replacement = nil
+        message = ""
+        page = target
+        expanded = true
+        if case .detail(let key) = target { markViewed(key) }
+        syncHistory()
+        layout()
+    }
     func hover(_ inside: Bool) {
         if inside && (closingHUD || preferencesVisible()) { return }
         guard hovering != inside else { return }
@@ -1315,7 +1318,7 @@ enum HUDAdjustment: String {
             dismissWork?.cancel()
             scheduleExpand()
         } else {
-            if let agent = hoveredMeter { previewQuota(agent, inside: false) }
+            hoveredSlot = nil
             scheduleCollapse(after: leaveDelay)
         }
     }
@@ -1336,7 +1339,7 @@ enum HUDAdjustment: String {
         }
         if page == .start && !prompt.isEmpty { return }
         if case .detail(let key) = page, drafts[key]?.isEmpty == false ||
-            choices[key] != nil || snapshot.find(key)?.pending == true { return }
+            choices[key] != nil || (!hoverPreview && snapshot.find(key)?.pending == true) { return }
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
         collapse()
     }

@@ -28,6 +28,7 @@ impl State {
             .is_some_and(|f| id.is_none_or(|s| s == f.id))
         {
             self.focus = None;
+            crate::observe::focus_thread(None);
             self.version += 1;
         }
     }
@@ -165,7 +166,9 @@ pub(super) fn handle(j: &Value) -> Result<(), String> {
             h.timeline.select(id, limit);
             if first {
                 desktop::refocus(h);
-                if let Some(key) = h.items.get(id).and_then(|entry| entry.key.as_deref()) {
+                let key = h.items.get(id).and_then(|entry| entry.row["sourceId"].as_str());
+                crate::observe::focus_thread(key);
+                if let Some(key) = key {
                     crate::observe::refresh_thread(key);
                 }
             }
