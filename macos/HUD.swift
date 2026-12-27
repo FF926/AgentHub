@@ -932,25 +932,37 @@ private struct EditorScroller: NSViewRepresentable {
         var compact = false
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        private var pending = false
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard window != nil else { return }
-            // SwiftUI may install the editor after its background.
-            DispatchQueue.main.async { [weak self] in self?.configure() }
+            schedule()
         }
 
         override func layout() {
             super.layout()
-            configure()
+            schedule()
+        }
+
+        // SwiftUI installs the editor and restores system scroller preferences
+        // during the update. Apply the fallback after that layout pass.
+        func schedule() {
+            guard window != nil, !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                self?.pending = false
+                self?.configure()
+            }
         }
 
         private func configure() {
             guard let host = window?.contentView, !bounds.isEmpty else { return }
             let center = NSPoint(x: bounds.midX, y: bounds.midY)
             func editor(in view: NSView) -> NSScrollView? {
-                guard view.bounds.contains(view.convert(center, from: self)) else { return nil }
+                // A SwiftUI wrapper may have empty bounds. Only test the
+                // actual editor's viewport and leave the transcript alone.
                 if let scroll = view as? NSScrollView,
-                   let text = scroll.documentView as? NSTextView, text.isEditable { return scroll }
+                   let text = scroll.documentView as? NSTextView, text.isEditable,
+                   scroll.bounds.contains(scroll.convert(center, from: self)) { return scroll }
                 for child in view.subviews {
                     if let scroll = editor(in: child) { return scroll }
                 }
@@ -960,9 +972,9 @@ private struct EditorScroller: NSViewRepresentable {
             // Legacy "Always show scroll bars" reserves a gray track even
             // on a one-line reply. Only remove its knob and track. The
             // clip view still scrolls for gestures and caret movement.
-            if compact && scroll.hasVerticalScroller { scroll.hasVerticalScroller = false }
-            if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
             if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
+            if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
+            if compact && scroll.hasVerticalScroller { scroll.hasVerticalScroller = false }
         }
     }
     func makeNSView(context: Context) -> Probe {
@@ -970,7 +982,7 @@ private struct EditorScroller: NSViewRepresentable {
         probe.compact = compact
         return probe
     }
-    func updateNSView(_ probe: Probe, context: Context) {}
+    func updateNSView(_ probe: Probe, context: Context) { probe.schedule() }
 }
 
 @MainActor
@@ -1020,7 +1032,7 @@ private struct ReplyEditor: View {
                         }
                         .onDisappear { if focused { hub.replyFocus = nil } }
                         .font(.system(size: 14)).scrollContentBackground(.hidden)
-                        .scrollIndicators(.hidden)
+                        .scrollIndicators(.never)
                         .background(EditorScroller(compact: true))
                         .overlay(alignment: .topLeading) {
                             if text.isEmpty {

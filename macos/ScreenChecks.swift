@@ -32,6 +32,26 @@ enum ScreenChecks {
         let path = URL(fileURLWithPath: preview).deletingLastPathComponent()
             .appendingPathComponent("agenthub-mac-" + name + ".png")
         try bytes.write(to: path, options: .atomic)
+        if name == "02-detail" || name.contains("-chat-") {
+            // Same short reply, avatar modes and empty hints. Text should
+            // start near the leading inset. The space left of Send should
+            // match the editor surface even with legacy system scrollbars.
+            let scale = CGFloat(rep.pixelsWide) / size.width
+            func green(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
+                rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)?.greenComponent ?? 0
+            }
+            var leadingInk = false
+            for y in 30...48 {
+                let row = size.height - CGFloat(y)
+                if (38...49).contains(where: { green(CGFloat($0), row) > 0.36 }) { leadingInk = true }
+                let fill = green(size.width - 180, row)
+                if abs(green(size.width - 81, row) - fill) > 0.04 {
+                    throw HubClient.Failure(message: "回复框有多余滚动槽 " + name)
+                }
+            }
+            guard leadingInk else { throw HubClient.Failure(message: "回复或提示未左对齐 " + name) }
+            print("AgentHub macOS reply alignment and background", name)
+        }
         let joined = name.contains("-notch-")
         if joined {
             let scale = CGFloat(rep.pixelsWide) / size.width
