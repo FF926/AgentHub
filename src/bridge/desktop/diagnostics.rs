@@ -205,7 +205,7 @@ fn state(h: &Hub, agent: &str) -> (&'static str, String) {
                 } else if h.desktop.z_reply {
                     "免插件接入已启用。任务运行时可补充消息。"
                 } else {
-                    "本机记录只读。免插件接入支持答题、审批和运行中补充。"
+                    "本机记录只读。免插件接入支持答题、审批和追加指令。"
                 }.into(),
             ),
             _ if h.desktop.installed => {

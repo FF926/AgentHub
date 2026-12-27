@@ -464,7 +464,7 @@ impl Alerts {
     pub fn group_label<'r>(&self, mode: GroupMode, row: &'r Value) -> &'r str {
         match mode {
             GroupMode::Agent => s(row, "agent"),
-            GroupMode::Status => ["审批与提问", "未读回复", "运行中", "已完成与近期"][self.section(row)],
+            GroupMode::Status => ["审批与提问", "未读回复", "活跃", "已完成与近期"][self.section(row)],
         }
     }
 

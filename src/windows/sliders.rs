@@ -5,8 +5,8 @@ use super::*;
 
 pub(super) const LOST_CAPTURE: u32 = WM_APP + 120;
 const INHERIT: u8 = u8::MAX;
-pub(super) const DEFAULTS: [u8; 14] = [
-    100, 100, 100, 28, 100, 50, 1, 1, INHERIT, INHERIT, INHERIT, INHERIT, 100, 130,
+pub(super) const DEFAULTS: [u8; 15] = [
+    100, 100, 100, 28, 100, 50, 1, 1, INHERIT, INHERIT, INHERIT, INHERIT, 100, 130, 60,
 ];
 
 // Values are integer percentages, tenths of a second for the breathing cycle,
@@ -25,6 +25,7 @@ pub(super) enum Slider {
     Halo,
     SilkWidth,
     SilkIntensity,
+    SilkSpeed,
     Channel(usize, u32),
 }
 
@@ -57,6 +58,7 @@ impl Slider {
             Self::Halo => 11,
             Self::SilkWidth => 12,
             Self::SilkIntensity => 13,
+            Self::SilkSpeed => 14,
             Self::Channel(..) => unreachable!(),
         }
     }
@@ -73,8 +75,15 @@ impl Slider {
             Self::Halo => (4, 13),
             Self::SilkWidth => (60, 160),
             Self::SilkIntensity => (50, 160),
+            Self::SilkSpeed => (25, 150),
             Self::Channel(..) => (0, 255),
         }
+    }
+    fn step(self) -> u8 {
+        if self == Self::SilkSpeed { 5 } else { 1 }
+    }
+    fn is_silk(self) -> bool {
+        matches!(self, Self::SilkWidth | Self::SilkIntensity | Self::SilkSpeed)
     }
     fn label(self, value: u8) -> String {
         match self {
@@ -124,15 +133,16 @@ impl Slider {
         let (lo, hi) = self.range();
         let first = px(dpi, track.0 + 9);
         let width = (px(dpi, track.0 + track.2 - 9) - first).max(1);
-        lo + (((x - first).clamp(0, width) * i32::from(hi - lo) + width / 2) / width) as u8
+        let steps = i32::from((hi - lo) / self.step());
+        lo + (((x - first).clamp(0, width) * steps + width / 2) / width) as u8 * self.step()
     }
     fn key(self, value: u8, key: u16) -> Option<u8> {
         let (lo, hi) = self.range();
         Some(match key {
             VK_HOME => lo,
             VK_END => hi,
-            VK_LEFT | VK_DOWN => value.saturating_sub(1).max(lo),
-            VK_RIGHT | VK_UP => value.saturating_add(1).min(hi),
+            VK_LEFT | VK_DOWN => value.saturating_sub(self.step()).max(lo),
+            VK_RIGHT | VK_UP => value.saturating_add(self.step()).min(hi),
             _ => return None,
         })
     }
@@ -165,21 +175,23 @@ impl Slider {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<[u8; 14]> {
-    if matches!(bytes.len(), 12 | 14) {
+pub(super) fn decode(bytes: &[u8]) -> Option<[u8; DEFAULTS.len()]> {
+    if matches!(bytes.len(), 12 | 14 | 15) {
         let mut values = DEFAULTS;
         values[..bytes.len()].copy_from_slice(bytes);
         let valid = |s: Slider| {
             let (lo, hi) = s.range();
             let value = values[s.slot()];
-            (lo..=hi).contains(&value) || ((8..=11).contains(&s.slot()) && value == INHERIT)
+            ((lo..=hi).contains(&value) && (value - lo).is_multiple_of(s.step()))
+                || ((8..=11).contains(&s.slot()) && value == INHERIT)
         };
-        return (values[6] <= 1
+        return (values[6] <= 2
             && values[7] <= 2
             && Slider::STRIP.iter().chain(Slider::POPUP.iter()).all(|(s, _)| valid(*s))
             && valid(Slider::Halo)
             && valid(Slider::SilkWidth)
-            && valid(Slider::SilkIntensity))
+            && valid(Slider::SilkIntensity)
+            && valid(Slider::SilkSpeed))
         .then_some(values);
     }
     if !matches!(bytes.len(), 4 | 6 | 7 | 8) || bytes.iter().any(|n| *n > 4) {
@@ -259,7 +271,7 @@ impl App {
         // Reset just the visible group. Do not restore the legacy preset
         // sentinel, since that may refer to a non-default choice.
         let slots: &[(usize, u8)] = match self.prefs.tab {
-            1 => &[(12, DEFAULTS[12]), (13, DEFAULTS[13])],
+            1 => &[(12, DEFAULTS[12]), (13, DEFAULTS[13]), (14, DEFAULTS[14])],
             2 => &[(4, 100), (8, 12), (9, 15), (10, 0)],
             _ => return,
         };
@@ -289,8 +301,12 @@ impl App {
     // Mouse capture can be lost without a commit. Read the drag each time
     // so release, Escape and capture loss all restore the saved material.
     unsafe fn preview_slider(&mut self, control: Slider, settings: bool) {
-        if matches!(control, Slider::SilkWidth | Slider::SilkIntensity) {
-            preferences::preview_silk(Slider::SilkWidth.preview(self), Slider::SilkIntensity.preview(self));
+        if control.is_silk() {
+            preferences::preview_silk(
+                Slider::SilkWidth.preview(self),
+                Slider::SilkIntensity.preview(self),
+                Slider::SilkSpeed.preview(self),
+            );
             if settings && self.prefs.drag.is_some() {
                 self.play_silk(false);
             }
@@ -322,7 +338,7 @@ impl App {
             return;
         }
         self.prefs.values[s.slot()] = value;
-        if matches!(s, Slider::SilkWidth | Slider::SilkIntensity) {
+        if s.is_silk() {
             self.play_silk(true);
         }
         if s == Slider::Dismiss {
@@ -423,16 +439,20 @@ mod tests {
         assert_eq!(decode(&[4, 4, 4, 1, 2, 2, 1, 1]), Some(DEFAULTS));
         assert_eq!(
             decode(&[0, 1, 3, 4, 1, 3, 0, 0]),
-            Some([40, 55, 75, 60, 95, 75, 0, 0, 255, 255, 255, 255, 100, 130])
+            Some([40, 55, 75, 60, 95, 75, 0, 0, 255, 255, 255, 255, 100, 130, 60])
         );
         assert_eq!(decode(&[1, 0, 2, 1]).unwrap()[4], 100);
         assert_eq!(decode(&DEFAULTS), Some(DEFAULTS));
         assert_eq!(decode(&DEFAULTS[..12]), Some(DEFAULTS));
         let mut custom = DEFAULTS;
         custom[7] = 2;
-        custom[12..].copy_from_slice(&[85, 112]);
+        custom[12..14].copy_from_slice(&[85, 112]);
+        assert_eq!(decode(&custom[..14]), Some(custom));
+        custom[6] = 2;
+        custom[14] = 95;
         assert_eq!(decode(&custom), Some(custom));
-        for (slot, value) in [(7, 3), (12, 59), (12, 255), (13, 49), (13, 161)] {
+        for (slot, value) in [(6, 3), (7, 3), (12, 59), (12, 255), (13, 49), (13, 161),
+            (14, 20), (14, 61), (14, 155)] {
             let mut corrupt = custom;
             corrupt[slot] = value;
             assert_eq!(decode(&corrupt), None);
@@ -453,6 +473,7 @@ mod tests {
                 Slider::Leave,
                 Slider::SilkWidth,
                 Slider::SilkIntensity,
+                Slider::SilkSpeed,
                 Slider::Channel(0, 16),
             ] {
                 let (lo, hi) = s.range();
@@ -464,6 +485,14 @@ mod tests {
                 assert_eq!(s.key(hi, VK_HOME), Some(lo));
             }
             assert_eq!(Slider::Glass.at(r, dpi, px(dpi, 432)), 50);
+            let speed = Slider::SilkSpeed;
+            assert_eq!(speed.label(DEFAULTS[speed.slot()]), "60%");
+            assert_eq!(speed.key(60, VK_LEFT), Some(55));
+            assert_eq!(speed.key(60, VK_UP), Some(65));
+            let mut values: Vec<_> = (px(dpi, r.0)..px(dpi, r.0 + r.2))
+                .map(|x| speed.at(r, dpi, x)).collect();
+            values.dedup();
+            assert_eq!(values, (25..=150).step_by(5).collect::<Vec<u8>>());
         }
     }
 }

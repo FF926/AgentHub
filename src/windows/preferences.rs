@@ -15,14 +15,16 @@ thread_local! {
     static SCALE: Cell<i32> = const { Cell::new(96) };
     pub(super) static CONTENT: RefCell<Frame> = RefCell::new(Frame::default());
     static GLASS: Cell<u8> = const { Cell::new(0) };
-    static SILK: Cell<(u8, u8)> = const { Cell::new((100, 130)) };
-    static SILK_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SILK: Cell<(u8, u8, u8)> = const {
+        Cell::new((sliders::DEFAULTS[12], sliders::DEFAULTS[13], sliders::DEFAULTS[14]))
+    };
+    static SILK_SAMPLE: Cell<Option<SilkSample>> = const { Cell::new(None) };
 }
 
 const SILK_TIMER: usize = 0x5145;
 pub(super) const SILK_CARD: Area = Area(190, 186, 452, 78);
 pub(super) const SILK_SAMPLES: [(attention::AgentState, &str); 6] = [
-    (attention::AgentState::Running, "运行中"),
+    (attention::AgentState::Running, "活跃"),
     (attention::AgentState::Unread, "未读回复"),
     (attention::AgentState::Dialogue, "待回答"),
     (attention::AgentState::Pending, "待审批"),
@@ -30,13 +32,21 @@ pub(super) const SILK_SAMPLES: [(attention::AgentState, &str); 6] = [
     (attention::AgentState::Done, "已完成"),
 ];
 
-fn silk_progress(start: Instant, now: Instant) -> Option<f32> {
-    let progress = now.saturating_duration_since(start).as_secs_f32() * attention::FLOW_SPEED_EXPAND;
-    (progress < 0.94).then_some(progress)
+#[derive(Clone, Copy)]
+struct SilkSample {
+    start: Instant,
+    from: f32,
+}
+
+impl SilkSample {
+    fn progress(self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
+        attention::FlowMode::Expand.advance(self.from, elapsed, silk_speed())
+    }
 }
 
 unsafe fn stop_silk(hwnd: HWND) {
-    if SILK_STARTED.take().is_some() {
+    if SILK_SAMPLE.take().is_some() {
         KillTimer(hwnd, SILK_TIMER);
         CONTENT.with(|v| {
             if let Ok(mut f) = v.try_borrow_mut() {
@@ -52,8 +62,19 @@ pub(super) fn silk_width() -> f32 {
 pub(super) fn silk_intensity() -> f32 {
     f32::from(SILK.get().1) / 100.0
 }
-pub(super) fn preview_silk(width: u8, intensity: u8) {
-    SILK.set((width, intensity));
+pub(super) fn silk_speed() -> f32 {
+    f32::from(SILK.get().2) / 100.0
+}
+pub(super) fn preview_silk(width: u8, intensity: u8, speed: u8) {
+    if speed != SILK.get().2 {
+        if let Some(sample) = SILK_SAMPLE.get() {
+            // Keep the visible head in place when dragging through several
+            // speeds. Only the remaining distance uses the new rate.
+            let now = Instant::now();
+            SILK_SAMPLE.set(Some(SilkSample { start: now, from: sample.progress(now) }));
+        }
+    }
+    SILK.set((width, intensity, speed));
 }
 
 pub(super) fn glass_strength() -> u8 {
@@ -66,7 +87,7 @@ pub(super) fn preview_glass(_value: u8) {
 pub(super) struct Preferences {
     pub hwnd: HWND,
     pub tab: usize,
-    pub values: [u8; 14],
+    pub values: [u8; sliders::DEFAULTS.len()],
     pub drag: Option<sliders::Drag>,
     pub color_editor: Option<usize>,
     pub smoke: bool,
@@ -74,12 +95,27 @@ pub(super) struct Preferences {
     pressed: Option<Cmd>,
 }
 
-fn path() -> Option<std::path::PathBuf> {
-    Some(
-        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("AgentHub")
-            .join("appearance-v1"),
-    )
+const APPEARANCE: &str = "appearance-v4";
+
+fn appearance_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentHub"))
+}
+
+fn read_appearance(dir: &std::path::Path) -> Option<[u8; sliders::DEFAULTS.len()]> {
+    [APPEARANCE, "appearance-v3", "appearance-v2", "appearance-v1"]
+        .into_iter()
+        .find_map(|version| {
+            let bytes = std::fs::read(dir.join(version)).ok()?;
+            if version == APPEARANCE && bytes.len() != sliders::DEFAULTS.len() {
+                return None;
+            }
+            sliders::decode(&bytes)
+        })
+}
+
+fn write_appearance(dir: &std::path::Path, values: &[u8; sliders::DEFAULTS.len()]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(APPEARANCE), values)
 }
 
 pub(super) const WIDTH: i32 = 664;
@@ -217,16 +253,8 @@ impl Preferences {
         let mut values = if smoke {
             sliders::DEFAULTS
         } else {
-            path()
-                .and_then(|p| {
-                    ["appearance-v3", "appearance-v2", "appearance-v1"]
-                        .into_iter()
-                        .find_map(|version| {
-                            std::fs::read(p.with_file_name(version))
-                                .ok()
-                                .and_then(|bytes| sliders::decode(&bytes))
-                        })
-                })
+            appearance_dir()
+                .and_then(|dir| read_appearance(&dir))
                 .unwrap_or(sliders::DEFAULTS)
         };
         // Pure Black OLED is strictly 100% opaque with zero frosted-glass wash,
@@ -234,7 +262,7 @@ impl Preferences {
         values[0] = 100;
         values[1] = 100;
         values[5] = 0;
-        preview_silk(values[12], values[13]);
+        preview_silk(values[12], values[13], values[14]);
         GLASS.set(0);
         draw::CUSTOM.set([None; 3]);
         Self {
@@ -250,16 +278,13 @@ impl Preferences {
     }
 
     pub(super) fn save_values(&self) -> std::io::Result<()> {
-        preview_silk(self.values[12], self.values[13]);
+        preview_silk(self.values[12], self.values[13], self.values[14]);
         GLASS.set(0);
         if self.smoke {
             return Ok(());
         }
-        let p = path()
-            .ok_or_else(|| std::io::Error::other("无本地配置目录"))?
-            .with_file_name("appearance-v3");
-        std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(p, self.values)
+        let dir = appearance_dir().ok_or_else(|| std::io::Error::other("无本地配置目录"))?;
+        write_appearance(&dir, &self.values)
     }
 }
 
@@ -270,36 +295,36 @@ impl App {
             && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0
     }
 
-    // Keep the previous selection when adjusting either slider. Repeating
+    // Keep the previous selection when adjusting the sliders. Repeating
     // pointer moves must not restart the fade-in before it becomes visible.
     pub(super) unsafe fn play_silk(&self, restart: bool) {
         if !self.can_preview_silk() {
             return;
         }
-        if SILK_STARTED.get().is_none() {
+        if SILK_SAMPLE.get().is_none() {
             if SetTimer(self.prefs.hwnd, SILK_TIMER, 16, None) == 0 {
                 return;
             }
         } else if !restart {
             return;
         }
-        SILK_STARTED.set(Some(Instant::now()));
+        SILK_SAMPLE.set(Some(SilkSample { start: Instant::now(), from: 0.0 }));
     }
 
     pub(super) fn silk_frame(&self, now: Instant) -> Option<(Area, attention::RimFlowFrame)> {
         if self.prefs.tab != 1 || !self.hud_motion_enabled() {
             return None;
         }
-        let progress = silk_progress(SILK_STARTED.get()?, now)?;
+        let progress = SILK_SAMPLE.get()?.progress(now);
         attention::preview_rim(self.prefs.silk_state, progress, silk_intensity(), silk_width())
             .map(|flow| (SILK_CARD, flow))
     }
 
     unsafe fn silk_tick(&self) {
-        let Some(start) = SILK_STARTED.get() else { return };
+        let Some(sample) = SILK_SAMPLE.get() else { return };
         let hwnd = self.prefs.hwnd;
         let now = Instant::now();
-        if !self.can_preview_silk() || silk_progress(start, now).is_none() {
+        if !self.can_preview_silk() || sample.progress(now) >= attention::FLOW_END {
             stop_silk(hwnd);
         } else {
             CONTENT.with(|v| v.borrow_mut().silk_preview = self.silk_frame(now));
@@ -333,6 +358,7 @@ impl App {
             let count = |name| frame.hits.iter().filter(|(_, cmd)|
                 matches!(cmd, Cmd::Preference(key, _) if *key == name)).count();
             ok &= self.hud_motion_enabled() == enabled && frame.silk_preview.is_none()
+                && frame.hits.iter().any(|(_, cmd)| *cmd == Cmd::Slider(Slider::SilkSpeed))
                 && count("hud-motion") == 3
                 && count("silk-preview") == if enabled { SILK_SAMPLES.len() } else { 0 };
             if eco {
@@ -341,14 +367,14 @@ impl App {
         }
         let now = Instant::now();
         self.prefs.silk_state = attention::AgentState::Unread;
-        SILK_STARTED.set(Some(now - std::time::Duration::from_millis(300)));
+        SILK_SAMPLE.set(Some(SilkSample { start: now - std::time::Duration::from_millis(300), from: 0.0 }));
         let frame = self.preferences_frame(144);
         ok &= frame.silk_preview.is_some_and(|(area, rim)| {
             area == SILK_CARD && rim.mode == attention::FlowMode::Expand
                 && rim.aura_rgb == attention::AgentState::Unread.palette().hex
         }) && frame.smoke_named(self.hwnd, "agenthub-motion-preview.bmp");
-        ok &= self.silk_frame(now + std::time::Duration::from_secs(1)).is_none();
-        SILK_STARTED.set(None);
+        ok &= self.silk_frame(now + std::time::Duration::from_secs(2)).is_none();
+        SILK_SAMPLE.set(None);
         (self.prefs.tab, self.prefs.values[7], self.prefs.silk_state,
             self.motion.system_reduced, self.motion.system_eco) = saved;
         ok
@@ -427,7 +453,7 @@ impl App {
 
     pub(super) unsafe fn paint_settings(&self) {
         let hwnd = self.prefs.hwnd;
-        if SILK_STARTED.get().is_some() && !self.can_preview_silk() {
+        if SILK_SAMPLE.get().is_some() && !self.can_preview_silk() {
             stop_silk(hwnd);
         }
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
@@ -724,13 +750,52 @@ impl App {
 mod theme_tests {
     use super::*;
     #[test]
+    fn speed_round_trips_without_overwriting_legacy_appearance() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("AgentHub-silk-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let mut legacy = sliders::DEFAULTS;
+        legacy[12..14].copy_from_slice(&[90, 125]);
+        let v3 = dir.join("appearance-v3");
+        std::fs::write(&v3, &legacy[..14])?;
+        assert_eq!(read_appearance(&dir), Some(legacy));
+        let mut saved = legacy;
+        saved[6] = 2;
+        saved[14] = 85;
+        write_appearance(&dir, &saved)?;
+        assert_eq!(read_appearance(&dir), Some(saved));
+        assert_eq!(std::fs::read(&v3)?, &legacy[..14]);
+        std::fs::write(dir.join(APPEARANCE), &saved[..14])?;
+        assert_eq!(read_appearance(&dir), Some(legacy));
+        std::fs::remove_file(dir.join(APPEARANCE))?;
+        std::fs::remove_file(v3)?;
+        std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn changing_preview_speed_preserves_current_progress() {
+        let sample = SilkSample {
+            start: Instant::now() - std::time::Duration::from_millis(300),
+            from: 0.0,
+        };
+        SILK_SAMPLE.set(Some(sample));
+        preview_silk(100, 130, 25);
+        let resumed = SILK_SAMPLE.take().unwrap();
+        let elapsed = resumed.start.duration_since(sample.start).as_secs_f32();
+        assert_eq!(resumed.from, attention::FlowMode::Expand.advance(0.0, elapsed, 0.6));
+        let later = resumed.start + std::time::Duration::from_millis(250);
+        assert_eq!(resumed.progress(later), attention::FlowMode::Expand.advance(resumed.from, 0.25, 0.25));
+        preview_silk(100, 130, 60);
+    }
+
+    #[test]
     fn sample_uses_hud_clock_and_stops_at_the_zero_alpha_tail() {
         let start = Instant::now();
-        let at = |ms| silk_progress(start, start + std::time::Duration::from_millis(ms));
-        assert_eq!(at(0), Some(0.0));
-        assert_eq!(at(500), Some(attention::FLOW_SPEED_EXPAND * 0.5));
-        assert!(at(790).is_some());
-        assert!(at(800).is_none());
+        let sample = SilkSample { start, from: 0.0 };
+        let at = |ms| sample.progress(start + std::time::Duration::from_millis(ms));
+        assert_eq!(at(0), 0.0);
+        assert_eq!(at(500), attention::FLOW_SPEED_EXPAND * 0.5 * 0.60);
+        assert!(at(1320) < attention::FLOW_END);
+        assert_eq!(at(1330), attention::FLOW_END);
     }
 
     #[test]

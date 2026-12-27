@@ -1,6 +1,44 @@
 import AppKit
 import SwiftUI
 
+enum ChatAvatar: String, CaseIterable {
+    case hidden = "隐藏", agent = "智能体图标", pet = "桌面宠物"
+    static let side: CGFloat = 26
+    static let gap: CGFloat = 7
+
+    @MainActor func image(for agent: String, mine: Bool) -> NSImage? {
+        switch self {
+        case .hidden: return nil
+        case .agent:
+            return mine ? (PetArtwork.image(0, 0) ?? AppArtwork.otter) : (AppArtwork.provider(agent) ?? AppArtwork.application)
+        case .pet:
+            return mine ? AppArtwork.application : (PetArtwork.image(0, 0) ?? AppArtwork.otter)
+        }
+    }
+}
+
+/// Both native transcripts and short question previews use a smaller
+/// bottom corner on the speaker's side, matching the message alignment.
+struct ChatBubble: Shape {
+    let mine: Bool
+    func path(in rect: CGRect) -> Path {
+        let radius = min(13, rect.width / 2, rect.height / 2)
+        let small = min(radius, 4)
+        let tl = CGPoint(x: rect.minX, y: rect.minY)
+        let tr = CGPoint(x: rect.maxX, y: rect.minY)
+        let br = CGPoint(x: rect.maxX, y: rect.maxY)
+        let bl = CGPoint(x: rect.minX, y: rect.maxY)
+        var outline = Path()
+        outline.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        outline.addArc(tangent1End: tr, tangent2End: br, radius: radius)
+        outline.addArc(tangent1End: br, tangent2End: bl, radius: mine ? small : radius)
+        outline.addArc(tangent1End: bl, tangent2End: tl, radius: mine ? radius : small)
+        outline.addArc(tangent1End: tl, tangent2End: tr, radius: radius)
+        outline.closeSubpath()
+        return outline
+    }
+}
+
 // The system appearance can differ from the panel's selected theme.
 // Pass explicit colours to TextKit, including literal Markdown and tables.
 private extension HubTheme {
@@ -18,13 +56,12 @@ private extension HubTheme {
 /// TextKit lays out text only. Include the painted edges and the hover strip
 /// in the distance between paragraphs from different turns.
 private enum MessageSpacing {
-    static let padding: CGFloat = 8
+    static let padding: CGFloat = 9
     static let footer: CGFloat = 17
     static let between = padding * 2 + footer
-    static let avatar: CGFloat = 30
-    static let avatarGap: CGFloat = 7
-    static let edge: CGFloat = 10
-    static let avatarInset = edge + avatar + avatarGap + 9
+    static let edge: CGFloat = 11
+    static let inset = edge + 7
+    static let avatarInset = inset + ChatAvatar.side + ChatAvatar.gap
 }
 
 @MainActor private final class BubbleLayout: NSLayoutManager {
@@ -35,6 +72,7 @@ private enum MessageSpacing {
     var targets:[(NSRect,String)]=[]
     var steps=Set<Int>()
     var userTint=NSColor.controlAccentColor
+    var agentTint=NSColor.windowBackgroundColor
     private func arrow(_ center:NSPoint, expanded:Bool) {
         let path=NSBezierPath()
         path.lineCapStyle = .round
@@ -50,9 +88,8 @@ private enum MessageSpacing {
     }
     func hit(_ point:NSPoint)->String? { targets.first(where:{$0.0.contains(point)})?.1 }
     var hintColor=NSColor.secondaryLabelColor
-    var pet:NSImage?
-    var logo:NSImage?
-    var light=false
+    var userImage:NSImage?
+    var agentImage:NSImage?
     func paintMessages(in dirty:NSRect, at origin:NSPoint) {
         if let box=textContainers.first, let storage=textStorage {
             let query = dirty.insetBy(dx:-64,dy:-40).offsetBy(dx:-origin.x,dy:-origin.y)
@@ -82,25 +119,22 @@ private enum MessageSpacing {
                     continue
                 }
                 let mine=item.1
-                let image=mine ? pet : (headers.contains(i) ? logo : nil)
+                let image=mine ? userImage : (headers.contains(i) ? agentImage : nil)
                 let limit=box.containerSize.width
-                let contentWidth=min(limit,ceil(rect.width))
-                let w=max(46,contentWidth+24)
+                let contentWidth = mine ? origin.x + limit - rect.minX : rect.maxX - origin.x
+                let w = max(42, min(limit, ceil(contentWidth)) + MessageSpacing.edge * 2)
                 let edge=mine ? origin.x+limit+MessageSpacing.edge : origin.x-MessageSpacing.edge
                 let bubble=NSRect(x:mine ? edge-w : edge,y:floor(rect.minY)-MessageSpacing.padding,
                                   width:w,height:max(34,ceil(rect.height)+2*MessageSpacing.padding))
-                let path = NSBezierPath(roundedRect: bubble, xRadius: 14, yRadius: 14)
-                let fill: NSColor = mine
-                    ? NSColor(srgbRed: 0.051, green: 0.106, blue: 0.165, alpha: 1) // #0D1B2A
-                    : NSColor(srgbRed: 0.047, green: 0.051, blue: 0.075, alpha: 1) // #0C0D13
-                let stroke: NSColor = mine
-                    ? NSColor(srgbRed: 0.114, green: 0.263, blue: 0.400, alpha: 1) // #1D4366
-                    : NSColor(srgbRed: 0.114, green: 0.125, blue: 0.169, alpha: 1) // #1D202B
-                fill.setFill()
-                path.fill()
-                stroke.setStroke()
-                path.lineWidth = 1.0
-                path.stroke()
+                if let context = NSGraphicsContext.current?.cgContext {
+                    context.saveGState()
+                    context.setFillColor((mine ? userTint : agentTint).cgColor)
+                    context.setStrokeColor(NSColor.white.withAlphaComponent(0.09).cgColor)
+                    context.setLineWidth(1)
+                    context.addPath(ChatBubble(mine: mine).path(in: bubble).cgPath)
+                    context.drawPath(using: .fillStroke)
+                    context.restoreGState()
+                }
                 // Use the existing gap. Moving across the label never relays out the text.
                 if let p=pointer, let (key,time)=footer[i], p.y>=bubble.minY && p.y<bubble.maxY+MessageSpacing.footer {
                     let y=bubble.maxY+1
@@ -125,12 +159,11 @@ private enum MessageSpacing {
                     }
                 }
                 if let image {
-                    let size = MessageSpacing.avatar
-                    let gap = MessageSpacing.avatarGap
+                    let size = ChatAvatar.side
+                    let gap = ChatAvatar.gap
                     let avatar=NSRect(x:mine ? bubble.maxX+gap : bubble.minX-gap-size,
-                                      y:bubble.minY+1,width:size,height:size)
-                    let inset:CGFloat=1
-                    image.draw(in:avatar.insetBy(dx:inset,dy:inset),from:.zero,operation:.sourceOver,
+                                      y:bubble.minY+4,width:size,height:size)
+                    image.draw(in:avatar,from:.zero,operation:.sourceOver,
                                fraction:1,respectFlipped:true,hints:nil)
                 }
             }
@@ -244,9 +277,9 @@ private enum MessageSpacing {
 @MainActor
 struct ConversationText: NSViewRepresentable {
     let agent: String
-    @AppStorage("chatAvatars") private var avatars = true
-    @AppStorage("chatPetAvatar") private var petAvatar = false
+    let avatar: ChatAvatar
     var petRevision: UInt64 = 0
+    let viewportSize: CGSize
     let rows: [HistoryMessage]
     let jump: Int
     var source = false
@@ -256,14 +289,16 @@ struct ConversationText: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = TranscriptScroll()
+        let scroll = TranscriptScroll(frame: NSRect(origin: .zero, size: viewportSize))
         let storage=NSTextStorage()
         context.coordinator.storage=storage
         let layout=BubbleLayout()
         storage.addLayoutManager(layout)
-        let box=NSTextContainer(containerSize:NSSize(width:420,height:CGFloat.greatestFiniteMagnitude))
+        let inset = avatar == .hidden ? MessageSpacing.inset : MessageSpacing.avatarInset
+        let width = max(1, floor(viewportSize.width - inset * 2))
+        let box=NSTextContainer(containerSize:NSSize(width:width,height:CGFloat.greatestFiniteMagnitude))
         layout.addTextContainer(box)
-        let document=MessageDocument(frame:NSRect(x:0,y:0,width:420,height:100),textContainer:box)
+        let document=MessageDocument(frame:NSRect(origin:.zero,size:viewportSize),textContainer:box)
         document.toggle={ [weak document,weak coordinator=context.coordinator] key in
             if let document { _=coordinator?.textView(document,clickedOnLink:key,at:0) }
         }
@@ -283,12 +318,15 @@ struct ConversationText: NSViewRepresentable {
             text.delegate = context.coordinator
             text.drawsBackground = false
             text.focusRingType = .none
-            text.textContainerInset = NSSize(width: 15, height: 14)
+            text.textContainerInset = NSSize(width: inset, height: 25)
             text.textContainer?.lineFragmentPadding = 2
-            text.textContainer?.widthTracksTextView = true
             text.isHorizontallyResizable = false
             text.isVerticallyResizable = true
-            text.autoresizingMask = [.width]
+            // The enclosing GeometryReader supplies the actual viewport.
+            // Autoresizing a document installed before the host has a size
+            // can add the host's growth to the document's initial width.
+            text.textContainer?.widthTracksTextView = false
+            text.autoresizingMask = []
             text.setAccessibilityLabel("聊天记录")
         }
         return scroll
@@ -297,24 +335,28 @@ struct ConversationText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c=context.coordinator
         (scroll as? TranscriptScroll)?.enabled=motionAllowed && SessionWheel.advanced
-        if c.avatars != avatars || c.avatarKey != "\(agent)-\(petAvatar)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)" {
-            (scroll.documentView as? NSTextView)?.textContainerInset=NSSize(width:avatars ? MessageSpacing.avatarInset : 16,height:26)
-            c.avatars=avatars
-            c.avatarKey="\(agent)-\(petAvatar)-\(petRevision)-\(CompanionSheet.revision)-\(theme.rawValue)"
-            c.needsStyle=true
-            if let layout=(scroll.documentView as? NSTextView)?.layoutManager as? BubbleLayout {
-                let provider = AppArtwork.provider(agent) ?? AppArtwork.application
-                let pet = PetArtwork.image(0, 0)
-                layout.logo = avatars ? (petAvatar ? pet : provider) : nil
-                layout.pet = avatars ? (petAvatar ? AppArtwork.application : pet) : nil
-            }
+        c.inset = avatar == .hidden ? MessageSpacing.inset : MessageSpacing.avatarInset
+        // A collapsed host can briefly propose zero during panel transitions.
+        // Keep the current reading position until a real viewport is available.
+        guard viewportSize.width > c.inset * 2 + 24, viewportSize.height > 0 else { return }
+        c.viewportSize = viewportSize
+        let key = "\(agent)-\(avatar.rawValue)-\(petRevision)-\(CompanionSheet.revision)"
+        if c.avatarKey != key, let text = scroll.documentView as? NSTextView,
+           let layout = text.layoutManager as? BubbleLayout {
+            layout.agentImage = avatar.image(for: agent, mine: false)
+            layout.userImage = avatar.image(for: agent, mine: true)
+            c.avatarKey = key
+            text.needsDisplay = true
         }
         context.coordinator.display(scroll, agent: agent, rows: rows, jump: jump, source: source, theme: theme)
     }
 
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var storage:NSTextStorage?
-        var avatars=false, needsStyle=false
+        var viewportSize = CGSize.zero
+        var inset = MessageSpacing.inset
+        private var lastSize = CGSize.zero
+        private var contentWidth: CGFloat = 0
         var avatarKey=""
         private var opened = Set<Int>()
         private var focusFold:String?
@@ -456,7 +498,10 @@ struct ConversationText: NSViewRepresentable {
                 let table = NSTextTable()
                 table.numberOfColumns = wide ? 2 : first.count
                 table.layoutAlgorithm = .fixedLayoutAlgorithm
-                table.setContentWidth(100, type: .percentageValueType)
+                // Keep both the table and its cell gutters inside the bubble,
+                // even on the first frame and after hiding the avatars.
+                let tableWidth = floor(contentWidth * 0.90)
+                table.setContentWidth(tableWidth, type: .absoluteValueType)
                 let output = NSMutableAttributedString(string: "")
                 // Very wide comparisons read as one name/value group per record.
                 // Bound repeated header text for adversarially long cells.
@@ -481,8 +526,11 @@ struct ConversationText: NSViewRepresentable {
                 func append(_ pair: [Int], row: Int, column: Int, header: Bool) {
                     let cell = NSTextTableBlock(table: table, startingRow: row, rowSpan: 1,
                                                 startingColumn: column, columnSpan: 1)
-                    let width: CGFloat = wide ? (column == 0 ? 32 : 68) : 100 / CGFloat(first.count)
-                    cell.setContentWidth(width, type: .percentageValueType)
+                    let fraction: CGFloat = wide ? (column == 0 ? 0.32 : 0.68) : 1 / CGFloat(first.count)
+                    let gutter: CGFloat = numeric[column] && column + 1 < first.count && !numeric[column + 1]
+                        ? (first.count <= 3 ? 20 : 11) : 4
+                    let width = max(1, floor(tableWidth * fraction) - 4 - gutter)
+                    cell.setContentWidth(width, type: .absoluteValueType)
                     cell.setWidth(4, type: .absoluteValueType, for: .padding)
                     cell.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minY)
                     cell.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxY)
@@ -494,11 +542,7 @@ struct ConversationText: NSViewRepresentable {
                     style.textBlocks = [cell]
                     if numeric[column] {
                         style.alignment = .right
-                        if column + 1 < first.count && !numeric[column + 1] {
-                            // Adjacent right/left aligned content needs a real gutter.
-                            cell.setWidth(first.count <= 3 ? 20 : 11, type: .absoluteValueType,
-                                          for: .padding, edge: .maxX)
-                        }
+                        cell.setWidth(gutter, type: .absoluteValueType, for: .padding, edge: .maxX)
                     }
                     style.lineSpacing = 2
                     style.lineBreakMode = .byCharWrapping
@@ -545,9 +589,9 @@ struct ConversationText: NSViewRepresentable {
             let body = NSMutableParagraphStyle()
             body.alignment = mine ? .right : .left
             body.paragraphSpacing = 2
-            body.headIndent = mine ? 40 : (step ? 12 : 0)
+            body.headIndent = mine ? floor(contentWidth * 0.20) : (step ? 12 : 0)
             body.firstLineHeadIndent = body.headIndent
-            body.tailIndent = mine ? 0 : -22
+            body.tailIndent = mine ? 0 : -floor(contentWidth * 0.10)
             body.lineSpacing = 3
 
             let string = result.string as NSString
@@ -633,6 +677,10 @@ struct ConversationText: NSViewRepresentable {
                     }
                 }
                 let step = steps.contains(index)
+                if entry.mine {
+                    result.addAttribute(.foregroundColor, value: NSColor.white,
+                                        range: NSRange(location: start, length: result.length - start))
+                }
                 if step && markup?.tables?.isEmpty != false {
                     let stepRange = NSRange(location: start, length: count)
                     result.addAttribute(.foregroundColor, value: theme.transcriptInk.withAlphaComponent(0.67), range: stepRange)
@@ -672,11 +720,13 @@ struct ConversationText: NSViewRepresentable {
             let oldCollapsed=collapsed
             let rows = folded(allRows)
             let toggled = self.source != source
-            let restyle = needsStyle || self.theme != theme || lastInk != theme.transcriptInk
-            needsStyle=false
+            let size = viewportSize.width > 0 ? viewportSize : scroll.contentSize
+            let width = max(1, floor(size.width - 2 * inset))
+            let resized = size != lastSize
+            let restyle = width != contentWidth || self.theme != theme || lastInk != theme.transcriptInk
             lastInk = theme.transcriptInk
             let changed = previous != rows || oldCollapsed != collapsed
-            guard self.jump != jump || changed || toggled || restyle,
+            guard self.jump != jump || changed || toggled || restyle || resized,
                   let text = scroll.documentView as? NSTextView,
                   let manager = text.layoutManager, let container = text.textContainer else { return }
             text.linkTextAttributes = [.foregroundColor:theme.transcriptSecondary,.underlineStyle:0,.cursor:NSCursor.pointingHand]
@@ -684,18 +734,20 @@ struct ConversationText: NSViewRepresentable {
             let disclosure=focusFold
             focusFold=nil
             (scroll as? TranscriptScroll)?.stop()
-            let themeOnly = restyle && !changed && !toggled && self.jump == jump
+            let layoutOnly = (restyle || resized) && !changed && !toggled && self.jump == jump
             // A receipt can update the document again before the deferred
             // layout pass. Keep the user's jump until that pass really runs.
             if self.jump != jump { jumpPending = true }
+            let priorHeight = lastSize.height > 0 ? lastSize.height : viewport.height
             let atBottom = jumpPending || previous.isEmpty ||
-                text.bounds.height - viewport.maxY < (themeOnly ? 1 : 16)
+                text.bounds.height - viewport.minY - priorHeight < (layoutOnly ? 1 : 16)
+            lastSize = size
             self.jump = jump
             scroll.scrollerKnobStyle = theme.scheme == .light ? .dark : .light
             // Switching to a narrower layout can rewrap a long reply. Anchor
             // the visible character and its fractional offset within a line.
             var anchor: (character: Int, delta: CGFloat)?
-            if themeOnly, !atBottom, viewport.minY > 0 {
+            if layoutOnly, !atBottom, viewport.minY > 0 {
                 let point = NSPoint(x: container.lineFragmentPadding + 1,
                                     y: max(0, viewport.minY - text.textContainerOrigin.y + 1))
                 let glyph = manager.glyphIndex(for: point, in: container)
@@ -706,7 +758,7 @@ struct ConversationText: NSViewRepresentable {
                 }
             }
             var position: (index: Int, delta: CGFloat, selection: NSRange)?
-            if !themeOnly, !atBottom, !previous.isEmpty {
+            if !layoutOnly, !atBottom, !previous.isEmpty {
                 // Anchor the visible line, not the absolute y of the document.
                 // Older pages can arrive while the user is reading or selecting.
                 let top = starts.indices.last { y($0, manager) <= viewport.minY } ?? 0
@@ -723,7 +775,13 @@ struct ConversationText: NSViewRepresentable {
                 // Styling changes retain all selected UTF-16 ranges, even
                 // when pinned to the end of the document. Restore before the
                 // deferred layout pass so rapid switches see the same range.
-                let saved = themeOnly ? text.selectedRanges : nil
+                let saved = layoutOnly ? text.selectedRanges : nil
+                contentWidth = width
+                if text is MessageDocument {
+                    text.textContainerInset = NSSize(width: inset, height: 25)
+                    text.setFrameSize(NSSize(width: size.width, height: text.frame.height))
+                    container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+                }
                 self.theme = theme
                 self.source = source
                 text.textStorage?.setAttributedString(render(rows, agent: agent))
@@ -734,11 +792,11 @@ struct ConversationText: NSViewRepresentable {
                     layout.hintColor=theme.transcriptSecondary
                     layout.steps=steps
                     layout.userTint=NSColor(theme.controlTint)
+                    layout.agentTint=NSColor(theme.cardSurface)
                     for (i,row) in rows.enumerated() where !row.role.hasPrefix("fold-") {
                         if !steps.contains(i) {layout.headers.insert(i)}
                         layout.footer[i]=(collapsed[i],row.at>0 ? row.displayTime : nil)
                     }
-                    layout.light=theme.scheme == .light
                     text.needsDisplay=true
                 }
                 if let saved { text.selectedRanges = saved }
@@ -751,14 +809,11 @@ struct ConversationText: NSViewRepresentable {
                 guard let self, let scroll, let text, self.generation == expected else { return }
                 self.jumpPending = false
                 scroll.layoutSubtreeIfNeeded()
-                if text.frame.width != scroll.contentSize.width {
-                    text.setFrameSize(NSSize(width: scroll.contentSize.width, height: text.frame.height))
-                }
                 manager.ensureLayout(for: container)
-                let height = max(scroll.contentSize.height, ceil(manager.usedRect(for: container).height)
+                let height = max(size.height, ceil(manager.usedRect(for: container).height)
                                  + 2 * text.textContainerInset.height)
-                text.setFrameSize(NSSize(width: scroll.contentSize.width, height: height))
-                let bottom = max(0, height - scroll.contentSize.height)
+                text.setFrameSize(NSSize(width: size.width, height: height))
+                let bottom = max(0, height - size.height)
                 var target = atBottom ? bottom : viewport.minY
                 if let anchor, anchor.character < text.string.utf16.count {
                     let glyph = manager.glyphIndexForCharacter(at: anchor.character)

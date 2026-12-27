@@ -846,11 +846,12 @@ private func signalChange() { changes.add(data: 1) }
         let styles = [["start": 5, "len": 7, "style": 1],
                       ["start": summary.utf16.count - 7, "len": 7, "style": 4]]
         let md: [String: Any] = ["text": summary, "runs": styles, "tables": [cells]]
+        let prompt: [String: Any] = ["role": "user", "at": 0, "text": "对比两期影像，哪些区域变化最大？"]
         let history: [String: Any] = ["role": "assistant", "at": 0, "text": summary, "md": md]
         let fields: [String: Any] = [
             "id": key.id, "request": key.request, "agent": "Antigravity", "project": "湖区变化监测",
             "title": "两期影像的水面变化", "status": "done", "cwd": "", "summary": "",
-            "detail": "", "options": [], "history": [history], "canText": true, "canReply": true,
+            "detail": "", "options": [], "history": [prompt, history], "canText": true, "canReply": true,
             "readonly": false, "step": 0, "total": 0, "quota": 0, "tokens": 0, "updated": 0
         ]
         let row = try JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: fields))
@@ -859,7 +860,16 @@ private func signalChange() { changes.add(data: 1) }
         let draft = "把变化最明显的区域标在地图上。"
         hub.drafts[key] = draft
         hub.chooseTheme(.oled, persist: false)
-        try ScreenChecks.card(hub, in: panel, name: "02-detail")
+        let suite = "AgentHub.chat.test." + UUID().uuidString
+        guard let storage = UserDefaults(suiteName: suite) else { throw fail }
+        defer { storage.removePersistentDomain(forName: suite) }
+        for (show, pet, name) in [(true, false, "02-detail"), (true, true, "22-chat-pet"),
+                                  (false, false, "23-chat-hidden")] {
+            storage.set(show, forKey: "chatAvatars")
+            storage.set(pet, forKey: "chatPetAvatar")
+            try ScreenChecks.card(hub, in: panel, name: name, storage: storage)
+            guard hub.page == .detail(key), hub.drafts[key] == draft else { throw fail }
+        }
         hub.chooseTheme(.nativeDark, persist: false)
         guard hub.theme == .nativeDark, hub.expanded, hub.page == .detail(key),
               hub.drafts[key] == draft else { throw fail }

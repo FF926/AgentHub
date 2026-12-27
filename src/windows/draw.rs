@@ -3643,12 +3643,23 @@ pub(super) unsafe fn process_rail(dc:HDC,x:i32,top:i32,bottom:i32,d:i32) {
     SelectObject(dc,old);
 }
 
-pub(super) unsafe fn chat_avatar(dc:HDC,x:i32,y:i32,d:i32,mine:bool,agent:&str) {
+pub(super) unsafe fn chat_avatar(hwnd: HWND, dc: HDC, x: i32, y: i32, d: i32, mine: bool, agent: &str, avatar: chat::Avatar) {
     let side=px(d,28);
     let Some(mut dst)=Dib::new(side,side,themed(BASE)) else{return};
     let a=Area(0,0,28,28);
     let mut f=Frame::with_size(d,28,28,a,None);
-    if mine {f.sprite(a,0,0)} else {f.logo(Area(2,2,24,24),agent,false)}
+    match (avatar, mine) {
+        (chat::Avatar::Hidden, _) => return,
+        (chat::Avatar::Agent, false) => f.logo(Area(2,2,24,24),agent,false),
+        (chat::Avatar::Pet, true) => {
+            // Borrow the HUD class icon. Its lifetime is owned by App.
+            let icon = GetClassLongPtrW(GetParent(hwnd), GCLP_HICON) as HICON;
+            let pad = px(d, 2);
+            let size = side - 2 * pad;
+            DrawIconEx(dst.dc, pad, pad, icon, size, size, 0, null_mut(), DI_NORMAL);
+        }
+        _ => f.sprite(a,0,0),
+    }
     f.render(&mut dst,true);
     BitBlt(dc,x,y,side,side,dst.dc,0,0,SRCCOPY);
 }
@@ -3663,7 +3674,7 @@ pub(super) unsafe fn message_surface(dc:HDC,r:RECT,d:i32,mine:bool,height:i32) {
     if w <= 0 || h <= 0 { return; }
     let base=themed(BASE);
     let (tint, border) = if mine {
-        (0x0065cc, 0x1875d6)
+        (0x006cdc, 0x1477e1)
     } else {
         (themed(TILE), themed(BORDER_1))
     };

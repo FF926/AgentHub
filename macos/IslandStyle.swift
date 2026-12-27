@@ -63,7 +63,7 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
 
     var palette: PaletteSpec {
         switch self {
-        case .thinking, .running: return PaletteSpec("运行中", 0x0A84FF, 0x38BDF8, 0xE0F2FE)
+        case .thinking, .running: return PaletteSpec("活跃", 0x0A84FF, 0x38BDF8, 0xE0F2FE)
         case .unread: return PaletteSpec("待回复 · 未读", 0xBF5AF2, 0xD98BFF, 0xF5E1FF)
         case .question: return PaletteSpec("待回答", 0x22D3EE, 0x67E8F9, 0xECFEFF)
         case .pending: return PaletteSpec("待审批", 0xF59E0B, 0xFBBF24, 0xFEF3C7)
@@ -115,7 +115,23 @@ enum AgentVisualState: String, CaseIterable, Equatable, Hashable {
 enum RimFlowMode: Equatable {
     case idle, expand, collapse
 
-    var speed: Double { self == .collapse ? 1.42 : 1.18 }
+    func speed(at multiplier: Double) -> Double {
+        (self == .collapse ? 1.42 : 1.18) * SilkSpeed.clamped(multiplier)
+    }
+}
+
+/// 100% reproduces the prototype. Sample once per pass so a settings change
+/// never moves a travelling filament backward or changes its stop time.
+enum SilkSpeed {
+    static let key = "silkSpeed"
+    static let normal = 0.60
+    static let limits = 0.25...1.50
+    static func clamped(_ value: Double) -> Double {
+        value.isFinite ? min(limits.upperBound, max(limits.lowerBound, value)) : normal
+    }
+    static var saved: Double {
+        clamped(UserDefaults.standard.object(forKey: key) as? Double ?? normal)
+    }
 }
 
 @inline(__always)
@@ -174,7 +190,20 @@ func splitQuadMid(_ p0: CGPoint, _ cp: CGPoint, _ p1: CGPoint) -> QuadSplit {
     return QuadSplit(m0: m0, m1: m1, mid: mid)
 }
 
-/// Unified watertight shell contour for all 6 forms with concave cubic ears (`0.38`)
+private extension Path {
+    // A tangent quarter circle. The same operation works in either direction,
+    // so the clip, pointer hit area and the two rim halves share the same arcs.
+    mutating func quarterTurn(via corner: CGPoint, to end: CGPoint) {
+        guard let start = currentPoint, start != end else { return }
+        let k: CGFloat = 0.5522847498307936
+        func handle(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: p.x + (corner.x - p.x) * k, y: p.y + (corner.y - p.y) * k)
+        }
+        addCurve(to: end, control1: handle(start), control2: handle(end))
+    }
+}
+
+/// Unified shell contour for all 6 forms with tangent shoulders
 /// and velocity-gated quadratic meniscus bow, shared identically by fill, clipShape, and SilkRim.
 struct FluidShellShape: Shape {
     var form: ShellForm
@@ -204,21 +233,13 @@ struct FluidShellShape: Shape {
         case .notch:
             let bx0 = x0 + rr, bx1 = x1 - rr
             p.move(to: CGPoint(x: x0 - e, y: y0))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x0, y: y0 + e),
-                           control1: CGPoint(x: x0 - e * 0.38, y: y0),
-                           control2: CGPoint(x: x0, y: y0 + e * 0.38))
-            }
+            p.quarterTurn(via: CGPoint(x: x0, y: y0), to: CGPoint(x: x0, y: y0 + e))
             p.addLine(to: CGPoint(x: x0, y: y1 - rr))
-            p.addQuadCurve(to: CGPoint(x: bx0, y: y1), control: CGPoint(x: x0, y: y1))
+            p.quarterTurn(via: CGPoint(x: x0, y: y1), to: CGPoint(x: bx0, y: y1))
             p.addQuadCurve(to: CGPoint(x: bx1, y: y1), control: CGPoint(x: cx, y: y1 + bow))
-            p.addQuadCurve(to: CGPoint(x: x1, y: y1 - rr), control: CGPoint(x: x1, y: y1))
+            p.quarterTurn(via: CGPoint(x: x1, y: y1), to: CGPoint(x: x1, y: y1 - rr))
             p.addLine(to: CGPoint(x: x1, y: y0 + e))
-            if e > 0 {
-                p.addCurve(to: CGPoint(x: x1 + e, y: y0),
-                           control1: CGPoint(x: x1, y: y0 + e * 0.38),
-                           control2: CGPoint(x: x1 + e * 0.38, y: y0))
-            }
+            p.quarterTurn(via: CGPoint(x: x1, y: y0), to: CGPoint(x: x1 + e, y: y0))
             p.closeSubpath()
 
         case .bottom:
@@ -304,7 +325,9 @@ struct FluidShellShape: Shape {
         let radius = min(cornerR, rect.width * 0.5, rect.height * 0.5)
         let corners: CGFloat = form.hasEars ? 1 : 2
         let ear = form.hasEars ? max(0, earR) : 0
-        let length = max(1, rect.width + rect.height - (2 - 1.623225) * radius * corners + 1.601321 * ear)
+        let lower: CGFloat = form == .notch ? .pi / 2 : 1.623225
+        let upper: CGFloat = form == .notch ? .pi / 2 : 1.601321
+        let length = max(1, rect.width + rect.height - (2 - lower) * radius * corners + upper * ear)
         return min(230, max(60, length * 0.32)) / length
     }
 
@@ -324,16 +347,16 @@ struct FluidShellShape: Shape {
             let sp = splitQuadMid(CGPoint(x: bx0, y: y1), CGPoint(x: cx, y: y1 + bow), CGPoint(x: bx1, y: y1))
             a.move(to: CGPoint(x: cx, y: y0))
             a.addLine(to: CGPoint(x: x0 - e, y: y0))
-            if e > 0 { a.addCurve(to: CGPoint(x: x0, y: y0 + e), control1: CGPoint(x: x0 - e * 0.38, y: y0), control2: CGPoint(x: x0, y: y0 + e * 0.38)) }
+            a.quarterTurn(via: CGPoint(x: x0, y: y0), to: CGPoint(x: x0, y: y0 + e))
             a.addLine(to: CGPoint(x: x0, y: y1 - rr))
-            a.addQuadCurve(to: CGPoint(x: bx0, y: y1), control: CGPoint(x: x0, y: y1))
+            a.quarterTurn(via: CGPoint(x: x0, y: y1), to: CGPoint(x: bx0, y: y1))
             a.addQuadCurve(to: sp.mid, control: sp.m0)
 
             b.move(to: CGPoint(x: cx, y: y0))
             b.addLine(to: CGPoint(x: x1 + e, y: y0))
-            if e > 0 { b.addCurve(to: CGPoint(x: x1, y: y0 + e), control1: CGPoint(x: x1 + e * 0.38, y: y0), control2: CGPoint(x: x1, y: y0 + e * 0.38)) }
+            b.quarterTurn(via: CGPoint(x: x1, y: y0), to: CGPoint(x: x1, y: y0 + e))
             b.addLine(to: CGPoint(x: x1, y: y1 - rr))
-            b.addQuadCurve(to: CGPoint(x: bx1, y: y1), control: CGPoint(x: x1, y: y1))
+            b.quarterTurn(via: CGPoint(x: x1, y: y1), to: CGPoint(x: bx1, y: y1))
             b.addQuadCurve(to: sp.mid, control: sp.m1)
 
         case .bottom:
@@ -466,7 +489,7 @@ extension IslandActivity.Phase {
 // MARK: - 5. 3-Layer Silk Filament State-Synced Rim Flow (3.4 / 1.75 / 0.95pt)
 
 /// Per-frame RGB interpolator (`cStep = min(1, dt * 9)`) + expand/collapse flow clock
-/// (`1.18/s` expand, `1.42/s` collapse, strictly `0.000` at `p >= 0.94` or `idle`).
+/// at the selected speed. Stop scheduling frames at 94% or on idle.
 @MainActor
 final class RimFlowController: ObservableObject {
     @Published private(set) var active = false
@@ -474,6 +497,7 @@ final class RimFlowController: ObservableObject {
     private(set) var mode: RimFlowMode = .idle
     private var flowStart: TimeInterval = 0
     private var flowBase: Double = 0
+    private var rate: Double = 0
     private(set) var fixedFrame = false
     private var curAura: (Double, Double, Double) = AgentVisualState.idle.palette.aura
     private var curGlow: (Double, Double, Double) = AgentVisualState.idle.palette.glow
@@ -518,18 +542,20 @@ final class RimFlowController: ObservableObject {
         restingState = next
     }
 
-    func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0, fixedFrame: Bool = false) {
+    func trigger(_ nextMode: RimFlowMode, startProgress: Double = 0, fixedFrame: Bool = false,
+                 speed: Double = SilkSpeed.saved, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard state != .idle, nextMode != .idle else { stop(); return }
         restingState = nil
         mode = nextMode
         flowBase = min(0.93, max(0, startProgress))
-        flowStart = ProcessInfo.processInfo.systemUptime
+        flowStart = now
+        rate = nextMode.speed(at: speed)
         lastSample = flowStart
         self.fixedFrame = fixedFrame
         active = true
         settleTask?.cancel()
         if fixedFrame { return }
-        let remaining = max(0.05, (0.94 - flowBase) / nextMode.speed)
+        let remaining = max(0.05, (0.94 - flowBase) / rate)
         settleTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
             catch { return }
@@ -565,7 +591,7 @@ final class RimFlowController: ObservableObject {
         curAura = lerp(curAura, tgtAura)
         curGlow = lerp(curGlow, tgtGlow)
         curCore = lerp(curCore, tgtCore)
-        let p = fixedFrame ? flowBase : min(1.0, flowBase + max(0, now - flowStart) * mode.speed)
+        let p = fixedFrame ? flowBase : min(1.0, flowBase + max(0, now - flowStart) * rate)
         let env = rimEnvelope(p: p, rimMult: rimMult, state: state, mode: mode)
         guard env > 0 else { return nil }
         func toColor(_ t: (Double, Double, Double)) -> Color {

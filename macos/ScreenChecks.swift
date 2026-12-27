@@ -61,7 +61,7 @@ enum ScreenChecks {
                 }
                 return count
             }
-            let ear = joined ? Int(TopBand.expandedEar * CGFloat(rep.pixelsWide) / size.width) : 0
+            let ear = joined ? Int(TopBand.shoulder(37) * CGFloat(rep.pixelsWide) / size.width) : 0
             let left = litRows(ear), right = litRows(rep.pixelsWide - band - ear)
             print("AgentHub rim pixels", name, left, right)
             if name.hasSuffix("-question-rim") {
@@ -72,11 +72,12 @@ enum ScreenChecks {
         }
     }
 
-    static func card(_ hub: HubState, in panel: FloatingPanel, name: String) throws {
+    static func card(_ hub: HubState, in panel: FloatingPanel, name: String,
+                     storage: UserDefaults = .standard) throws {
         let size = hub.preferredPanelSize
         hub.panelWidth = size.width
         hub.cardHeight = size.height
-        try capture(HUD(hub: hub), size: size, in: panel, name: name)
+        try capture(HUD(hub: hub).defaultAppStorage(storage), size: size, in: panel, name: name)
     }
 
     private static func checkNotch(_ demo: HubState, question: Session, approval: Session,
@@ -85,9 +86,23 @@ enum ScreenChecks {
         // into the same layout and panel motion used by Windows.place().
         let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let band = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
-                           meters: demo.strip.notchWidths, active: true)
+                           meters: demo.strip.notchWidths)
         demo.topBand = band
         defer { demo.topBand = nil; demo.collapse(); demo.rimController.stop() }
+        demo.collapse()
+        demo.rimController.stop()
+        try capture(Bar(hub: demo, vertical: false), size: CGSize(width: band.width, height: band.height),
+                    in: panel, name: "24-camera-strip")
+        if let running = demo.snapshot.sessions.first(where: { $0.status == "running" }) {
+            let task = HubState(muted: true)
+            task.receive(Snapshot(sessions: [running], notice: "", revision: 1, demo: true, watching: false),
+                         alert: false)
+            let compact = TopBand(frame: screen, safeTop: 37, leftWidth: 656, rightWidth: 656,
+                                  meters: task.strip.notchWidths)
+            task.topBand = compact
+            try capture(Bar(hub: task, vertical: false), size: CGSize(width: compact.width, height: compact.height),
+                        in: panel, name: "25-camera-active")
+        }
         let pages: [(String, Page)] = [("15-notch-list", .list), ("16-notch-question-rim", .interaction(question.key)),
                                        ("17-notch-approval", .interaction(approval.key))]
         for (name, page) in pages {
@@ -117,7 +132,7 @@ enum ScreenChecks {
         let windows: Windows? = FeedbackChecks.useSnapshot ? Windows(hub, cameraBand: { screen, strip in
             let width = (screen.frame.width - 200) / 2
             return TopBand(frame: screen.frame, safeTop: 37, leftWidth: width, rightWidth: width,
-                           meters: strip.notchWidths, active: strip.activity != nil)
+                           meters: strip.notchWidths)
         }) : nil
         defer { windows?.sleep(true) }
         let window: NSWindow

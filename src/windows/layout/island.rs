@@ -40,7 +40,7 @@ pub(super) fn capsule_title(
         } else if wait > 0 {
             format!("{wait} 项待处理")
         } else {
-            format!("{running} 项运行中")
+            format!("活跃任务 {running} 项")
         };
     };
     let subtitle = if row["status"] == "running" && !detail {
@@ -224,7 +224,7 @@ impl App {
                             .at(px(d, area.0 + area.2 / 2), px(d, area.1 + area.3 / 2))
                             .is_some_and(|idx| &frame.hits[idx].1 == expected)
                     };
-                    // Minimalist HUD strip omits the legacy "[waveform] 运行中" island pill;
+                    // Minimalist HUD strip omits the legacy status island pill;
                     // every visible agent gets its own clickable icon slot.
                     let max_w = if frame.form.has_ears() {
                         (W + 2 * EDGE_EAR_PAD).max(W + SIDE)

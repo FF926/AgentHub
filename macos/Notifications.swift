@@ -160,7 +160,7 @@ struct DisplayChoices: View {
             }
             .padding(12).background(hub.theme.settingsFill, in: RoundedRectangle(cornerRadius: 11))
         case 3:
-            picker("呼吸效果", "breath_when", ["关闭", "待处理", "运行中", "两者"])
+            picker("呼吸效果", "breath_when", ["关闭", "待处理", "活跃", "两者"])
                 .settingRow(height: 46)
             adjust("光晕大小", .radius, "pt")
                 .disabled(hub.option("breath_when") == 0).settingRow()

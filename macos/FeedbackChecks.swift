@@ -127,6 +127,21 @@ enum FeedbackChecks {
               rimEnvelope(p: 0.94, state: .thinking, mode: .expand) == 0,
               rimEnvelope(p: 0.50, state: .idle, mode: .expand) == 0 else { throw motionSpecError }
 
+        let flow = RimFlowController()
+        flow.setState(.question, pulseFlow: false, animated: false)
+        guard SilkSpeed.normal == 0.60, SilkSpeed.clamped(.nan) == SilkSpeed.normal,
+              SilkSpeed.clamped(0) == 0.25, SilkSpeed.clamped(2) == 1.50 else { throw motionSpecError }
+        for mode in [RimFlowMode.expand, .collapse] {
+            for speed in [0.25, 0.60, 1.00, 1.50] {
+                flow.trigger(mode, speed: speed, now: 10)
+                let rate = (mode == .collapse ? 1.42 : 1.18) * speed
+                guard let sample = flow.sample(at: 10 + 0.50 / rate),
+                      abs(sample.progress - 0.50) < 0.00001,
+                      flow.sample(at: 10 + 0.95 / rate) == nil else { throw motionSpecError }
+                flow.stop()
+            }
+        }
+        print("AgentHub macOS checked expand and collapse timing at 25%, 60%, 100%, 150%")
         let shell = FluidShellShape(form: .freeFloat, cornerR: 0)
         guard shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 400, height: 100)) == 0.32,
               shell.rimSegmentFraction(in: CGRect(x: 0, y: 0, width: 600, height: 400)) == 0.23,

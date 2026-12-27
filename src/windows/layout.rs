@@ -130,6 +130,11 @@ fn status_chip_style(ink: u32) -> (u32, u32, u32) {
     // surfaces to keep small text legible, especially blue and red.
     (mix(ink, WHITE, 0.30), mix(TILE, ink, 0.14), mix(TILE, ink, 0.29))
 }
+fn running_chip(f: &mut Frame, r: Area, ink: u32) {
+    let (_, bg, bd) = status_chip_style(ink);
+    f.card(r, r.3 / 2, bg, bd);
+    f.glyph(Area(r.0 + (r.2 - 16) / 2, r.1 + (r.3 - 16) / 2, 16, 16), "pulse", ink);
+}
 // Navigation is separate from approving or relinquishing a live form.
 // Keep the session identifier available for inspecting its full identity.
 fn origin_control(frame: &mut Frame, area: Area, row: &Value) -> bool {
@@ -417,7 +422,7 @@ impl App {
         let capsule = self.dock == Dock::Taskbar;
         let fused_notch = self.dock == Dock::Top && self.option("notch") == 1 && !capsule;
         let fused_bottom = self.dock == Dock::Bottom && !capsule;
-        // Never show the legacy "[waveform] 运行中" island pill in the HUD strip;
+        // Never show the legacy status island pill in the HUD strip;
         // active agents show their state directly via their icon ring, breathing, stardust & badge.
         let live = if capsule { island_row(&self.snapshot) } else { None };
         let lead = match (live.is_some(), side) {
@@ -871,7 +876,7 @@ impl App {
                     ("当前列表没有匹配的会话", "清空搜索", Cmd::ClearTaskSearch)
                 } else {
                     let message = match self.tab {
-                        1 => "暂无待处理事项", 2 => "暂无运行中的任务", _ => "暂无会话",
+                        1 => "暂无待处理事项", 2 => "暂无活跃任务", _ => "暂无会话",
                     };
                     if self.scope.is_some() {
                         (message, "全部智能体", Cmd::AllAgents)
@@ -1484,8 +1489,34 @@ impl App {
         }
     }
 
-    fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value) {
-        let verified = can_edit(t);
+    fn chat_toolbar(&self, f: &mut Frame, x: i32, y: i32, key: &Target) -> i32 {
+        rule(f, x, y);
+        let a = Area(x + W - 142, y + 3, 126, COMPOSER_NOTE - 6);
+        f.text(Area(a.0 + 4, a.1, 29, a.3), "头像", 12, FAINT);
+        f.card(Area(a.0 + 36, a.1 + 3, 90, a.3 - 6), 7, TILE, BORDER_1);
+        f.center(Area(a.0 + 39, a.1, 68, a.3), self.chat_avatar().label(), 12, WHITE);
+        f.glyph(Area(a.0 + 107, a.1 + (a.3 - 13) / 2, 13, 13), "down", FAINT);
+        f.hit(a, Cmd::ChatAvatarMenu(key.clone()));
+        a.0 - 8
+    }
+
+    fn chat_editor(&self, f: &mut Frame, x: i32, y: i32, lines: i32, can_send: bool) {
+        let extra = (lines - 1) * 22;
+        let field = y + COMPOSER_NOTE;
+        f.card(Area(x + 16, field, W - 32, 52 + extra), 16, INPUT, BORDER_2);
+        f.input = Some(Area(x + 31, field + 15, W - if can_send { 98 } else { 62 }, 24 + extra));
+        if can_send {
+            let ready = self.has_draft();
+            let action = Area(x + W - 58, field + 9 + extra, 34, 34);
+            f.fill(action, 17, if ready { 0x0a84ff | RESOLVED } else { THUMB });
+            f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", if ready { WHITE } else { MUTED });
+            if ready {
+                f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
+            }
+        }
+    }
+
+    fn local_composer_form(&self, f: &mut Frame, x: i32, y: i32, k: &Target, t: &Value, lines: i32) {
         let zcode = t["agent"] == "ZCode";
         let z_draft = !self.demo() && zcode_local_draft(t);
         let desk = &self.snapshot["desktop"];
@@ -1501,7 +1532,7 @@ impl App {
         } else if z_draft && connected {
             "此任务暂未确认可写。可重新核对，\n或切回 ZCode，选择原任务粘贴发送。"
         } else if z_draft && !installed {
-            "免插件可答题、审批或在运行中补充。\n现在可切回 ZCode，选择原任务粘贴发送。"
+            "免插件可答题、审批或追加指令。\n现在可切回 ZCode，选择原任务粘贴发送。"
         } else if z_draft {
             "请切回 ZCode，在原任务粘贴发送。\n已打开的会话可用 /reload 或重启，下轮可补充。"
         } else if (zcode || t["agyOrigin"] == "app") && !s(t, "replyHint").is_empty() {
@@ -1520,47 +1551,25 @@ impl App {
         } else {
             "未连接原会话。草稿已保留，可复制到原窗口。"
         };
-        f.card(Area(x + 16, y, W - 32, 126), 14, INPUT, BORDER_2);
-        let mut hint_width = W - 58;
+        let mut right = self.chat_toolbar(f, x, y, k);
         if z_draft {
-            let settings = Area(x + 398, y + 7, 60, 31);
-            f.center(settings, "设置", 13, SKY);
+            let settings = Area(right - 44, y + 3, 44, COMPOSER_NOTE - 6);
+            f.center(settings, "设置", 12, SKY_FG);
             f.hit(settings, Cmd::Settings);
-            hint_width -= 66;
+            right -= 46;
             if connected {
-                f.button(Area(x + 310, y + 7, 82, 31),
+                f.button(Area(right - 80, y + 4, 80, COMPOSER_NOTE - 8),
                     if self.feedback == Some(Feedback::Checking) { "核对中…" } else { "重新核对" },
                     SKY, BTN, Cmd::Recheck(k.clone()));
-                hint_width -= 88;
+                right -= 84;
             }
         }
-        let mut rest = hint;
-        for i in 0..2 {
-            let mut units = 0;
-            let end = if i == 0 {
-                rest.char_indices()
-                    .find_map(|(idx, c)| {
-                        units += if c.is_ascii() { 1 } else { 2 };
-                        (units > (hint_width / 6).min(63) || c == '\n').then_some(idx)
-                    })
-                    .unwrap_or(rest.len())
-            } else {
-                rest.len()
-            };
-            f.text(
-                Area(x + 29, y + 5 + i * 17, hint_width, 18),
-                &rest[..end],
-                12,
-                if error.is_empty() { FAINT } else { AMBER },
-            );
-            rest = rest[end..].trim_start();
-            if rest.is_empty() {
-                break;
-            }
-        }
-        f.hit(Area(x + 29, y + 5, hint_width, 36), Cmd::Notice(hint.into()));
-        f.input = Some(Area(x + 29, y + 44, W - 58, 37));
-        let row = y + 86;
+        let note = Area(x + 20, y + 1, right - x - 20, COMPOSER_NOTE - 2);
+        f.text(note, hint.replace('\n', " "), 12, if error.is_empty() { FAINT } else { AMBER });
+        f.hit(note, Cmd::Notice(hint.into()));
+        let can_send = !zcode && (can_edit(t) || matches!(s(t, "relay"), "agyCheck" | "agyChecking"));
+        self.chat_editor(f, x, y, lines, can_send);
+        let row = y + COMPOSER_NOTE + 60 + 22 * (lines - 1);
         f.button(
             Area(x + 25, row, if z_draft { 76 } else { 92 }, 31),
             if self.feedback == Some(Feedback::Draft) {
@@ -1622,11 +1631,6 @@ impl App {
             }
             return;
         }
-        if matches!(s(t,"relay"), "agyCheck" | "agyChecking") {
-            send_button(f, x + 326, row, "发送", Cmd::Send(self.page.clone()));
-        } else if verified {
-            send_button(f, x + 326, row, "继续原会话", Cmd::Send(self.page.clone()));
-        }
     }
 
     // Keep all secondary actions bound to the same session and request as
@@ -1653,6 +1657,7 @@ impl App {
                 items.push(("加载更早消息".into(), Cmd::LoadEarlier(key.clone())));
             }
             items.push(("回到最新消息".into(), Cmd::Latest(key.clone())));
+            items.push(("聊天头像…".into(), Cmd::ChatAvatarMenu(key.clone())));
         }
         if !self.demo() {
             let new = if can_copy_context(&self.snapshot, t) {
@@ -1745,7 +1750,13 @@ impl App {
             self.preview_quota(f, x + 55, y + 8, name, now);
             f.hit(Area(x + 55, y + 8, 347, 44), Cmd::Usage);
         } else {
-            let (state, ink, _) = status(t);
+            let visual = attention::display_state(t, &self.alerts);
+            let (state, ink) = if visual == attention::AgentState::Unread {
+                ("未读回复", visual.palette().hex | RESOLVED)
+            } else {
+                let (label, color, _) = status(t);
+                (label, color)
+            };
             let feedback = match self.feedback {
                 Some(Feedback::Markdown) => "已复制",
                 Some(Feedback::Saved) => "已保存",
@@ -1770,8 +1781,14 @@ impl App {
             } else {
                 (FAINT, NEUTRAL_BG, NEUTRAL_BD)
             };
-            let chip = if feedback.chars().count() >= 4 { 72 } else { 58 };
-            f.chip(Area(x + right - chip, y + 18, chip, 24), feedback, fg, bg, bd);
+            let wave = feedback == state && visual == attention::AgentState::Running;
+            let chip = if wave { 34 } else if feedback.chars().count() >= 4 { 72 } else { 58 };
+            let badge = Area(x + right - chip, y + 18, chip, 24);
+            if wave {
+                running_chip(f, badge, ink);
+            } else {
+                f.chip(badge, feedback, fg, bg, bd);
+            }
             let agent = s(t, "agent");
             let project = s(t, "project").trim();
             let source = if project.is_empty() || project == headline(t) || project == agent {
@@ -1779,8 +1796,7 @@ impl App {
             } else {
                 format!("{agent} · {project}")
             };
-            f.card(Area(x + 53, y + 15, 30, 30), 9, ICON_WELL, BORDER_1);
-            f.logo(Area(x + 58, y + 20, 20, 20), agent, true);
+            f.logo(Area(x + 55, y + 18, 24, 24), agent, false);
             let width = right - chip - 100;
             f.text(Area(x + 92, y + 9, width, 23), headline(t), -15, WHITE);
             f.text(Area(x + 92, y + 32, width, 19), source, 12, FAINT);
@@ -1797,7 +1813,7 @@ impl App {
         let form = foot - form_height(t, lines);
         if chat {
             let end = if pending(t) { foot - 60 } else { form };
-            f.chat = Some(Area(x + 24, top, W - 48, end - top - 16));
+            f.chat = Some(Area(x + 18, top, W - 36, end - top - 9));
             if pending(t) {
                 f.button(
                     Area(x + 326, foot - 52, 137, 34),
@@ -1857,7 +1873,7 @@ impl App {
             return;
         }
         if local_composer(t) {
-            self.local_composer_form(f, x, form, key, t);
+            self.local_composer_form(f, x, form, key, t, lines);
             return;
         }
         if cancel_queue(t).is_some() {
@@ -1900,32 +1916,22 @@ impl App {
             FAINT
         };
         if editable {
-            let extra = (lines - 1) * 22;
-            let field = form + COMPOSER_NOTE;
-            let shortcut = if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
-                Some(("连接原会话  ›", Cmd::Verify(key.clone())))
-            } else if chat {
-                Some(("最新消息  ↓", Cmd::Latest(key.clone())))
+            let mut right = self.chat_toolbar(f, x, form, key);
+            if verify_command(t).is_some() && matches!(relay, "resume" | "queue") {
+                let link = Area(right - 92, form + 3, 92, COMPOSER_NOTE - 6);
+                f.center(link, "连接原会话  ›", 12, SKY_FG);
+                f.hit(link, Cmd::Verify(key.clone()));
+                right -= 96;
+            }
+            let note = Area(x + 20, form + 1, right - x - 20, COMPOSER_NOTE - 2);
+            let label = if hint_color == FAINT && matches!(relay, "desktop" | "resume" | "") {
+                format!("草稿自动保留  ·  {hint}")
             } else {
-                None
+                hint.to_owned()
             };
-            let note_area = Area(x + 24, form - 3, W - 48 - if shortcut.is_some() { 110 } else { 0 }, 24);
-            f.text(note_area, hint, 12, hint_color);
-            f.hit(note_area, Cmd::Notice(hint.into()));
-            if let Some((title, command)) = shortcut {
-                let link = Area(x + W - 122, form - 4, 105, 26);
-                f.center(link, title, 12, SKY_FG);
-                f.hit(link, command);
-            }
-            let ready = self.has_draft();
-            f.card(Area(x + 16, field, W - 32, 52 + extra), 16, INPUT, if ready { SKY_BD } else { BORDER_2 });
-            f.input = Some(Area(x + 32, field + 15, W - 102, 24 + extra));
-            let action = Area(x + W - 58, field + 9 + extra, 34, 34);
-            f.fill(action, 17, if ready { PRIMARY } else { TRACK });
-            f.glyph(Area(action.0 + 7, action.1 + 7, 20, 20), "send", if ready { ON_PRIMARY } else { MUTED });
-            if ready {
-                f.hit(Area(action.0 - 4, action.1 - 4, 42, 42), Cmd::Send(self.page.clone()));
-            }
+            f.text(note, label, 12, hint_color);
+            f.hit(note, Cmd::Notice(hint.into()));
+            self.chat_editor(f, x, form, lines, true);
         } else {
             f.text(Area(x + 24, form + 6, W - 48, 34), hint, 13, hint_color);
         }
@@ -1933,7 +1939,7 @@ impl App {
 }
 
 const DETAIL_HEAD: i32 = 66;
-const COMPOSER_NOTE: i32 = 26;
+const COMPOSER_NOTE: i32 = 36;
 
 fn shows_history(app: &App, t: &Value) -> bool {
     !history(t).is_empty() && (app.reading || !pending(t))
@@ -1943,7 +1949,7 @@ fn form_height(t: &Value, lines: i32) -> i32 {
     if t["delivery"] == "pending" {
         60
     } else if local_composer(t) {
-        138
+        COMPOSER_NOTE + 103 + 22 * (lines - 1)
     } else if can_draft(t) {
         68 + 22 * (lines - 1) + COMPOSER_NOTE
     } else {
@@ -2055,9 +2061,11 @@ impl App {
             f.text(Area(204, y, 110, 50), label, 14, WHITE);
             control.paint(self, f, Area(190, y, 452, 50));
         }
-        f.text(Area(204, 378, 240, 50), "显示聊天头像", 14, WHITE);
-        notifications::toggle(f, Area(190, 378, 452, 50), self.prefs.values[6] != 0,
-            |next| Cmd::Preference("appearance-local", 30 + next));
+        f.text(Area(204, 378, 150, 50), "聊天头像", 14, WHITE);
+        notifications::segments(
+            f, Area(190, 378, 452, 50), &chat::Avatar::ALL.map(chat::Avatar::label),
+            self.chat_avatar() as usize, |i| Cmd::Preference("appearance-local", 30 + i),
+        );
         let label = match self.prefs.values[7] {
             0 => "关闭",
             2 => "完整动效",

@@ -9,13 +9,12 @@ struct TopBand: Equatable {
     let gap: CGFloat
     let height: CGFloat
     let leftWing, rightWing: CGFloat
-    let statusWidth: CGFloat
     let split: Int
     let slots: [CGFloat]
     var width: CGFloat { leftWing + gap + rightWing }
 
     init(frame: CGRect, safeTop: CGFloat, leftWidth: CGFloat?, rightWidth: CGFloat?,
-         meters: [CGFloat], active: Bool) {
+         meters: [CGFloat]) {
         let w = frame.width
         let left = leftWidth ?? 0, right = rightWidth ?? 0
         let camera = w - left - right
@@ -30,10 +29,10 @@ struct TopBand: Equatable {
         let room = floor(min(cameraCenter - frame.minX, frame.maxX - cameraCenter) - gap / 2)
         // Split by occupied width, not by provider count. A provider with
         // no reading still needs only its icon even when numbers are on.
-        let status: CGFloat = active ? 54 : 32
-        statusWidth = status
+        // No activity title in the camera band. A session owns exactly
+        // one clickable ring. Keep the app icon only for the empty state.
         func fit(_ widths: [CGFloat]) -> (Int, CGFloat, CGFloat) {
-            var a = 16 + status
+            var a: CGFloat = widths.isEmpty ? 48 : 16
             var b = widths.reduce(CGFloat(16 + 32)) { $0 + 4 + $1 }
             var best = (0, a, b)
             for (index, item) in widths.enumerated() {
@@ -65,12 +64,20 @@ struct TopBand: Equatable {
         self.init(frame: screen.frame, safeTop: screen.safeAreaInsets.top,
                   leftWidth: screen.auxiliaryTopLeftArea?.width,
                   rightWidth: screen.auxiliaryTopRightArea?.width,
-                  meters: strip.notchWidths,
-                  active: strip.activity != nil)
+                  meters: strip.notchWidths)
     }
 
-    static let compactEar: CGFloat = 16
-    static let expandedEar: CGFloat = 24
+    // AppKit supplies the safe area, not a camera mask. Derive a small
+    // concave shoulder and a wider lower corner from the actual band height.
+    // Only the lower corners grow as the panel opens.
+    static func shoulder(_ height: CGFloat) -> CGFloat {
+        min(8, max(5, height * 0.1875))
+    }
+    static func contour(height: CGFloat, expansion: CGFloat = 0, bow: CGFloat = 0) -> FluidShellShape {
+        let lower = min(12, height * 0.30)
+        return FluidShellShape(form: .notch, earR: shoulder(height),
+                               cornerR: lower + (22 - lower) * expansion, meniscusBow: bow)
+    }
 
     func layout(in screen: CGRect, card: CGSize?, scale: CGFloat, preview: Bool = false) -> HUDLayout {
         var strip = HUDLayout.horizontal(in: screen, anchor: CGPoint(x: center, y: screen.maxY),
@@ -82,7 +89,7 @@ struct TopBand: Equatable {
         // fill, but outside the content area. Reserve both concave shoulders
         // inside the transparent window so the rim cannot get cut off.
         let halfStrip = max(lens - strip.bar.minX, strip.bar.maxX - lens)
-        let outer = max(card.width + Self.expandedEar * 2, 2 * halfStrip)
+        let outer = max(card.width + Self.shoulder(strip.bar.height) * 2, 2 * halfStrip)
         let w = min(screen.width, HUDLayout.snap(outer, scale))
         let h = min(screen.height, strip.bar.height + HUDLayout.snap(card.height, scale))
         let x = max(screen.minX, min(HUDLayout.snap(lens - w / 2, scale), screen.maxX - w))
@@ -239,12 +246,9 @@ enum EdgeDock {
 
 /// Concave top-notch silhouette matching native MacBook Pro hardware notch curvature.
 struct TopSilhouette: Shape {
-    var earR: CGFloat = TopBand.compactEar
-    var cornerR: CGFloat = 12
     func path(in r: CGRect) -> Path {
-        let inset = min(earR, r.width * 0.15)
-        let body = CGRect(x: r.minX + inset, y: r.minY, width: max(0, r.width - 2 * inset), height: r.height)
-        return FluidShellShape(form: .notch, earR: inset, cornerR: min(cornerR, r.height * 0.55), meniscusBow: 0).path(in: body)
+        let shell = TopBand.contour(height: r.height)
+        return shell.path(in: r.insetBy(dx: shell.earR, dy: 0))
     }
 }
 
@@ -252,36 +256,6 @@ struct TopSilhouette: Shape {
 struct NotchStrip: View {
     @ObservedObject var hub: HubState
     let band: TopBand
-
-    private var status: some View {
-        let state = hub.strip.activity
-        return Group {
-            if let state {
-                VStack(spacing: 1) {
-                    HStack(spacing: 3) {
-                        Image(systemName: state.phase.symbol).font(.system(size: 10,weight: .bold))
-                        Text(hub.activityState(state).palette.label).font(.system(size: 11,weight: .semibold))
-                    }.foregroundColor(hub.activityState(state).palette.color)
-                    Text(state.fraction ?? state.agent)
-                        .foregroundColor(.primary.opacity(0.82)).font(.system(size: 10,weight: .medium))
-                }.lineLimit(1).minimumScaleFactor(0.7)
-            } else {
-                Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 28,height: 28)
-            }
-        }
-        .frame(width: band.statusWidth, height: 34).clipped()
-        .contentShape(Rectangle())
-        .overlay(DragSurface(click: {
-            if let state { hub.openIsland(state) } else { hub.openList(nil) }
-        }, moved: { hub.moveHUD(false) }))
-        .help("点按查看会话，拖动可贴靠屏幕边缘")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(state.map { hub.activityState($0).palette.label } ?? "显示会话"))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            if let state { hub.openIsland(state) } else { hub.openList(nil) }
-        }
-    }
 
     var body: some View {
         let metrics = hub.strip
@@ -291,8 +265,11 @@ struct NotchStrip: View {
         let widths = Dictionary(uniqueKeysWithValues: zip(agents.map(\.agent), band.slots))
         return HStack(spacing: 0) {
             HStack(spacing: 4) {
-                status
-                if sessions.isEmpty {
+                if sessions.isEmpty && agents.isEmpty {
+                    Image(nsImage: hub.icon).resizable().scaledToFit().frame(width: 28, height: 28)
+                        .overlay(DragSurface(click: { hub.openAllSessions() }, moved: { hub.moveHUD(false) }))
+                        .accessibilityLabel("显示会话")
+                } else if sessions.isEmpty {
                     ForEach(Array(agents.prefix(split))) { item in
                         Quota(hub: hub, item: item, width: widths[item.agent] ?? 30)
                     }
@@ -316,7 +293,10 @@ struct NotchStrip: View {
                 }
                 Button { hub.openAllSessions() } label: {
                     Image(systemName: "chevron.down").font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.primary.opacity(0.78)).frame(width: 32,height: 26)
+                        .foregroundColor(.dim).frame(width: 24, height: 24)
+                        .background(Color.iconWell, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.hairline))
+                        .frame(width: 32, height: 30).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("全部智能体")
             }
             .padding(.trailing, 16).frame(width: band.rightWing,alignment: .leading).clipped()
@@ -348,8 +328,8 @@ enum DockChecks {
                       abs(shell.midX - band.lens) <= 0.5 / scale,
                       aligned(joined.frame, scale: scale) == joined.frame,
                       joined.contains(CGPoint(x: band.lens, y: resting.bar.minY - 2)),
-                      !joined.contains(CGPoint(x: shell.minX + 8, y: shell.midY)),
-                      !joined.contains(CGPoint(x: shell.maxX - 8, y: shell.midY)),
+                      !joined.contains(CGPoint(x: shell.minX + 3, y: shell.midY)),
+                      !joined.contains(CGPoint(x: shell.maxX - 3, y: shell.midY)),
                       joined.contains(CGPoint(x: band.lens, y: resting.bar.midY), expanded: false),
                       !joined.contains(CGPoint(x: resting.bar.minX + 4, y: resting.bar.midY), expanded: false),
                       !joined.contains(CGPoint(x: resting.bar.maxX - 4, y: resting.bar.midY), expanded: false),
@@ -361,10 +341,12 @@ enum DockChecks {
                     let area = clip.visible(in: bounds)
                     guard area.minY == 0, area.height >= origin.height,
                           clip.shell(in: area).form == .notch,
+                          clip.shell(in: area).earR == TopBand.shoulder(origin.height),
+                          clip.shell(in: area).cornerR == TopBand.contour(height: origin.height, expansion: progress).cornerR,
                           clip.path(in: bounds).contains(CGPoint(x: band.lens - shell.minX, y: 1))
                     else { throw fail }
-                    if progress == 0, area != origin.insetBy(dx: TopBand.compactEar, dy: 0) { throw fail }
-                    if progress == 1, area != bounds.insetBy(dx: TopBand.expandedEar, dy: 0) { throw fail }
+                    if progress == 0, area != origin.insetBy(dx: TopBand.shoulder(origin.height), dy: 0) { throw fail }
+                    if progress == 1, area != bounds.insetBy(dx: TopBand.shoulder(origin.height), dy: 0) { throw fail }
                 }
                 // Only passive quota previews float below the compact strip.
                 let layout = band.layout(in: screen, card: size, scale: scale, preview: true)
@@ -397,18 +379,20 @@ enum DockChecks {
                 for meters in samples {
                     let band = TopBand(frame: screen, safeTop: gap > 0 ? 36 : 0,
                                        leftWidth: gap > 0 ? left : nil, rightWidth: gap > 0 ? right : nil,
-                                       meters: meters, active: false)
+                                       meters: meters)
                     guard band.slots == meters, band.width > last,
-                          band.width == band.gap + meters.reduce(CGFloat(96), { $0 + $1 + 4 })
+                          band.width == band.gap + meters.reduce(CGFloat(meters.isEmpty ? 96 : 64), { $0 + $1 + 4 })
                     else { throw fail }
                     last = band.width
                     guard band.height == (gap > 0 ? 36 : 38) else { throw fail }
                     try checkPixels(band, in: screen, lens: lens)
                 }
                 if gap > 0 {
-                    let active = TopBand(frame: screen, safeTop: 36, leftWidth: left, rightWidth: right,
-                                         meters: [73, 30, 88], active: true)
-                    try checkPixels(active, in: screen, lens: lens)
+                    for height: CGFloat in [24, 32, 37, 44] {
+                        let active = TopBand(frame: screen, safeTop: height, leftWidth: left, rightWidth: right,
+                                             meters: [73, 30, 88])
+                        try checkPixels(active, in: screen, lens: lens)
+                    }
                 }
             }
             let safe = screen.insetBy(dx: 0, dy: 30)
@@ -478,8 +462,7 @@ enum DockChecks {
         let strip = hub.strip
         let band = TopBand(frame: CGRect(x:0,y:0,width:1512,height:982), safeTop:37,
                            leftWidth:666,rightWidth:666,
-                           meters:strip.notchWidths,
-                           active:strip.activity != nil)
+                           meters:strip.notchWidths)
         guard hub.snapshot.demo, hub.strip.agents.count == 4 else { throw fail }
         let previous = hub.topBand
         defer { hub.topBand = previous }

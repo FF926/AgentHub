@@ -130,6 +130,8 @@ enum Cmd {
     ZEnableReview(Target),
     ZRemote,
     DetailMenu(Target),
+    ChatAvatarMenu(Target),
+    ChatAvatar(Target, chat::Avatar),
     Markdown(Target, bool),
     Export(Target, bool),
     Setup(&'static str),
@@ -582,6 +584,10 @@ unsafe fn edit_lines(hwnd: HWND) -> i32 {
 }
 
 impl App {
+    fn chat_avatar(&self) -> chat::Avatar {
+        chat::Avatar::from_setting(self.prefs.values[6])
+    }
+
     fn has_draft(&self) -> bool {
         if self.bound.as_ref() == Some(&self.page) {
             // This is the actual native draft, which can be newer than the saved copy.
@@ -1259,7 +1265,7 @@ impl App {
             if let Some(row) = resolve(&self.snapshot, key) {
                 if self
                     .chat
-                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"),self.prefs.values[6]!=0)
+                    .show(area, d, self.font, &key.id, history(row), s(row, "agent"), self.chat_avatar())
                 {
                     self.chat_target = Some(key.clone());
                 } else {
@@ -1565,7 +1571,7 @@ impl App {
         let prompt=match action {
             "installAgyReview"=>"启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。",
             "removeAgyReview"=>"移除反重力问答和命令复核？将移除 AgentHub 在用户 hooks.json 和 mcp_config.json 中添加的问答接入。请重启原客户端。",
-            "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和运行中的补充消息。已打开的会话请执行 /reload 或重启 ZCode，下轮生效。",
+            "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和追加指令。已打开的会话请执行 /reload 或重启 ZCode，下轮生效。",
             "removeZReview"=>"移除 ZCode 本机问答、审批和补充消息接入？未交接的补充将取消，重启 ZCode 后生效。",
             "installAgy"=>"将向 Antigravity 的本机配置添加 AgentHub 扩展，允许你向已有 App 对话发送消息。请保留当前程序路径，启用后重新启动 Antigravity App。继续吗？",
             "removeAgy"=>"将从 Antigravity 本机配置中移除 AgentHub 扩展。重启 Antigravity App 后生效。继续吗？",
@@ -1655,8 +1661,10 @@ impl App {
         let other_requested = matches!(c, Cmd::Other(_));
         let refocus_search = matches!(c, Cmd::Back | Cmd::Tab(_) | Cmd::Group(_) | Cmd::AllAgents | Cmd::Meter(_));
         let with_context = matches!(c, Cmd::WithContext(_));
-        self.error.clear();
-        self.feedback = None;
+        if !matches!(c, Cmd::ChatAvatarMenu(_) | Cmd::ChatAvatar(..)) {
+            self.error.clear();
+            self.feedback = None;
+        }
         self.focused = None;
         self.preview = None;
         match c {
@@ -1910,16 +1918,29 @@ impl App {
             Cmd::Slider(_) => return, // Handled before ordinary press/click dispatch.
             Cmd::DetailMenu(key) => {
                 if self.page == Page::Detail(key.clone()) && resolve(&self.snapshot,&key).is_some() {
-                    let commands = self.detail_actions(&key);
-                    let menu = CreatePopupMenu();
-                    if menu.is_null() { return; }
-                    for (i,(label,_)) in commands.iter().enumerate() {
-                        if AppendMenuW(menu,MF_STRING,i+1,wide(label).as_ptr())==0 {
-                            DestroyMenu(menu);
-                            return;
+                    self.detail_menu(self.detail_actions(&key), None);
+                }
+                return;
+            }
+            Cmd::ChatAvatarMenu(ref key) | Cmd::ChatAvatar(ref key, _) => {
+                if !self.expanded || self.hidden || self.page != Page::Detail(key.clone())
+                    || resolve(&self.snapshot, key).is_none() {
+                    return;
+                }
+                if let Cmd::ChatAvatar(_, mode) = c {
+                    if mode != self.chat_avatar() {
+                        self.prefs.values[6] = mode as u8;
+                        if let Err(err) = self.prefs.save_values() {
+                            self.error = format!("无法保存聊天头像设置 · {err}");
                         }
+                        self.refresh();
+                        self.paint_settings();
                     }
-                    self.run_menu(menu,commands);
+                } else {
+                    let choices = chat::Avatar::ALL.into_iter()
+                        .map(|a| (a.label().to_owned(), Cmd::ChatAvatar(key.clone(), a)))
+                        .collect();
+                    self.detail_menu(choices, Some(self.chat_avatar() as usize));
                 }
                 return;
             }
@@ -2285,7 +2306,8 @@ impl App {
         // reachable at the same scale factors as their settings counterparts.
         let hit = |x, y, cmd: &Cmd| frame.at(px(dpi, x), px(dpi, y))
             .is_some_and(|i| &frame.hits[i].1 == cmd);
-        let sliders = [Slider::SilkWidth, Slider::SilkIntensity, Slider::Enter, Slider::Leave, Slider::Dismiss];
+        let sliders = [Slider::SilkWidth, Slider::SilkIntensity, Slider::SilkSpeed,
+            Slider::Enter, Slider::Leave, Slider::Dismiss];
         frame.hits.iter().filter(|(_, c)| matches!(c, Cmd::Slider(_))).count() == sliders.len()
             && sliders.into_iter().all(|s| frame.hits.iter().any(|(a,c)|
                 *c == Cmd::Slider(s) && hit(a.0 + a.2 / 2, a.1 + a.3 / 2, c)))
@@ -2826,6 +2848,55 @@ impl App {
 
     // CI exercises the actual native controls against isolated data, including
     // two equal project names, a hidden draft, readback, and a single approval.
+    unsafe fn smoke_chat_avatars(&mut self, draft: &str) -> bool {
+        use windows_sys::Win32::UI::Controls::EM_GETSEL;
+        if !self.prefs.smoke { return false; }
+        let Some(key) = self.chat_target.clone() else { return false };
+        let original = self.chat_avatar();
+        let page = self.page.clone();
+        let hwnd = self.hwnd;
+        let screenshot = |name, send| VIEW.with(|v| {
+            let f = v.borrow();
+            f.input.is_some() && f.chat.is_some()
+                && f.hits.iter().any(|(_, c)| *c == Cmd::ChatAvatarMenu(key.clone()))
+                && f.hits.iter().any(|(_, c)| *c == Cmd::Send(page.clone())) == send
+                && f.smoke_named(hwnd, name)
+        });
+
+        // Changing decoration while reading must preserve the transcript and
+        // the native EDIT selection, without rebinding or submitting the draft.
+        self.act(Cmd::ChatAvatar(key.clone(), chat::Avatar::Agent));
+        self.chat.bottom();
+        if !screenshot("agenthub-detail.bmp", true) { return false; }
+        self.chat.scroll(-4);
+        let first = self.chat.first();
+        SendMessageW(self.input, EM_SETSEL, 2, 4);
+        self.act(Cmd::ChatAvatar(key.clone(), chat::Avatar::Pet));
+        if self.chat.first() != first || SendMessageW(self.input, EM_GETSEL, 0, 0) != (2 | (4 << 16)) {
+            return false;
+        }
+        SendMessageW(self.input, EM_SETSEL, usize::MAX, -1);
+        self.chat.bottom();
+        for (mode, name) in [
+            (chat::Avatar::Pet, "agenthub-detail-pet.bmp"),
+            (chat::Avatar::Hidden, "agenthub-detail-hidden.bmp"),
+        ] {
+            self.act(Cmd::ChatAvatar(key.clone(), mode));
+            if self.chat_avatar() != mode || self.bound.as_ref() != Some(&page)
+                || self.chat_target.as_ref() != Some(&key) || read_text(self.input) != draft
+                || !screenshot(name, true) {
+                return false;
+            }
+        }
+        self.act(Cmd::ChatAvatar(key.clone(), original));
+        SetWindowTextW(self.input, wide("").as_ptr());
+        self.refresh();
+        if !screenshot("agenthub-detail-empty.bmp", false) { return false; }
+        SetWindowTextW(self.input, wide(draft).as_ptr());
+        self.refresh();
+        self.chat_avatar() == original && read_text(self.input) == draft
+    }
+
     unsafe fn smoke_actions(&mut self) -> bool {
         if !self.demo()
             || !self.smoke_pet()
@@ -3021,7 +3092,8 @@ impl App {
         if actions
             .hits
             .iter()
-            .any(|(_, c)| matches!(c, Cmd::New | Cmd::Project(_) | Cmd::WithContext(_)))
+            .any(|(_, c)| matches!(c, Cmd::New | Cmd::Project(_) | Cmd::WithContext(_) | Cmd::Send(_)))
+            || !actions.smoke_named(self.hwnd, "agenthub-detail-readonly.bmp")
         {
             return crate::windows::smoke_failure();
         }
@@ -3118,7 +3190,7 @@ impl App {
         }
         self.dock = old_dock;
         self.refresh();
-        if !VIEW.with(|v| v.borrow().smoke_named(self.hwnd, "agenthub-detail.bmp"))
+        if !self.smoke_chat_avatars(example)
             || !self.smoke_fold_editor(example)
         {
             return crate::windows::smoke_failure();
@@ -3359,6 +3431,20 @@ impl App {
         };
         self.run_menu(menu,commands);
     }
+    unsafe fn detail_menu(&mut self, commands: Vec<(String, Cmd)>, checked: Option<usize>) {
+        if commands.is_empty() { return; }
+        let menu = CreatePopupMenu();
+        if menu.is_null() { return; }
+        for (i, (label, _)) in commands.iter().enumerate() {
+            let flags = MF_STRING | if checked == Some(i) { MF_CHECKED } else { 0 };
+            if AppendMenuW(menu, flags, i + 1, wide(label).as_ptr()) == 0 {
+                DestroyMenu(menu);
+                return;
+            }
+        }
+        self.run_menu(menu, commands);
+    }
+
     unsafe fn run_menu(&mut self, menu: HMENU, commands: Vec<(String,Cmd)>) {
         let p = cursor();
         SetForegroundWindow(self.hwnd);

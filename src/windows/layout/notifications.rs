@@ -37,11 +37,6 @@ pub(super) fn switch(f: &mut Frame, Area(x, y, w, h): Area, on: bool) {
     }
 }
 
-pub(super) fn toggle(f: &mut Frame, row: Area, on: bool, command: impl FnOnce(usize) -> Cmd) {
-    switch(f, row, on);
-    f.hit(row, command(usize::from(!on)));
-}
-
 pub(super) fn segments(
     f: &mut Frame,
     Area(x, y, w, height): Area,
@@ -244,24 +239,24 @@ impl App {
                 control.paint(self, f, row);
             }
         };
-        controls(f, top, &[(Slider::SilkWidth, "纤丝宽度"), (Slider::SilkIntensity, "流光强度")]);
-        top += LINE * 2 + 12;
+        let silk = [(Slider::SilkWidth, "纤丝宽度"), (Slider::SilkIntensity, "流光强度"),
+                    (Slider::SilkSpeed, "流光速度")];
+        controls(f, top, &silk);
+        top += LINE * silk.len() as i32 + 12;
         if settings {
-            f.text(Area(left + 2, y + top, width, 26), "内置桌宠", -13, FAINT);
+            f.text(Area(left + 2, y + top, 104, 26), "内置桌宠", -13, FAINT);
+            f.text(Area(left + width - 184, y + top, 184, 26), "在「桌面宠物」中更换角色皮肤", 12, MUTED);
             top += 28;
         } else {
             controls(f, top, &[(Slider::Enter, "悬停预览"), (Slider::Leave, "移出收起"), (Slider::Dismiss, "完成后收起")]);
             top += LINE * 3 + 12;
         }
-        let height = if settings { 46 } else { LINE };
+        let height = if settings { 44 } else { LINE };
         f.card(Area(left, y + top, width, height * 2), 13, TILE, BORDER_1);
         f.fill(Area(left + INSET, y + top + height, width - INSET * 2, 1), 0, BORDER_SOFT);
         for key in ["character", "action"] {
             pet_choices(f, Area(left, y + top, width, height), key, self.option(key));
             top += height;
-        }
-        if settings {
-            f.text(Area(left + 2, y + top + 10, width, 27), "在「桌面宠物」中可以用已安装的皮肤替换内置角色。", 12, MUTED);
         }
     }
 }

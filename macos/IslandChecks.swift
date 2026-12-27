@@ -198,6 +198,23 @@ enum IslandChecks {
         guard demo.demo, let question = demo.nextWaiting,
               let first = IslandActivity(demo), first.phase == .question,
               first.key == question.key, let initialPet = demo.pet else { throw fail }
+        let mixed = HubState(muted: true)
+        let work = try session("Codex", "running", fields: ["id": "active"])
+        let approval = try session("Codex", "approval", fields: ["id": "review"])
+        let danger = try session("Codex", "approval", fields: ["id": "danger", "highRisk": true])
+        mixed.receive(frame("Codex", [work, question, approval]), alert: false)
+        guard mixed.foregroundVisualState == .pending else { throw fail }
+        mixed.receive(frame("Codex", [work, question, approval, danger]), alert: false)
+        guard mixed.foregroundVisualState == .highRisk else { throw fail }
+        mixed.filter = 2
+        mixed.open(.list)
+        guard mixed.foregroundVisualState == .running else { throw fail }
+        mixed.collapse()
+        guard mixed.foregroundVisualState == .highRisk else { throw fail }
+        let historical = try session("Codex", "done", fields: ["id": "history"])
+        let past = HubState(muted: true)
+        past.receive(frame("Codex", [historical]), alert: false)
+        guard past.foregroundVisualState == .idle else { throw fail }
         let motion = HubState(muted: false)
         motion.rimMotionAllowed = true
         motion.receive(demo, alert: false)

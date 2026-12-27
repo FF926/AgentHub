@@ -19,6 +19,7 @@ pub const RIM_AURA_BLUR: f32 = 2.2;
 pub const RIM_GLOW_BLUR: f32 = 0.8;
 pub const FLOW_SPEED_EXPAND: f32 = 1.18;
 pub const FLOW_SPEED_COLLAPSE: f32 = 1.42;
+pub(super) const FLOW_END: f32 = 0.94;
 pub const COLOR_LERP_RATE: f32 = 9.0;
 pub const COLOR_SETTLE_EPS: f32 = 0.5;
 
@@ -57,7 +58,7 @@ impl AgentState {
     pub const fn palette(self) -> StatePalette {
         // One set of stops for the label, ring, particles and shell filament.
         let (label, stops): (_, &'static [u32; 4]) = match self {
-            Self::Running => ("运行中", &[0x0A84FF, 0x38BDF8, 0xE0F2FE, 0xFFFFFF]),
+            Self::Running => ("活跃", &[0x0A84FF, 0x38BDF8, 0xE0F2FE, 0xFFFFFF]),
             Self::Unread => ("待回复 · 未读", &[0xBF5AF2, 0xD98BFF, 0xF5E1FF, 0xFFFFFF]),
             Self::Dialogue => ("待回答", &[0x22D3EE, 0x67E8F9, 0xECFEFF, 0xFFFFFF]),
             Self::Pending => ("待审批", &[0xF59E0B, 0xFBBF24, 0xFEF3C7, 0xFFFFFF]),
@@ -195,12 +196,19 @@ pub fn snapshot_agent_state(snapshot: &Value, alerts: &Alerts, detail: Option<&V
     if let Some(row) = detail {
         return display_state(row, alerts);
     }
+    let rows = sessions(snapshot).iter().filter(|r| visible_session(snapshot, r));
+    list_agent_state(snapshot, alerts, rows)
+}
+
+pub fn list_agent_state<'a>(
+    snapshot: &Value,
+    alerts: &Alerts,
+    rows: impl Iterator<Item = &'a Value>,
+) -> AgentState {
     // The companion can be disabled or following a different agent. Only use
     // its short-lived projection to distinguish fresh results from history.
     let live = activity_row(snapshot);
-    sessions(snapshot)
-        .iter()
-        .filter(|r| r["maintenance"] != true && visible_session(snapshot, r))
+    rows.filter(|r| r["maintenance"] != true)
         .map(|r| match display_state(r, alerts) {
             AgentState::Done | AgentState::Error if !live.is_some_and(|a| std::ptr::eq(a, r)) => {
                 AgentState::Idle
@@ -219,16 +227,29 @@ pub enum FlowMode {
     Collapse,
 }
 
+impl FlowMode {
+    // Only the filament follows this clock. Springs, colour transitions,
+    // notifications and the desktop companion keep their own timing.
+    pub(super) fn advance(self, from: f32, elapsed: f32, speed: f32) -> f32 {
+        let rate = match self {
+            Self::Expand => FLOW_SPEED_EXPAND,
+            Self::Collapse => FLOW_SPEED_COLLAPSE,
+            Self::Idle => 0.0,
+        };
+        (from + elapsed * rate * speed).min(FLOW_END)
+    }
+}
+
 /// Continuous monotonic head/tail envelope (`0.000` strictly enforced for `p >= 0.94`,
 /// `alpha < 0.002`, or `Idle`), eliminating any tail flash before spring settle.
 #[inline]
 pub fn rim_envelope(p: f32, rim_mult: f32, state: AgentState, mode: FlowMode) -> f32 {
-    if state == AgentState::Idle || mode == FlowMode::Idle || rim_mult <= 0.01 || p >= 0.94 {
+    if state == AgentState::Idle || mode == FlowMode::Idle || rim_mult <= 0.01 || p >= FLOW_END {
         return 0.0;
     }
     let p = p.clamp(0.0, 1.0);
     let head = kinetics::smoothstep(0.0, 0.14, p);
-    let tail = 1.0 - kinetics::smoothstep(0.72, 0.94, p);
+    let tail = 1.0 - kinetics::smoothstep(0.72, FLOW_END, p);
     let alpha = head * tail * rim_mult;
     if alpha < 0.002 {
         0.0
@@ -297,6 +318,7 @@ pub struct RimFlowEngine {
     cur_core: [f32; 3],
     tgt_core: [f32; 3],
     flow_t: f32,
+    speed: f32,
     mode: FlowMode,
     rim_mult: f32,
     width_mult: f32,
@@ -315,6 +337,7 @@ impl RimFlowEngine {
             cur_core: p.core,
             tgt_core: p.core,
             flow_t: 0.0,
+            speed: preferences::silk_speed(),
             mode: FlowMode::Idle,
             rim_mult: RIM_MULT,
             width_mult: RIM_WIDTH_MULT,
@@ -342,6 +365,10 @@ impl RimFlowEngine {
         self.mode != FlowMode::Idle || !self.color_settled()
     }
 
+    pub(super) fn collapsing(&self) -> bool {
+        self.mode == FlowMode::Collapse
+    }
+
     pub fn set_state(&mut self, state: AgentState, pulse_flow: bool, now: Instant) {
         self.rim_mult = preferences::silk_intensity();
         self.width_mult = preferences::silk_width();
@@ -352,9 +379,7 @@ impl RimFlowEngine {
         self.tgt_glow = p.glow;
         self.tgt_core = p.core;
         if pulse_flow && state != AgentState::Idle {
-            self.mode = FlowMode::Expand;
-            self.flow_t = 0.0;
-            self.last_tick = Some(now);
+            self.trigger(FlowMode::Expand, now);
         } else if state == AgentState::Idle {
             self.mode = FlowMode::Idle;
             self.flow_t = 0.0;
@@ -373,6 +398,9 @@ impl RimFlowEngine {
             return;
         }
         self.mode = mode;
+        // A new selection takes effect on the next pass, without changing
+        // the speed of the filament currently returning to the strip.
+        self.speed = preferences::silk_speed();
         self.flow_t = 0.0;
         self.last_tick = Some(now);
     }
@@ -391,11 +419,10 @@ impl RimFlowEngine {
             self.last_tick = None;
             return None;
         }
-        let prev = self.last_tick.replace(now).unwrap_or(now);
-        let dt = now
-            .saturating_duration_since(prev)
-            .as_secs_f32()
-            .min(kinetics::MAX_DT_SECS);
+        let prev = self.last_tick.unwrap_or(now);
+        self.last_tick = Some(now.max(prev));
+        let elapsed = now.saturating_duration_since(prev).as_secs_f32();
+        let dt = elapsed.min(kinetics::MAX_DT_SECS);
         if dt > 0.0 {
             let c_step = (dt * COLOR_LERP_RATE).min(1.0);
             for c in 0..3 {
@@ -404,14 +431,8 @@ impl RimFlowEngine {
                 self.cur_core[c] += (self.tgt_core[c] - self.cur_core[c]) * c_step;
             }
             if self.mode != FlowMode::Idle {
-                let speed = match self.mode {
-                    FlowMode::Expand => FLOW_SPEED_EXPAND,
-                    FlowMode::Collapse => FLOW_SPEED_COLLAPSE,
-                    FlowMode::Idle => 0.0,
-                };
-                self.flow_t += dt * speed;
-                if self.flow_t >= 1.0 {
-                    self.flow_t = 1.0;
+                self.flow_t = self.mode.advance(self.flow_t, elapsed, self.speed);
+                if self.flow_t >= FLOW_END {
                     self.mode = FlowMode::Idle;
                 }
             }
@@ -882,6 +903,9 @@ mod tests {
         assert_eq!(state(&snapshot), AgentState::Running);
         snapshot["sessions"].as_array_mut().unwrap().push(json!({"id":"approval","status":"approval","highRisk":true}));
         assert_eq!(state(&snapshot), AgentState::HighRisk);
+        let active = sessions(&snapshot).iter().filter(|r| r["status"] == "running");
+        assert_eq!(list_agent_state(&snapshot, &alerts, active), AgentState::Running);
+        assert_eq!(list_agent_state(&snapshot, &alerts, std::iter::empty()), AgentState::Idle);
         assert_eq!(snapshot_agent_state(&snapshot, &alerts, Some(&snapshot["sessions"][3])), AgentState::Running);
     }
 
@@ -898,6 +922,33 @@ mod tests {
             assert_eq!(frame, preview_rim(state, engine.flow_t, engine.rim_mult, engine.width_mult));
         }
         assert!(preview_rim(state, 0.4, 0.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn filament_speed_is_sampled_per_pass_and_stops_at_the_visible_tail() {
+        let start = Instant::now();
+        let mut engine = RimFlowEngine::new();
+        engine.set_state(AgentState::Running, false, start);
+        engine.stop();
+        for (mode, rate) in [(FlowMode::Expand, FLOW_SPEED_EXPAND), (FlowMode::Collapse, FLOW_SPEED_COLLAPSE)] {
+            for speed in [25, 60, 100, 150] {
+                preferences::preview_silk(100, 130, speed);
+                engine.trigger(mode, start);
+                preferences::preview_silk(100, 130, 60);
+                let rate = rate * f32::from(speed) / 100.0;
+                let frame = engine.step(start + Duration::from_millis(300)).unwrap();
+                assert_eq!(frame.mode, mode);
+                assert!((frame.flow_t() - 0.3 * rate).abs() < 1e-6);
+                assert!(engine.is_active());
+                let end = start + Duration::from_secs_f32(FLOW_END / rate) + Duration::from_millis(1);
+                assert!(engine.step(end).is_none());
+                assert!(!engine.is_active());
+            }
+        }
+        engine.trigger(FlowMode::Collapse, start);
+        engine.stop();
+        assert!(engine.step(start + Duration::from_millis(300)).is_none());
+        assert!(!engine.is_active());
     }
 
     #[test]

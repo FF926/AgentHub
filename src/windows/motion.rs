@@ -164,6 +164,24 @@ impl App {
         }
     }
 
+    // The compact strip can represent a different session or be idle. Keep
+    // the outgoing colour through the return pass, then adopt the latest
+    // compact state without replaying a separate expansion.
+    fn step_rim(&mut self, now: Instant) -> Option<attention::RimFlowFrame> {
+        let returning = self.motion.rim.collapsing();
+        let frame = self.motion.rim.step(now);
+        if returning && !self.motion.rim.collapsing() && !self.motion.panel.moving() {
+            self.rest_compact_rim(now);
+        }
+        frame
+    }
+
+    fn rest_compact_rim(&mut self, now: Instant) {
+        let state = attention::snapshot_agent_state(&self.snapshot, &self.alerts, None);
+        self.motion.rim.set_state(state, false, now);
+        self.motion.rim.stop();
+    }
+
     /// During collapse keep the existing window and draft until the final
     /// frame. During reveal use the target layout from the start. Neither
     /// direction resizes child controls or re-reads the model on each tick.
@@ -171,20 +189,22 @@ impl App {
         let now = Instant::now();
         let open = self.expanded && !self.hidden;
         let animate = !self.hidden && !self.motion.smoke && self.hud_motion_enabled();
-        let open_detail = match &self.page {
-            Page::Detail(k) if open => resolve(&self.snapshot, k),
-            _ => None,
-        };
         let prev_open = self.motion.panel.open;
         let prev_state = self.motion.rim.state();
         let was_active = self.motion.panel.moving() || self.motion.rim.is_active();
         // A fold must retrace the active detail's colour, even when its row
         // has just left the queue or the compact strip follows another agent.
-        let folding = !open && (prev_open || self.motion.panel.moving());
+        let folding = !open && (prev_open || self.motion.panel.moving() || self.motion.rim.collapsing());
         let state = if animate && folding {
             prev_state
         } else {
-            attention::snapshot_agent_state(&self.snapshot, &self.alerts, open_detail)
+            match &self.page {
+                Page::Start(_) if open => attention::AgentState::Running,
+                Page::Usage if open => attention::AgentState::Done,
+                Page::Tasks if open => attention::list_agent_state(&self.snapshot, &self.alerts, self.matching_tasks()),
+                Page::Detail(k) if open => attention::snapshot_agent_state(&self.snapshot, &self.alerts, resolve(&self.snapshot, k)),
+                _ => attention::snapshot_agent_state(&self.snapshot, &self.alerts, None),
+            }
         };
         let changed = state != prev_state;
         self.motion.rim.set_state(state, false, now);
@@ -239,7 +259,7 @@ impl App {
             return None;
         }
         let amount = self.motion.panel.position(now);
-        let rim_frame = self.motion.rim.step(now);
+        let rim_frame = self.step_rim(now);
         let glow_rgb = self.motion.rim.current_glow_rgb();
         frame.set_rim(rim_frame, glow_rgb);
         if open {
@@ -276,19 +296,19 @@ impl App {
             // A stationary compact strip can still have a visible hover popover.
             1.0
         };
-        let rim_frame = self.motion.rim.step(now);
+        let rim_frame = self.step_rim(now);
         let glow_rgb = self.motion.rim.current_glow_rgb();
         let panel_moving = self.motion.panel.moving();
         let rim_active = self.motion.rim.is_active();
         let panel_open = self.motion.panel.open;
 
         if !panel_moving && !panel_open && panel_was_moving {
-            // The spring can settle on either side of the last visible rim
-            // frame. Restore the hit region exactly once, without a new pulse.
-            KillTimer(self.hwnd, PANEL_ANIM);
-            let state = attention::snapshot_agent_state(&self.snapshot, &self.alerts, None);
-            self.motion.rim.set_state(state, false, now);
-            self.motion.rim.stop();
+            // Restore the compact hit region as soon as the spring settles.
+            // A slower filament finishes on the strip without delaying input.
+            if !self.motion.rim.collapsing() {
+                self.rest_compact_rim(now);
+                KillTimer(self.hwnd, PANEL_ANIM);
+            }
             self.refresh();
             return;
         }

@@ -18,9 +18,13 @@ impl App {
             attention::AgentState::Unread => "未读回复",
             _ => state.palette().label,
         };
-        let chip = Area(x + w - 97, y + 12, 79, 22);
-        f.card(chip, 11, bg, bd);
-        f.center(chip, label, -12, fg);
+        if state == attention::AgentState::Running {
+            running_chip(f, Area(x + w - 52, y + 12, 34, 22), ink);
+        } else {
+            let chip = Area(x + w - 97, y + 12, 79, 22);
+            f.card(chip, 11, bg, bd);
+            f.center(chip, label, -12, fg);
+        }
         let desc = match items.as_slice() {
             [] => provider_hint(data, self.watching()).to_owned(),
             [row] => list_line(headline(row)),
@@ -114,7 +118,7 @@ impl App {
         let top = y + HEAD + 1;
         // Keep the filter hit areas full-height. Only the current filter has an underline.
         let mut left = x + 10;
-        for (i, label, w) in [(1, "待处理", 87), (2, "运行中", 87), (0, "全部", 72)] {
+        for (i, label, w) in [(1, "待处理", 87), (2, "活跃", 87), (0, "全部", 72)] {
             let selected = self.tab == i as u8;
             let count = counts[i];
             let caption = match count {
@@ -123,7 +127,7 @@ impl App {
                 n => n.to_string(),
             };
             let number_w = if count == 0 { 0 } else { 5 + caption.len() as i32 * 7 };
-            let label_w = if i == 0 { 28 } else { 42 };
+            let label_w = if i == 1 { 42 } else { 28 };
             let start = left + (w - label_w - number_w) / 2;
             f.center(Area(start, top, label_w, 29), label,
                 if selected { -14 } else { 14 }, if selected { WHITE } else { FAINT });
@@ -266,12 +270,17 @@ impl App {
                 f.fill(Area(50, y + 31, 8, 8), 4, ink);
             }
             let left = 71;
-            let w = (caption.chars().count() as i32 * 12 + 25).max(53);
+            let wave = state == attention::AgentState::Running && caption == state.palette().label;
+            let w = if wave { 34 } else { (caption.chars().count() as i32 * 12 + 25).max(53) };
             let pill = Area(W - 27 - w, y + 2, w, 20);
-            let (fg, bg, bd) = status_chip_style(ink);
-            f.card(pill, 10, bg, bd);
-            f.fill(Area(pill.0 + 8, y + 10, 5, 5), 2, ink);
-            f.text(Area(pill.0 + 18, y + 2, w - 20, 20), caption, -11, fg);
+            if wave {
+                running_chip(f, pill, ink);
+            } else {
+                let (fg, bg, bd) = status_chip_style(ink);
+                f.card(pill, 10, bg, bd);
+                f.fill(Area(pill.0 + 8, y + 10, 5, 5), 2, ink);
+                f.text(Area(pill.0 + 18, y + 2, w - 20, 20), caption, -11, fg);
+            }
             f.text(
                 Area(left, y, pill.0 - left - 9, 23),
                 list_line(heading),

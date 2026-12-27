@@ -31,7 +31,7 @@ struct Session: Decodable, Identifiable {
     let id, agent, project, cwd, status, summary, detail, request: String
     let sourceId, sessionId: String?
     let turnId, verifiedTurn: String?
-    let liveHook, zLocalActivity: Bool?
+    let liveHook, zLocalActivity, maintenance: Bool?
     let relay, replyHint, verifyError, lastUser, lastAssistant: String?
     let title, delivery, deliveryHint: String?
     let verified: Bool?
@@ -320,7 +320,7 @@ struct Session: Decodable, Identifiable {
         case "question": return "待回答"
         case "approval": return AgentVisualState.from(session: self).palette.label
         case "done": return "已完成"
-        case "running": return "运行中"
+        case "running": return AgentVisualState.running.palette.label
         case "error": return "异常"
         case "idle": return "近期"
         default: return liveHook == true ? "通知" : "已断开"
@@ -534,7 +534,7 @@ struct IslandActivity: Equatable {
 
         var label: String {
             switch self {
-            case .running: return "运行中"
+            case .running: return visualState.palette.label
             case .question: return "待回答"
             case .approval: return "待审批"
             case .done: return "已完成"
@@ -569,7 +569,6 @@ struct IslandActivity: Equatable {
 /// Keep a stable silhouette across activity and label changes. Only real
 /// camera displays measure individual slots to clear the hardware cutout.
 struct StripMetrics {
-    static let islandWidth: CGFloat = 114
     static let horizontalSize = CGSize(width: 468, height: 62)
     static let verticalSize = CGSize(width: 64, height: 368)
     let sessions: [Session]

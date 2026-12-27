@@ -10,6 +10,34 @@ use windows_sys::Win32::{
     UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(super) enum Avatar {
+    Hidden = 0,
+    Agent = 1,
+    Pet = 2,
+}
+
+impl Avatar {
+    pub(super) const ALL: [Self; 3] = [Self::Hidden, Self::Agent, Self::Pet];
+
+    pub(super) fn from_setting(value: u8) -> Self {
+        Self::ALL.get(value as usize).copied().unwrap_or(Self::Agent)
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "隐藏",
+            Self::Agent => "智能体图标",
+            Self::Pet => "桌面宠物",
+        }
+    }
+
+    fn inset(self) -> i32 {
+        if self == Self::Hidden { 3 } else { 34 }
+    }
+}
+
 // The rich-edit messages and CHARFORMAT2W layout are defined in richedit.h.
 const EM_EXGETSEL: u32 = WM_USER + 52;
 const EM_EXLINEFROMCHAR: u32 = WM_USER + 54;
@@ -309,7 +337,7 @@ fn relocate(old: &[Span], next: &[Span], at: i32) -> Option<i32> {
 thread_local! {
     static GLIDE:RefCell<Option<Glide>>=const{RefCell::new(None)};
     static HINT:Cell<Option<(i32,i32,i32,i32,u64)>>=const{Cell::new(None)};
-    static DECOR:RefCell<Option<(Vec<Span>,String,i32,bool)>>=const {RefCell::new(None)};
+    static DECOR:RefCell<Option<(Vec<Span>,String,i32,Avatar)>>=const {RefCell::new(None)};
     static LAST_HOVER:Cell<Option<(i32,bool)>>=const {Cell::new(None)};
     static CHAT_BUF:RefCell<Option<draw::ChatBackbuf>>=const {RefCell::new(None)};
 }
@@ -319,13 +347,13 @@ thread_local! {
 unsafe fn hover_key(hwnd: HWND, mouse: POINT) -> Option<(i32, bool)> {
     DECOR.with(|v| {
         let Ok(state) = v.try_borrow() else { return None };
-        let Some((spans, _, dpi, icons)) = state.as_ref() else { return None };
+        let Some((spans, _, dpi, avatar)) = state.as_ref() else { return None };
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         if mouse.x < 0 || mouse.x >= client.right || mouse.y < 0 || mouse.y >= client.bottom {
             return None;
         }
-        let pad = px(*dpi, if *icons { 34 } else { 3 });
+        let pad = px(*dpi, avatar.inset());
         for (i, item) in spans.iter().enumerate() {
             let start = item.body_start();
             if item.end <= start { continue }
@@ -557,7 +585,7 @@ unsafe extern "system" fn chat_paint(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,_:usize
 unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
     DECOR.with(|v|{
         let Ok(state)=v.try_borrow() else{return};
-        let Some((spans,agent,dpi,icons))=state.as_ref() else{return};
+        let Some((spans,agent,dpi,avatar))=state.as_ref() else{return};
         let mut client=RECT::default();
         GetClientRect(hwnd,&mut client);
         let point=|index:i32|char_point(hwnd,index);
@@ -583,7 +611,7 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
             let bottom = point(item.end + 1).y;
             let footer = bottom + px(*dpi, FOOTER_DIP);
             if footer <= 0 || bottom <= a.y {continue}
-            let pad=px(*dpi,if *icons {34}else{3});
+            let pad=px(*dpi,avatar.inset());
             let mut bubble = RECT {
                 left: if item.mine { px(*dpi, 26) } else { pad },
                 right: client.right - if item.mine { pad } else { px(*dpi, 26) },
@@ -622,8 +650,9 @@ unsafe fn decorate(hwnd:HWND,dc:HDC,mouse:POINT) {
                     SelectObject(dc,old);DeleteObject(small);
                 }
             }
-            if *icons && (item.mine || i==0 || spans[i-1].mine) && a.y>=-px(*dpi,28) {
-                draw::chat_avatar(dc,if item.mine{client.right-px(*dpi,29)}else{px(*dpi,1)},a.y+px(*dpi,2),*dpi,item.mine,agent);
+            if *avatar != Avatar::Hidden && (item.mine || i==0 || spans[i-1].mine) && a.y>=-px(*dpi,28) {
+                let x = if item.mine { client.right - px(*dpi,29) } else { px(*dpi,1) };
+                draw::chat_avatar(hwnd,dc,x,a.y+px(*dpi,2),*dpi,item.mine,agent,*avatar);
             }
         }
     });
@@ -841,11 +870,12 @@ impl Chat {
         id: &str,
         rows: &[Value],
         agent: &str,
-        icons:bool,
+        avatar: Avatar,
     ) -> bool {
         if self.id!=id {self.opened.clear();self.jump_fold=None;}
         let mut h = DefaultHasher::new();
-        icons.hash(&mut h);
+        let icons = avatar != Avatar::Hidden;
+        avatar.hash(&mut h);
         self.opened.hash(&mut h);
         agent.hash(&mut h);
         draw::CUSTOM.get().hash(&mut h);
@@ -963,7 +993,7 @@ impl Chat {
         self.displayed_source = self.source;
         self.displayed_theme = draw::theme();
         self.text_len = (content.len() - 1) as i32;
-        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,icons)));
+        DECOR.with(|v|*v.borrow_mut()=Some((spans.clone(),agent.to_owned(),dpi,avatar)));
         SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0);
         self.bottom();
         let shift = |at| relocate(&self.spans, &spans, at);
@@ -1050,8 +1080,8 @@ mod tests {
             let mut chat = Chat::create(host);
             assert!(chat.rich);
             let font = draw::font(96, 14);
-            for (dpi, icons) in [(96, true), (120, false), (144, true)] {
-                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", icons));
+            for (dpi, avatar) in [96, 120, 144].into_iter().flat_map(|dpi| Avatar::ALL.map(|a| (dpi, a))) {
+                assert!(chat.show(Area(0, 0, 436, 440), dpi, font, "layout", &rows, "Codex", avatar));
                 assert_eq!(chat.spans.len(), 3);
                 let point = |i| char_point(chat.hwnd, i);
                 let item = &chat.spans[1];
@@ -1059,11 +1089,12 @@ mod tests {
                 let footer = point(item.end + 1).y;
                 let gap = point(chat.spans[2].start).y - footer;
                 assert!((gap - px(dpi, FOOTER_DIP)).abs() <= 1);
-                let mut rect = RECT { left: px(dpi, if icons { 34 } else { 3 }),
+                let mut rect = RECT { left: px(dpi, avatar.inset()),
                     right: px(dpi, 410), top: point(item.start).y, bottom: footer };
                 fit_bubble(chat.hwnd, item, dpi, &mut rect);
                 assert!(rect.right > point(item.end).x && rect.right < px(dpi, 240));
                 assert!(point(item.start).x >= rect.left + px(dpi, 9));
+                assert!(point(item.start).x <= rect.left + px(dpi, 12));
             }
             chat.hide();
             DestroyWindow(host);

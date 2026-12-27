@@ -179,10 +179,6 @@ enum HUDAdjustment: String {
         if row.status == "done", unread.contains(row.key) { return .unread }
         return AgentVisualState.from(session: row)
     }
-    func activityState(_ activity: IslandActivity) -> AgentVisualState {
-        guard let row = snapshot.find(activity.key) else { return activity.phase.visualState }
-        return visualState(for: row)
-    }
     var foregroundVisualState: AgentVisualState {
         if expanded {
             switch page {
@@ -191,15 +187,23 @@ enum HUDAdjustment: String {
             case .start: return .running
             case .usage: return .done
             case .list:
-                let states = listRows.map { visualState(for: $0) }
-                if states.contains(.unread) { return .unread }
-                if states.contains(.running) { return .running }
-                return states.max(by: { $0.priority < $1.priority }) ?? .idle
+                return activityColor(for: listRows)
             case .settings: break
             }
         }
-        if let act = strip.activity { return activityState(act) }
-        return slotStates.values.max(by: { $0.priority < $1.priority }) ?? .idle
+        return activityColor(for: snapshot.sorted)
+    }
+
+    // Match the Windows HUD. Pending decisions outrank unread messages
+    // and active work. A historical result never replays a green pulse.
+    private func activityColor(for rows: [Session]) -> AgentVisualState {
+        let live = IslandActivity(snapshot)?.key
+        return rows.reduce(AgentVisualState.idle) { current, row in
+            guard row.maintenance != true else { return current }
+            let next = visualState(for: row)
+            if (next == .done || next == .error) && row.key != live { return current }
+            return next.priority > current.priority ? next : current
+        }
     }
 
     var allowsRim: Bool { rimMotionAllowed && !muted && !panelAsleep }
@@ -287,7 +291,7 @@ enum HUDAdjustment: String {
         let rows: [Session]
     }
     func sections(for rows: [Session]) -> [SessionSection] {
-        let titles = ["审批与提问", "未读回复", "运行中", "已完成与近期"]
+        let titles = ["审批与提问", "未读回复", "活跃", "已完成与近期"]
         let groups = Dictionary(grouping: rows) { item -> String in
             guard groupByStatus else { return item.agent }
             if item.pending { return titles[0] }

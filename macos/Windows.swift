@@ -220,9 +220,10 @@ struct PanelReveal: Shape {
         let amount = min(1, max(0, progress))
         let cross = min(1, max(0, crossProgress))
         if let notch {
-            let start = notch.insetBy(dx: TopBand.compactEar, dy: 0)
-            let end = rect.insetBy(dx: TopBand.expandedEar, dy: 0)
-            let dx = start.minX * (1 - cross) + TopBand.expandedEar * cross
+            let ear = TopBand.shoulder(notch.height)
+            let start = notch.insetBy(dx: ear, dy: 0)
+            let end = rect.insetBy(dx: ear, dy: 0)
+            let dx = start.minX * (1 - cross) + ear * cross
             return CGRect(x: rect.minX + dx, y: rect.minY,
                           width: start.width * (1 - cross) + end.width * cross,
                           height: start.height * (1 - amount) + end.height * amount)
@@ -256,10 +257,8 @@ struct PanelReveal: Shape {
     }
 
     func shell(in rect: CGRect) -> FluidShellShape {
-        if notch != nil {
-            let cross = min(1, max(0, crossProgress))
-            let ear = TopBand.compactEar + (TopBand.expandedEar - TopBand.compactEar) * cross
-            return FluidShellShape(form: .notch, earR: ear, cornerR: 12 + 10 * cross, meniscusBow: meniscusBow)
+        if let notch {
+            return TopBand.contour(height: notch.height, expansion: min(1, max(0, crossProgress)), bow: meniscusBow)
         }
         let form: ShellForm
         switch placement {
@@ -426,14 +425,19 @@ struct PanelPresentation: ViewModifier {
                 .offset(x: placement == .left ? -shift : placement == .right ? shift : 0,
                         y: placement.vertical ? 0 : (placement == .bottom || notch != nil ? shift : -shift))
                 .padding(.top, notch?.height ?? 0)
-                .padding(.horizontal, notch == nil ? 0 : TopBand.expandedEar)
+                .padding(.horizontal, notch.map { TopBand.shoulder($0.height) } ?? 0)
                 .frame(width: card.width, height: card.height)
                 .background {
                     // Only the controls fade. Keep the camera housing and
                     // the content on a single continuous material and path.
                     HubSurface(theme: theme).opacity(notch == nil ? siphonOpacity : 1)
-                    if notch != nil && progress < 1 {
-                        Color.shell.opacity(1 - Double(max(0, progress)))
+                    if let notch {
+                        // Even with translucent panels the physical camera has
+                        // to blend into a solid black menu-bar extension.
+                        VStack(spacing: 0) {
+                            Color.black.frame(height: notch.height)
+                            Spacer(minLength: 0)
+                        }
                     }
                 }
                 .overlay {
@@ -875,7 +879,7 @@ struct PanelPresentation: ViewModifier {
         if hub.topBand != band { hub.topBand = band }
         let sheet = hub.preferredPanelSize
         let scale = CGFloat(UserDefaults.standard.object(forKey: "popupScale") as? Double ?? 1)
-        let margin: CGFloat = band == nil ? 36 : 2 * TopBand.expandedEar
+        let margin: CGFloat = band.map { 2 * TopBand.shoulder($0.height) } ?? 36
         let width = min(max(340, visible.width - margin), max(420, sheet.width * scale))
         let height = min(max(240, visible.height - 42), max(345, sheet.height * scale))
         let backing = max(1, screen.backingScaleFactor)

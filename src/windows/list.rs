@@ -53,8 +53,8 @@ impl App {
         }
     }
 
-    pub(super) fn task_rows(&self) -> Vec<&Value> {
-        let mut rows: Vec<_> = sessions(&self.snapshot).iter().filter(|r| {
+    pub(super) fn matching_tasks(&self) -> impl Iterator<Item = &Value> {
+        sessions(&self.snapshot).iter().filter(|r| {
             if !visible_session(&self.snapshot, r) { return false; }
             let visible = match self.tab {
                 1 => self.alerts.needs_attention(r),
@@ -62,7 +62,11 @@ impl App {
                 _ => true,
             };
             visible && task_matches(r, self.scope, self.task_query.as_deref())
-        }).collect();
+        })
+    }
+
+    pub(super) fn task_rows(&self) -> Vec<&Value> {
+        let mut rows: Vec<_> = self.matching_tasks().collect();
         self.alerts.arrange(&mut rows, self.grouping, &self.task_order);
         rows
     }
