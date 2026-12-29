@@ -1156,7 +1156,7 @@ private func signalChange() { changes.add(data: 1) }
         hub.hover(true)
         hub.hoverSlot(.session(question.key), inside: true)
         hub.settleHover()
-        guard hub.expanded, !hub.pinned, hub.page == .detail(question.key) else { throw fail }
+        guard hub.expanded, !hub.pinned, question.interactive, hub.page == .interaction(question.key) else { throw fail }
         let hoverHost = NSHostingView(rootView: HUD(hub: hub))
         hoverHost.sizingOptions = []
         panel.contentView = hoverHost
