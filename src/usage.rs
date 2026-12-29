@@ -2,6 +2,7 @@
 //! credential files, API keys, project files or user prompts are needed.
 pub(crate) mod antigravity;
 mod zcode;
+pub(crate) mod subscriptions;
 
 use crate::{
     bridge,

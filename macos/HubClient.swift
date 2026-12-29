@@ -424,6 +424,10 @@ enum QuotaReading: Equatable {
         if case .percent(let value) = self { return value }
         return nil
     }
+    var usageText: String {
+        if let p = percent { return "已用 \(100 - p)% · 剩余 \(p)%" }
+        return "剩余 \(text)"
+    }
     var text: String {
         switch self {
         case .percent(let value): return "\(value)%"

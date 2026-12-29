@@ -24,6 +24,7 @@ pub struct Inventory {
     pub ready: HashSet<String>,
     pub detected: HashSet<String>,
     pub accounts: HashMap<String, Value>,
+    pub subscriptions: HashMap<String, Value>,
     pub scanned: bool,
 }
 pub fn detect() -> Inventory {
@@ -198,6 +199,11 @@ impl Inventory {
                     item["usageError"]=json!(account["usageError"].as_str().unwrap_or(""));
                 }
             }
+            if watching && !demo && sampled(&item)==0 {
+                if let Some(plan)=self.subscriptions.get(agent).filter(|p| !expired(p,now)){
+                    copy_reading(&mut item,plan,agent,now);
+                }
+            }
             let ready=!demo&&self.ready.contains(agent);
             item["available"]=json!(ready);
             item["canStart"]=json!(ready);
@@ -233,7 +239,7 @@ impl Inventory {
             item
         }).collect();
         // Keep the launcher and quota refresh allowlists separate. Extra clients
-        // surface only from observed sessions and never synthesize an allowance.
+        // may show a plan without a session, but never gain launch permissions.
         let mut extra: std::collections::BTreeMap<&str, u64> = Default::default();
         for row in rows {
             let agent = row["agent"].as_str().unwrap_or_default();
@@ -243,11 +249,24 @@ impl Inventory {
             let total = extra.entry(agent).or_default();
             *total = total.saturating_add(value(row, "tokens"));
         }
+        if watching && !demo {
+            for (agent, plan) in &self.subscriptions {
+                if !AGENTS.contains(&agent.as_str()) && !expired(plan, now) {
+                    extra.entry(agent).or_default();
+                }
+            }
+        }
         for (agent, tokens) in extra {
-            result.push(json!({"agent":agent,"detected":true,"canStart":false,"available":false,
+            let mut item=json!({"agent":agent,"detected":true,"canStart":false,"available":false,
                 "quota":-1,"weekly":-1,"costUsd":-1,"tokens":tokens,
                 "source":if tokens>0 {"本机记录 · 近期用量"} else {"本机观察"},
-                "hint":if agent=="OpenCode" || crate::acp::native::supports(agent) {"本机客户端可恢复的已完成会话支持回复。"} else {"仅显示原客户端提供的信息，请在原客户端回复。"}}));
+                "hint":if agent=="OpenCode" || crate::acp::native::supports(agent) {"本机客户端可恢复的已完成会话支持回复。"} else {"仅显示原客户端提供的信息，请在原客户端回复。"}});
+            if watching && !demo {
+                if let Some(plan) = self.subscriptions.get(agent).filter(|p|!expired(p,now)) {
+                    copy_reading(&mut item,plan,agent,now);
+                }
+            }
+            result.push(item);
         }
         result
     }

@@ -66,7 +66,10 @@ def verify(hub):
             target.chmod(0o700)
         cache = root / '.config/magpie/quotas.json'
         cache.parent.mkdir(parents=True)
-        cache.write_text(json.dumps({'zcode/ZCode': dict(
+        cache.write_text(json.dumps({'cursor/local': dict(
+            at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            quota=dict(provider='cursor', windows=[dict(name='Monthly', amount=30, limit=120)])),
+            'zcode/ZCode': dict(
             at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             quota=dict(provider='zcode', windows=[
                 dict(name='5 hours', used=26), dict(name='MCP · Month', used=60, aside=True),
@@ -136,6 +139,7 @@ def verify(hub):
                 assert snapshot['refreshing'] and not snapshot['refreshingAll']
                 assert snapshot['refreshingAgent'] == ''
                 got = {a['agent']: (a['quota'], a['weekly']) for a in snapshot['providers']}
+                assert got['Cursor'] == (75, -1), got
                 assert got['Antigravity'] == (38, 61), got
                 assert not (root / 'usage-ran').exists(), 'background called a live quota endpoint'
                 assert got['ZCode'] == (74, 19), got
@@ -162,6 +166,7 @@ def verify(hub):
                 assert got['Codex'] == (89, 78) and got['Claude Code'] == (63, 92), got
                 assert got['Antigravity'] == (83, 79) and got['ZCode'] == (74, 19), got
                 items = {a['agent']: a for a in snapshot['providers']}
+                assert not items['Cursor']['canStart'] and items['Cursor']['quotaLabel'] == '每月'
                 assert 'Argon' in items['Antigravity']['usageDetail']
                 assert 'Magpie' in items['ZCode']['source']
                 assert (root / 'usage-ran').is_file()

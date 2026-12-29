@@ -233,8 +233,8 @@ fn recent_projects_only_offers_distinct_visible_local_folders() {
 fn local_usage(snapshot: &Value) -> impl Iterator<Item = &Value> {
     snapshot["providers"].as_array().into_iter().flatten().filter(|v| {
         let name = s(v, "agent");
-        !name.is_empty() && !AGENTS.contains(&name) && sessions(snapshot)
-            .iter().any(|row| s(row, "agent") == name && visible_session(snapshot, row))
+        !name.is_empty() && !AGENTS.contains(&name) && (n(v, "quotaAt") > 0 || n(v, "weeklyAt") > 0 || sessions(snapshot)
+            .iter().any(|row| s(row, "agent") == name && visible_session(snapshot, row)))
     })
 }
 
@@ -693,13 +693,23 @@ impl App {
         // Each card is a launchable integration, including clients not yet
         // detected. Local read-only agents never enter the launch list.
         let table = y + HEAD + 2 * USAGE_ROW + 4;
-        let local: Vec<_> = local_usage(&self.snapshot).collect();
+        let mut local: Vec<_> = local_usage(&self.snapshot).collect();
+        local.sort_by_key(|v| reading(v, false, now).is_none() && reading(v, true, now).is_none());
         f.card(Area(x + 16, table, W - 32, if local.is_empty() { 132 } else { 154 }), 13, TILE, BORDER_1);
         if !local.is_empty() {
             let line = table + 128;
-            let mut detail = String::from("本机扩展 · 近期用量\r\n没有可用的模型配额接口。\r\n");
+            let mut detail = String::from("本机扩展 · 订阅与近期用量\r\n");
             for v in &local {
-                detail.push_str(&format!("\r\n{}   ·   {} Tokens\r\n{}", s(v, "agent"), token_text(n(v, "tokens")), s(v, "hint")));
+                detail.push_str(&format!("\r\n{}", s(v, "agent")));
+                if n(v, "tokens") > 0 {
+                    detail.push_str(&format!(" · {} Tokens", token_text(n(v, "tokens"))));
+                }
+                for (week, key) in [(false, "resetAt"), (true, "weeklyResetAt")] {
+                    if let Some(q) = reading(v, week, now) {
+                        detail.push_str(&format!("\r\n{}  {}  {}", period(v, week), q.usage_text(), until(n(v, key), now)));
+                    }
+                }
+                detail.push_str(&format!("\r\n{}\r\n", usage_detail(v, now)));
             }
             f.fill(Area(x + 30, line, W - 60, 1), 0, BORDER_SOFT);
             f.text(Area(x + 30, line, 255, 25), format!("本机扩展 · {} 个智能体", local.len()), 12, FAINT);
@@ -754,9 +764,8 @@ impl App {
                     f.text(Area(left + 13, dy, 51, 21), label, 11, FAINT);
                     if let Some(value) = q {
                         let reset = until(n(v, reset), now);
-                        desc.push_str(&format!("{label}剩余 {}   ·   {reset}\r\n", value.label()));
-                        f.text(Area(left + 65, dy, 49, 21), format!("余 {}", value.compact()), -11, color);
-                        f.text(Area(left + 114, dy, 99, 21), reset, 11, MUTED);
+                        desc.push_str(&format!("{label} {}   ·   {reset}\r\n", value.usage_text()));
+                        f.text(Area(left + 65, dy, 148, 21), value.usage_text(), -11, color);
                         if let Reading::Percent(p) = value {
                             f.fill(Area(left + 13, dy + 22, 195, 5), 2, SWITCH_OFF);
                             if p > 0 {

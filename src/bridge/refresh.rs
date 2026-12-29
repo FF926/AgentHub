@@ -118,6 +118,16 @@ pub(super) fn start(request: Request) -> Result<(), String> {
     if thread::Builder::new().name("agenthub-usage".into()).spawn(move || {
         QUERY.set(id);
         let _ = std::panic::catch_unwind(inspect);
+        if super::can_receive() && super::guard().watch.is_some() {
+            let plans = crate::usage::subscriptions::read(super::now());
+            mutate(|h| {
+                if h.refresh_id == id && !h.testing && !h.stopping && h.watch.is_some()
+                    && h.inventory.subscriptions != plans {
+                    h.inventory.subscriptions = plans;
+                    h.changed();
+                }
+            });
+        }
         while let Some(job) = current {
             if !super::can_receive() { return; }
             let result = std::panic::catch_unwind(|| crate::usage::read_account(job.agent,job.manual))

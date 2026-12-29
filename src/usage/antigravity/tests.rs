@@ -29,7 +29,7 @@ fn preserves_distinct_model_limits_without_a_generic_gemini_group() {
     assert_eq!(row["source"], "Carbon · agy");
     assert_eq!(
         row["usageDetail"],
-        "Argon · 本周 27%\nClaude/GPT · 5 小时 24% · 本周 0%"
+        "Argon · 本周 已用 73% · 剩余 27%\nClaude/GPT · 5 小时 已用 76% · 剩余 24% · 本周 已用 100% · 剩余 0%"
     );
     let data = report(json!([
         {"id":"gemini-carbon-5h","remaining_fraction":0.94},
@@ -38,7 +38,7 @@ fn preserves_distinct_model_limits_without_a_generic_gemini_group() {
     let row = gemini_buckets(&data, 1000).unwrap();
     assert_eq!(row["quota"], 94);
     assert!(row["weekly"].is_null());
-    assert_eq!(row["usageDetail"], "Argon · 本周 26%");
+    assert_eq!(row["usageDetail"], "Argon · 本周 已用 74% · 剩余 26%");
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn magpie_uses_pool_windows_only_and_rejects_ambiguous_or_stale_samples() {
     assert_eq!(row["quota"], 77);
     assert_eq!(row["weekly"], 63);
     assert_eq!(row["source"], "Gemini · Magpie 缓存");
-    assert_eq!(row["usageDetail"], "Claude/GPT · 本周 0%");
+    assert_eq!(row["usageDetail"], "Claude/GPT · 本周 已用 100% · 剩余 0%");
     assert!(magpie(&json!([cards[0], cards[0]]), 1050).is_none());
     assert!(magpie(&cards, 1900).is_none());
 }

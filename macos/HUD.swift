@@ -1876,10 +1876,7 @@ private struct PeriodMeter: View {
             HStack(spacing: 5) {
                 Text(title).foregroundColor(.dim).lineLimit(1)
                 Spacer(minLength: 0)
-                Text(value?.text ?? "—").fontWeight(.semibold)
-                if let next = AgentInfo.time(value == nil ? nil : reset) {
-                    Text("· \(next) 重置").lineLimit(1).minimumScaleFactor(0.82)
-                }
+                Text(value?.usageText ?? "—").lineLimit(1).minimumScaleFactor(0.85).fontWeight(.semibold)
             }
             .font(.system(size: 11.5)).monospacedDigit().foregroundColor(readingTint(value))
             GeometryReader { rect in
@@ -1891,6 +1888,10 @@ private struct PeriodMeter: View {
                     }
                 }
             }.frame(height: 4)
+            if let next = AgentInfo.time(value == nil ? nil : reset) {
+                Text("\(next) 重置").font(.system(size: 10.5)).foregroundColor(.dim)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -1940,8 +1941,10 @@ private struct AgentUsage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             heading
-            if item.primary != nil || item.secondary != nil {
+            if item.primary != nil {
                 PeriodMeter(title: item.shortPeriod, value: item.primary, reset: item.resetAt)
+            }
+            if item.secondary != nil {
                 PeriodMeter(title: item.longPeriod, value: item.secondary, reset: item.weeklyResetAt)
             }
             HStack(spacing: 7) {
@@ -1955,7 +1958,7 @@ private struct AgentUsage: View {
                     Text("\(tokens.formatted()) tokens").monospacedDigit().fixedSize()
                 }
             }.font(.system(size: 11)).foregroundColor(.dim)
-            if let detail = item.detail, more || item.leading == nil {
+            if let detail = item.detail, more || item.leading == nil || item.source == "Magpie 缓存" {
                 Text(detail).foregroundColor(.sky).font(.system(size: 12)).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2027,7 +2030,10 @@ private struct UsageView: View {
     private var accounts: [AgentInfo] {
         // Usage and connection diagnostics remain accessible even when
         // an agent has no active sessions to place on the island.
-        hub.snapshot.agents + hub.snapshot.visibleAgents.filter { !AgentInfo.names.contains($0.agent) }
+        hub.snapshot.agents + (hub.snapshot.providers ?? []).filter { item in
+            !AgentInfo.names.contains(item.agent) && (item.leading != nil || item.detail != nil ||
+                hub.snapshot.visibleAgents.contains { $0.agent == item.agent })
+        }
     }
     private var warnings: [AgentInfo] {
         accounts.filter { $0.leading?.lowRemaining != nil }

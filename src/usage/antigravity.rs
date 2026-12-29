@@ -160,6 +160,7 @@ fn magpie(cards: &Value, now: u64) -> Option<Value> {
     let (card, at) = available.next()?;
     if available.next().is_some()
         || card["readDeferred"] == true
+        || !card["readError"].as_str().unwrap_or("").is_empty()
         || !card["error"].as_str().unwrap_or("").is_empty()
     {
         return None;

@@ -535,6 +535,10 @@ enum IslandChecks {
         let idle = StripMetrics(noChat)
         guard idle.quotaOnly, idle.agents.map(\.agent) == ["Codex"], idle.agents.first?.leading?.percent == 0,
               noChat.stripAgents.isEmpty, noChat.hasMeter("Codex") else { throw fail }
+        var planOnly = noChat
+        planOnly.providers = [AgentInfo(agent: "Cursor", quota: 75)]
+        guard planOnly.idleMeters.first?.leading?.usageText == "已用 25% · 剩余 75%",
+              planOnly.stripAgents.isEmpty else { throw fail }
         noChat.providers?.removeLast(2)
         guard noChat.idleMeters.map(\.agent) == ["Claude Code"], noChat.idleMeters.first?.leading == nil,
               Snapshot.empty.idleMeters.isEmpty else { throw fail }

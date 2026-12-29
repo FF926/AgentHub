@@ -137,7 +137,7 @@ impl Notifications {
         popup_waiting: true,
         popup_done: true,
         show_counts: true,
-        show_usage: false,
+        show_usage: true,
         island: true,
     };
     fn update(&mut self, j: &Value) -> Result<(), &'static str> {

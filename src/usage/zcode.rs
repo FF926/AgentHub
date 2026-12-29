@@ -161,7 +161,12 @@ fn desktop(records: &[Value], now: u64) -> Reading {
                 (Some(6), None) if limit["number"].is_null() => 1,
                 _ => continue,
             };
-            result.coding(index, limit["percentage"].as_f64(), reset)?;
+            let percentage = if limit["percentage"].is_null() {
+                plan_percent(limit)
+            } else {
+                limit["percentage"].as_f64()
+            };
+            result.coding(index, percentage, reset)?;
         } else if limit["type"] == "TIME_LIMIT" && limit["unit"] == 5 && limit["number"] == 1 {
             result.monthly(limit["remaining"].as_u64(), reset)?;
         }
@@ -192,7 +197,8 @@ fn cards(cards: &Value, now: u64, cached: bool) -> Reading {
     if active.next().is_some() {
         return Err(MULTI);
     }
-    if !card["error"].as_str().unwrap_or("").is_empty() || card["readDeferred"] == true {
+    if !card["error"].as_str().unwrap_or("").is_empty() || card["readDeferred"] == true
+        || !card["readError"].as_str().unwrap_or("").is_empty() {
         return Err(MISSING);
     }
     let source = if cached || !card["asOf"].is_null() {
@@ -217,7 +223,7 @@ fn cards(cards: &Value, now: u64, cached: bool) -> Reading {
         if reset.is_none() && !w["resetsAt"].is_null() {
             continue;
         }
-        let used = w["used"].as_f64();
+        let used = super::subscriptions::used(w);
         match name.to_ascii_lowercase().as_str() {
             "mcp · month" => {
                 // Magpie reports amount USED and limit TOTAL. A percentage
@@ -323,8 +329,8 @@ impl Sample {
                         .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
             })
             .unwrap_or("体验额度");
-        self.details
-            .push(format!("{label}  剩余 {n:.0} / {total:.0}"));
+        let p = (n / total * 100. + 1e-9).floor() as u64;
+        self.details.push(format!("{label}  剩余 {n:.0} / {total:.0} · 已用 {}% · 剩余 {p}%", 100 - p));
         self.gifts.push((100. * (1. - n / total), end.unwrap_or(0)));
     }
     fn finish(mut self) -> Reading {
@@ -380,4 +386,22 @@ pub(super) fn query(manual: bool) -> Reading {
         }
     };
     sample.map_err(|msg| if msg == MISSING { reason } else { msg })
+}
+
+fn plan_percent(row: &Value) -> Option<f64> {
+    let total = row["limit"].as_f64().filter(|n| *n > 0.)?;
+    let used = match (row.get("usage"), row.get("remaining")) {
+        (Some(u), None) => u.as_f64()?,
+        (None, Some(r)) => total - r.as_f64()?,
+        (Some(u), Some(r)) if u.as_f64()? + r.as_f64()? == total => u.as_f64()?,
+        _ => return None,
+    };
+    (0.0..=total).contains(&used).then_some(used / total * 100.)
+}
+
+#[test]
+fn explicit_plan_totals_only() {
+    assert_eq!(plan_percent(&serde_json::json!({"remaining":75,"limit":100})), Some(25.));
+    assert_eq!(plan_percent(&serde_json::json!({"remaining":1,"number":5})), None);
+    assert_eq!(plan_percent(&serde_json::json!({"remaining":75,"usage":20,"limit":100})), None);
 }

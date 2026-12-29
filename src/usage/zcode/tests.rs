@@ -57,7 +57,7 @@ fn start_plan_keeps_models_separate_and_counts_only_active_periods() {
     assert_eq!(value["expiresAt"], NOW + 20);
     assert_eq!(
         value["usageDetail"],
-        "GLM-5.3  剩余 200 / 1000\nGLM-Flash  剩余 45 / 50"
+        "GLM-5.3  剩余 200 / 1000 · 已用 80% · 剩余 20%\nGLM-Flash  剩余 45 / 50 · 已用 10% · 剩余 90%"
     );
     assert!(value["balanceUsd"].is_null());
 }
@@ -100,7 +100,7 @@ fn gift_window_counts_are_not_dollars_and_unread_is_not_hundred_percent() {
     .unwrap();
     assert_eq!(v["quota"], 70);
     assert_eq!(v["quotaLabel"], "体验");
-    assert_eq!(v["usageDetail"], "GLM-5.3  剩余 700 / 1000");
+    assert_eq!(v["usageDetail"], "GLM-5.3  剩余 700 / 1000 · 已用 30% · 剩余 70%");
     assert!(v["balanceUsd"].is_null() && v["weekly"].is_null());
 }
 

@@ -520,6 +520,7 @@ impl Hub {
         self.queued.clear();
         self.cancel_refresh();
         self.inventory.accounts.clear();
+        self.inventory.subscriptions.clear();
     }
     fn monitor(&mut self, on: bool) -> Result<(), String> {
         if on == self.watch.is_some() {
@@ -1369,6 +1370,7 @@ fn inspect() {
         {
             return;
         }
+        next.subscriptions = std::mem::take(&mut h.inventory.subscriptions);
         next.accounts = std::mem::take(&mut h.inventory.accounts);
         h.inventory = next;
         h.changed();

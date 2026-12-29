@@ -134,7 +134,18 @@ fn remaining(bucket: &Value) -> Option<Remaining> {
                 return None;
             }
             found = Some(if is_count {
-                Remaining::Amount(amount(v)?)
+                {
+                    let left = amount(v)?;
+                    match (bucket.get("total_amount"), bucket.get("totalAmount")) {
+                        (None, None) => Remaining::Amount(left),
+                        (Some(t), None) | (None, Some(t)) => {
+                            let total = amount(t)?;
+                            if total == 0 || left > total { return None; }
+                            Remaining::Percent((left as u128 * 100 / total as u128) as u64)
+                        }
+                        _ => return None,
+                    }
+                }
             } else {
                 let fraction = v.as_f64().filter(|n| (0.0..=1.0).contains(n))?;
                 Remaining::Percent((fraction * 100.0 + 1e-9).floor() as u64)
@@ -320,7 +331,7 @@ impl Sample {
                 continue;
             }
             let (Some(name), Some(group), Some(used)) =
-                (w["name"].as_str(), w["pool"].as_str(), w["used"].as_f64())
+                (w["name"].as_str(), w["pool"].as_str(), crate::usage::subscriptions::used(w))
             else {
                 continue;
             };
@@ -387,7 +398,7 @@ impl Sample {
                     taken[slot] = true;
                 } else {
                     line.push(match left {
-                        Remaining::Percent(n) => format!("{label} {n}%"),
+                        Remaining::Percent(n) => format!("{label} 已用 {}% · 剩余 {n}%", 100 - n),
                         Remaining::Amount(n) => format!("{label} 剩余 {n}"),
                     });
                     if end > 0 {
@@ -414,4 +425,11 @@ impl Sample {
         out["expiresAt"] = json!(expiry);
         Ok(out)
     }
+}
+
+#[test]
+fn amount_requires_explicit_total_for_percent() {
+    assert!(matches!(remaining(&json!({"remainingAmount":"3","totalAmount":"4"})), Some(Remaining::Percent(75))));
+    assert!(matches!(remaining(&json!({"remaining_amount":3})), Some(Remaining::Amount(3))));
+    assert!(remaining(&json!({"remainingAmount":3,"totalAmount":2})).is_none());
 }

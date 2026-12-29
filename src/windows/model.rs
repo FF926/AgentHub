@@ -923,6 +923,13 @@ pub enum QuotaWarning {
 }
 
 impl Reading {
+    pub fn usage_text(self) -> String {
+        match self {
+            Self::Percent(p) => format!("已用 {}% · 剩余 {p}%", 100 - p),
+            Self::Amount(_) => format!("剩余 {}", self.label()),
+        }
+    }
+
     // Follow the integer shown by the provider. Without an allowance total
     // a remaining count can prove exhaustion, but not a low percentage.
     fn low_remaining(self) -> Option<i32> {
@@ -1208,15 +1215,24 @@ pub fn idle_meters(snapshot: &Value, alerts: &Alerts, now: u64) -> Option<Vec<&'
     let clients = account_agents(snapshot);
     let mut measured = Vec::new();
     let mut unknown = Vec::new();
-    for name in AGENTS {
+    for name in AGENTS.into_iter().chain(OBSERVED.iter().map(|v| v.0)) {
         let v = provider(snapshot, name);
         if reading(v, false, now).is_some() || reading(v, true, now).is_some() || (name == "ZCode" && idle_zcode(snapshot)) {
             measured.push(name);
-        } else if clients.contains(&name) || v["detected"] == true || v["canStart"] == true {
+        } else if AGENTS.contains(&name) && (clients.contains(&name) || v["detected"] == true || v["canStart"] == true) {
             unknown.push(name);
         }
     }
+    measured.truncate(6);
     Some(if measured.is_empty() { unknown } else { measured })
+}
+
+#[test]
+fn plan_without_chat_has_an_idle_ring() {
+    let v = json!({"sessions":[],"providers":[{"agent":"Cursor","quota":75,"expiresAt":12}]});
+    assert_eq!(idle_meters(&v, &Alerts::default(), 10), Some(vec!["Cursor"]));
+    assert_eq!(Reading::Percent(75).usage_text(), "已用 25% · 剩余 75%");
+    assert_eq!(idle_meters(&v, &Alerts::default(), 12), Some(vec![]));
 }
 
 #[test]

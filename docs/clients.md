@@ -98,3 +98,17 @@ Windows 与 macOS 共用相同的会话核对和发送逻辑。安装并登录�
 | Devin CLI、iFlow CLI | 支持 | 无 |
 
 停止事件表示客户端到达停止检查点，后续仍可能继续执行。各版本实际写入的记录和触发的事件会有差异，尚未逐一在两个系统上实机验证。
+
+## 订阅用量
+
+用量页按周期显示已用和剩余百分比。空闲悬浮条优先显示有读数的账号，最多六个。Windows 的扩展账号在「查看用量」中，macOS 直接列在用量页。悬浮条的用量数字可以在设置里关闭。只有剩余次数时显示次数，会话 Tokens 和费用单独统计。
+
+Codex、Claude Code、ZCode 和 Antigravity 有独立读取路径。ZCode 可在桌面端打开套餐后刷新，Antigravity 可在登录 agy 后点刷新或配置状态行。开启本机观察后，Codex 和 Claude Code 缺少原生读数时，以及其他 40 个来源，可从本地 Magpie 兼容缓存补充。刷新全部会重新读取缓存。客户端已登录不保证存在缓存，AgentHub 不会为这些扩展来源自动登录或查询厂商。
+
+文件位于 `$XDG_CONFIG_HOME/magpie/quotas.json`，默认 `~/.config/magpie/quotas.json`。下例为字段示意，at 应由数据源写入实际采集时间。
+
+```json
+{"cursor/local":{"at":"2025-01-01T00:00:00Z","quota":{"provider":"cursor","windows":[{"name":"Monthly","amount":30,"limit":120}]}}}
+```
+
+扩展来源标识按 AgentHub 名称转小写并把空格换成短横线，另接受 copilot、github-copilot、gemini、kimi、qwen 和 kiro。完整映射见 [subscriptions.rs](../src/usage/subscriptions.rs)。used 表示已用百分比，缺少时采用 amount 除以 limit。仅采纳十分钟内、未重置且可唯一匹配的账号套餐。同源多账号、同周期冲突、无限额度、模型子额度和钱包余额不作为套餐百分比。上述兼容格式不保证每家厂商都提供对应数据。用量读取不会授予会话发送、回答或审批权限。
