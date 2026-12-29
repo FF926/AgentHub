@@ -2477,7 +2477,7 @@ impl App {
         self.dock = prev;
         let original = self.snapshot["notifications"].clone();
         if keys.map(|key| original[key].as_bool())
-            != [true, true, true, true, true, true, true, false].map(Some)
+            != [true; 8].map(Some)
         {
             return crate::windows::smoke_failure();
         }
@@ -2500,7 +2500,7 @@ impl App {
                 return crate::windows::smoke_failure();
             }
         }
-        if self.layout(96).strip.2 <= full || show_badge(&self.snapshot) {
+        if self.layout(96).strip.2 >= full || show_badge(&self.snapshot) {
             return crate::windows::smoke_failure();
         }
         for key in keys {

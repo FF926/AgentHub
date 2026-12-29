@@ -258,6 +258,8 @@ impl App {
     /// Win32 hit map, including both side docks and fractional scale factors.
     pub(in crate::windows) unsafe fn smoke_island(&mut self) -> bool {
         let original = self.snapshot.clone();
+        // The 64-point geometry below checks compact mode. smoke_usage covers both modes.
+        self.snapshot["notifications"]["showUsage"] = json!(false);
         let old_dock = self.dock;
         let mut width = None;
         for (state, name) in [
