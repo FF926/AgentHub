@@ -432,6 +432,11 @@ def check(hub, root):
 
         try:
             call("watch", enabled=True)
+            call("desktopSetup", action="installCodexHook")
+            assert call("snapshot")["desktop"]["codexHookInstalled"]
+            assert json.loads((root / "hooks.json").read_text()) == config
+            call("desktopSetup", action="removeCodexHook")
+            assert not call("snapshot")["desktop"]["codexHookInstalled"]
             with listener:
                 mock_control(listener, call, wait, root)
             until = time.monotonic() + 3

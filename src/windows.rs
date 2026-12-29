@@ -1648,6 +1648,8 @@ impl App {
             return;
         }
         let prompt=match action {
+            "installCodexHook"=>"备份并更新 Codex 用户级 hooks.json？适用于所有项目的命令和补丁单次审批。使用自动审查或组织审批时请取消。启用后请在 Codex 核对、信任并重载。",
+            "removeCodexHook"=>"仅移除当前 AgentHub 单次审批配置？请重载 Codex。",
             "installAgyReview"=>"启用反重力问答和命令复核？将备份并更新用户 hooks.json 和 mcp_config.json。App、CLI、IDE 的普通命令将在执行前弹出复核卡。原客户端调用 agenthub_ask 时可直接作答，内置问卷仍由原客户端作答。请重启原客户端。",
             "removeAgyReview"=>"移除反重力问答和命令复核？将移除 AgentHub 在用户 hooks.json 和 mcp_config.json 中添加的问答接入。请重启原客户端。",
             "installZReview"=>"启用 ZCode 免插件接入？将备份并更新 ~/.zcode/cli/config.json，接收问答、单次审批和追加指令。已打开的会话请执行 /reload 或重启 ZCode，下轮生效。",

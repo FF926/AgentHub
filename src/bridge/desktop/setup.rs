@@ -64,6 +64,8 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
     }
     let mut path = None;
     let text = match string(data, "action") {
+        "installCodexHook" => crate::codex::external::setup::configure(true)?,
+        "removeCodexHook" => crate::codex::external::setup::configure(false)?,
         "installAgyReview" => crate::sidecar::install_review()?,
         "removeAgyReview" => crate::sidecar::remove_review()?,
         "installZReview" => zconfig::configure(true)?,
@@ -80,12 +82,14 @@ pub(in crate::bridge) fn setup(data: &Value) -> Result<Value, String> {
         _ => return Err("未知接入操作".into()),
     };
     let installed = crate::sidecar::installed();
+    let codex_hook = crate::codex::external::setup::installed();
     let review = crate::sidecar::review_installed();
     let zreview = zconfig::installed();
     let zreply = zconfig::reply_installed();
     let inline = zinline::installed();
     mutate(|h| {
         h.desktop.installed = installed;
+        h.desktop.codex_hook = codex_hook;
         h.desktop.agy_review = review;
         if h.desktop.z_review != zreview {
             h.items

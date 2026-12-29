@@ -1424,6 +1424,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
             crate::pet::skin::load();
             let on = crate::providers::saved();
             let installed = crate::sidecar::installed();
+            let codex_hook = crate::codex::external::setup::installed();
             let review = crate::sidecar::review_installed();
             let zreview = desktop::zconfig::installed();
             let zreply = desktop::zconfig::reply_installed();
@@ -1431,6 +1432,7 @@ pub fn execute(j: Value) -> Result<Value, String> {
             mutate(|h| {
                 h.initialized = true;
                 h.desktop.installed = installed;
+                h.desktop.codex_hook = codex_hook;
                 h.desktop.agy_review = review;
                 h.desktop.z_review = zreview;
                 h.desktop.set_zreply(zreply);

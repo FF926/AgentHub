@@ -624,11 +624,16 @@ struct StripMetrics {
         let numbers = snapshot.options.showUsage
         showUsage = numbers
         if !sessions.isEmpty {
-            slots = sessions.map { row in
+            var items = sessions.map { row in
                 let count = row.pending || unseen.contains(row.key) ? 1 : 0
                 return Slot(row: row, item: snapshot.account(for: row),
                             badge: .init(count: count, waiting: row.pending), numbers: numbers)
             }
+            if items.count < 6, !items.contains(where: { $0.item.agent == "ZCode" }),
+               let z = snapshot.idleZCode {
+                items.append(Slot(row: nil, item: z, badge: .init(count: 0, waiting: false), numbers: numbers))
+            }
+            slots = items
         } else {
             let marked = snapshot.sessions.filter {
                 ($0.pending || unseen.contains($0.key)) && snapshot.visibleSession($0)
@@ -653,6 +658,7 @@ struct Snapshot: Decodable {
         let zcodeWritable: Int?
         let agyReviewInstalled, zReviewInstalled: Bool?
         let zcodeInline, zReplyInstalled, zReviewLegacy: Bool?
+        let codexHookInstalled: Bool?
         let codexHookConfig, codexLive: String?
     }
     let sessions: [Session]
@@ -761,10 +767,19 @@ struct Snapshot: Decodable {
     }
     // A valid reading is useful even before a conversation has been opened.
     // It never makes an offline session visible or enables a reply.
+    var idleZCode: AgentInfo? {
+        guard !demo, desktop?.zcodeConnected == true ||
+            (watching && (desktop?.zReplyInstalled == true || desktop?.zReviewLegacy == true || desktop?.zcodeInline == true))
+        else { return nil }
+        return (agents + (providers ?? [])).first { $0.agent == "ZCode" }
+    }
     var idleMeters: [AgentInfo] {
         var seen = Set<String>()
         let candidates = (agents + (providers ?? [])).filter { seen.insert($0.agent).inserted }
-        let readings = candidates.filter { $0.leading != nil }
+        var readings = candidates.filter { $0.leading != nil }
+        if let z = idleZCode, !readings.prefix(6).contains(where: { $0.agent == "ZCode" }) {
+            readings = Array((readings.isEmpty ? stripAgents : readings).filter { $0.agent != "ZCode" }.prefix(5)) + [z]
+        }
         if !readings.isEmpty { return Array(readings.prefix(6)) }
         let visible = stripAgents
         if !visible.isEmpty { return visible }

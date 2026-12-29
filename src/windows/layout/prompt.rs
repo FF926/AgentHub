@@ -655,6 +655,13 @@ impl App {
             f.text(Area(x + 64, top + 11, 180, 28), title, -14, WHITE);
             let enabled = !installed.is_empty() && desktop[installed] == true;
             let button = Area(x + 332, top + 10, 124, 30);
+            if installed.is_empty() && !s(desktop, "codexHookConfig").is_empty() {
+                let on = desktop["codexHookInstalled"] == true;
+                f.button(Area(x + 216, top + 10, 108, 30),
+                    if on { "移除审批…" } else { "启用审批…" },
+                    if on { RED } else { SKY }, BTN,
+                    Cmd::Setup(if on { "removeCodexHook" } else { "installCodexHook" }));
+            }
             let (label, cmd) = if installed.is_empty() {
                 (
                     if self.feedback == Some(Feedback::CodexConfig) {

@@ -212,6 +212,7 @@ pub(super) fn discover() -> Result<Launcher, &'static str> {
     }
     // A freshly installed App can start the Sidecar before writing its
     // first wrapper. Use only the App's own native client in that case.
+    #[cfg(not(target_os = "macos"))]
     if env::var_os("ANTIGRAVITY_EXECUTABLE_DATA_DIR").is_none() {
         return Err(failure);
     }
@@ -231,10 +232,11 @@ pub(super) fn discover() -> Result<Launcher, &'static str> {
     .into_iter()
     .flatten()
     {
-        if let Some(exe) =
-            native(dir.join("Antigravity.app/Contents/Resources/bin/language_server"))
-        {
-            return Ok(exe);
+        let bin = dir.join("Antigravity.app/Contents/Resources/bin");
+        for name in ["agentapi", "language_server"] {
+            if let Some(exe) = native(bin.join(name)) {
+                return Ok(exe);
+            }
         }
     }
     Err(failure)

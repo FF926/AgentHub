@@ -67,6 +67,8 @@ Windows 和 macOS 都直接连接 `CODEX_HOME/app-server-control/app-server-cont
 
 ## 可选的单次命令与文件审批
 
+两端均可在「问答接入」启用 Codex 单次审批。确认后 AgentHub 备份已有用户级 hooks.json，添加当前程序的审批命令。此配置覆盖该用户所有项目。开启本机观察，在 Codex 核对并信任命令后重载。移除时仅删除与当前程序完全匹配的条目。若只需一个项目，请使用下方手动方式。
+
 适用于支持 [Codex PermissionRequest](https://developers.openai.com/codex/hooks/) 但没有可用的共享服务端连接的客户端。这个官方钩子仅负责审批，不能回填问卷。它发生在常规审批或自动审查前。正在使用自动审查或组织统一审批的环境请保留原流程，不安装此可选钩子。
 
 1. 从设置复制 Codex 审批配置，或在 Windows 运行 `.\\AgentHub.exe --codex-hook`，macOS 运行 `/Applications/AgentHub.app/Contents/MacOS/agenthub-cli --codex-hook`。命令只打印 JSON，路径移动后需重新生成。不支持的路径会返回空对象。

@@ -1023,7 +1023,7 @@ enum HUDAdjustment: String {
 
     func configureDesktop(_ action: String) {
         guard !configuringDesktop, !snapshot.demo,
-              ["installAgy", "removeAgy", "exportZcode", "installAgyReview", "removeAgyReview",
+              ["installCodexHook", "removeCodexHook", "installAgy", "removeAgy", "exportZcode", "installAgyReview", "removeAgyReview",
                "installZReview", "removeZReview", "installZInline", "removeZInline"].contains(action) else { return }
         configuringDesktop = true
         setupNotice = ""
@@ -1286,13 +1286,13 @@ enum HUDAdjustment: String {
             guard let row = snapshot.find(key), snapshot.visibleSession(row),
                   strip.sessions.contains(where: { $0.key == key }) else { return }
             name = nil
-            target = .detail(key)
+            target = row.interactive ? .interaction(key) : .detail(key)
         case .agent(let agent):
             guard snapshot.hasMeter(agent) else { return }
             let rows = snapshot.sorted.filter { $0.agent == agent }
             name = rows.isEmpty ? nil : agent
             if rows.count == 1, let row = rows.first {
-                target = .detail(row.key)
+                target = row.interactive ? .interaction(row.key) : .detail(row.key)
             } else {
                 target = .list
             }
@@ -1312,6 +1312,7 @@ enum HUDAdjustment: String {
         page = target
         expanded = true
         if case .detail(let key) = target { markViewed(key) }
+        if case .interaction(let key) = target { markViewed(key) }
         syncHistory()
         layout()
     }

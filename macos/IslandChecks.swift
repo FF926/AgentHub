@@ -402,6 +402,14 @@ enum IslandChecks {
         probe.finishHoverExit()
         guard !probe.expanded else { throw fail }
 
+        probe.hover(true)
+        probe.hoverSlot(.session(question.key), inside: true)
+        probe.settleHover()
+        guard probe.page == .interaction(question.key), activations == 0 else { throw fail }
+        probe.hover(false)
+        probe.finishHoverExit()
+        guard !probe.expanded else { throw fail }
+
         let replaced = RequestKey(id: running.id, request: "replaced-request")
         probe.hover(true)
         probe.hoverSlot(.session(replaced), inside: true)

@@ -64,6 +64,7 @@ pub(super) struct State {
     openings: HashMap<String, navigation::ResultState>,
     suppressed: HashMap<String, u64>,
     pub(super) installed: bool,
+    pub(super) codex_hook: bool,
     pub(super) agy_review: bool,
     pub(super) z_review: bool,
     pub(super) z_inline: bool,
@@ -308,6 +309,7 @@ pub(super) fn decorate(h: &Hub, out: &mut Value) {
     out["desktop"]["zReviewLegacy"] = json!(d.z_review && !d.z_reply);
     out["desktop"]["zReplyInstalled"] = json!(d.z_reply);
     out["desktop"]["zcodeInline"] = json!(d.z_inline);
+    out["desktop"]["codexHookInstalled"] = json!(d.codex_hook);
     out["desktop"]["agyReviewInstalled"] = json!(d.agy_review);
     out["desktop"]["codexLive"] = json!(if h.testing || h.watch.is_none() {
         "disabled"

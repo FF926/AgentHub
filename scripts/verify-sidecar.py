@@ -70,7 +70,9 @@ fn main() {
         wrapper.parent.mkdir(parents=True)
         return wrapper, f'@echo off\n"{host}" agentapi %*\n'.encode()
     if sys.platform == 'darwin':
-        return root / 'language_server', exe
+        target = root / 'Applications/Antigravity.app/Contents/Resources/bin/language_server'
+        target.parent.mkdir(parents=True)
+        return target, exe
     return root / 'agentapi', exe
 
 
@@ -125,8 +127,6 @@ def delivery(hub, root, env, manifest, manifest_path):
             before = wait(lambda row: row.get("agyOrigin") == "app")
             check(not before[APP]["canReply"], "App was writable without the Sidecar")
             child_env = dict(env, TEST_TRACE=str(trace), **manifest["env"])
-            if sys.platform == 'darwin':
-                child_env["ANTIGRAVITY_AGENTAPI_EXE"] = str(client_path)
             with subprocess.Popen([manifest["command"], *manifest["args"]], cwd=manifest_path.parent,
                                   env=child_env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:

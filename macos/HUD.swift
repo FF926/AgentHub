@@ -1556,10 +1556,11 @@ private struct Detail: View {
                 Text(row.summary).foregroundColor(.dim).textSelection(.enabled)
             }
         }
-        if !row.detail.isEmpty && (row.status == "approval" ||
+        let note = row.interactionNote
+        if !note.isEmpty && (row.status == "approval" ||
             (row.detail != row.summary && row.detail != reply && row.detail != row.guidance &&
              !row.detail.hasPrefix("会话 #") && !row.detail.hasPrefix("本机日志 ·"))) {
-            Text(row.detail).font(.system(size: 13, design: row.status == "approval" ? .monospaced : .default))
+            Text(note).font(.system(size: 13, design: row.status == "approval" ? .monospaced : .default))
                 .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1572,8 +1573,12 @@ private struct Detail: View {
                 } label: {
                     HStack {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        Text(row.options[index]).fixedSize(horizontal: false, vertical: true)
-                            .multilineTextAlignment(.leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.options[index]).fontWeight(.medium)
+                            if !row.explanation(index).isEmpty {
+                                Text(row.explanation(index)).font(.caption).foregroundColor(.dim)
+                            }
+                        }.fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                         Spacer()
                     }
                 }.buttonStyle(Chip(fg: selected ? .sky : .primary,
@@ -1735,7 +1740,6 @@ private struct Detail: View {
             }
         } else if row.status == "question" && row.interactive {
             HStack(alignment: .bottom) {
-                Button("查看问卷") { hub.openSession(row) }.buttonStyle(Chip()).fixedSize()
                 if row.editable && hub.choices[key] == nil {
                     compose(row)
                 } else if !row.options.isEmpty {
@@ -2162,7 +2166,7 @@ private struct DesktopSetup: View {
             reviewRow("反重力问答和命令复核", desktop?.agyReviewInstalled == true, "AgyReview")
             if let config = desktop?.codexHookConfig, !config.isEmpty {
                 HStack {
-                    Text("Codex 单次审批").fontWeight(.medium)
+                    reviewRow("Codex 单次审批", desktop?.codexHookInstalled == true, "CodexHook")
                     Spacer()
                     Button("复制审批配置") {
                         let board = NSPasteboard.general
@@ -2254,6 +2258,12 @@ private struct DesktopSetup: View {
             button = "确认添加"
         case "removeZInline":
             question = "移除 AgentHub 登记的 ZCode 本地扩展目录？免插件接入与已有会话不受影响。重启 ZCode 后生效。"
+            button = "确认移除"
+        case "installCodexHook":
+            question = "备份并更新 Codex 用户级 hooks.json？适用于所有项目的命令和补丁单次审批。使用自动审查或组织审批时请取消。启用后请在 Codex 核对、信任并重载。"
+            button = "确认启用"
+        case "removeCodexHook":
+            question = "仅移除当前 AgentHub 的单次审批配置？请在 Codex 重载。"
             button = "确认移除"
         case "installAgy":
             question = "允许 AgentHub 写入本机 Sidecar 配置，并在 Antigravity App 中启用原会话回复？"

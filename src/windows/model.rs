@@ -1173,10 +1173,17 @@ impl StripItem<'_> {
     }
 }
 
+fn idle_zcode(snapshot: &Value) -> bool {
+    let d = &snapshot["desktop"];
+    snapshot["demo"] != true && (d["zcodeConnected"] == true ||
+        (snapshot["watching"] == true && (d["zReplyInstalled"] == true ||
+         d["zReviewLegacy"] == true || d["zcodeInline"] == true)))
+}
+
 pub fn active_slots<'a>(snapshot: &'a Value, alerts: &Alerts, taskbar: bool) -> Vec<StripItem<'a>> {
     if !taskbar && notice_option(snapshot, "island") {
         const CHANNELS: [&str; 6] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5"];
-        return filtered(snapshot, 0).into_iter()
+        let mut items: Vec<_> = filtered(snapshot, 0).into_iter()
             .filter(|row| live_slot(row, alerts))
             .zip(CHANNELS)
             .map(|(row, channel)| {
@@ -1184,6 +1191,10 @@ pub fn active_slots<'a>(snapshot: &'a Value, alerts: &Alerts, taskbar: bool) -> 
                     .find(|name| row["agent"] == *name).unwrap_or("AI");
                 StripItem { name, channel, session: Some(row) }
             }).collect();
+        if !items.is_empty() && items.len() < 6 && idle_zcode(snapshot) && !items.iter().any(|item| item.name == "ZCode") {
+            items.push(StripItem::account("ZCode"));
+        }
+        return items;
     }
     strip_agents(snapshot, alerts).into_iter().map(StripItem::account).collect()
 }
@@ -1199,13 +1210,26 @@ pub fn idle_meters(snapshot: &Value, alerts: &Alerts, now: u64) -> Option<Vec<&'
     let mut unknown = Vec::new();
     for name in AGENTS {
         let v = provider(snapshot, name);
-        if reading(v, false, now).is_some() || reading(v, true, now).is_some() {
+        if reading(v, false, now).is_some() || reading(v, true, now).is_some() || (name == "ZCode" && idle_zcode(snapshot)) {
             measured.push(name);
         } else if clients.contains(&name) || v["detected"] == true || v["canStart"] == true {
             unknown.push(name);
         }
     }
     Some(if measured.is_empty() { unknown } else { measured })
+}
+
+#[test]
+fn configured_zcode_stays_visible_without_usage() {
+    let mut v = json!({"watching":true,"desktop":{"zReplyInstalled":true},"sessions":[]});
+    let alerts = Alerts::default();
+    assert_eq!(idle_meters(&v, &alerts, 0), Some(vec!["ZCode"]));
+    v["sessions"] = json!([{"agent":"Codex","status":"running","id":"1"}]);
+    let slots = active_slots(&v, &alerts, false);
+    assert_eq!(slots.len(), 2);
+    assert!(slots[1].session.is_none());
+    v["sessions"][0]["agent"] = json!("ZCode");
+    assert_eq!(active_slots(&v, &alerts, false).len(), 1);
 }
 
 #[test]
